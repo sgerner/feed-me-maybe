@@ -215,8 +215,8 @@
 
 {#if open}
   <div
-    class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-md"
-    transition:fade={{ duration: 200 }}
+    class="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4"
+    transition:fade={{ duration: 160 }}
     onclick={(event) => {
       if (event.target === event.currentTarget) open = false;
     }}
@@ -224,8 +224,8 @@
   >
     <div
       bind:this={dialogEl}
-      class="glass-card flex max-h-[90dvh] w-full max-w-md flex-col overflow-y-auto p-6 shadow-2xl"
-      transition:fly={{ y: 20, duration: 300 }}
+      class="glass-card flex max-h-[90dvh] w-full max-w-md flex-col overflow-y-auto border-[var(--fmm-rule-strong)] p-6"
+      transition:fly={{ y: 12, duration: 220 }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="keyboard-shortcuts-title"
@@ -239,19 +239,21 @@
       />
 
       <label
-        class="mb-5 flex cursor-pointer items-start gap-3 border-b border-white/10 pb-5"
+        class="mb-5 flex cursor-pointer items-start gap-3 border-b border-[var(--fmm-rule)] pb-5"
       >
         <input
           type="checkbox"
-          class="mt-1 h-4 w-4 accent-primary-400"
+          class="mt-1 h-4 w-4 accent-[var(--fmm-accent)]"
           checked={singleKeyShortcutsEnabled}
           onchange={updateShortcutPreference}
         />
         <span class="space-y-1">
-          <span class="block text-sm font-semibold">
+          <span class="block text-sm font-semibold text-[var(--fmm-ink)]">
             Enable single-character shortcuts
           </span>
-          <span class="block text-xs leading-relaxed text-surface-300">
+          <span
+            class="block text-xs leading-relaxed text-[var(--fmm-ink-muted)]"
+          >
             Turn this off to disable single-key and g-chord navigation, search,
             sync, outline, speech, and article triage shortcuts.
           </span>
@@ -262,18 +264,18 @@
         {#each shortcutSections as section (section.title)}
           <section class="space-y-2.5">
             <h4
-              class="text-xs font-bold uppercase tracking-wider text-surface-300"
+              class="text-xs font-bold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
             >
               {section.title}
             </h4>
             <div class="space-y-2.5">
               {#each section.items as shortcut (`${section.title}:${shortcut.key}`)}
                 <div class="flex items-center justify-between gap-3">
-                  <span class="text-sm text-surface-300">
+                  <span class="text-sm text-[var(--fmm-ink-secondary)]">
                     {shortcut.description}
                   </span>
                   <kbd
-                    class="shrink-0 rounded border border-white/10 bg-white/5 px-2 py-1 text-xs font-mono text-primary-400"
+                    class="fmm-kbd shrink-0 px-2 py-1 text-xs font-mono text-[var(--fmm-accent-fg)]"
                   >
                     {shortcut.key}
                   </kbd>
@@ -283,9 +285,9 @@
           </section>
         {/each}
       </div>
-      <p class="mt-5 text-xs text-surface-300">
+      <p class="mt-5 text-xs text-[var(--fmm-ink-muted)]">
         Press <kbd
-          class="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-primary-300"
+          class="fmm-kbd px-1.5 py-0.5 font-mono text-[var(--fmm-accent-fg)]"
         >
           ?
         </kbd> outside a text field to open this list while single-key shortcuts are
@@ -294,9 +296,3 @@
     </div>
   </div>
 {/if}
-
-<style>
-  kbd {
-    box-shadow: 0 2px 0 0 rgba(0, 0, 0, 0.2);
-  }
-</style>

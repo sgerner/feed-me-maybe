@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import { fade, slide } from 'svelte/transition';
   import {
     MAX_ARTICLE_TAG_LENGTH,
     MAX_ARTICLE_TAGS_PER_ARTICLE,
@@ -271,14 +272,14 @@
     <span
       data-article-tag-pill={tag}
       class={compact
-        ? 'inline-flex items-center gap-1 rounded-full border border-primary-400/30 bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-100'
-        : 'inline-flex items-center gap-1 rounded-full border border-primary-400/30 bg-primary-500/15 px-2.5 py-0.5 text-xs font-medium text-primary-100'}
+        ? 'fmm-chip fmm-chip-active px-2 py-0.5 text-[11px] font-medium'
+        : 'fmm-chip fmm-chip-active px-2.5 py-0.5 text-xs font-medium'}
     >
       {#if onTagClick}
         <button
           type="button"
           data-article-tag-filter={tag}
-          class="cursor-pointer transition-colors hover:text-white focus-visible:outline-none focus-visible:underline"
+          class="cursor-pointer transition-colors hover:text-[var(--fmm-ink)] focus-visible:outline-none focus-visible:underline"
           onclick={(e) => {
             e.stopPropagation();
             onTagClick(tag);
@@ -290,7 +291,7 @@
         <a
           href={buildTagHref(tag)}
           data-article-tag-link={tag}
-          class="text-inherit no-underline transition-colors hover:text-white hover:underline"
+          class="text-inherit no-underline transition-colors hover:text-[var(--fmm-ink)] hover:underline"
         >
           #{tag}
         </a>
@@ -303,7 +304,7 @@
           data-article-tag-remove={tag}
           aria-label={`Remove tag ${tag}`}
           disabled={busy}
-          class="ml-0.5 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full text-primary-200/80 transition-colors hover:bg-primary-400/25 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary-300 disabled:opacity-50"
+          class="ml-0.5 inline-flex h-3.5 w-3.5 items-center justify-center text-[var(--fmm-accent-fg)] opacity-80 transition-colors hover:bg-[var(--fmm-surface-hover)] hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--fmm-focus-ring)] disabled:opacity-50"
           onclick={(e) => {
             e.stopPropagation();
             void removeTag(tag);
@@ -317,7 +318,10 @@
 
   {#if !isDisabled && canAddMore}
     {#if editorOpen}
-      <div class="relative inline-flex items-center gap-1">
+      <div
+        class="relative inline-flex items-center gap-1"
+        transition:fade={{ duration: 120 }}
+      >
         <input
           bind:this={inputEl}
           type="text"
@@ -334,8 +338,8 @@
           onblur={handleInputBlur}
           onkeydown={handleInputKeydown}
           class={compact
-            ? 'h-6 w-28 rounded-full border border-white/20 bg-surface-900/90 px-2.5 text-[11px] text-surface-100 placeholder:text-surface-400 focus:border-primary-400 focus:outline-none'
-            : 'h-7 w-36 rounded-full border border-white/20 bg-surface-900/90 px-3 text-xs text-surface-100 placeholder:text-surface-400 focus:border-primary-400 focus:outline-none'}
+            ? 'h-6 w-28 border border-[var(--fmm-rule-strong)] bg-[var(--fmm-canvas)] px-2 text-[11px] text-[var(--fmm-ink)] placeholder:text-[var(--fmm-ink-muted)] focus:border-[var(--fmm-accent-rule)] focus:outline-none'
+            : 'h-7 w-36 border border-[var(--fmm-rule-strong)] bg-[var(--fmm-canvas)] px-2.5 text-xs text-[var(--fmm-ink)] placeholder:text-[var(--fmm-ink-muted)] focus:border-[var(--fmm-accent-rule)] focus:outline-none'}
         />
         <button
           type="button"
@@ -343,8 +347,8 @@
           disabled={busy || !inputValue.trim()}
           aria-label="Save tag"
           class={compact
-            ? 'inline-flex h-6 items-center justify-center rounded-full border border-primary-400/40 bg-primary-500/20 px-2 text-[11px] font-medium text-primary-100 transition-colors hover:bg-primary-500/30 disabled:opacity-40'
-            : 'inline-flex h-7 items-center justify-center rounded-full border border-primary-400/40 bg-primary-500/20 px-2.5 text-xs font-medium text-primary-100 transition-colors hover:bg-primary-500/30 disabled:opacity-40'}
+            ? 'inline-flex h-6 items-center justify-center border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-2 text-[11px] font-medium text-[var(--fmm-accent-fg)] transition-colors hover:bg-[var(--fmm-surface-hover)] disabled:opacity-40'
+            : 'inline-flex h-7 items-center justify-center border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-2.5 text-xs font-medium text-[var(--fmm-accent-fg)] transition-colors hover:bg-[var(--fmm-surface-hover)] disabled:opacity-40'}
           onclick={(e) => {
             e.stopPropagation();
             void submitTag(inputValue);
@@ -358,8 +362,8 @@
           disabled={busy}
           aria-label="Cancel adding tag"
           class={compact
-            ? 'inline-flex h-6 items-center justify-center rounded-full border border-white/15 bg-white/[0.04] px-2 text-[11px] font-medium text-surface-300 transition-colors hover:border-white/30 hover:bg-white/[0.08] hover:text-surface-100 disabled:opacity-40'
-            : 'inline-flex h-7 items-center justify-center rounded-full border border-white/15 bg-white/[0.04] px-2.5 text-xs font-medium text-surface-300 transition-colors hover:border-white/30 hover:bg-white/[0.08] hover:text-surface-100 disabled:opacity-40'}
+            ? 'fmm-chip h-6 justify-center px-2 text-[11px] font-medium disabled:opacity-40'
+            : 'fmm-chip h-7 justify-center px-2.5 text-xs font-medium disabled:opacity-40'}
           onclick={(e) => {
             e.stopPropagation();
             closeEditor();
@@ -372,7 +376,8 @@
             role="listbox"
             aria-label="Tag suggestions"
             data-article-tag-suggestions
-            class="absolute top-full left-0 z-40 mt-1 max-h-44 min-w-[160px] overflow-y-auto rounded-lg border border-white/15 bg-surface-900/95 p-1 shadow-xl backdrop-blur-md"
+            transition:slide={{ duration: 120 }}
+            class="absolute top-full left-0 z-40 mt-1 max-h-44 min-w-[160px] overflow-y-auto border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] p-1 shadow-md"
           >
             {#each filteredSuggestions as suggestion, idx (suggestion)}
               <button
@@ -380,10 +385,10 @@
                 role="option"
                 aria-selected={idx === highlightedIndex}
                 data-article-tag-suggestion={suggestion}
-                class={`flex w-full items-center rounded px-2 py-1 text-left text-xs transition-colors ${
+                class={`flex w-full items-center px-2 py-1 text-left text-xs transition-colors ${
                   idx === highlightedIndex
-                    ? 'bg-primary-500/30 text-white'
-                    : 'text-surface-200 hover:bg-white/10 hover:text-white'
+                    ? 'bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
+                    : 'text-[var(--fmm-ink-secondary)] hover:bg-[var(--fmm-surface-hover)] hover:text-[var(--fmm-ink)]'
                 }`}
                 onmousedown={(e) => {
                   e.preventDefault();
@@ -404,8 +409,8 @@
         type="button"
         data-article-tag-add-trigger
         class={compact
-          ? 'inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-surface-300 transition-colors hover:border-white/30 hover:bg-white/[0.08] hover:text-surface-100'
-          : 'inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/[0.04] px-2.5 py-0.5 text-xs font-medium text-surface-300 transition-colors hover:border-white/30 hover:bg-white/[0.08] hover:text-surface-100'}
+          ? 'fmm-chip px-2 py-0.5 text-[11px] font-medium'
+          : 'fmm-chip px-2.5 py-0.5 text-xs font-medium'}
         onclick={(e) => {
           e.stopPropagation();
           void openEditor();

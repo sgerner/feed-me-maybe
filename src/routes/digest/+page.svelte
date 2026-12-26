@@ -3429,7 +3429,7 @@
 
     <ToggleButton
       class="card-action-btn"
-      pressedClass="text-primary-300"
+      pressedClass="text-[var(--fmm-accent-fg)]"
       disabled={isPending}
       pressed={read}
       label="Read"
@@ -3550,13 +3550,13 @@
   {#if visibleHistory.length > 0}
     <details
       open
-      class="rounded-2xl border border-surface-200/10 bg-surface-900/20 p-5"
+      class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-5"
     >
       <summary
-        class="flex min-h-7 cursor-pointer items-center text-lg font-semibold text-surface-50"
+        class="flex min-h-7 cursor-pointer items-center text-lg font-semibold text-[var(--fmm-ink)]"
       >
         Briefing history
-        <span class="ml-1 text-xs font-normal text-surface-300">
+        <span class="ml-1 text-xs font-normal text-[var(--fmm-ink-muted)]">
           ({Math.min(visibleHistory.length, 12)})
         </span>
       </summary>
@@ -3568,18 +3568,18 @@
             data-history-window={item.windowDays}
             data-history-signature={item.signature}
             aria-current={active ? 'true' : undefined}
-            class="flex w-full items-start justify-between gap-3 rounded-xl border px-3 py-2.5 text-left text-xs transition {active
-              ? 'border-primary-400/45 bg-primary-500/15 text-surface-50'
-              : 'border-surface-200/10 bg-surface-950/20 text-surface-200 hover:border-primary-300/35 hover:bg-surface-900/50'}"
+            class="flex w-full items-start justify-between gap-3 rounded-none border px-3 py-2.5 text-left text-xs transition {active
+              ? 'border-primary-400/45 bg-[var(--fmm-surface-active)] text-[var(--fmm-ink)]'
+              : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-secondary)] hover:border-primary-300/35 hover:bg-[var(--fmm-surface)]'}"
             onclick={(event) =>
               void openHistorySnapshot(item, event.currentTarget)}
           >
             <div class="min-w-0 flex-1">
-              <div class="line-clamp-2 font-medium text-surface-100">
+              <div class="line-clamp-2 font-medium text-[var(--fmm-ink)]">
                 {item.headline}
               </div>
               <div
-                class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-surface-400"
+                class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--fmm-ink-muted)]"
               >
                 <span>
                   {item.windowDays}d · {item.totalArticles}
@@ -3587,22 +3587,24 @@
                 </span>
                 {#if item.category}
                   <span>·</span>
-                  <span class="text-primary-300">{item.category}</span>
+                  <span class="text-[var(--fmm-accent-fg)]">
+                    {item.category}
+                  </span>
                 {:else if item.feedTitle || item.feedId}
                   <span>·</span>
-                  <span class="truncate text-primary-300">
+                  <span class="truncate text-[var(--fmm-accent-fg)]">
                     {item.feedTitle || item.feedId}
                   </span>
                 {/if}
                 {#if active}
                   <span>·</span>
-                  <span class="font-semibold text-primary-300">
+                  <span class="font-semibold text-[var(--fmm-accent-fg)]">
                     {digest.isHistorical ? 'Viewing' : 'Latest'}
                   </span>
                 {/if}
               </div>
             </div>
-            <time class="flex-none text-[11px] text-surface-400">
+            <time class="flex-none text-[11px] text-[var(--fmm-ink-muted)]">
               {new Date(item.generatedAt).toLocaleDateString(undefined, {
                 month: 'short',
                 day: 'numeric',
@@ -3621,18 +3623,18 @@
 
 <div class="mx-auto max-w-6xl pb-12" aria-busy={refreshing || loading}>
   <header
-    class="mb-8 flex flex-col gap-6 border-b border-surface-200/10 pb-7 md:flex-row md:items-end md:justify-between"
+    class="mb-8 flex flex-col gap-6 border-b border-[var(--fmm-rule)] pb-7 md:flex-row md:items-end md:justify-between"
   >
     <div class="min-w-0">
       <div
-        class="mb-3 flex flex-wrap items-center gap-2 text-xs font-bold uppercase tracking-[0.2em] text-primary-300"
+        class="mb-3 flex flex-wrap items-center gap-2 text-xs font-bold uppercase tracking-[0.2em] text-[var(--fmm-accent-fg)]"
       >
         <span
           class="inline-block h-2 w-2 rounded-full bg-primary-300 shadow-[0_0_18px_var(--color-primary-300)]"
         ></span>Calm Daily Briefing
         {#if activeScopeLabel}
           <span
-            class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-[11px] tracking-normal normal-case text-primary-200"
+            class="rounded-none bg-[var(--fmm-surface-active)] px-2.5 py-0.5 text-[11px] tracking-normal normal-case text-[var(--fmm-accent-fg)]"
           >
             {activeScopeLabel}
           </span>
@@ -3642,7 +3644,7 @@
         id="digest-heading"
         bind:this={digestHeadingEl}
         tabindex="-1"
-        class="max-w-3xl scroll-mt-6 text-3xl font-semibold tracking-tight text-surface-50 md:text-5xl"
+        class="max-w-3xl scroll-mt-6 text-3xl font-semibold tracking-tight text-[var(--fmm-ink)] md:text-5xl"
       >
         {snapshotUnavailable
           ? 'Saved briefing unavailable'
@@ -3652,7 +3654,7 @@
       </h1>
       {#if hasResolvedDigest && !errorMessage && !snapshotUnavailable}
         <p
-          class="mt-3 max-w-2xl text-sm leading-relaxed text-surface-300 md:text-base"
+          class="mt-3 max-w-2xl text-sm leading-relaxed text-[var(--fmm-ink-muted)] md:text-base"
         >
           {#if usingScopedOfflineFallback && activeScopeLabel}
             {activeScopeLabel} · {windowLabel(digest.windowStart)} – {windowLabel(
@@ -3672,7 +3674,7 @@
         </p>
       {:else}
         <p
-          class="mt-3 max-w-2xl text-sm leading-relaxed text-surface-300 md:text-base"
+          class="mt-3 max-w-2xl text-sm leading-relaxed text-[var(--fmm-ink-muted)] md:text-base"
         >
           {formatWindowOptionLabel(selectedDays)}
         </p>
@@ -3765,7 +3767,7 @@
         bind:this={refreshButtonEl}
         type="button"
         class="btn {isSynthesizing
-          ? 'preset-outlined-warning-400-600 text-warning-200 hover:bg-warning-500/15'
+          ? 'preset-outlined-warning-400-600 text-[var(--fmm-warning-fg)] hover:bg-[var(--fmm-warning-bg)]'
           : `preset-filled-surface-200-800${browserOffline ? ' cursor-not-allowed opacity-60' : ''}`}"
         onclick={(event) =>
           void (isSynthesizing
@@ -3796,24 +3798,36 @@
       contentClass="space-y-6"
     >
       <div class="animate-pulse space-y-3 pt-2">
-        <div class="h-3 w-32 rounded-full bg-surface-200/15"></div>
-        <div class="h-10 w-3/4 rounded-sm bg-surface-200/15"></div>
-        <div class="h-5 w-full max-w-2xl rounded-sm bg-surface-200/10"></div>
+        <div class="h-3 w-32 rounded-none bg-[var(--fmm-surface-hover)]"></div>
+        <div
+          class="h-10 w-3/4 rounded-none bg-[var(--fmm-surface-hover)]"
+        ></div>
+        <div
+          class="h-5 w-full max-w-2xl rounded-none bg-[var(--fmm-surface-hover)]"
+        ></div>
       </div>
       <div class="grid gap-4 lg:grid-cols-3">
         {#each [1, 2, 3] as item (item)}<div
-            class="animate-pulse rounded-2xl border border-surface-200/10 bg-surface-900/25 p-5"
+            class="animate-pulse rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-5"
           >
-            <div class="h-3 w-24 rounded bg-surface-200/10"></div>
-            <div class="mt-5 h-6 w-full rounded bg-surface-200/10"></div>
-            <div class="mt-3 h-4 w-5/6 rounded bg-surface-200/10"></div>
-            <div class="mt-2 h-4 w-2/3 rounded bg-surface-200/10"></div>
+            <div
+              class="h-3 w-24 rounded-none bg-[var(--fmm-surface-hover)]"
+            ></div>
+            <div
+              class="mt-5 h-6 w-full rounded-none bg-[var(--fmm-surface-hover)]"
+            ></div>
+            <div
+              class="mt-3 h-4 w-5/6 rounded-none bg-[var(--fmm-surface-hover)]"
+            ></div>
+            <div
+              class="mt-2 h-4 w-2/3 rounded-none bg-[var(--fmm-surface-hover)]"
+            ></div>
           </div>{/each}
       </div>
     </LoadingState>
   {:else if snapshotUnavailable}
     <div data-snapshot-unavailable class="glass-card mt-6 p-8 text-center">
-      <p class="mb-2 text-lg font-medium text-surface-100">
+      <p class="mb-2 text-lg font-medium text-[var(--fmm-ink)]">
         Saved briefing snapshot unavailable
       </p>
       <p class="section-subtitle" role="alert">
@@ -3834,7 +3848,7 @@
       class="glass-card mt-6 p-8 text-center"
       data-digest-signin-notice={sessionExpired ? '' : undefined}
     >
-      <p class="mb-2 text-lg font-medium text-surface-100">
+      <p class="mb-2 text-lg font-medium text-[var(--fmm-ink)]">
         {sessionExpired ? 'Session expired' : 'Briefing unavailable'}
       </p>
       <p class="section-subtitle" role="alert">
@@ -3859,12 +3873,12 @@
       <div
         bind:this={offlineBannerEl}
         data-offline-banner
-        class="mb-6 flex flex-col gap-3 rounded-2xl border border-secondary-400/30 bg-secondary-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
+        class="mb-6 flex flex-col gap-3 rounded-none border border-secondary-400/30 bg-secondary-500/10 p-4 text-sm text-[var(--fmm-ink)] sm:flex-row sm:items-center sm:justify-between"
         role="status"
       >
         <div class="flex items-start gap-3">
           <span
-            class="mt-0.5 inline-flex flex-none items-center rounded-full bg-secondary-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-secondary-200"
+            class="mt-0.5 inline-flex flex-none items-center rounded-none bg-secondary-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-[var(--fmm-accent-fg)]"
           >
             {usingScopedOfflineFallback
               ? 'Scoped offline cache'
@@ -3874,7 +3888,7 @@
                 ? 'Cross-window fallback'
                 : 'Offline cache'}
           </span>
-          <p class="leading-relaxed text-surface-200">
+          <p class="leading-relaxed text-[var(--fmm-ink-secondary)]">
             {#if usingScopedOfflineFallback}
               Offline mode: showing {retainedArticleCount}
               <strong>
@@ -3959,16 +3973,16 @@
     {#if digest.isHistorical}
       <div
         data-snapshot-banner
-        class="mb-6 flex flex-col gap-3 rounded-2xl border border-primary-400/30 bg-primary-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
+        class="mb-6 flex flex-col gap-3 rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] p-4 text-sm text-[var(--fmm-ink)] sm:flex-row sm:items-center sm:justify-between"
         role="status"
       >
         <div class="flex flex-wrap items-center gap-2.5">
           <span
-            class="inline-flex flex-none items-center rounded-full bg-primary-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-primary-200"
+            class="inline-flex flex-none items-center rounded-none bg-[var(--fmm-surface-active)] px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-[var(--fmm-accent-fg)]"
           >
             Saved snapshot
           </span>
-          <p class="leading-relaxed text-surface-200">
+          <p class="leading-relaxed text-[var(--fmm-ink-secondary)]">
             Viewing past briefing generated {snapshotDateLabel(
               digest.generatedAt,
             )}. Triage actions still update your live reading state.
@@ -3987,18 +4001,18 @@
 
     {#if digest.totalArticles > 0 && (digest.synthesisStatus === 'fallback' || digest.synthesisStatus === 'heuristic')}
       <div
-        class="mb-6 flex flex-col gap-2 rounded-2xl border border-warning-400/25 bg-warning-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
+        class="mb-6 flex flex-col gap-2 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] p-4 text-sm text-[var(--fmm-ink)] sm:flex-row sm:items-center sm:justify-between"
         role="status"
       >
         <div class="flex items-start gap-3">
           <span
-            class="mt-0.5 inline-flex flex-none items-center rounded-full bg-warning-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-warning-300"
+            class="mt-0.5 inline-flex flex-none items-center rounded-none bg-[var(--fmm-warning-bg)] px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-[var(--fmm-warning-fg)]"
           >
             {digest.synthesisStatus === 'fallback'
               ? 'Heuristic fallback'
               : 'Heuristic mode'}
           </span>
-          <p class="leading-relaxed text-surface-200">
+          <p class="leading-relaxed text-[var(--fmm-ink-secondary)]">
             {#if digest.synthesisStatus === 'fallback'}
               AI synthesis was unavailable or rate-limited for this window.
               Showing a deterministic briefing grouped by ranking score and
@@ -4012,7 +4026,7 @@
         {#if digest.synthesisStatus === 'heuristic'}
           <a
             href="/settings/ai"
-            class="inline-flex min-h-7 flex-none items-center text-xs font-semibold text-primary-300 underline underline-offset-4 hover:text-primary-200"
+            class="inline-flex min-h-7 flex-none items-center text-xs font-semibold text-[var(--fmm-accent-fg)] underline underline-offset-4 hover:text-[var(--fmm-accent-fg)]"
           >
             Configure AI →
           </a>
@@ -4021,20 +4035,19 @@
     {/if}
 
     <section
-      class="mb-8 overflow-hidden rounded-3xl border border-primary-400/20 p-6 shadow-[0_20px_80px_color-mix(in_oklch,var(--color-primary-500)_8%,transparent)] md:p-8"
-      style="background: radial-gradient(circle at 0% 0%, color-mix(in oklch, var(--color-primary-500) 16%, transparent), transparent 52%), color-mix(in oklch, var(--color-surface-900) 65%, transparent);"
+      class="mb-8 border border-t-2 border-[var(--fmm-rule)] border-t-[var(--fmm-accent-rule)] bg-[var(--fmm-surface)] p-6 md:p-8"
     >
       <div
         class="flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between"
       >
         <div class="max-w-3xl">
           <div
-            class="mb-3 text-xs font-bold uppercase tracking-[0.18em] text-primary-300"
+            class="mb-3 text-xs font-bold uppercase tracking-[0.18em] text-[var(--fmm-accent-fg)]"
           >
             The short version
           </div>
           <div
-            class="text-lg leading-relaxed text-surface-50 md:text-2xl md:leading-snug [&_a]:text-primary-300 [&_a]:underline [&_ul]:mt-2 [&_ul]:list-disc [&_ul]:pl-5"
+            class="text-lg leading-relaxed text-[var(--fmm-ink)] md:text-2xl md:leading-snug [&_a]:text-[var(--fmm-accent)] [&_a]:underline [&_ul]:mt-2 [&_ul]:list-disc [&_ul]:pl-5"
           >
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             {@html renderDigestMarkdown(
@@ -4045,51 +4058,59 @@
           </div>
         </div>
         <div
-          class="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4 lg:min-w-[24rem]"
+          class="grid grid-cols-2 border-t border-l border-[var(--fmm-rule)] text-xs sm:grid-cols-4 lg:min-w-[24rem]"
         >
           <div
-            class="rounded-2xl border border-surface-200/10 bg-surface-950/20 p-3"
+            class="border-r border-b border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] p-3"
           >
-            <div class="text-surface-300">Eligible</div>
-            <div class="mt-1 text-xl font-semibold text-surface-50">
+            <div class="text-[var(--fmm-ink-muted)]">Eligible</div>
+            <div
+              class="mt-1 text-xl font-semibold tabular-nums text-[var(--fmm-ink)]"
+            >
               {digest.inclusionCounts.eligibleArticles}
             </div>
           </div>
           <div
-            class="rounded-2xl border border-surface-200/10 bg-surface-950/20 p-3"
+            class="border-r border-b border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] p-3"
           >
-            <div class="text-surface-300">Read</div>
-            <div class="mt-1 text-xl font-semibold text-surface-50">
+            <div class="text-[var(--fmm-ink-muted)]">Read</div>
+            <div
+              class="mt-1 text-xl font-semibold tabular-nums text-[var(--fmm-ink)]"
+            >
               {digest.inclusionCounts.read}
             </div>
           </div>
           <div
-            class="rounded-2xl border border-surface-200/10 bg-surface-950/20 p-3"
+            class="border-r border-b border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] p-3"
           >
-            <div class="text-surface-300">Unread</div>
-            <div class="mt-1 text-xl font-semibold text-secondary-300">
+            <div class="text-[var(--fmm-ink-muted)]">Unread</div>
+            <div
+              class="mt-1 text-xl font-semibold tabular-nums text-[var(--fmm-accent-fg)]"
+            >
               {digest.inclusionCounts.unread}
             </div>
           </div>
           <div
-            class="rounded-2xl border border-surface-200/10 bg-surface-950/20 p-3"
+            class="border-r border-b border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] p-3"
           >
-            <div class="text-surface-300">Grouped</div>
-            <div class="mt-1 text-xl font-semibold text-warning-300">
+            <div class="text-[var(--fmm-ink-muted)]">Grouped</div>
+            <div
+              class="mt-1 text-xl font-semibold tabular-nums text-[var(--fmm-warning-fg)]"
+            >
               {digest.inclusionCounts.deduplicatedArticles}
             </div>
           </div>
         </div>
       </div>
       <div
-        class="mt-6 flex flex-wrap gap-2 text-[11px] font-semibold uppercase tracking-wider text-surface-300"
+        class="mt-6 flex flex-wrap gap-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
       >
         <span
-          class="rounded-full px-3 py-1.5 {digest.aiGenerated
-            ? 'bg-primary-500/15 text-primary-300'
+          class="rounded-none px-3 py-1.5 {digest.aiGenerated
+            ? 'bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
             : digest.synthesisStatus === 'fallback' && digest.totalArticles > 0
-              ? 'bg-warning-500/15 text-warning-300'
-              : 'bg-surface-200/10 text-surface-300'}"
+              ? 'bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]'
+              : 'bg-[var(--fmm-surface-hover)] text-[var(--fmm-ink-muted)]'}"
         >
           {digest.aiGenerated
             ? 'AI synthesized'
@@ -4099,36 +4120,36 @@
                 ? 'Heuristic fallback'
                 : 'Heuristic briefing'}
         </span><span
-          class="rounded-full bg-success-500/10 px-3 py-1.5 text-success-300"
+          class="rounded-none bg-[var(--fmm-success-bg)] px-3 py-1.5 text-[var(--fmm-success-fg)]"
         >
           Read + unread processed
         </span><span
-          class="rounded-full bg-primary-500/10 px-3 py-1.5 text-primary-300"
+          class="rounded-none bg-[var(--fmm-surface-active)] px-3 py-1.5 text-[var(--fmm-accent-fg)]"
         >
           {digest.inclusionCounts.hiddenRead} hidden read included
         </span>{#if digest.inclusionCounts.duplicateArticles > 0}<span
-            class="rounded-full bg-warning-500/10 px-3 py-1.5 text-warning-300"
+            class="rounded-none bg-[var(--fmm-warning-bg)] px-3 py-1.5 text-[var(--fmm-warning-fg)]"
           >
             {digest.inclusionCounts.duplicateArticles} related duplicates grouped
           </span>{/if}{#if digest.isHistorical}<span
-            class="rounded-full bg-primary-500/15 px-3 py-1.5 text-primary-200"
+            class="rounded-none bg-[var(--fmm-surface-active)] px-3 py-1.5 text-[var(--fmm-accent-fg)]"
           >
             Snapshot · {snapshotDateLabel(digest.generatedAt)}
           </span>{:else if digest.cacheHit}<span
-            class="rounded-full bg-surface-200/10 px-3 py-1.5"
+            class="rounded-none bg-[var(--fmm-surface-hover)] px-3 py-1.5"
           >
             Cached · {timeAgo(digest.generatedAt)}
           </span>{:else}<span
-            class="rounded-full bg-surface-200/10 px-3 py-1.5"
+            class="rounded-none bg-[var(--fmm-surface-hover)] px-3 py-1.5"
           >
             Updated {timeAgo(digest.generatedAt)}
           </span>{/if}
       </div>
       {#if digest.takeaways.length > 0}<div
-          class="mt-6 grid gap-3 border-t border-surface-200/10 pt-5 md:grid-cols-3"
+          class="mt-6 grid gap-3 border-t border-[var(--fmm-rule)] pt-5 md:grid-cols-3"
         >
           {#each digest.takeaways.slice(0, 3) as item, i (`${i}-${item}`)}<div
-              class="flex gap-2 text-sm leading-relaxed text-surface-200"
+              class="flex gap-2 text-sm leading-relaxed text-[var(--fmm-ink-secondary)]"
             >
               <span
                 class="mt-2 h-1.5 w-1.5 flex-none rounded-full bg-primary-300"
@@ -4144,14 +4165,16 @@
     </section>
 
     {#if digest.briefing?.uncertainty?.length > 0}<details
-        class="mb-8 rounded-2xl border border-warning-400/20 bg-warning-500/5 p-4"
+        class="mb-8 rounded-none border border-[var(--fmm-warning-border)] bg-warning-500/5 p-4"
       >
         <summary
-          class="flex min-h-7 cursor-pointer items-center text-sm font-semibold text-warning-300"
+          class="flex min-h-7 cursor-pointer items-center text-sm font-semibold text-[var(--fmm-warning-fg)]"
         >
           Notes about uncertainty ({digest.briefing.uncertainty.length})
         </summary>
-        <div class="mt-3 space-y-1.5 text-sm leading-relaxed text-surface-200">
+        <div
+          class="mt-3 space-y-1.5 text-sm leading-relaxed text-[var(--fmm-ink-secondary)]"
+        >
           {#each digest.briefing.uncertainty as note, i (`${i}-${note}`)}
             <div class="[&_a]:text-primary-300 [&_a]:underline">
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
@@ -4168,7 +4191,7 @@
           : ''}"
       >
         <div class="glass-card p-10 text-center">
-          <p class="mb-2 text-lg font-medium text-surface-100">
+          <p class="mb-2 text-lg font-medium text-[var(--fmm-ink)]">
             Nothing needs your attention yet
           </p>
           <p class="section-subtitle">
@@ -4190,18 +4213,18 @@
           <div class="mb-4 flex items-end justify-between gap-4">
             <div>
               <div
-                class="mb-1 text-[11px] font-bold uppercase tracking-[0.18em] text-primary-300"
+                class="mb-1 text-[11px] font-bold uppercase tracking-[0.18em] text-[var(--fmm-accent-fg)]"
               >
                 Start here
               </div>
               <h2
                 id="start-here"
-                class="text-2xl font-semibold tracking-tight text-surface-50"
+                class="text-2xl font-semibold tracking-tight text-[var(--fmm-ink)]"
               >
                 Recommended reading
               </h2>
             </div>
-            <span class="text-xs text-surface-300">
+            <span class="text-xs text-[var(--fmm-ink-muted)]">
               {rankedStories.length}
               {rankedStories.length === 1 ? 'story' : 'stories'}
             </span>
@@ -4221,27 +4244,27 @@
                   onfocusin={() => {
                     focusedCardKey = cardKey;
                   }}
-                  class="group rounded-2xl border bg-surface-900/25 p-4 transition duration-300 hover:-translate-y-0.5 hover:border-primary-300/35 hover:bg-surface-900/45 md:p-5 {focusedCardKey ===
+                  class="group rounded-none border bg-[var(--fmm-surface)] p-4 transition duration-300 hover:-translate-y-0.5 hover:border-primary-300/35 hover:bg-[var(--fmm-surface)] md:p-5 {focusedCardKey ===
                   cardKey
                     ? 'border-primary-300/50 ring-1 ring-primary-300/45'
-                    : 'border-surface-200/10'}"
+                    : 'border-[var(--fmm-rule)]'}"
                 >
                   <div class="flex gap-4">
                     <div
-                      class="flex h-8 w-8 flex-none items-center justify-center rounded-xl bg-surface-200/10 text-xs font-bold"
+                      class="flex h-8 w-8 flex-none items-center justify-center rounded-none bg-[var(--fmm-surface-hover)] text-xs font-bold"
                       style="color: {story.accent};"
                     >
                       {String(index + 1).padStart(2, '0')}
                     </div>
                     <div class="min-w-0 flex-1">
                       <div
-                        class="mb-1 flex flex-wrap items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-surface-300"
+                        class="mb-1 flex flex-wrap items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
                       >
                         <span style="color: {story.accent};">
                           {story.section}
                         </span><span>·</span><button
                           type="button"
-                          class="inline-flex min-h-6 items-center rounded px-1.5 py-0.5 text-left transition hover:bg-surface-200/10 hover:text-primary-200"
+                          class="inline-flex min-h-6 items-center rounded-none px-1.5 py-0.5 text-left transition hover:bg-[var(--fmm-surface-hover)] hover:text-[var(--fmm-accent-fg)]"
                           aria-label="{formatFeedTitle(
                             story.article.feed_title,
                           )}, filter included stories by source"
@@ -4256,13 +4279,13 @@
                         </button><span>·</span><span>
                           {timeAgo(articleDate(story.article))}
                         </span><span
-                          class="rounded-full bg-surface-200/10 px-2 py-0.5"
+                          class="rounded-none bg-[var(--fmm-surface-hover)] px-2 py-0.5"
                         >
                           {story.status}
                         </span>{#if clusterLabel}<button
                             type="button"
                             data-cluster-filter
-                            class="inline-flex min-h-6 items-center rounded-full bg-primary-500/10 px-2.5 py-0.5 text-primary-300 transition hover:bg-primary-500/20"
+                            class="inline-flex min-h-6 items-center rounded-none bg-[var(--fmm-surface-active)] px-2.5 py-0.5 text-[var(--fmm-accent-fg)] transition hover:bg-[var(--fmm-surface-active)]"
                             aria-label="{clusterLabel}, show {Math.max(
                               story.relatedArticleIds.length,
                               story.sourceCount,
@@ -4294,16 +4317,16 @@
                             story.article,
                             rankedStoryIds,
                           )}
-                        class="block min-h-7 py-0.5 text-base font-semibold leading-snug text-surface-50 underline decoration-transparent underline-offset-4 transition group-hover:decoration-primary-300/50 md:text-lg"
+                        class="block min-h-7 py-0.5 text-base font-semibold leading-snug text-[var(--fmm-ink)] underline decoration-transparent underline-offset-4 transition group-hover:decoration-primary-300/50 md:text-lg"
                       >
                         {story.article.title}
                       </a>{#if story.reason}<div
-                          class="mt-2 text-sm leading-relaxed text-surface-300 [&_a]:text-primary-300 [&_a]:underline [&_ul]:list-disc [&_ul]:pl-4"
+                          class="mt-2 text-sm leading-relaxed text-[var(--fmm-ink-muted)] [&_a]:text-primary-300 [&_a]:underline [&_ul]:list-disc [&_ul]:pl-4"
                         >
                           <!-- eslint-disable-next-line svelte/no-at-html-tags -->
                           {@html renderDigestMarkdown(story.reason)}
                         </div>{/if}{#if story.uncertainty}<div
-                          class="mt-2 text-xs leading-relaxed text-warning-300 [&_a]:text-primary-300 [&_a]:underline"
+                          class="mt-2 text-xs leading-relaxed text-[var(--fmm-warning-fg)] [&_a]:text-primary-300 [&_a]:underline"
                         >
                           <!-- eslint-disable-next-line svelte/no-at-html-tags -->
                           Uncertainty: {@html renderDigestMarkdown(
@@ -4311,7 +4334,7 @@
                           )}
                         </div>{/if}
                       <div
-                        class="mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t border-surface-200/10 pt-2.5 text-xs"
+                        class="mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t border-[var(--fmm-rule)] pt-2.5 text-xs"
                       >
                         <div
                           class="flex flex-wrap items-center gap-x-3 gap-y-1"
@@ -4332,7 +4355,7 @@
                                 event,
                                 story.article,
                               )}
-                            class="inline-flex min-h-6 items-center gap-1 py-1 text-primary-300 underline decoration-primary-400/30 underline-offset-2 hover:text-primary-200"
+                            class="inline-flex min-h-6 items-center gap-1 py-1 text-[var(--fmm-accent-fg)] underline decoration-primary-400/30 underline-offset-2 hover:text-[var(--fmm-accent-fg)]"
                           >
                             <span>Open source</span><span aria-hidden="true">
                               ↗
@@ -4344,25 +4367,25 @@
                               rel="noopener noreferrer"
                               aria-label="Discuss {story.article.title}"
                               title="Open discussion (c)"
-                              class="inline-flex min-h-6 items-center gap-1 py-1 text-surface-300 underline decoration-surface-400/30 underline-offset-2 hover:text-primary-200"
+                              class="inline-flex min-h-6 items-center gap-1 py-1 text-[var(--fmm-ink-muted)] underline decoration-surface-400/30 underline-offset-2 hover:text-[var(--fmm-accent-fg)]"
                             >
                               <span>Discuss</span><span aria-hidden="true">
                                 ↗
                               </span>
                             </a>{/if}{#if isTrue(story.article.saved)}<span
-                              class="text-success-300"
+                              class="text-[var(--fmm-success-fg)]"
                             >
                               Saved
                             </span>{/if}{#if isTrue(story.article.read)}<span
-                              class="text-surface-300"
+                              class="text-[var(--fmm-ink-muted)]"
                             >
                               Read
                             </span>{#if isTrue(story.article.hidden)}<span
-                                class="text-warning-300"
+                                class="text-[var(--fmm-warning-fg)]"
                               >
                                 Hidden read
                               </span>{/if}{:else}<span
-                              class="text-secondary-300"
+                              class="text-[var(--fmm-accent-fg)]"
                             >
                               Unread
                             </span>{/if}
@@ -4373,7 +4396,7 @@
                   </div>
                 </article>{/each}
             </div>{:else}<div
-              class="rounded-2xl border border-dashed border-surface-200/15 p-5 text-sm text-surface-300"
+              class="rounded-none border border-dashed border-[var(--fmm-rule)] p-5 text-sm text-[var(--fmm-ink-muted)]"
             >
               No recommended stories for the selected window.
             </div>{/if}
@@ -4382,24 +4405,24 @@
         <aside class="space-y-8" aria-label="Themes and source coverage">
           <details
             open={digest.themes.length > 0}
-            class="rounded-2xl border border-surface-200/10 bg-surface-900/20 p-5"
+            class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-5"
           >
             <summary
-              class="flex min-h-7 cursor-pointer items-center text-lg font-semibold text-surface-50"
+              class="flex min-h-7 cursor-pointer items-center text-lg font-semibold text-[var(--fmm-ink)]"
             >
               Related themes <span
-                class="ml-1 text-xs font-normal text-surface-300"
+                class="ml-1 text-xs font-normal text-[var(--fmm-ink-muted)]"
               >
                 ({digest.themes.length})
               </span>
             </summary>
             <div class="mt-4 space-y-4">
               {#each digest.themes as theme, themeIndex (`${themeIndex}:${theme.name.toLowerCase()}`)}<div>
-                  <div class="text-sm font-semibold text-surface-100">
+                  <div class="text-sm font-semibold text-[var(--fmm-ink)]">
                     {theme.name}
                   </div>
                   <div
-                    class="mt-1 text-xs leading-relaxed text-surface-300 [&_a]:text-primary-300 [&_a]:underline"
+                    class="mt-1 text-xs leading-relaxed text-[var(--fmm-ink-muted)] [&_a]:text-primary-300 [&_a]:underline"
                   >
                     <!-- eslint-disable-next-line svelte/no-at-html-tags -->
                     {@html renderDigestMarkdown(theme.summary)}
@@ -4420,10 +4443,10 @@
                         onfocusin={() => {
                           focusedCardKey = cardKey;
                         }}
-                        class="rounded-xl border bg-surface-950/25 p-2.5 transition {focusedCardKey ===
+                        class="rounded-none border bg-[var(--fmm-surface)] p-2.5 transition {focusedCardKey ===
                         cardKey
                           ? 'border-primary-300/50 ring-1 ring-primary-300/45'
-                          : 'border-surface-200/10 hover:border-primary-300/30'}"
+                          : 'border-[var(--fmm-rule)] hover:border-primary-300/30'}"
                       >
                         <div class="flex items-start justify-between gap-2">
                           <a
@@ -4447,7 +4470,7 @@
                                 article,
                                 themeArticleIds,
                               )}
-                            class="line-clamp-2 min-h-6 flex-1 py-0.5 text-xs font-medium text-primary-300 hover:text-primary-200"
+                            class="line-clamp-2 min-h-6 flex-1 py-0.5 text-xs font-medium text-[var(--fmm-accent-fg)] hover:text-[var(--fmm-accent-fg)]"
                           >
                             {article.title}
                           </a>
@@ -4460,7 +4483,7 @@
                                 rel="noopener noreferrer"
                                 aria-label="Discuss {article.title}"
                                 title="Open discussion (c)"
-                                class="inline-flex min-h-6 items-center gap-0.5 px-1 text-[11px] text-surface-400 underline decoration-surface-400/30 underline-offset-2 hover:text-primary-200"
+                                class="inline-flex min-h-6 items-center gap-0.5 px-1 text-[11px] text-[var(--fmm-ink-muted)] underline decoration-surface-400/30 underline-offset-2 hover:text-[var(--fmm-accent-fg)]"
                               >
                                 <span>Discuss</span><span aria-hidden="true">
                                   ↗
@@ -4477,36 +4500,40 @@
                                 handleExternalSourceActivation(event, article)}
                               onauxclick={(event) =>
                                 handleExternalSourceActivation(event, article)}
-                              class="inline-flex min-h-6 min-w-6 flex-none items-center justify-center text-xs text-surface-400 hover:text-primary-200"
+                              class="inline-flex min-h-6 min-w-6 flex-none items-center justify-center text-xs text-[var(--fmm-ink-muted)] hover:text-[var(--fmm-accent-fg)]"
                             >
                               <span aria-hidden="true">↗</span>
                             </a>
                           </div>
                         </div>
-                        <div class="mt-1.5 border-t border-surface-200/10 pt-1">
+                        <div
+                          class="mt-1.5 border-t border-[var(--fmm-rule)] pt-1"
+                        >
                           {@render triageButtons(article, true)}
                         </div>
                       </article>{/each}
                   </div>
                 </div>{/each}{#if digest.themes.length === 0}<p
-                  class="text-sm text-surface-300"
+                  class="text-sm text-[var(--fmm-ink-muted)]"
                 >
                   Themes will appear as coverage accumulates.
                 </p>{/if}
             </div>
           </details>
           <details
-            class="rounded-2xl border border-surface-200/10 bg-surface-900/20 p-5"
+            class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-5"
           >
             <summary
-              class="flex min-h-7 cursor-pointer items-center text-lg font-semibold text-surface-50"
+              class="flex min-h-7 cursor-pointer items-center text-lg font-semibold text-[var(--fmm-ink)]"
             >
-              Sources <span class="ml-1 text-xs font-normal text-surface-300">
+              Sources <span
+                class="ml-1 text-xs font-normal text-[var(--fmm-ink-muted)]"
+              >
                 ({displayedActiveFeeds.length})
               </span>
             </summary>
             {#if hasBoundedArticleSet || (usingCachedFallback && displayedActiveFeeds.length < digest.totalFeeds)}
-              <p class="mt-2 text-xs text-surface-400">
+              <p class="mt-2 text-xs text-[var(--fmm-ink-muted)]">
                 Showing {retainedArticleCount} cached {retainedArticleCount ===
                 1
                   ? 'story'
@@ -4524,9 +4551,9 @@
                 ).replace(/\s+/g, ' ')}
                 <button
                   type="button"
-                  class="flex min-h-7 w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-sm transition hover:bg-surface-200/10 {activeFeedId ===
+                  class="flex min-h-7 w-full items-center justify-between gap-3 rounded-none px-2 py-1.5 text-left text-sm transition hover:bg-[var(--fmm-surface-hover)] {activeFeedId ===
                   feed.feedId
-                    ? 'bg-primary-500/15 text-primary-200'
+                    ? 'bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
                     : ''}"
                   aria-pressed={activeFeedId === feed.feedId}
                   aria-label="{feedTitle} {feed.count} {feed.count === 1
@@ -4541,14 +4568,14 @@
                 >
                   <span
                     class="truncate {activeFeedId === feed.feedId
-                      ? 'font-medium text-primary-200'
-                      : 'text-surface-200'}"
+                      ? 'font-medium text-[var(--fmm-accent-fg)]'
+                      : 'text-[var(--fmm-ink-secondary)]'}"
                   >
                     {feedTitle}
                   </span>
                   <span
                     aria-hidden="true"
-                    class="flex-none rounded-full bg-surface-200/10 px-2 py-0.5 text-xs text-surface-300"
+                    class="flex-none rounded-none bg-[var(--fmm-surface-hover)] px-2 py-0.5 text-xs text-[var(--fmm-ink-muted)]"
                   >
                     {feed.count}
                   </span>
@@ -4561,7 +4588,7 @@
       </div>
 
       <section
-        class="mt-12 border-t border-surface-200/10 pt-8"
+        class="mt-12 border-t border-[var(--fmm-rule)] pt-8"
         aria-labelledby="all-included"
       >
         <div
@@ -4569,7 +4596,7 @@
         >
           <div>
             <div
-              class="mb-1 text-[11px] font-bold uppercase tracking-[0.18em] text-primary-300"
+              class="mb-1 text-[11px] font-bold uppercase tracking-[0.18em] text-[var(--fmm-accent-fg)]"
             >
               Full included list
             </div>
@@ -4577,11 +4604,11 @@
               id="all-included"
               bind:this={allIncludedHeadingEl}
               tabindex="-1"
-              class="scroll-mt-6 text-2xl font-semibold tracking-tight text-surface-50"
+              class="scroll-mt-6 text-2xl font-semibold tracking-tight text-[var(--fmm-ink)]"
             >
               All included
             </h2>
-            <p class="mt-1 text-sm text-surface-300">
+            <p class="mt-1 text-sm text-[var(--fmm-ink-muted)]">
               {#if hasBoundedArticleSet}
                 Browse {retainedArticleCount} cached stories retained offline from
                 {digest.totalArticles} full-window eligible stories, including read
@@ -4623,13 +4650,13 @@
         </div>
         {#if activeClusterFilter || activeFeedId || allQuery.trim()}
           <div
-            class="mt-4 flex flex-wrap items-center gap-2 text-xs text-surface-300"
+            class="mt-4 flex flex-wrap items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
           >
             {#if activeClusterFilter}
               <button
                 type="button"
                 data-filter-chip="cluster"
-                class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-primary-500/15 px-3 py-1 text-primary-300 transition hover:bg-primary-500/25"
+                class="inline-flex min-h-6 items-center gap-1.5 rounded-none bg-[var(--fmm-surface-active)] px-3 py-1 text-[var(--fmm-accent-fg)] transition hover:bg-primary-500/25"
                 aria-label="Cluster: {activeClusterFilter.title} ({activeClusterFilter
                   .articleIds.length}), remove cluster filter"
                 onclick={(event) =>
@@ -4646,7 +4673,7 @@
               <button
                 type="button"
                 data-filter-chip="source"
-                class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-secondary-500/15 px-3 py-1 text-secondary-300 transition hover:bg-secondary-500/25"
+                class="inline-flex min-h-6 items-center gap-1.5 rounded-none bg-secondary-500/15 px-3 py-1 text-[var(--fmm-accent-fg)] transition hover:bg-secondary-500/25"
                 aria-label="Source: {activeFeedLabel}, remove source filter"
                 onclick={(event) => void clearSourceFilter(event.currentTarget)}
               >
@@ -4658,7 +4685,7 @@
               <button
                 type="button"
                 data-filter-chip="query"
-                class="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-surface-200/10 px-3 py-1 text-surface-200 transition hover:bg-surface-200/20"
+                class="inline-flex min-h-6 items-center gap-1.5 rounded-none bg-[var(--fmm-surface-hover)] px-3 py-1 text-[var(--fmm-ink-secondary)] transition hover:bg-[var(--fmm-surface-hover)]"
                 aria-label="Filter: “{allQuery.trim()}”, remove text filter"
                 onclick={(event) => void clearQueryFilter(event.currentTarget)}
               >
@@ -4670,7 +4697,7 @@
               bind:this={clearIncludedFiltersButtonEl}
               type="button"
               data-clear-all-filters
-              class="inline-flex min-h-6 items-center rounded px-2 py-0.5 text-primary-300 underline hover:text-primary-200"
+              class="inline-flex min-h-6 items-center rounded-none px-2 py-0.5 text-[var(--fmm-accent-fg)] underline hover:text-[var(--fmm-accent-fg)]"
               onclick={(event) =>
                 void clearIncludedFilters(event.currentTarget)}
             >
@@ -4691,10 +4718,10 @@
                 onfocusin={() => {
                   focusedCardKey = cardKey;
                 }}
-                class="flex flex-col gap-2 rounded-xl border bg-surface-900/20 p-3 transition {focusedCardKey ===
+                class="flex flex-col gap-2 rounded-none border bg-[var(--fmm-surface)] p-3 transition {focusedCardKey ===
                 cardKey
                   ? 'border-primary-300/50 ring-1 ring-primary-300/45'
-                  : 'border-surface-200/10 hover:border-primary-300/30'}"
+                  : 'border-[var(--fmm-rule)] hover:border-primary-300/30'}"
               >
                 <div class="flex items-start gap-3">
                   <div class="min-w-0 flex-1">
@@ -4718,7 +4745,7 @@
                           article,
                           filteredAllArticleIds,
                         )}
-                      class="line-clamp-2 min-h-6 py-0.5 text-sm font-medium text-surface-100 hover:text-primary-200"
+                      class="line-clamp-2 min-h-6 py-0.5 text-sm font-medium text-[var(--fmm-ink)] hover:text-[var(--fmm-accent-fg)]"
                     >
                       {article.title}
                     </a>
@@ -4730,13 +4757,13 @@
                       </span><span>
                         {timeAgo(articleDate(article))}
                       </span>{#if isTrue(article.read)}<span
-                          class="text-surface-300"
+                          class="text-[var(--fmm-ink-muted)]"
                         >
                           read
-                        </span>{:else}<span class="text-secondary-300">
+                        </span>{:else}<span class="text-[var(--fmm-accent-fg)]">
                           unread
                         </span>{/if}{#if isTrue(article.hidden)}<span
-                          class="text-warning-300"
+                          class="text-[var(--fmm-warning-fg)]"
                         >
                           hidden read
                         </span>{/if}
@@ -4751,7 +4778,7 @@
                         rel="noopener noreferrer"
                         aria-label="Discuss {article.title}"
                         title="Open discussion (c)"
-                        class="inline-flex min-h-6 items-center gap-0.5 px-1 text-xs text-surface-300 underline decoration-surface-400/30 underline-offset-2 hover:text-primary-200"
+                        class="inline-flex min-h-6 items-center gap-0.5 px-1 text-xs text-[var(--fmm-ink-muted)] underline decoration-surface-400/30 underline-offset-2 hover:text-[var(--fmm-accent-fg)]"
                       >
                         <span>Discuss</span><span aria-hidden="true">↗</span>
                       </a>
@@ -4766,13 +4793,13 @@
                         handleExternalSourceActivation(event, article)}
                       onauxclick={(event) =>
                         handleExternalSourceActivation(event, article)}
-                      class="inline-flex min-h-6 min-w-6 flex-none items-center justify-center text-xs text-primary-300 hover:text-primary-200"
+                      class="inline-flex min-h-6 min-w-6 flex-none items-center justify-center text-xs text-[var(--fmm-accent-fg)] hover:text-[var(--fmm-accent-fg)]"
                     >
                       <span aria-hidden="true">↗</span>
                     </a>
                   </div>
                 </div>
-                <div class="border-t border-surface-200/10 pt-1.5">
+                <div class="border-t border-[var(--fmm-rule)] pt-1.5">
                   {@render triageButtons(article, true)}
                 </div>
               </article>{/each}
@@ -4791,7 +4818,7 @@
             />
           {/if}
           {#if filteredAllArticles.length === 0}<p
-              class="mt-5 rounded-xl border border-dashed border-surface-200/15 p-5 text-sm text-surface-300"
+              class="mt-5 rounded-none border border-dashed border-[var(--fmm-rule)] p-5 text-sm text-[var(--fmm-ink-muted)]"
             >
               No included stories match that filter.
             </p>{/if}{/if}

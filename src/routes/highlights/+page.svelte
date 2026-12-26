@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
+  import { cubicOut } from 'svelte/easing';
+  import { fly } from 'svelte/transition';
   import { goto } from '$app/navigation';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import {
@@ -442,7 +444,7 @@
           href={exportHref}
           download="highlights.md"
           data-export-markdown
-          class="btn preset-filled-primary-500 inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold"
+          class="btn preset-filled-primary-500 inline-flex h-9 items-center gap-1.5 rounded-none px-3.5 text-xs font-semibold"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -466,7 +468,7 @@
         <span
           data-export-markdown
           aria-disabled="true"
-          class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold opacity-65"
+          class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-none px-3.5 text-xs font-semibold opacity-65"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -494,10 +496,10 @@
     <div
       role="status"
       data-highlights-offline-notice
-      class="glass-card mb-6 rounded-xl border border-warning-500/30 bg-warning-500/10 px-4 py-3 text-sm text-surface-100"
+      class="fmm-callout mb-6 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-4 py-3 text-sm text-[var(--fmm-ink)]"
     >
-      <p class="font-semibold text-warning-200">You are offline</p>
-      <p class="mt-0.5 text-xs text-surface-300">
+      <p class="font-semibold text-[var(--fmm-warning-fg)]">You are offline</p>
+      <p class="mt-0.5 text-xs text-[var(--fmm-ink-secondary)]">
         Highlights require a connection. Filtering, editing, deleting, loading
         more, and Markdown export are disabled until you reconnect.
       </p>
@@ -505,14 +507,14 @@
   {/if}
 
   <form
-    class="glass-card mb-6 flex flex-col gap-3 rounded-xl p-4 sm:flex-row sm:flex-wrap sm:items-end"
+    class="glass-card mb-6 flex flex-col gap-3 rounded-none p-4 sm:flex-row sm:flex-wrap sm:items-end"
     onsubmit={handleFilterSubmit}
     aria-label="Filter highlights"
   >
     <div class="min-w-0 flex-1 sm:min-w-52">
       <label
         for="highlights-keyword-filter"
-        class="mb-1 block text-xs font-medium text-surface-300"
+        class="mb-1 block text-xs font-medium text-[var(--fmm-ink-muted)]"
       >
         Keyword
       </label>
@@ -522,14 +524,14 @@
         bind:value={keywordInput}
         disabled={isOffline}
         placeholder="Search quotes, notes, or titles..."
-        class="input w-full rounded-lg border border-white/10 bg-surface-950/60 px-3 py-2 text-sm text-surface-50 placeholder:text-surface-400"
+        class="input w-full rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2 text-sm text-[var(--fmm-ink)] placeholder:text-[var(--fmm-ink-muted)]"
       />
     </div>
 
     <div class="w-full sm:w-48">
       <label
         for="highlights-feed-filter"
-        class="mb-1 block text-xs font-medium text-surface-300"
+        class="mb-1 block text-xs font-medium text-[var(--fmm-ink-muted)]"
       >
         Feed
       </label>
@@ -541,7 +543,7 @@
           count: data.feeds.length,
         }}
         onchange={handleFeedChange}
-        class="select w-full rounded-lg border border-white/10 bg-surface-950/60 px-3 py-2 text-sm text-surface-50"
+        class="select w-full rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2 text-sm text-[var(--fmm-ink)]"
       >
         <option value="" selected={selectedFeedId === ''}>All feeds</option>
         {#each data.feeds as feed (feed.id)}
@@ -555,7 +557,7 @@
     <div class="w-full sm:w-44">
       <label
         for="highlights-tag-filter"
-        class="mb-1 block text-xs font-medium text-surface-300"
+        class="mb-1 block text-xs font-medium text-[var(--fmm-ink-muted)]"
       >
         Tag
       </label>
@@ -567,7 +569,7 @@
           count: data.tags.length,
         }}
         onchange={handleTagChange}
-        class="select w-full rounded-lg border border-white/10 bg-surface-950/60 px-3 py-2 text-sm text-surface-50"
+        class="select w-full rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2 text-sm text-[var(--fmm-ink)]"
       >
         <option value="" selected={selectedTag === ''}>All tags</option>
         {#each data.tags as tagItem (tagItem.normalizedTag)}
@@ -587,7 +589,7 @@
         type="submit"
         data-highlights-filter-submit
         disabled={isOffline}
-        class="btn preset-filled-primary-500 h-9 rounded-lg px-4 text-xs font-semibold"
+        class="btn preset-filled-primary-500 h-9 rounded-none px-4 text-xs font-semibold"
       >
         Filter
       </button>
@@ -597,7 +599,7 @@
           data-highlights-clear-filters
           disabled={isOffline}
           onclick={clearFilters}
-          class="btn preset-tonal h-9 rounded-lg px-3 text-xs font-medium"
+          class="btn preset-tonal h-9 rounded-none px-3 text-xs font-medium"
         >
           Clear
         </button>
@@ -609,12 +611,12 @@
     <section
       data-highlights-empty
       tabindex="-1"
-      class="glass-card rounded-xl px-6 py-12 text-center"
+      class="glass-card rounded-none px-6 py-12 text-center"
     >
-      <h2 class="text-base font-semibold text-surface-100">
+      <h2 class="text-base font-semibold text-[var(--fmm-ink)]">
         {hasActiveFilters ? 'No matching highlights' : 'No highlights yet'}
       </h2>
-      <p class="mx-auto mt-2 max-w-md text-sm text-surface-300">
+      <p class="mx-auto mt-2 max-w-md text-sm text-[var(--fmm-ink-muted)]">
         {#if hasActiveFilters}
           Try adjusting your keyword, feed, or tag filters to see more saved
           highlights.
@@ -630,18 +632,25 @@
           data-reset-filters
           disabled={isOffline}
           onclick={clearFilters}
-          class="btn preset-tonal mt-4 h-9 rounded-full px-4 text-xs font-semibold"
+          class="btn preset-tonal mt-4 h-9 rounded-none px-4 text-xs font-semibold"
         >
           Reset filters
         </button>
       {/if}
     </section>
   {:else}
-    <ul class="flex flex-col gap-4" data-highlights-list>
+    <ul
+      class="flex flex-col divide-y divide-[var(--fmm-rule)] border-y border-[var(--fmm-rule)]"
+      data-highlights-list
+    >
       {#each highlights as item (item.id)}
-        <li class="glass-card rounded-xl p-5" data-highlight-card={item.id}>
+        <li
+          class="bg-[var(--fmm-surface)] py-5 px-4 sm:px-5"
+          data-highlight-card={item.id}
+          in:fly={{ y: 8, duration: 180, easing: cubicOut }}
+        >
           <blockquote
-            class="border-l-2 border-primary-400/80 pl-4 text-sm leading-relaxed whitespace-pre-wrap text-surface-50"
+            class="border-l-2 border-[var(--fmm-accent-rule)] pl-4 text-sm leading-relaxed whitespace-pre-wrap text-[var(--fmm-ink)]"
             data-highlight-quote
           >
             {item.quoteText}
@@ -659,7 +668,7 @@
                 maxlength={MAX_HIGHLIGHT_NOTE_LENGTH}
                 rows="3"
                 placeholder="Add a note (optional)..."
-                class="textarea w-full rounded-lg border border-white/15 bg-surface-950/70 px-3 py-2 text-sm text-surface-50 placeholder:text-surface-400"
+                class="textarea w-full rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2 text-sm text-[var(--fmm-ink)] placeholder:text-[var(--fmm-ink-muted)]"
               ></textarea>
               <div class="flex items-center gap-2">
                 <button
@@ -667,7 +676,7 @@
                   data-save-note
                   disabled={isOffline || savingId === item.id}
                   onclick={() => void saveNote(item)}
-                  class="btn preset-filled-primary-500 h-8 rounded-lg px-3 text-xs font-semibold"
+                  class="btn preset-filled-primary-500 h-8 rounded-none px-3 text-xs font-semibold"
                 >
                   {savingId === item.id ? 'Saving…' : 'Save note'}
                 </button>
@@ -676,7 +685,7 @@
                   data-cancel-note
                   disabled={savingId === item.id}
                   onclick={() => void cancelEditing()}
-                  class="btn preset-tonal h-8 rounded-lg px-3 text-xs font-medium"
+                  class="btn preset-tonal h-8 rounded-none px-3 text-xs font-medium"
                 >
                   Cancel
                 </button>
@@ -684,7 +693,7 @@
             </div>
           {:else if item.note}
             <p
-              class="mt-3 rounded-lg bg-white/5 px-3.5 py-2.5 text-sm whitespace-pre-wrap text-surface-200"
+              class="mt-3 rounded-none bg-[var(--fmm-surface)] px-3.5 py-2.5 text-sm whitespace-pre-wrap text-[var(--fmm-ink-secondary)]"
               data-highlight-note
             >
               {item.note}
@@ -692,25 +701,29 @@
           {/if}
 
           <div
-            class="mt-4 flex flex-col gap-3 border-t border-white/10 pt-3 sm:flex-row sm:items-center sm:justify-between"
+            class="mt-4 flex flex-col gap-3 border-t border-[var(--fmm-rule)] pt-3 sm:flex-row sm:items-center sm:justify-between"
           >
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                 <a
                   href={`/articles/${encodeURIComponent(item.articleId)}?from=${encodeURIComponent(returnPath)}`}
                   data-highlight-article-link
-                  class="font-semibold text-primary-300 hover:underline"
+                  class="font-semibold text-[var(--fmm-accent-fg)] hover:underline"
                 >
                   {item.articleTitle || 'Untitled'}
                 </a>
-                <span class="text-surface-500" aria-hidden="true">·</span>
-                <span class="text-surface-300" data-highlight-feed>
+                <span class="text-[var(--fmm-ink-muted)]" aria-hidden="true">
+                  ·
+                </span>
+                <span class="text-[var(--fmm-ink-muted)]" data-highlight-feed>
                   {item.feedTitle}
                 </span>
-                <span class="text-surface-500" aria-hidden="true">·</span>
+                <span class="text-[var(--fmm-ink-muted)]" aria-hidden="true">
+                  ·
+                </span>
                 <time
                   datetime={new Date(item.createdAt).toISOString()}
-                  class="text-surface-400"
+                  class="text-[var(--fmm-ink-muted)]"
                 >
                   {formatHighlightDate(item.createdAt)}
                 </time>
@@ -728,7 +741,7 @@
                         selectedTag = articleTag;
                         navigateWithFilters({ tag: articleTag });
                       }}
-                      class="inline-flex items-center justify-center rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] font-medium text-surface-200 transition hover:border-primary-400/50 hover:text-primary-200"
+                      class="inline-flex items-center justify-center rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--fmm-ink-secondary)] transition hover:border-[var(--fmm-accent-border)] hover:text-[var(--fmm-accent-fg)]"
                     >
                       #{articleTag}
                     </button>
@@ -744,7 +757,7 @@
                   data-edit-note
                   disabled={isOffline}
                   onclick={() => void startEditing(item)}
-                  class="btn preset-tonal h-8 rounded-lg px-3 text-xs font-medium"
+                  class="btn preset-tonal h-8 rounded-none px-3 text-xs font-medium"
                 >
                   {item.note ? 'Edit note' : 'Add note'}
                 </button>
@@ -754,7 +767,7 @@
                 data-delete-highlight
                 disabled={isOffline || deletingId === item.id}
                 onclick={() => void deleteHighlight(item)}
-                class="btn preset-tonal h-8 rounded-lg px-3 text-xs font-medium text-error-300 hover:bg-error-500/15"
+                class="btn preset-tonal h-8 rounded-none px-3 text-xs font-medium text-[var(--fmm-error-fg)] hover:bg-[var(--fmm-error-bg)]"
               >
                 {deletingId === item.id ? 'Deleting…' : 'Delete'}
               </button>
@@ -771,7 +784,7 @@
           data-load-more-highlights
           disabled={isOffline || loadingMore}
           onclick={() => void loadMore()}
-          class="btn preset-tonal h-10 rounded-full px-5 text-xs font-semibold"
+          class="btn preset-tonal h-10 rounded-none px-5 text-xs font-semibold"
         >
           {loadingMore ? 'Loading…' : 'Load more highlights'}
         </button>

@@ -851,7 +851,7 @@
 
 {#if registryError || configLoadError}
   <div
-    class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-error-500/20 bg-error-500/10 px-4 py-3 text-sm text-error-300"
+    class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] px-4 py-3 text-sm text-[var(--fmm-error-fg)]"
     role="alert"
   >
     <span>
@@ -908,7 +908,10 @@
     >
       <div class="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h3 id="ai-processing-heading" class="text-base font-bold text-white">
+          <h3
+            id="ai-processing-heading"
+            class="text-base font-bold text-[var(--fmm-ink)]"
+          >
             Background AI processing
           </h3>
           <p class="mt-1 max-w-2xl text-sm opacity-70">
@@ -940,9 +943,9 @@
       {#if toggleFeedback}
         <div
           id="ai-toggle-feedback"
-          class="rounded-sm border px-4 py-3 text-sm {toggleFeedback.isError
-            ? 'border-error-500/30 bg-error-500/10 text-error-200'
-            : 'border-success-500/30 bg-success-500/10 text-success-200'}"
+          class="rounded-none border px-4 py-3 text-sm {toggleFeedback.isError
+            ? 'border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)]'
+            : 'border-[var(--fmm-success-border)] bg-[var(--fmm-success-bg)] text-[var(--fmm-success-fg)]'}"
           role={toggleFeedback.isError ? 'alert' : 'status'}
           aria-live={toggleFeedback.isError ? 'assertive' : 'polite'}
           aria-atomic="true"
@@ -954,13 +957,13 @@
       {#if hasUnreadableCredentials}
         <div
           id="ai-unreadable-credentials-alert"
-          class="rounded-sm border border-error-500/30 bg-error-500/10 p-4 text-sm"
+          class="rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] p-4 text-sm"
           role="alert"
         >
           <h4 class="text-sm font-semibold text-error-100">
             Saved AI credentials are unreadable
           </h4>
-          <p class="mt-1 leading-relaxed text-error-200/90">
+          <p class="mt-1 leading-relaxed text-[var(--fmm-error-fg)]/90">
             Stored credentials for {unreadableProvidersLabel} cannot be decrypted
             with the current APP_SECRET. Restore APP_SECRET to keep existing keys,
             or choose a recovery option below.
@@ -997,13 +1000,13 @@
               Clear saved AI settings
             </button>
           </div>
-          <p class="mt-2.5 text-xs text-error-200/75">
+          <p class="mt-2.5 text-xs text-[var(--fmm-error-fg)]/75">
             Replacing removes unreadable stored rows atomically when you confirm
             your next save.
           </p>
           {#if confirmingReplaceUnreadable && replaceConfirmOrigin === 'alert'}
             <div
-              class="mt-3.5 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-error-500/30 bg-error-500/15 px-3.5 py-3"
+              class="mt-3.5 flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] px-3.5 py-3"
               role="region"
               aria-label="Confirm replacing unreadable AI credentials"
               use:escapeDismiss={{
@@ -1011,7 +1014,7 @@
                 onEscape: () => cancelReplaceUnreadableSave(),
               }}
             >
-              <p class="text-sm text-white">
+              <p class="text-sm text-[var(--fmm-ink)]">
                 Atomically remove unreadable stored credentials for {unreadableProvidersLabel}
                 and save the current configuration?
               </p>
@@ -1048,7 +1051,7 @@
         </div>
       {:else if !aiConfigured}
         <div
-          class="flex flex-wrap items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/5 px-3 py-2.5 text-sm"
+          class="flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2.5 text-sm"
         >
           <span class="opacity-80">
             {savedConfigMissingCredentials
@@ -1078,8 +1081,12 @@
 
       <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
         {#each [{ label: 'Ready', value: analysisCounts.ready }, { label: 'Failed', value: analysisCounts.failed }, { label: 'Skipped', value: analysisCounts.skipped }, { label: 'Pending metadata', value: analysisCounts.pending }, { label: 'Queued jobs', value: aiJobCounts.queued }, { label: 'Running jobs', value: aiJobCounts.processing }, { label: 'Failed jobs', value: aiJobCounts.failed }] as item (item.label)}
-          <div class="rounded-sm border border-white/10 bg-white/5 px-3 py-3">
-            <div class="text-xl font-semibold text-white">{item.value}</div>
+          <div
+            class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-3"
+          >
+            <div class="text-xl font-semibold text-[var(--fmm-ink)]">
+              {item.value}
+            </div>
             <div class="mt-1 text-xs opacity-65">{item.label}</div>
           </div>
         {/each}
@@ -1087,7 +1094,7 @@
 
       {#if aiCooldownUntil}
         <p
-          class="rounded-sm border border-warning-500/20 bg-warning-500/10 px-3 py-2 text-sm"
+          class="rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-3 py-2 text-sm"
         >
           Provider cooldown is active until {new Date(
             aiCooldownUntil,
@@ -1120,9 +1127,9 @@
       {#if retryFeedback}
         <div
           id="ai-retry-feedback"
-          class="rounded-sm border px-4 py-3 text-sm {retryFeedback.isError
-            ? 'border-error-500/30 bg-error-500/10 text-error-200'
-            : 'border-success-500/30 bg-success-500/10 text-success-200'}"
+          class="rounded-none border px-4 py-3 text-sm {retryFeedback.isError
+            ? 'border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)]'
+            : 'border-[var(--fmm-success-border)] bg-[var(--fmm-success-bg)] text-[var(--fmm-success-fg)]'}"
           role={retryFeedback.isError ? 'alert' : 'status'}
           aria-live={retryFeedback.isError ? 'assertive' : 'polite'}
           aria-atomic="true"
@@ -1132,13 +1139,15 @@
       {/if}
 
       <div>
-        <h4 class="text-sm font-bold text-white">Recent enrichment failures</h4>
+        <h4 class="text-sm font-bold text-[var(--fmm-ink)]">
+          Recent enrichment failures
+        </h4>
         {#if recentFailures.length === 0}
           <p class="mt-2 text-sm opacity-65">
             No failed or skipped analyses with recorded errors.
           </p>
         {:else}
-          <ul class="mt-3 divide-y divide-white/10">
+          <ul class="mt-3 divide-y divide-[var(--fmm-rule)]">
             {#each recentFailures as failure, index (failure.article_id || index)}
               <li class="py-3">
                 <div
@@ -1147,12 +1156,12 @@
                   {#if failure.article_id}
                     <a
                       href="/articles/{failure.article_id}"
-                      class="text-sm font-medium text-white underline decoration-white/40 underline-offset-2 hover:decoration-white"
+                      class="text-sm font-medium text-[var(--fmm-ink)] underline decoration-[var(--fmm-rule-strong)] underline-offset-2 hover:decoration-[var(--fmm-ink)]"
                     >
                       {failure.title?.trim() || 'Untitled article'}
                     </a>
                   {:else}
-                    <span class="text-sm font-medium text-white">
+                    <span class="text-sm font-medium text-[var(--fmm-ink)]">
                       {failure.title?.trim() || 'Untitled article'}
                     </span>
                   {/if}
@@ -1178,7 +1187,7 @@
       <label class="label" for="ai-model-search">
         <span
           class="mb-2 block text-sm font-medium"
-          style="color: var(--color-surface-100);"
+          style="color: var(--fmm-ink);"
         >
           Search Models
         </span>
@@ -1226,7 +1235,7 @@
       </label>
 
       <div
-        class="absolute left-0 right-0 top-full z-50 mt-1 max-h-[min(60vh,28rem)] overflow-hidden rounded-md border border-white/10 bg-surface-900 shadow-xl {showModelOptions
+        class="absolute left-0 right-0 top-full z-50 mt-1 max-h-[min(60vh,28rem)] overflow-hidden rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] shadow-xl {showModelOptions
           ? 'flex flex-col'
           : 'hidden'}"
         hidden={!showModelOptions}
@@ -1247,23 +1256,25 @@
               aria-setsize={totalMatchingModels}
               aria-posinset={index + 1}
               tabindex="-1"
-              class="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-white/5 {isModelOptionSelected(
+              class="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-[var(--fmm-surface)] {isModelOptionSelected(
                 m,
                 index,
               )
-                ? 'bg-white/10'
+                ? 'bg-[var(--fmm-surface-hover)]'
                 : ''}"
               onmousedown={(event) => event.preventDefault()}
               onclick={() => selectModel(m)}
             >
               <span
-                class="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm bg-white/10 text-[10px] font-bold uppercase text-white/80"
+                class="flex h-6 w-6 shrink-0 items-center justify-center rounded-none bg-[var(--fmm-surface-hover)] text-[10px] font-bold uppercase text-[var(--fmm-ink-secondary)]"
                 aria-hidden="true"
               >
                 {m.provider.name.slice(0, 2)}
               </span>
               <div class="flex-1">
-                <div class="text-sm font-semibold text-white">{m.name}</div>
+                <div class="text-sm font-semibold text-[var(--fmm-ink)]">
+                  {m.name}
+                </div>
                 <div class="text-xs opacity-60">{m.provider.name} • {m.id}</div>
               </div>
               <div class="text-right">
@@ -1277,7 +1288,7 @@
         {#if totalMatchingModels > filteredModels.length}
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
-            class="shrink-0 border-t border-white/10 px-4 py-2 text-xs opacity-65"
+            class="shrink-0 border-t border-[var(--fmm-rule)] px-4 py-2 text-xs opacity-65"
             role="status"
             aria-live="polite"
             aria-atomic="true"
@@ -1295,7 +1306,7 @@
       {/if}
 
       <div
-        class="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4"
+        class="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--fmm-rule)] pt-4"
       >
         <p class="text-xs opacity-70">
           Self-hosting Ollama, vLLM, llama.cpp, or another OpenAI-compatible
@@ -1316,11 +1327,11 @@
 
     {#if message}
       <div
-        class="flex items-center gap-2 rounded-sm border px-4 py-3 text-sm {messageIsError
-          ? 'border-error-500/30 bg-error-500/10 text-error-200'
+        class="flex items-center gap-2 rounded-none border px-4 py-3 text-sm {messageIsError
+          ? 'border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)]'
           : !aiEnabled && message.includes('remains paused')
-            ? 'border-warning-500/30 bg-warning-500/10 text-warning-200'
-            : 'border-white/10 bg-white/5'}"
+            ? 'border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]'
+            : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)]'}"
         role={messageIsError ? 'alert' : 'status'}
         aria-live={messageIsError ? 'assertive' : 'polite'}
         aria-atomic="true"
@@ -1332,7 +1343,7 @@
 
     {#if confirmingClearConfig}
       <div
-        class="glass-card flex flex-wrap items-center justify-between gap-4 border border-error-500/30 bg-error-500/10 p-4"
+        class="glass-card flex flex-wrap items-center justify-between gap-4 border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] p-4"
         role="region"
         aria-label="Confirm clearing saved AI configuration"
         use:escapeDismiss={{
@@ -1340,7 +1351,7 @@
           onEscape: () => cancelClearSelectedModel(),
         }}
       >
-        <p class="text-sm text-white">
+        <p class="text-sm text-[var(--fmm-ink)]">
           Clear the saved AI provider configuration and stored credentials?
         </p>
         <div class="flex items-center gap-2">
@@ -1404,9 +1415,11 @@
         in:fly={{ y: 20, duration: 400 }}
       >
         <!-- Selected Model Header -->
-        <div class="flex items-start gap-4 border-b border-white/5 pb-6">
+        <div
+          class="flex items-start gap-4 border-b border-[var(--fmm-rule)] pb-6"
+        >
           <div
-            class="flex h-16 w-16 items-center justify-center rounded-lg bg-white/5 p-3"
+            class="flex h-16 w-16 items-center justify-center rounded-none bg-[var(--fmm-surface)] p-3"
           >
             {#if isCustomProvider}
               <svg
@@ -1419,7 +1432,7 @@
                 stroke-width="1.75"
                 stroke-linecap="round"
                 stroke-linejoin="round"
-                class="text-white/80"
+                class="text-[var(--fmm-ink-secondary)]"
                 aria-hidden="true"
               >
                 <rect width="20" height="8" x="2" y="2" rx="2" ry="2" /><rect
@@ -1447,7 +1460,7 @@
               />
             {:else}
               <span
-                class="text-lg font-bold uppercase text-white/80"
+                class="text-lg font-bold uppercase text-[var(--fmm-ink-secondary)]"
                 aria-hidden="true"
               >
                 {selectedProvider.name.slice(0, 2)}
@@ -1455,7 +1468,7 @@
             {/if}
           </div>
           <div class="flex-1">
-            <h3 class="text-xl font-bold text-white">
+            <h3 class="text-xl font-bold text-[var(--fmm-ink)]">
               {customModelId.trim()
                 ? customModelId.trim()
                 : (selectedModel?.name ??
@@ -1677,9 +1690,9 @@
         {#if testResult}
           <div
             id="ai-test-result"
-            class="rounded-sm border px-4 py-3 text-sm {testResult.ok
-              ? 'border-success-500/30 bg-success-500/10 text-success-200'
-              : 'border-error-500/30 bg-error-500/10 text-error-200'}"
+            class="rounded-none border px-4 py-3 text-sm {testResult.ok
+              ? 'border-[var(--fmm-success-border)] bg-[var(--fmm-success-bg)] text-[var(--fmm-success-fg)]'
+              : 'border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)]'}"
             role={testResult.ok ? 'status' : 'alert'}
             aria-live={testResult.ok ? 'polite' : 'assertive'}
             aria-atomic="true"
@@ -1699,7 +1712,7 @@
 
         {#if confirmingReplaceUnreadable && replaceConfirmOrigin === 'form'}
           <div
-            class="flex flex-wrap items-center justify-between gap-3 rounded-sm border border-error-500/30 bg-error-500/10 p-4"
+            class="flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] p-4"
             role="region"
             aria-label="Confirm replacing unreadable AI credentials"
             use:escapeDismiss={{
@@ -1707,7 +1720,7 @@
               onEscape: () => cancelReplaceUnreadableSave(),
             }}
           >
-            <p class="text-sm text-white">
+            <p class="text-sm text-[var(--fmm-ink)]">
               Atomically remove unreadable stored credentials for {unreadableProvidersLabel}
               and save the current configuration?
             </p>
@@ -1858,7 +1871,7 @@
         class="glass-card relative z-10 flex flex-col items-center justify-center p-12 text-center"
         in:fade
       >
-        <div class="mb-4 rounded-full bg-white/5 p-4 opacity-30">
+        <div class="mb-4 rounded-none bg-[var(--fmm-surface)] p-4 opacity-30">
           <svg
             xmlns="http://www.w3.org/2000/svg"
             width="48"

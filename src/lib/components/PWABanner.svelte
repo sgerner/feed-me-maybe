@@ -235,11 +235,13 @@
       : 'bottom-[calc(var(--fmm-mobile-nav-height)+1rem+env(safe-area-inset-bottom))]'}"
     transition:fly={getBannerTransitionParams()}
   >
-    <div class="glass-card flex flex-col gap-4 p-5 shadow-2xl">
+    <div
+      class="glass-card flex flex-col gap-4 border-[var(--fmm-rule-strong)] p-5"
+    >
       <div class="flex items-start justify-between">
         <div class="flex items-center gap-3">
           <div
-            class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary-500/20 text-primary-400"
+            class="flex h-10 w-10 shrink-0 items-center justify-center border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]"
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -258,15 +260,17 @@
             </svg>
           </div>
           <div>
-            <h3 class="text-sm font-bold text-white">Install Feed Me Maybe</h3>
-            <p class="text-xs text-surface-300">
+            <h3 class="text-sm font-bold text-[var(--fmm-ink)]">
+              Install Feed Me Maybe
+            </h3>
+            <p class="text-xs text-[var(--fmm-ink-muted)]">
               Add to your home screen for the best experience.
             </p>
           </div>
         </div>
         <button
           type="button"
-          class="btn-icon -mr-2 -mt-2 opacity-60 hover:opacity-100"
+          class="btn-icon -mr-2 -mt-2 text-[var(--fmm-ink-muted)] hover:text-[var(--fmm-ink)]"
           onclick={dismiss}
           aria-label="Dismiss"
         >
@@ -285,12 +289,12 @@
       </div>
 
       <div
-        class="rounded-sm bg-white/5 p-3 text-xs leading-relaxed text-surface-200"
+        class="fmm-callout p-3 text-xs leading-relaxed text-[var(--fmm-ink-secondary)]"
       >
         {#if platform === 'ios'}
           <p>
             Tap the <span
-              class="mx-1 inline-flex items-center rounded bg-white/10 px-1 py-0.5"
+              class="mx-1 inline-flex items-center border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] px-1 py-0.5"
             >
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -307,14 +311,14 @@
               </svg> share button
             </span>
             in your browser's toolbar, then scroll down and select
-            <span class="font-bold text-primary-400">
+            <span class="font-bold text-[var(--fmm-accent-fg)]">
               "Add to Home Screen"
             </span>.
           </p>
         {:else if platform === 'android' && !deferredPrompt}
           <p>
             Tap the <span
-              class="mx-1 inline-flex items-center rounded bg-white/10 px-1 py-0.5"
+              class="mx-1 inline-flex items-center border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] px-1 py-0.5"
             >
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -333,9 +337,11 @@
               </svg> menu icon
             </span>
             and select
-            <span class="font-bold text-primary-400">"Install app"</span>
+            <span class="font-bold text-[var(--fmm-accent-fg)]">
+              "Install app"
+            </span>
             or
-            <span class="font-bold text-primary-400">
+            <span class="font-bold text-[var(--fmm-accent-fg)]">
               "Add to Home screen"
             </span>.
           </p>
@@ -346,12 +352,12 @@
         {:else}
           <p>
             Open your browser menu and select <span
-              class="font-bold text-primary-400"
+              class="font-bold text-[var(--fmm-accent-fg)]"
             >
               "Install"
             </span>
             or
-            <span class="font-bold text-primary-400">
+            <span class="font-bold text-[var(--fmm-accent-fg)]">
               "Add to Home screen"
             </span>.
           </p>

@@ -1982,31 +1982,45 @@ describe('settings webhooks page disclosure and focus management', () => {
     const activeFailedBadge = Array.from(
       activeCard.querySelectorAll('span'),
     ).find((el) => el.textContent?.trim() === 'Delivery failed')!;
-    expect(activeFailedBadge.className).toContain('text-error-300');
+    expect(activeFailedBadge.className).toContain('text-[var(--fmm-error-fg)]');
     const activeFailureParagraph = Array.from(
       activeCard.querySelectorAll('p'),
     ).find((el) => el.textContent?.includes('Last failure:'))!;
     expect(activeFailureParagraph.getAttribute('role')).toBe('status');
-    expect(activeFailureParagraph.className).toContain('text-error-300');
+    expect(activeFailureParagraph.className).toContain(
+      'text-[var(--fmm-error-fg)]',
+    );
 
     const disabledFailedBadge = Array.from(
       disabledCard.querySelectorAll('span'),
     ).find((el) => el.textContent?.trim() === 'Delivery failed')!;
-    expect(disabledFailedBadge.className).toContain('text-surface-400');
-    expect(disabledFailedBadge.className).not.toContain('text-error-300');
+    expect(disabledFailedBadge.className).toContain(
+      'text-[var(--fmm-ink-muted)]',
+    );
+    expect(disabledFailedBadge.className).not.toContain(
+      'text-[var(--fmm-error-fg)]',
+    );
 
     const disabledPausedBadge = Array.from(
       disabledCard.querySelectorAll('span'),
     ).find((el) => el.textContent?.trim() === '1 paused')!;
-    expect(disabledPausedBadge.className).toContain('text-surface-400');
-    expect(disabledPausedBadge.className).not.toContain('text-warning-300');
+    expect(disabledPausedBadge.className).toContain(
+      'text-[var(--fmm-ink-muted)]',
+    );
+    expect(disabledPausedBadge.className).not.toContain(
+      'text-[var(--fmm-warning-fg)]',
+    );
 
     const disabledFailureParagraph = Array.from(
       disabledCard.querySelectorAll('p'),
     ).find((el) => el.textContent?.includes('Last failure:'))!;
     expect(disabledFailureParagraph.getAttribute('role')).toBeNull();
-    expect(disabledFailureParagraph.className).toContain('text-surface-400');
-    expect(disabledFailureParagraph.className).not.toContain('text-error-300');
+    expect(disabledFailureParagraph.className).toContain(
+      'text-[var(--fmm-ink-muted)]',
+    );
+    expect(disabledFailureParagraph.className).not.toContain(
+      'text-[var(--fmm-error-fg)]',
+    );
 
     // 3. Delivery actions: webhook.test omits replay; failed active shows Retry (immediate); delivered confirms inline
     expect(

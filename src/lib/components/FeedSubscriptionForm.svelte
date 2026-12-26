@@ -1342,13 +1342,13 @@
     <div class="mt-2 flex flex-wrap items-center gap-2">
       {#if isPaused}
         <span
-          class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-surface-300"
+          class="rounded-none bg-[var(--fmm-surface-hover)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
         >
           Paused
         </span>
       {:else if isSuspended}
         <span
-          class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-warning-300"
+          class="rounded-none bg-[var(--fmm-warning-bg)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--fmm-warning-fg)]"
         >
           Suspended
         </span>
@@ -1358,13 +1358,13 @@
         onclick={() => {
           onCancel?.();
         }}
-        class="inline-flex items-center rounded-sm border border-white/15 bg-white/8 px-2 py-1 text-xs font-medium text-primary-200 transition hover:border-primary-400/50 hover:bg-primary-500/15 hover:text-primary-100"
+        class="inline-flex items-center rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-2 py-1 text-xs font-medium text-[var(--fmm-accent-fg)] transition hover:border-[var(--fmm-accent-border)] hover:bg-[var(--fmm-surface-active)] hover:text-primary-100"
       >
         Open feed
       </a>
       {#if canResume}
         <SpinnerButton
-          baseClass="inline-flex items-center gap-1.5 rounded-sm border border-warning-400/40 bg-warning-500/15 px-2 py-1 text-xs font-medium text-warning-200 transition hover:border-warning-400/60 hover:bg-warning-500/25"
+          baseClass="inline-flex items-center gap-1.5 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-2 py-1 text-xs font-medium text-[var(--fmm-warning-fg)] transition hover:border-warning-400/60 hover:bg-warning-500/25"
           spinnerClass="h-3 w-3 animate-spin"
           busy={isResuming}
           ariaDisabled={formDisabled || resumingFeedId !== null}
@@ -1379,19 +1379,19 @@
 
 {#snippet candidateDetails(candidate: FeedPreviewCandidate)}
   <div
-    class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-200"
+    class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--fmm-ink-secondary)]"
   >
-    <span class="font-medium text-primary-300">
+    <span class="font-medium text-[var(--fmm-accent-fg)]">
       {formatWeeklyPostRate(candidate)}
     </span>
     {#if candidate.format === 'web_scrape' && candidate.matchedCount !== undefined}
       <span class="text-surface-500" aria-hidden="true">·</span>
-      <span class="text-surface-300">
+      <span class="text-[var(--fmm-ink-muted)]">
         {candidate.totalItems} extracted ({candidate.matchedCount} matched)
       </span>
     {/if}
     <span class="text-surface-500" aria-hidden="true">·</span>
-    <span class="text-surface-300">
+    <span class="text-[var(--fmm-ink-muted)]">
       {formatLatestPostSummary(candidate)}
     </span>
   </div>
@@ -1399,7 +1399,7 @@
   {#if candidate.isDormant}
     <div
       role="status"
-      class="mt-2 flex items-start gap-2 rounded-sm border border-warning-500/35 bg-warning-500/12 px-2.5 py-2 text-xs text-warning-200"
+      class="mt-2 flex items-start gap-2 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-2.5 py-2 text-xs text-[var(--fmm-warning-fg)]"
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"
@@ -1423,18 +1423,20 @@
   {/if}
 
   {#if candidate.description}
-    <p class="mt-2 line-clamp-2 text-xs leading-relaxed text-surface-300">
+    <p
+      class="mt-2 line-clamp-2 text-xs leading-relaxed text-[var(--fmm-ink-muted)]"
+    >
       {candidate.description}
     </p>
   {/if}
 
   {#if candidate.redirectedFromUrl}
     <p
-      class="mt-1.5 truncate text-xs text-surface-400"
+      class="mt-1.5 truncate text-xs text-[var(--fmm-ink-muted)]"
       title="Redirected from {candidate.redirectedFromUrl}"
     >
       Redirected from
-      <span class="text-surface-300">
+      <span class="text-[var(--fmm-ink-muted)]">
         {formatDisplaySiteUrl(candidate.redirectedFromUrl)}
       </span>
     </p>
@@ -1442,12 +1444,12 @@
 
   {#if candidate.siteUrl}
     <div class="mt-1.5 flex items-center gap-1.5 text-xs">
-      <span class="text-surface-400">Site:</span>
+      <span class="text-[var(--fmm-ink-muted)]">Site:</span>
       <a
         href={candidate.siteUrl}
         target="_blank"
         rel="noopener noreferrer"
-        class="inline-flex min-w-0 items-center gap-1 truncate text-primary-300 underline decoration-primary-400/40 underline-offset-2 hover:text-primary-200"
+        class="inline-flex min-w-0 items-center gap-1 truncate text-[var(--fmm-accent-fg)] underline decoration-primary-400/40 underline-offset-2 hover:text-primary-200"
       >
         <span class="truncate">{formatDisplaySiteUrl(candidate.siteUrl)}</span>
         <span class="sr-only">(opens in new tab)</span>
@@ -1456,9 +1458,9 @@
   {/if}
 
   {#if Array.isArray(candidate.sampleItems) && candidate.sampleItems.length > 0}
-    <div class="mt-2.5 border-t border-white/10 pt-2">
+    <div class="mt-2.5 border-t border-[var(--fmm-rule)] pt-2">
       <p
-        class="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-surface-400"
+        class="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
       >
         Recent headlines ({candidate.sampleItems.length})
       </p>
@@ -1470,21 +1472,21 @@
                 href={item.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                class="min-w-0 flex-1 truncate text-surface-100 hover:text-primary-300 hover:underline"
+                class="min-w-0 flex-1 truncate text-[var(--fmm-ink)] hover:text-primary-300 hover:underline"
                 title={item.title}
               >
                 {item.title}
               </a>
             {:else}
               <span
-                class="min-w-0 flex-1 truncate text-surface-100"
+                class="min-w-0 flex-1 truncate text-[var(--fmm-ink)]"
                 title={item.title}
               >
                 {item.title}
               </span>
             {/if}
             {#if item.publishedAt !== null}
-              <span class="shrink-0 text-[11px] text-surface-400">
+              <span class="shrink-0 text-[11px] text-[var(--fmm-ink-muted)]">
                 {formatPreviewPostDate(item.publishedAt)}
               </span>
             {/if}
@@ -1510,7 +1512,9 @@
   autocomplete: 'off' | 'new-password' = 'off',
 )}
   <label class="label block">
-    <span class="mb-1 block text-xs font-medium text-surface-200">
+    <span
+      class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+    >
       {label}
     </span>
     <input
@@ -1556,7 +1560,7 @@
   {#if allowAddAnother && sessionAddedCount > 0 && !isPreviewing}
     <p
       role="status"
-      class="rounded-sm border border-success-500/25 bg-success-500/10 px-3 py-2 text-xs text-success-300"
+      class="rounded-none border border-[var(--fmm-success-border)] bg-[var(--fmm-success-bg)] px-3 py-2 text-xs text-[var(--fmm-success-fg)]"
     >
       Added {sessionAddedCount} feed{sessionAddedCount === 1 ? '' : 's'} in this session.
       Enter another URL below or close when finished.
@@ -1570,12 +1574,12 @@
       class="space-y-3"
     >
       <div
-        class="flex items-start justify-between gap-3 rounded-sm border border-white/10 bg-white/5 px-3 py-2.5 text-xs text-surface-200"
+        class="flex items-start justify-between gap-3 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2.5 text-xs text-[var(--fmm-ink-secondary)]"
       >
         <div class="min-w-0">
           <h2
             id="{idPrefix}-preview-heading"
-            class="text-xs font-semibold text-surface-100"
+            class="text-xs font-semibold text-[var(--fmm-ink)]"
           >
             {#if isMultiStream}
               Multiple feeds found ({candidates.length})
@@ -1583,7 +1587,10 @@
               Feed preview
             {/if}
           </h2>
-          <p class="mt-0.5 truncate text-surface-300" title={submittedSiteUrl}>
+          <p
+            class="mt-0.5 truncate text-[var(--fmm-ink-muted)]"
+            title={submittedSiteUrl}
+          >
             {submittedSiteUrl}
           </p>
         </div>
@@ -1591,7 +1598,7 @@
           bind:this={changeUrlButtonEl}
           id="{idPrefix}-change-url"
           type="button"
-          class="shrink-0 text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+          class="shrink-0 text-xs font-medium text-[var(--fmm-accent-fg)] underline underline-offset-2 hover:text-primary-200"
           aria-disabled={formDisabled}
           onclick={(event) => {
             if (guardAriaDisabledClick(event, formDisabled)) return;
@@ -1605,23 +1612,31 @@
 
       {#if previewBlogrollUrl}
         <div
-          class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-primary-400/25 bg-primary-500/8 px-3 py-2 text-xs text-surface-200"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-3 py-2 text-xs text-[var(--fmm-ink-secondary)]"
         >
           <div class="min-w-0 flex-1">
-            <p class="font-medium text-primary-200">Blogroll discovered</p>
+            <p class="font-medium text-[var(--fmm-accent-fg)]">
+              Blogroll discovered
+            </p>
             <p
-              class="truncate text-[11px] text-surface-300"
+              class="truncate text-[11px] text-[var(--fmm-ink-muted)]"
               title={previewBlogrollUrl}
             >
               {formatDisplaySiteUrl(previewBlogrollUrl)}
             </p>
             {#if blogrollFollowNotice}
-              <p class="mt-0.5 text-[11px] text-success-300" role="status">
+              <p
+                class="mt-0.5 text-[11px] text-[var(--fmm-success-fg)]"
+                role="status"
+              >
                 {blogrollFollowNotice}
               </p>
             {/if}
             {#if blogrollFollowError}
-              <p class="mt-0.5 text-[11px] text-error-300" role="alert">
+              <p
+                class="mt-0.5 text-[11px] text-[var(--fmm-error-fg)]"
+                role="alert"
+              >
                 {blogrollFollowError}
               </p>
             {/if}
@@ -1695,10 +1710,12 @@
           aria-disabled={formDisabled ? 'true' : undefined}
         >
           <legend
-            class="mb-1 flex w-full items-center justify-between text-xs font-medium text-surface-200"
+            class="mb-1 flex w-full items-center justify-between text-xs font-medium text-[var(--fmm-ink-secondary)]"
           >
             <span>Select streams to follow</span>
-            <span class="text-surface-400">{selectedCount} selected</span>
+            <span class="text-[var(--fmm-ink-muted)]">
+              {selectedCount} selected
+            </span>
           </legend>
           <div class="max-h-72 space-y-2.5 overflow-y-auto pr-1">
             {#each candidates as candidate, index (candidate.url)}
@@ -1707,11 +1724,11 @@
               )}
               {@const checkboxId = `${idPrefix}-candidate-${index}`}
               <div
-                class="rounded-sm border p-3 transition {candidate.alreadySubscribed
-                  ? 'border-white/10 bg-white/[0.03]'
+                class="rounded-none border p-3 transition {candidate.alreadySubscribed
+                  ? 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)]'
                   : isSelected
-                    ? 'border-primary-400/60 bg-primary-500/12'
-                    : 'border-white/10 bg-white/5 hover:border-white/25'}"
+                    ? 'border-primary-400/60 bg-[var(--fmm-surface-active)]'
+                    : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] hover:border-[var(--fmm-rule)]'}"
               >
                 <div class="flex items-start gap-2.5">
                   <input
@@ -1738,37 +1755,37 @@
                         ? 'cursor-default'
                         : 'cursor-pointer'}"
                     >
-                      <span class="text-sm font-medium text-surface-100">
+                      <span class="text-sm font-medium text-[var(--fmm-ink)]">
                         {candidate.title}
                       </span>
                       <span
-                        class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-surface-200"
+                        class="rounded-none bg-[var(--fmm-surface-hover)] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[var(--fmm-ink-secondary)]"
                       >
                         {formatBadgeLabel(candidate.format ?? candidate.type)}
                       </span>
                       {#if candidate.streamLabel}
                         <span
-                          class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary-200"
+                          class="rounded-none bg-[var(--fmm-surface-active)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--fmm-accent-fg)]"
                         >
                           {candidate.streamLabel}
                         </span>
                       {/if}
                       {#if candidate.alreadySubscribed}
                         <span
-                          class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
+                          class="rounded-none bg-[var(--fmm-warning-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--fmm-warning-fg)]"
                         >
                           Subscribed
                         </span>
                       {:else}
                         <span
-                          class="rounded-sm bg-white/8 px-1.5 py-0.5 text-[10px] font-medium text-surface-300"
+                          class="rounded-none bg-[var(--fmm-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--fmm-ink-muted)]"
                         >
                           Not subscribed
                         </span>
                       {/if}
                     </label>
                     <p
-                      class="mt-0.5 truncate text-[11px] text-surface-400"
+                      class="mt-0.5 truncate text-[11px] text-[var(--fmm-ink-muted)]"
                       title={candidate.url}
                     >
                       {candidate.url}
@@ -1783,7 +1800,7 @@
         </fieldset>
         {#if allCandidatesSubscribed}
           <p
-            class="rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+            class="rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-3 py-2 text-xs text-[var(--fmm-warning-fg)]"
             role="status"
           >
             You're already subscribed to every feed discovered at this URL.
@@ -1791,39 +1808,41 @@
           </p>
         {/if}
       {:else if singleCandidate}
-        <div class="rounded-sm border border-white/12 bg-white/5 p-3.5">
+        <div
+          class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3.5"
+        >
           <div class="flex flex-wrap items-center gap-1.5">
-            <h3 class="text-sm font-semibold text-surface-100">
+            <h3 class="text-sm font-semibold text-[var(--fmm-ink)]">
               {singleCandidate.title}
             </h3>
             <span
-              class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-surface-200"
+              class="rounded-none bg-[var(--fmm-surface-hover)] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[var(--fmm-ink-secondary)]"
             >
               {formatBadgeLabel(singleCandidate.format ?? singleCandidate.type)}
             </span>
             {#if singleCandidate.streamLabel}
               <span
-                class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary-200"
+                class="rounded-none bg-[var(--fmm-surface-active)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--fmm-accent-fg)]"
               >
                 {singleCandidate.streamLabel}
               </span>
             {/if}
             {#if singleCandidate.alreadySubscribed}
               <span
-                class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
+                class="rounded-none bg-[var(--fmm-warning-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--fmm-warning-fg)]"
               >
                 Subscribed
               </span>
             {:else}
               <span
-                class="rounded-sm bg-success-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-success-300"
+                class="rounded-none bg-[var(--fmm-success-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--fmm-success-fg)]"
               >
                 Not subscribed
               </span>
             {/if}
           </div>
           <p
-            class="mt-0.5 truncate text-[11px] text-surface-400"
+            class="mt-0.5 truncate text-[11px] text-[var(--fmm-ink-muted)]"
             title={singleCandidate.url}
           >
             {singleCandidate.url}
@@ -1835,7 +1854,9 @@
     </section>
   {:else}
     <label class="label block">
-      <span class="mb-1 block text-sm font-medium text-surface-200">
+      <span
+        class="mb-1 block text-sm font-medium text-[var(--fmm-ink-secondary)]"
+      >
         Feed URL
       </span>
       <input
@@ -1870,7 +1891,7 @@
       />
       <span
         id="{idPrefix}-url-help"
-        class="mt-1 block text-xs text-surface-300"
+        class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
       >
         {#if webScrapeMode}
           Enter the public web page URL and CSS selectors below to build a feed
@@ -1893,7 +1914,7 @@
       <button
         id="{idPrefix}-web-scrape-toggle"
         type="button"
-        class="text-xs font-medium text-primary-300 underline underline-offset-2 transition hover:text-primary-200"
+        class="text-xs font-medium text-[var(--fmm-accent-fg)] underline underline-offset-2 transition hover:text-primary-200"
         aria-pressed={webScrapeMode}
         aria-disabled={formDisabled}
         onclick={(event) => {
@@ -1914,21 +1935,23 @@
     {#if webScrapeMode}
       <div
         id="{idPrefix}-web-scrape-fields"
-        class="space-y-3 rounded-sm border border-primary-400/25 bg-primary-500/8 p-3"
+        class="space-y-3 rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] p-3"
       >
         <div>
-          <p class="text-xs font-semibold text-primary-200">
+          <p class="text-xs font-semibold text-[var(--fmm-accent-fg)]">
             Web page CSS selectors
           </p>
-          <p class="mt-0.5 text-[11px] text-surface-300">
+          <p class="mt-0.5 text-[11px] text-[var(--fmm-ink-muted)]">
             Select each item container on the page, then specify relative
             selectors for its title and link.
           </p>
         </div>
 
         <label class="label block">
-          <span class="mb-1 block text-xs font-medium text-surface-200">
-            Item selector <span class="text-error-300">*</span>
+          <span
+            class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+          >
+            Item selector <span class="text-[var(--fmm-error-fg)]">*</span>
           </span>
           <input
             bind:this={itemSelectorInputEl}
@@ -1954,8 +1977,10 @@
 
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
-              Title selector <span class="text-error-300">*</span>
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              Title selector <span class="text-[var(--fmm-error-fg)]">*</span>
             </span>
             <input
               bind:this={titleSelectorInputEl}
@@ -1980,8 +2005,10 @@
           </label>
 
           <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
-              Link selector <span class="text-error-300">*</span>
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              Link selector <span class="text-[var(--fmm-error-fg)]">*</span>
             </span>
             <input
               bind:this={linkSelectorInputEl}
@@ -2008,8 +2035,12 @@
 
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
-              Summary selector <span class="font-normal text-surface-300">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              Summary selector <span
+                class="font-normal text-[var(--fmm-ink-muted)]"
+              >
                 (optional)
               </span>
             </span>
@@ -2035,8 +2066,12 @@
           </label>
 
           <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
-              Date selector <span class="font-normal text-surface-300">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              Date selector <span
+                class="font-normal text-[var(--fmm-ink-muted)]"
+              >
                 (optional)
               </span>
             </span>
@@ -2068,8 +2103,10 @@
   {#snippet advancedConfigurationControls()}
     <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
       <label class="label block">
-        <span class="mb-1 block text-sm font-medium text-surface-200">
-          Feed title <span class="font-normal text-surface-300">
+        <span
+          class="mb-1 block text-sm font-medium text-[var(--fmm-ink-secondary)]"
+        >
+          Feed title <span class="font-normal text-[var(--fmm-ink-muted)]">
             (optional)
           </span>
         </span>
@@ -2095,8 +2132,12 @@
       </label>
 
       <label class="label block">
-        <span class="mb-1 block text-sm font-medium text-surface-200">
-          Category <span class="font-normal text-surface-300">(optional)</span>
+        <span
+          class="mb-1 block text-sm font-medium text-[var(--fmm-ink-secondary)]"
+        >
+          Category <span class="font-normal text-[var(--fmm-ink-muted)]">
+            (optional)
+          </span>
         </span>
         <input
           id="{idPrefix}-category"
@@ -2127,7 +2168,9 @@
         : 'grid grid-cols-1 gap-3'}
     >
       <label class="label block">
-        <span class="mb-1 block text-sm font-medium text-surface-200">
+        <span
+          class="mb-1 block text-sm font-medium text-[var(--fmm-ink-secondary)]"
+        >
           Open Mode Override
         </span>
         <select
@@ -2170,19 +2213,19 @@
             onkeydown={(event) => {
               guardAriaDisabledKeydown(event, formDisabled);
             }}
-            class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.03] px-3 py-2 text-left transition hover:border-white/20"
+            class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2 text-left transition hover:border-[var(--fmm-rule)]"
           >
-            <span class="text-sm font-medium text-surface-200">
+            <span class="text-sm font-medium text-[var(--fmm-ink-secondary)]">
               Fetch through proxy
             </span>
             <span
               aria-hidden="true"
-              class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition {useProxy
+              class="inline-flex h-5 w-9 shrink-0 items-center rounded-none p-0.5 transition {useProxy
                 ? 'bg-primary-500'
-                : 'bg-white/20'}"
+                : 'bg-[var(--fmm-surface-hover)]'}"
             >
               <span
-                class="h-4 w-4 rounded-full bg-white shadow-xs transition-transform {useProxy
+                class="h-4 w-4 rounded-none bg-white shadow-xs transition-transform {useProxy
                   ? 'translate-x-4'
                   : 'translate-x-0'}"
               ></span>
@@ -2191,7 +2234,7 @@
           {#if useProxy && hasConfiguredSensitiveHeaders}
             <p
               id="{idPrefix}-use-proxy-help"
-              class="text-[11px] text-warning-300"
+              class="text-[11px] text-[var(--fmm-warning-fg)]"
             >
               Direct requests are used automatically while Basic Auth or Cookie
               headers are configured so credentials are not stripped by the
@@ -2202,11 +2245,13 @@
       {/if}
     </div>
 
-    <div class="rounded-sm border border-white/10 bg-white/[0.03]">
+    <div
+      class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)]"
+    >
       <button
         id="{idPrefix}-extraction-toggle"
         type="button"
-        class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-surface-200 transition hover:text-surface-100"
+        class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-[var(--fmm-ink-secondary)] transition hover:text-[var(--fmm-ink)]"
         aria-expanded={showExtractionOptions}
         aria-controls="{idPrefix}-extraction-options"
         aria-disabled={formDisabled}
@@ -2218,10 +2263,12 @@
       >
         <span class="flex items-center gap-2">
           <span>Full-text extraction</span>
-          <span class="font-normal text-surface-300">(optional)</span>
+          <span class="font-normal text-[var(--fmm-ink-muted)]">
+            (optional)
+          </span>
           {#if hasConfiguredExtraction}
             <span
-              class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary-300"
+              class="rounded-none bg-[var(--fmm-surface-active)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--fmm-accent-fg)]"
             >
               Configured
             </span>
@@ -2247,7 +2294,7 @@
       {#if showExtractionOptions}
         <div
           id="{idPrefix}-extraction-options"
-          class="space-y-3 border-t border-white/10 px-3 py-3"
+          class="space-y-3 border-t border-[var(--fmm-rule)] px-3 py-3"
         >
           <div class="space-y-1">
             <button
@@ -2263,19 +2310,19 @@
               }}
               onkeydown={(event) =>
                 guardAriaDisabledKeydown(event, formDisabled)}
-              class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.03] px-3 py-2 text-left transition hover:border-white/20"
+              class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2 text-left transition hover:border-[var(--fmm-rule)]"
             >
-              <span class="text-sm font-medium text-surface-200">
+              <span class="text-sm font-medium text-[var(--fmm-ink-secondary)]">
                 Fetch full text automatically
               </span>
               <span
                 aria-hidden="true"
-                class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition {fetchFullText
+                class="inline-flex h-5 w-9 shrink-0 items-center rounded-none p-0.5 transition {fetchFullText
                   ? 'bg-primary-500'
-                  : 'bg-white/20'}"
+                  : 'bg-[var(--fmm-surface-hover)]'}"
               >
                 <span
-                  class="h-4 w-4 rounded-full bg-white shadow-xs transition-transform {fetchFullText
+                  class="h-4 w-4 rounded-none bg-white shadow-xs transition-transform {fetchFullText
                     ? 'translate-x-4'
                     : 'translate-x-0'}"
                 ></span>
@@ -2283,16 +2330,20 @@
             </button>
             <p
               id="{idPrefix}-fetch-full-text-help"
-              class="text-xs text-surface-300"
+              class="text-xs text-[var(--fmm-ink-muted)]"
             >
               Queue background publisher extraction for summary-only articles.
             </p>
           </div>
 
           <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               CSS selector
-              <span class="font-normal text-surface-300">(optional)</span>
+              <span class="font-normal text-[var(--fmm-ink-muted)]">
+                (optional)
+              </span>
             </span>
             <input
               bind:this={cssSelectorInputEl}
@@ -2323,16 +2374,20 @@
             />
             <span
               id="{idPrefix}-css-selector-help"
-              class="mt-1 block text-xs text-surface-300"
+              class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
             >
               Tried before Readability when extracting publisher pages.
             </span>
           </label>
 
           <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               Remove elements selector
-              <span class="font-normal text-surface-300">(optional)</span>
+              <span class="font-normal text-[var(--fmm-ink-muted)]">
+                (optional)
+              </span>
             </span>
             <input
               bind:this={removeSelectorInputEl}
@@ -2363,7 +2418,7 @@
             />
             <span
               id="{idPrefix}-remove-selector-help"
-              class="mt-1 block text-xs text-surface-300"
+              class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
             >
               Stripped from extracted HTML before sanitization in both selector
               and Readability modes.
@@ -2373,10 +2428,12 @@
       {/if}
     </div>
 
-    <div class="rounded-sm border border-white/10 bg-white/[0.03]">
+    <div
+      class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)]"
+    >
       <button
         type="button"
-        class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-surface-200 transition hover:text-surface-100"
+        class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-[var(--fmm-ink-secondary)] transition hover:text-[var(--fmm-ink)]"
         aria-expanded={showAuthOptions}
         aria-controls="{idPrefix}-auth-options"
         aria-disabled={formDisabled}
@@ -2388,10 +2445,12 @@
       >
         <span class="flex items-center gap-2">
           <span>Authentication &amp; headers</span>
-          <span class="font-normal text-surface-300">(optional)</span>
+          <span class="font-normal text-[var(--fmm-ink-muted)]">
+            (optional)
+          </span>
           {#if hasConfiguredAuthOrHeaders}
             <span
-              class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary-300"
+              class="rounded-none bg-[var(--fmm-surface-active)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--fmm-accent-fg)]"
             >
               Configured
             </span>
@@ -2417,7 +2476,7 @@
       {#if showAuthOptions}
         <div
           id="{idPrefix}-auth-options"
-          class="space-y-3 border-t border-white/10 px-3 py-3"
+          class="space-y-3 border-t border-[var(--fmm-rule)] px-3 py-3"
         >
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {@render authInput(
@@ -2476,7 +2535,7 @@
             (el) => (userAgentInputEl = el),
           )}
 
-          <p class="text-[11px] text-surface-300">
+          <p class="text-[11px] text-[var(--fmm-ink-muted)]">
             Passwords and cookies are encrypted at rest and never included in
             OPML exports.
           </p>
@@ -2487,11 +2546,13 @@
 
   {#if !allPreviewCandidatesSubscribed}
     {#if compact}
-      <div class="rounded-sm border border-white/10 bg-white/[0.03]">
+      <div
+        class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)]"
+      >
         <button
           id="{idPrefix}-advanced-toggle"
           type="button"
-          class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-surface-200 transition hover:text-surface-100"
+          class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-[var(--fmm-ink-secondary)] transition hover:text-[var(--fmm-ink)]"
           aria-expanded={showAdvancedOptions}
           aria-controls="{idPrefix}-advanced-options"
           aria-disabled={formDisabled}
@@ -2505,7 +2566,7 @@
             <span>Advanced options</span>
             {#if hasConfiguredAdvancedOptions}
               <span
-                class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary-300"
+                class="rounded-none bg-[var(--fmm-surface-active)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--fmm-accent-fg)]"
               >
                 Configured
               </span>
@@ -2531,7 +2592,7 @@
         {#if showAdvancedOptions}
           <div
             id="{idPrefix}-advanced-options"
-            class="space-y-4 border-t border-white/10 px-3 py-3"
+            class="space-y-4 border-t border-[var(--fmm-rule)] px-3 py-3"
           >
             {@render advancedConfigurationControls()}
           </div>
@@ -2544,7 +2605,7 @@
 
   {#if allowAddAnother && !allPreviewCandidatesSubscribed}
     <label
-      class="flex cursor-pointer items-center gap-2.5 text-xs text-surface-200"
+      class="flex cursor-pointer items-center gap-2.5 text-xs text-[var(--fmm-ink-secondary)]"
     >
       <input
         id="{idPrefix}-add-another"
@@ -2562,7 +2623,7 @@
   {#if postSaveError}
     <p
       id="{idPrefix}-post-save-status"
-      class="rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+      class="rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-3 py-2 text-xs text-[var(--fmm-warning-fg)]"
       role="status"
     >
       {postSaveError}
@@ -2574,7 +2635,7 @@
       id="{idPrefix}-error"
       class="flex flex-col gap-2 px-3 py-2 text-sm"
       role="alert"
-      style="background: color-mix(in oklch, var(--color-error-500) 10%, transparent); color: var(--color-error-300); border: 1px solid color-mix(in oklch, var(--color-error-500) 20%, transparent); border-radius: 2px;"
+      style="background: color-mix(in oklch, var(--color-error-500) 10%, transparent); color: var(--fmm-error-fg); border: 1px solid color-mix(in oklch, var(--color-error-500) 20%, transparent); border-radius: 0;"
     >
       <div class="flex items-center gap-2">
         <svg

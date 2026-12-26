@@ -573,7 +573,7 @@
 
 <div class="space-y-5">
   <div class="mb-1">
-    <p class="text-sm text-surface-300">
+    <p class="text-sm text-[var(--fmm-ink-muted)]">
       Keep the essentials close. Less-frequently changed options are grouped
       below.
     </p>
@@ -587,11 +587,11 @@
     <div class="mb-4">
       <h2
         id="ranking-provider-heading"
-        class="text-sm font-semibold text-surface-100"
+        class="text-sm font-semibold text-[var(--fmm-ink)]"
       >
         Article ranking provider
       </h2>
-      <p class="mt-1 text-xs leading-5 text-surface-300">
+      <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
         Choose which model produces personalized article scores. Changing the
         provider clears old model scores and queues articles for rescoring. The
         app combines provider scores with local heuristic scores.
@@ -599,7 +599,9 @@
     </div>
     <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
       <label class="label flex-1">
-        <span class="mb-1 block text-xs text-surface-300">Provider</span>
+        <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
+          Provider
+        </span>
         <select
           class="select glass-input text-sm"
           bind:value={rankingProvider}
@@ -646,7 +648,7 @@
     </div>
     {#if confirmingProviderChange && (savingRankingProvider || rankingProvider !== savedRankingProvider)}
       <div
-        class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded border border-warning-500/30 bg-warning-500/10 p-3 text-xs text-surface-200"
+        class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] p-3 text-xs text-[var(--fmm-ink-secondary)]"
         role="group"
         aria-label="Confirm ranking provider switch"
         use:escapeDismiss={{
@@ -692,7 +694,7 @@
     {/if}
     <p
       id="ranking-provider-status"
-      class="mt-3 text-xs leading-5 text-surface-300"
+      class="mt-3 text-xs leading-5 text-[var(--fmm-ink-muted)]"
       aria-live="polite"
     >
       {#if rankingProviderMessage}
@@ -717,15 +719,15 @@
       <div>
         <h2
           id="appearance-heading"
-          class="text-sm font-semibold text-surface-100"
+          class="text-sm font-semibold text-[var(--fmm-ink)]"
         >
           Appearance
         </h2>
-        <p class="mt-1 text-xs text-surface-300">
+        <p class="mt-1 text-xs text-[var(--fmm-ink-muted)]">
           Choose the color system for the app.
         </p>
       </div>
-      <span class="shrink-0 text-xs text-surface-300">
+      <span class="shrink-0 text-xs text-[var(--fmm-ink-muted)]">
         {THEMES.length} themes
       </span>
     </div>
@@ -738,10 +740,13 @@
     in:fly={{ y: 12, duration: 300, delay: 60 }}
   >
     <div class="mb-4">
-      <h2 id="reading-heading" class="text-sm font-semibold text-surface-100">
+      <h2
+        id="reading-heading"
+        class="text-sm font-semibold text-[var(--fmm-ink)]"
+      >
         Reading
       </h2>
-      <p class="mt-1 text-xs text-surface-300">
+      <p class="mt-1 text-xs text-[var(--fmm-ink-muted)]">
         Choose stream sort and feed filter defaults, plus how articles open and
         leave the list.
       </p>
@@ -798,7 +803,7 @@
     >
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <label class="label">
-          <span class="mb-1 block text-xs text-surface-300">
+          <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
             Default article sort
           </span>
           <select
@@ -822,7 +827,7 @@
           </select>
         </label>
         <label class="label">
-          <span class="mb-1 block text-xs text-surface-300">
+          <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
             Default feed filter
           </span>
           <select
@@ -846,7 +851,7 @@
           </select>
         </label>
         <label class="label">
-          <span class="mb-1 block text-xs text-surface-300">
+          <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
             Default article open mode
           </span>
           <select
@@ -873,7 +878,7 @@
           </select>
         </label>
         <label class="label">
-          <span class="mb-1 block text-xs text-surface-300">
+          <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
             Auto-mark unread as read after (days)
           </span>
           <input
@@ -900,7 +905,7 @@
           />
           <span
             id="auto-mark-read-days-help"
-            class="mt-1 block text-xs text-surface-300"
+            class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
           >
             0 disables automatic expiration. Saved bookmarks are never expired.
           </span>
@@ -916,7 +921,7 @@
             class="checkbox"
             id="hideOnOpen"
           />
-          <span class="text-sm text-surface-200">
+          <span class="text-sm text-[var(--fmm-ink-secondary)]">
             Hide article after opening
           </span>
         </label>
@@ -931,7 +936,7 @@
             class="checkbox"
             id="markReadOnScroll"
           />
-          <span class="text-sm text-surface-200">
+          <span class="text-sm text-[var(--fmm-ink-secondary)]">
             Mark articles as read on scroll
           </span>
         </label>
@@ -939,7 +944,7 @@
       {#if form?.action === 'updateArticleSettings' && form?.error}
         <p
           id="article-settings-error"
-          class="text-sm text-error-300"
+          class="text-sm text-[var(--fmm-error-fg)]"
           role="alert"
         >
           {form.error}
@@ -976,7 +981,7 @@
         {#if !savingArticleSettings && !(form?.action === 'updateArticleSettings' && form?.error) && (articleSettingsMessage || (form?.action === 'updateArticleSettings' && form?.success))}
           <p
             id="article-settings-status"
-            class="text-xs text-success-300"
+            class="text-xs text-[var(--fmm-success-fg)]"
             role="status"
             aria-live="polite"
           >
@@ -986,15 +991,15 @@
       </div>
     </form>
 
-    <div class="mt-5 border-t border-white/10 pt-4">
+    <div class="mt-5 border-t border-[var(--fmm-rule)] pt-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3
-            class="text-xs font-semibold tracking-wide text-surface-200 uppercase"
+            class="text-xs font-semibold tracking-wide text-[var(--fmm-ink-secondary)] uppercase"
           >
             Stream density
           </h3>
-          <p class="mt-1 text-xs leading-5 text-surface-300">
+          <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
             Choose between rich media cards and a compact headline list. Saved
             on this device and applies immediately across all streams.
           </p>
@@ -1021,19 +1026,19 @@
       </div>
     </div>
 
-    <div class="mt-5 border-t border-white/10 pt-4">
+    <div class="mt-5 border-t border-[var(--fmm-rule)] pt-4">
       <h3
-        class="text-xs font-semibold tracking-wide text-surface-200 uppercase"
+        class="text-xs font-semibold tracking-wide text-[var(--fmm-ink-secondary)] uppercase"
       >
         Read aloud
       </h3>
-      <p class="mt-1 text-xs leading-5 text-surface-300">
+      <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
         Choose a device voice and queue handoff preference for built-in speech
         playback. Saved on this device and available offline.
       </p>
       <div class="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">
         <label class="label">
-          <span class="mb-1 block text-xs text-surface-300">
+          <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
             Speech voice
           </span>
           <select
@@ -1081,7 +1086,7 @@
             onchange={handleSettingsAutoAdvanceChange}
             class="checkbox"
           />
-          <span class="text-sm text-surface-200">
+          <span class="text-sm text-[var(--fmm-ink-secondary)]">
             Auto-advance to next article while listening
           </span>
         </label>
@@ -1097,11 +1102,11 @@
     <div class="mb-4">
       <h2
         id="global-filter-rules-heading"
-        class="text-sm font-semibold text-surface-100"
+        class="text-sm font-semibold text-[var(--fmm-ink)]"
       >
         Global filter rules
       </h2>
-      <p class="mt-1 text-xs leading-5 text-surface-300">
+      <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
         Automatically hide, auto-save, or mark read matching new items across
         all feeds on ingest. Hide rules run first; for visible items, auto-save
         rules take precedence over mark-read rules.
@@ -1109,7 +1114,7 @@
     </div>
     <div class="space-y-4">
       <label class="label">
-        <span class="mb-1 block text-xs text-surface-300">
+        <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
           Global block rules (optional)
         </span>
         <textarea
@@ -1136,7 +1141,7 @@
             : 'global-block-rules-help'}></textarea>
         <span
           id="global-block-rules-help"
-          class="mt-1 block text-xs text-surface-300"
+          class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
         >
           One case-insensitive rule per line. Matching new items are hidden on
           ingest unless overridden by a keep rule. Optional prefixes:
@@ -1145,7 +1150,7 @@
         </span>
       </label>
       <label class="label">
-        <span class="mb-1 block text-xs text-surface-300">
+        <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
           Global keep rules (optional)
         </span>
         <textarea
@@ -1172,7 +1177,7 @@
             : 'global-keep-rules-help'}></textarea>
         <span
           id="global-keep-rules-help"
-          class="mt-1 block text-xs text-surface-300"
+          class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
         >
           One case-insensitive rule per line. When set and a feed has no
           per-feed keep rules, new items must match at least one rule to stay
@@ -1180,7 +1185,7 @@
         </span>
       </label>
       <label class="label">
-        <span class="mb-1 block text-xs text-surface-300">
+        <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
           Global mark-read rules (optional)
         </span>
         <textarea
@@ -1207,7 +1212,7 @@
             : 'global-mark-read-rules-help'}></textarea>
         <span
           id="global-mark-read-rules-help"
-          class="mt-1 block text-xs text-surface-300"
+          class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
         >
           One case-insensitive rule per line. Matching visible new items are
           marked read on ingest while remaining searchable. Optional prefixes:
@@ -1216,7 +1221,7 @@
         </span>
       </label>
       <label class="label">
-        <span class="mb-1 block text-xs text-surface-300">
+        <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
           Global auto-save rules (optional)
         </span>
         <textarea
@@ -1243,7 +1248,7 @@
             : 'global-auto-save-rules-help'}></textarea>
         <span
           id="global-auto-save-rules-help"
-          class="mt-1 block text-xs text-surface-300"
+          class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
         >
           One case-insensitive rule per line. Matching visible new items are
           saved automatically on ingest and stay unread (overrides mark-read
@@ -1254,7 +1259,7 @@
       {#if globalFilterRulesError}
         <p
           id="global-filter-rules-error"
-          class="text-sm text-error-300"
+          class="text-sm text-[var(--fmm-error-fg)]"
           role="alert"
         >
           {globalFilterRulesError}
@@ -1295,7 +1300,7 @@
         {#if !savingGlobalFilterRules && !globalFilterRulesError && globalFilterRulesMessage}
           <p
             id="global-filter-rules-status"
-            class="text-xs text-success-300"
+            class="text-xs text-[var(--fmm-success-fg)]"
             role="status"
             aria-live="polite"
           >
@@ -1314,19 +1319,21 @@
     <div class="mb-4">
       <h2
         id="offline-storage-heading"
-        class="text-sm font-semibold text-surface-100"
+        class="text-sm font-semibold text-[var(--fmm-ink)]"
       >
         Offline storage and sync
       </h2>
-      <p class="mt-1 text-xs leading-5 text-surface-300">
+      <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
         Verify local offline readiness, download the latest snapshot with hero
         images, or clear cached data on this device.
       </p>
     </div>
 
-    <div class="rounded-lg border border-white/10 bg-surface-950/40 p-4">
+    <div
+      class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-4"
+    >
       <div
-        class="mb-3 border-b border-white/10 pb-3 text-xs text-surface-300"
+        class="mb-3 border-b border-[var(--fmm-rule)] pb-3 text-xs text-[var(--fmm-ink-muted)]"
         data-offline-connection-summary
       >
         {isOnline ? 'Online' : 'Offline'} · {loadingOfflineSummary &&
@@ -1336,45 +1343,45 @@
       </div>
       <dl class="grid grid-cols-1 gap-x-8 gap-y-2.5 text-xs sm:grid-cols-2">
         <div class="flex items-center justify-between gap-3">
-          <dt class="text-surface-300">Unread articles</dt>
-          <dd class="font-medium text-surface-100 tabular-nums">
+          <dt class="text-[var(--fmm-ink-muted)]">Unread articles</dt>
+          <dd class="font-medium text-[var(--fmm-ink)] tabular-nums">
             {offlineSummary?.unreadArticleCount ?? 0} / {offlineSummary?.limits
               .articles ?? 150}
           </dd>
         </div>
         {#if offlineSummary?.imageCount !== null && offlineSummary?.imageCount !== undefined}
           <div class="flex items-center justify-between gap-3">
-            <dt class="text-surface-300">Hero images cached</dt>
-            <dd class="font-medium text-surface-100 tabular-nums">
+            <dt class="text-[var(--fmm-ink-muted)]">Hero images cached</dt>
+            <dd class="font-medium text-[var(--fmm-ink)] tabular-nums">
               {offlineSummary.imageCount} / {offlineSummary.limits.images}
             </dd>
           </div>
         {/if}
         <div class="flex items-center justify-between gap-3">
-          <dt class="text-surface-300">Saved articles</dt>
-          <dd class="font-medium text-surface-100 tabular-nums">
+          <dt class="text-[var(--fmm-ink-muted)]">Saved articles</dt>
+          <dd class="font-medium text-[var(--fmm-ink)] tabular-nums">
             {offlineSummary?.savedArticleCount ?? 0} / {offlineSummary?.limits
               .savedArticles ?? 100}
           </dd>
         </div>
         {#if offlineSummary?.storageEstimate?.usageBytes !== null && offlineSummary?.storageEstimate?.usageBytes !== undefined}
           <div class="flex items-center justify-between gap-3">
-            <dt class="text-surface-300">Estimated storage</dt>
-            <dd class="font-medium text-surface-100 tabular-nums">
+            <dt class="text-[var(--fmm-ink-muted)]">Estimated storage</dt>
+            <dd class="font-medium text-[var(--fmm-ink)] tabular-nums">
               {formatOfflineBytes(offlineSummary.storageEstimate.usageBytes)} used
             </dd>
           </div>
         {/if}
         <div class="flex items-center justify-between gap-3">
-          <dt class="text-surface-300">Weekly digests</dt>
-          <dd class="font-medium text-surface-100 tabular-nums">
+          <dt class="text-[var(--fmm-ink-muted)]">Weekly digests</dt>
+          <dd class="font-medium text-[var(--fmm-ink)] tabular-nums">
             {offlineSummary?.digestCount ?? 0} / {offlineSummary?.limits
               .digests ?? 8}
           </dd>
         </div>
         <div class="flex items-center justify-between gap-3">
-          <dt class="text-surface-300">Pending changes</dt>
-          <dd class="font-medium text-surface-100 tabular-nums">
+          <dt class="text-[var(--fmm-ink-muted)]">Pending changes</dt>
+          <dd class="font-medium text-[var(--fmm-ink)] tabular-nums">
             {offlineSummary?.pendingOutboxCount ?? 0} queued
           </dd>
         </div>
@@ -1382,7 +1389,7 @@
     </div>
 
     <div
-      class="mt-4 flex flex-wrap items-center gap-3 border-t border-white/10 pt-4"
+      class="mt-4 flex flex-wrap items-center gap-3 border-t border-[var(--fmm-rule)] pt-4"
     >
       <button
         bind:this={syncOfflineButtonEl}
@@ -1429,7 +1436,7 @@
         bind:this={clearOfflineButtonEl}
         id="clear-offline-cache-trigger"
         type="button"
-        class="btn preset-tonal inline-flex min-h-11 items-center gap-2 border border-white/15 text-sm"
+        class="btn preset-tonal inline-flex min-h-11 items-center gap-2 border border-[var(--fmm-rule)] text-sm"
         aria-disabled={clearingOfflineCache || syncingOffline}
         aria-busy={clearingOfflineCache}
         onclick={(event) => {
@@ -1469,7 +1476,7 @@
 
     {#if confirmingClearOfflineCache}
       <div
-        class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded border border-warning-500/30 bg-warning-500/10 p-3 text-xs text-surface-200"
+        class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] p-3 text-xs text-[var(--fmm-ink-secondary)]"
         role="group"
         aria-label="Confirm clearing offline cache"
         use:escapeDismiss={{
@@ -1523,8 +1530,8 @@
     <p
       id="offline-storage-status"
       class="mt-3 text-xs leading-5 {offlineStatusError
-        ? 'text-error-300'
-        : 'text-surface-300'}"
+        ? 'text-[var(--fmm-error-fg)]'
+        : 'text-[var(--fmm-ink-muted)]'}"
       role="status"
       aria-live="polite"
     >
@@ -1551,10 +1558,10 @@
       class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-4"
     >
       <span>
-        <span class="block text-sm font-semibold text-surface-100">
+        <span class="block text-sm font-semibold text-[var(--fmm-ink)]">
           Sync and polling
         </span>
-        <span class="mt-1 block text-xs text-surface-300">
+        <span class="mt-1 block text-xs text-[var(--fmm-ink-muted)]">
           Every {data.pollInterval} minutes · adaptive polling on
         </span>
       </span>
@@ -1566,7 +1573,7 @@
         fill="none"
         stroke="currentColor"
         stroke-width="2"
-        class="shrink-0 text-surface-300 transition-transform duration-200 group-open:rotate-180 {syncPollingOpen
+        class="shrink-0 text-[var(--fmm-ink-muted)] transition-transform duration-200 group-open:rotate-180 {syncPollingOpen
           ? 'rotate-180'
           : ''}"
         aria-hidden="true"
@@ -1574,7 +1581,7 @@
         <path d="m6 9 6 6 6-6" />
       </svg>
     </summary>
-    <div class="mt-5 border-t border-white/10 pt-5">
+    <div class="mt-5 border-t border-[var(--fmm-rule)] pt-5">
       <form
         method="POST"
         action="?/updatePolling"
@@ -1605,7 +1612,7 @@
           : undefined}
       >
         <label class="label flex-1">
-          <span class="mb-1 block text-xs text-surface-300">
+          <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
             Global poll interval (minutes)
           </span>
           <input
@@ -1631,7 +1638,7 @@
           />
           <span
             id="poll-interval-help"
-            class="mt-1 block text-xs text-surface-300"
+            class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
           >
             Enter a whole number from 1 to 1440 minutes.
           </span>
@@ -1666,7 +1673,7 @@
         {#if form?.action === 'updatePolling' && form?.error}
           <p
             id="poll-interval-error"
-            class="text-sm text-error-300"
+            class="text-sm text-[var(--fmm-error-fg)]"
             role="alert"
           >
             {form.error}
@@ -1676,14 +1683,14 @@
       {#if !savingPolling && !(form?.action === 'updatePolling' && form?.error) && (pollingMessage || (form?.action === 'updatePolling' && form?.success))}
         <p
           id="poll-interval-status"
-          class="mt-3 text-xs text-success-300"
+          class="mt-3 text-xs text-[var(--fmm-success-fg)]"
           role="status"
           aria-live="polite"
         >
           {pollingMessage || 'Poll interval saved.'}
         </p>
       {/if}
-      <p class="mt-3 text-xs leading-5 text-surface-300">
+      <p class="mt-3 text-xs leading-5 text-[var(--fmm-ink-muted)]">
         Feeds are polled every {data.pollInterval} minutes. Feeds that have not changed
         in a while are polled less often to save bandwidth.
       </p>
@@ -1700,10 +1707,10 @@
       class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-4"
     >
       <span>
-        <span class="block text-sm font-semibold text-surface-100">
+        <span class="block text-sm font-semibold text-[var(--fmm-ink)]">
           Data and privacy
         </span>
-        <span class="mt-1 block text-xs text-surface-300">
+        <span class="mt-1 block text-xs text-[var(--fmm-ink-muted)]">
           Import, export, and server privacy details
         </span>
       </span>
@@ -1715,7 +1722,7 @@
         fill="none"
         stroke="currentColor"
         stroke-width="2"
-        class="shrink-0 text-surface-300 transition-transform duration-200 group-open:rotate-180 {dataPrivacyOpen
+        class="shrink-0 text-[var(--fmm-ink-muted)] transition-transform duration-200 group-open:rotate-180 {dataPrivacyOpen
           ? 'rotate-180'
           : ''}"
         aria-hidden="true"
@@ -1723,24 +1730,27 @@
         <path d="m6 9 6 6 6-6" />
       </svg>
     </summary>
-    <div class="mt-5 space-y-5 border-t border-white/10 pt-5">
+    <div class="mt-5 space-y-5 border-t border-[var(--fmm-rule)] pt-5">
       <section aria-labelledby="password-heading">
         <h3
           id="password-heading"
-          class="text-sm font-semibold text-surface-100"
+          class="text-sm font-semibold text-[var(--fmm-ink)]"
         >
           App password
         </h3>
-        <p class="mt-1 text-xs leading-5 text-surface-300">
+        <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
           Password is configured via the APP_PASSWORD environment variable.
         </p>
       </section>
 
       <section aria-labelledby="privacy-heading">
-        <h3 id="privacy-heading" class="text-sm font-semibold text-surface-100">
+        <h3
+          id="privacy-heading"
+          class="text-sm font-semibold text-[var(--fmm-ink)]"
+        >
           Privacy
         </h3>
-        <p class="mt-1 text-xs leading-5 text-surface-300">
+        <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
           The app stores its data in SQLite on this server. RSS/Atom sources are
           contacted to fetch feeds. If configured, Jev or SubQ receives article
           details and reader preference signals to produce personalized scores;
@@ -1752,10 +1762,13 @@
       </section>
 
       <section aria-labelledby="opml-heading">
-        <h3 id="opml-heading" class="text-sm font-semibold text-surface-100">
+        <h3
+          id="opml-heading"
+          class="text-sm font-semibold text-[var(--fmm-ink)]"
+        >
           OPML import and export
         </h3>
-        <p class="mt-1 text-xs text-surface-300">
+        <p class="mt-1 text-xs text-[var(--fmm-ink-muted)]">
           Move your feed list to or from another reader, or manage your
           subscriptions.
         </p>

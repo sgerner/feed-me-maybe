@@ -2958,7 +2958,7 @@
         <a
           href={returnStreamTarget.href}
           data-search-return-link
-          class="mb-1.5 inline-flex items-center gap-1 text-xs font-medium text-surface-300 no-underline transition hover:text-surface-100"
+          class="mb-1.5 inline-flex items-center gap-1 text-xs font-medium text-[var(--fmm-ink-muted)] no-underline transition hover:text-[var(--fmm-ink)]"
         >
           <span aria-hidden="true">←</span>
           <span>Back to {returnStreamTarget.label}</span>
@@ -3006,7 +3006,7 @@
     <div class="relative block">
       <label class="sr-only" for="search-query">Search your library</label>
       <svg
-        class="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-primary-300"
+        class="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-[var(--fmm-accent-fg)]"
         xmlns="http://www.w3.org/2000/svg"
         width="20"
         height="20"
@@ -3070,7 +3070,7 @@
       {#if activeFeedOption}
         <span
           data-search-scoped-badge
-          class="pointer-events-none absolute right-28 top-1/2 hidden max-w-44 -translate-y-1/2 truncate rounded-full border border-primary-400/35 bg-primary-500/15 px-2.5 py-1 text-xs font-medium text-primary-200 sm:inline-flex"
+          class="pointer-events-none absolute right-28 top-1/2 hidden max-w-44 -translate-y-1/2 truncate rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-2.5 py-1 text-xs font-medium text-[var(--fmm-accent-fg)] sm:inline-flex"
         >
           Scoped to {activeFeedOption.title}
         </span>
@@ -3087,7 +3087,7 @@
     </div>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      class="mt-2 rounded-sm border border-white/10 bg-surface-900/80 p-2 backdrop-blur-md {showFocusPanel
+      class="mt-2 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-2 {showFocusPanel
         ? 'flex flex-col gap-2'
         : 'hidden'}"
       hidden={!showFocusPanel}
@@ -3100,18 +3100,18 @@
         >
           <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
             <span
-              class="shrink-0 px-1.5 py-1 text-[11px] font-semibold leading-none text-surface-400"
+              class="shrink-0 px-1.5 py-1 text-[11px] font-semibold leading-none text-[var(--fmm-ink-muted)]"
             >
               Recent:
             </span>
             {#each recentSearches as recentQuery (recentQuery)}
               <span
-                class="inline-flex max-w-full items-center gap-1 rounded-full border border-white/10 bg-white/5 pl-2.5 pr-1 py-0.5 text-xs text-surface-200 transition hover:border-primary-400/40 hover:bg-primary-500/15"
+                class="inline-flex max-w-full items-center gap-1 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] pl-2.5 pr-1 py-0.5 text-xs text-[var(--fmm-ink-secondary)] transition hover:border-[var(--fmm-accent-border)] hover:bg-[var(--fmm-surface-active)]"
               >
                 <button
                   type="button"
                   tabindex="-1"
-                  class="max-w-56 truncate py-0.5 text-left font-mono text-[11px] text-primary-200 hover:text-primary-100"
+                  class="max-w-56 truncate py-0.5 text-left font-mono text-[11px] text-[var(--fmm-accent-fg)] hover:text-primary-100"
                   onmousedown={(event) => event.preventDefault()}
                   onclick={() => applyRecentSearch(recentQuery)}
                 >
@@ -3121,7 +3121,7 @@
                   type="button"
                   tabindex="-1"
                   aria-label="Remove recent search {recentQuery}"
-                  class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-surface-400 transition hover:bg-white/10 hover:text-surface-100"
+                  class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-none text-[var(--fmm-ink-muted)] transition hover:bg-[var(--fmm-surface-hover)] hover:text-[var(--fmm-ink)]"
                   onmousedown={(event) => event.preventDefault()}
                   onclick={() => removeRecentSearch(recentQuery)}
                 >
@@ -3145,7 +3145,7 @@
             type="button"
             tabindex="-1"
             data-clear-recent-searches
-            class="shrink-0 px-1.5 py-1 text-[11px] font-medium text-surface-400 transition hover:text-surface-100"
+            class="shrink-0 px-1.5 py-1 text-[11px] font-medium text-[var(--fmm-ink-muted)] transition hover:text-[var(--fmm-ink)]"
             onmousedown={(event) => event.preventDefault()}
             onclick={clearRecentSearches}
           >
@@ -3157,12 +3157,12 @@
         class="{showOperatorSuggestions
           ? 'flex flex-wrap items-start gap-1.5'
           : 'hidden'} {showRecentSearches && showOperatorSuggestions
-          ? 'border-t border-white/10 pt-2'
+          ? 'border-t border-[var(--fmm-rule)] pt-2'
           : ''}"
         hidden={!showOperatorSuggestions}
       >
         <span
-          class="shrink-0 px-1.5 py-1.5 text-[11px] font-semibold leading-none text-surface-400"
+          class="shrink-0 px-1.5 py-1.5 text-[11px] font-semibold leading-none text-[var(--fmm-ink-muted)]"
         >
           Operators:
         </span>
@@ -3181,17 +3181,19 @@
                 tabindex="-1"
                 aria-selected={activeSuggestionIndex === idx}
                 title={suggestion.description}
-                class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition {activeSuggestionIndex ===
+                class="inline-flex items-center gap-1.5 rounded-none border px-2.5 py-1 text-xs transition {activeSuggestionIndex ===
                 idx
-                  ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
-                  : 'border-white/10 bg-white/5 text-surface-200 hover:border-primary-400/40 hover:bg-primary-500/15'}"
+                  ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
+                  : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-secondary)] hover:border-[var(--fmm-accent-border)] hover:bg-[var(--fmm-surface-active)]'}"
                 onmousedown={(event) => event.preventDefault()}
                 onclick={() => selectOperatorSuggestion(suggestion)}
               >
-                <code class="font-mono text-[11px] text-primary-300">
+                <code class="font-mono text-[11px] text-[var(--fmm-accent-fg)]">
                   {suggestion.label}
                 </code>
-                <span class="hidden text-[11px] text-surface-400 sm:inline">
+                <span
+                  class="hidden text-[11px] text-[var(--fmm-ink-muted)] sm:inline"
+                >
                   {suggestion.description}
                 </span>
               </button>
@@ -3232,13 +3234,13 @@
       {showFilters
         ? 'Hide filters'
         : 'Show filters'}{#if derivedToolbar.activeFilterCount > 0}
-        <span class="ml-1 text-primary-300">
+        <span class="ml-1 text-[var(--fmm-accent-fg)]">
           · {derivedToolbar.activeFilterCount}
         </span>{/if}
     </button>
     {#snippet actions()}
       {#if searched}
-        <span class="text-xs text-surface-400">
+        <span class="text-xs text-[var(--fmm-ink-muted)]">
           {total}
           {offlineResults
             ? total === 1
@@ -3271,7 +3273,7 @@
       <div
         id="search-filter-group"
         class={showFilters
-          ? 'flex flex-wrap items-center gap-2 rounded-sm border border-white/10 bg-white/[0.025] p-3'
+          ? 'flex flex-wrap items-center gap-2 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3'
           : 'hidden'}
         role="group"
         aria-label="Search filters"
@@ -3285,10 +3287,10 @@
           {#each FILTERS as filter (filter.value)}
             <button
               type="button"
-              class="rounded-full border px-3 py-1.5 text-xs font-semibold transition {activeFilter ===
+              class="rounded-none border px-3 py-1.5 text-xs font-semibold transition {activeFilter ===
               filter.value
-                ? 'border-primary-400/40 bg-primary-500/15 text-primary-200'
-                : 'border-white/10 bg-white/5 text-surface-300 hover:border-white/20 hover:text-surface-200'}"
+                ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
+                : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-muted)] hover:border-[var(--fmm-rule)] hover:text-[var(--fmm-ink-secondary)]'}"
               aria-pressed={activeFilter === filter.value}
               onclick={() => applyFilter(filter.value)}
             >
@@ -3299,10 +3301,12 @@
 
         <div class="flex flex-wrap items-center gap-2 sm:ml-auto">
           <label
-            class="inline-flex items-center gap-1.5 text-xs text-surface-300"
+            class="inline-flex items-center gap-1.5 text-xs text-[var(--fmm-ink-muted)]"
             for="search-scope-select"
           >
-            <span class="font-medium text-surface-200">Scope</span>
+            <span class="font-medium text-[var(--fmm-ink-secondary)]">
+              Scope
+            </span>
             <select
               id="search-scope-select"
               class="select glass-input h-8 px-2.5 py-0 text-xs"
@@ -3317,10 +3321,12 @@
           </label>
 
           <label
-            class="inline-flex items-center gap-1.5 text-xs text-surface-300"
+            class="inline-flex items-center gap-1.5 text-xs text-[var(--fmm-ink-muted)]"
             for="search-feed-select"
           >
-            <span class="font-medium text-surface-200">Feed</span>
+            <span class="font-medium text-[var(--fmm-ink-secondary)]">
+              Feed
+            </span>
             <select
               id="search-feed-select"
               class="select glass-input h-8 max-w-44 px-2.5 py-0 text-xs"
@@ -3340,10 +3346,12 @@
           </label>
 
           <label
-            class="inline-flex items-center gap-1.5 text-xs text-surface-300"
+            class="inline-flex items-center gap-1.5 text-xs text-[var(--fmm-ink-muted)]"
             for="search-category-select"
           >
-            <span class="font-medium text-surface-200">Category</span>
+            <span class="font-medium text-[var(--fmm-ink-secondary)]">
+              Category
+            </span>
             <select
               id="search-category-select"
               class="select glass-input h-8 max-w-36 px-2.5 py-0 text-xs"
@@ -3362,10 +3370,12 @@
           </label>
 
           <label
-            class="inline-flex items-center gap-1.5 text-xs text-surface-300"
+            class="inline-flex items-center gap-1.5 text-xs text-[var(--fmm-ink-muted)]"
             for="search-date-select"
           >
-            <span class="font-medium text-surface-200">Date</span>
+            <span class="font-medium text-[var(--fmm-ink-secondary)]">
+              Date
+            </span>
             <select
               id="search-date-select"
               class="select glass-input h-8 px-2.5 py-0 text-xs"
@@ -3389,18 +3399,20 @@
 
         {#if showCustomDateRange || hasResettableFilters}
           <div
-            class="flex w-full flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5"
+            class="flex w-full flex-wrap items-center justify-between gap-2 border-t border-[var(--fmm-rule)] pt-2.5"
           >
             {#if showCustomDateRange}
               <div
-                class="flex flex-wrap items-center gap-2 text-xs text-surface-300"
+                class="flex flex-wrap items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
                 data-search-custom-range
               >
                 <label
                   class="inline-flex items-center gap-1.5"
                   for="search-date-from"
                 >
-                  <span class="font-medium text-surface-200">From</span>
+                  <span class="font-medium text-[var(--fmm-ink-secondary)]">
+                    From
+                  </span>
                   <input
                     id="search-date-from"
                     type="date"
@@ -3418,7 +3430,9 @@
                   class="inline-flex items-center gap-1.5"
                   for="search-date-to"
                 >
-                  <span class="font-medium text-surface-200">To</span>
+                  <span class="font-medium text-[var(--fmm-ink-secondary)]">
+                    To
+                  </span>
                   <input
                     id="search-date-to"
                     type="date"
@@ -3433,7 +3447,7 @@
                   />
                 </label>
                 {#if customDateRangeInvalid}
-                  <span class="text-xs text-error-300" role="alert">
+                  <span class="text-xs text-[var(--fmm-error-fg)]" role="alert">
                     Start date must be on or before end date.
                   </span>
                 {/if}
@@ -3471,13 +3485,15 @@
 
   {#if savedSearches.length > 0 || showSaveSearch || showSavedSearchDetails}
     <details
-      class="mb-8 rounded-sm border border-white/10 bg-white/[0.03] p-4"
+      class="mb-8 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-4"
       aria-label="Saved searches"
       bind:open={showSavedSearchDetails}
     >
-      <summary class="cursor-pointer text-sm font-semibold text-surface-100">
+      <summary
+        class="cursor-pointer text-sm font-semibold text-[var(--fmm-ink)]"
+      >
         Saved searches{#if savedSearches.length > 0}
-          <span class="ml-1 text-xs font-normal text-surface-300">
+          <span class="ml-1 text-xs font-normal text-[var(--fmm-ink-muted)]">
             ({savedSearches.length})
           </span>{/if}
       </summary>
@@ -3520,7 +3536,7 @@
               : undefined}
           />
           <label
-            class="inline-flex cursor-pointer items-center gap-2 px-1 text-xs text-surface-200"
+            class="inline-flex cursor-pointer items-center gap-2 px-1 text-xs text-[var(--fmm-ink-secondary)]"
           >
             <input
               id="saved-search-pinned"
@@ -3559,7 +3575,7 @@
       {#if savedSearchError && savedSearchErrorId === null}
         <p
           id="saved-search-error"
-          class="mt-2 text-sm text-error-300"
+          class="mt-2 text-sm text-[var(--fmm-error-fg)]"
           role="alert"
         >
           {savedSearchError}
@@ -3572,7 +3588,7 @@
         <div class="mt-3 space-y-2">
           {#each savedSearches as savedSearch (savedSearch.id)}
             <div
-              class="rounded-sm border border-white/10 bg-white/[0.03] p-3"
+              class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3"
               data-saved-search-row={savedSearch.id}
             >
               {#if editingSavedSearchId === savedSearch.id}
@@ -3591,7 +3607,9 @@
                     void saveEditedSavedSearch(event, savedSearch)}
                 >
                   <div class="grid gap-3 sm:grid-cols-2">
-                    <label class="block text-xs text-surface-200">
+                    <label
+                      class="block text-xs text-[var(--fmm-ink-secondary)]"
+                    >
                       <span class="mb-1 block font-medium">Name</span>
                       <input
                         id="saved-search-name-{savedSearch.id}"
@@ -3618,7 +3636,9 @@
                           : undefined}
                       />
                     </label>
-                    <label class="block text-xs text-surface-200">
+                    <label
+                      class="block text-xs text-[var(--fmm-ink-secondary)]"
+                    >
                       <span class="mb-1 block font-medium">Query</span>
                       <input
                         id="saved-search-query-{savedSearch.id}"
@@ -3654,7 +3674,7 @@
                   </div>
                   <div class="flex flex-wrap items-center gap-3">
                     <label
-                      class="inline-flex items-center gap-2 text-xs text-surface-200"
+                      class="inline-flex items-center gap-2 text-xs text-[var(--fmm-ink-secondary)]"
                       for="saved-search-sort-{savedSearch.id}"
                     >
                       <span class="font-medium">Sort</span>
@@ -3692,7 +3712,7 @@
                       </select>
                     </label>
                     <label
-                      class="inline-flex cursor-pointer items-center gap-2 text-xs text-surface-200"
+                      class="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--fmm-ink-secondary)]"
                     >
                       <input
                         id="saved-search-pinned-{savedSearch.id}"
@@ -3731,35 +3751,35 @@
                     <button
                       type="button"
                       data-saved-search-open={savedSearch.id}
-                      class="rounded-full border px-3 py-1.5 text-left text-xs font-semibold transition {isSavedSearchCurrentlyLoaded(
+                      class="rounded-none border px-3 py-1.5 text-left text-xs font-semibold transition {isSavedSearchCurrentlyLoaded(
                         savedSearch,
                       )
-                        ? 'border-primary-400/40 bg-primary-500/15 text-primary-200'
-                        : 'border-white/10 bg-white/5 text-surface-100 hover:border-secondary-400/40 hover:text-secondary-200'}"
+                        ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
+                        : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink)] hover:border-secondary-400/40 hover:text-secondary-200'}"
                       onclick={() => loadSavedSearch(savedSearch)}
                     >
                       {savedSearch.name}
                     </button>
                     <code
-                      class="rounded bg-white/5 px-2 py-0.5 font-mono text-xs text-primary-200"
+                      class="rounded-none bg-[var(--fmm-surface)] px-2 py-0.5 font-mono text-xs text-[var(--fmm-accent-fg)]"
                     >
                       {savedSearch.query}
                     </code>
                     <span
-                      class="rounded-full border border-white/10 bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-surface-200"
+                      class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--fmm-ink-secondary)]"
                     >
                       {sortLabel(savedSearch.sort)}
                     </span>
                     {#if !isReadOnlySearchQuery(savedSearch.query)}
                       <span
                         class={savedSearch.unreadCount > 0
-                          ? 'rounded-full bg-primary-500/15 px-2.5 py-0.5 text-[11px] font-bold text-primary-300'
-                          : 'rounded-full bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-surface-300'}
+                          ? 'rounded-none bg-[var(--fmm-surface-active)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--fmm-accent-fg)]'
+                          : 'rounded-none bg-[var(--fmm-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--fmm-ink-muted)]'}
                       >
                         {savedSearch.unreadCount} unread
                       </span>
                     {/if}
-                    <span class="text-xs text-surface-300">
+                    <span class="text-xs text-[var(--fmm-ink-muted)]">
                       {savedSearch.totalCount}
                       {savedSearch.totalCount === 1 ? 'match' : 'matches'}
                     </span>
@@ -3772,7 +3792,7 @@
                       ]
                         ? 'cursor-not-allowed'
                         : ''}"
-                      pressedClass="border border-primary-400/40 bg-primary-500/15 text-primary-200"
+                      pressedClass="border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]"
                       unpressedClass="preset-tonal"
                       data-saved-search-pin={savedSearch.id}
                       pressed={savedSearch.pinned}
@@ -3865,7 +3885,7 @@
               {#if savedSearchError && savedSearchErrorId === savedSearch.id}
                 <p
                   id="saved-search-error-{savedSearch.id}"
-                  class="mt-2 text-sm text-error-300"
+                  class="mt-2 text-sm text-[var(--fmm-error-fg)]"
                   role="alert"
                 >
                   {savedSearchError}
@@ -3883,13 +3903,15 @@
 
   {#if searched && offlineResults}
     <div
-      class="mb-5 flex flex-col gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 p-3.5 text-xs text-warning-200 sm:flex-row sm:items-center sm:justify-between"
+      class="mb-5 flex flex-col gap-3 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] p-3.5 text-xs text-[var(--fmm-warning-fg)] sm:flex-row sm:items-center sm:justify-between"
       role="status"
       data-offline-search-notice
     >
       <div class="flex flex-col gap-1">
-        <p class="text-sm font-semibold text-warning-100">Cached stories:</p>
-        <p class="leading-relaxed text-warning-200/90">
+        <p class="text-sm font-semibold text-[var(--fmm-warning-fg)]">
+          Cached stories:
+        </p>
+        <p class="leading-relaxed text-[var(--fmm-warning-fg)]/90">
           {#if browserOffline}
             You’re offline. Showing matches from your synced reading shelf, not
             your full server archive.
@@ -3922,7 +3944,7 @@
             stroke-width="2"
             stroke-linecap="round"
             stroke-linejoin="round"
-            class="text-warning-300"
+            class="text-[var(--fmm-warning-fg)]"
           >
             <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
             <path d="M3 3v5h5" />
@@ -3937,25 +3959,27 @@
   {#if searched && !errorMessage && matchedFeeds.length > 0}
     <div
       bind:this={matchingFeedsEl}
-      class="mb-4 flex flex-wrap items-center gap-2 text-xs text-surface-300"
+      class="mb-4 flex flex-wrap items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
       role="group"
       aria-label="Matching feeds"
     >
-      <span class="font-semibold text-surface-200">Sources:</span>
+      <span class="font-semibold text-[var(--fmm-ink-secondary)]">
+        Sources:
+      </span>
       {#each matchedFeeds as feed (feed.id)}
         {@const isFilteredToFeed =
           activeFeed.trim().toLowerCase() === feed.id.trim().toLowerCase()}
         {@const isExcludedFeed = isSourceExcluded(feed.id, feed.title)}
         <span
-          class="inline-flex items-center overflow-hidden rounded-full border transition {isFilteredToFeed
-            ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
+          class="inline-flex items-center overflow-hidden rounded-none border transition {isFilteredToFeed
+            ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
             : isExcludedFeed
-              ? 'border-error-400/40 bg-error-500/15 text-error-200'
-              : 'border-white/10 bg-white/5 text-primary-200'}"
+              ? 'border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)]'
+              : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-accent-fg)]'}"
         >
           <ToggleButton
             id="search-source-filter-{feed.id}"
-            class="px-3 py-1 text-xs font-medium transition hover:bg-primary-500/15"
+            class="px-3 py-1 text-xs font-medium transition hover:bg-[var(--fmm-surface-active)]"
             pressed={isFilteredToFeed}
             busy={loading}
             label={feed.title}
@@ -3968,7 +3992,7 @@
           />
           <ToggleButton
             id="search-source-exclude-{feed.id}"
-            class="border-l border-white/10 px-2 py-1 text-xs text-surface-300 transition hover:bg-error-500/20 hover:text-error-200"
+            class="border-l border-[var(--fmm-rule)] px-2 py-1 text-xs text-[var(--fmm-ink-muted)] transition hover:bg-[var(--fmm-error-bg)] hover:text-error-200"
             pressed={isExcludedFeed}
             busy={loading}
             label={`Exclude ${feed.title} from search`}
@@ -3992,7 +4016,7 @@
       class="glass-card p-8 text-center"
       data-search-signin-notice={searchUnauthorized ? '' : undefined}
     >
-      <p class="text-lg font-semibold text-error-300" role="alert">
+      <p class="text-lg font-semibold text-[var(--fmm-error-fg)]" role="alert">
         {errorMessage}
       </p>
       <div class="mt-4 flex flex-wrap items-center justify-center gap-3">
@@ -4019,7 +4043,9 @@
         <div
           class="mx-auto mb-4 h-8 w-8 animate-spin rounded-full border-2 border-primary-400 border-t-transparent"
         ></div>
-        <p class="text-sm text-surface-300">Searching your library…</p>
+        <p class="text-sm text-[var(--fmm-ink-muted)]">
+          Searching your library…
+        </p>
       </div>
     </div>
   {:else if !searched}
@@ -4027,7 +4053,7 @@
       class="glass-card flex min-h-56 items-center justify-center p-8 text-center"
     >
       <div>
-        <p class="text-lg font-semibold text-surface-100">
+        <p class="text-lg font-semibold text-[var(--fmm-ink)]">
           Search your library
         </p>
         <p class="section-subtitle mt-2">
@@ -4038,7 +4064,7 @@
   {:else}
     {#if !offlineResults && pendingRelevanceRefreshCount > 0}
       <div
-        class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-primary-400/30 bg-primary-500/10 px-4 py-2.5 text-xs text-primary-100"
+        class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-4 py-2.5 text-xs text-[var(--fmm-accent-fg)]"
         role="status"
         data-search-live-refresh
       >

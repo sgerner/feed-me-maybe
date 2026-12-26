@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { cubicOut } from 'svelte/easing';
+  import { fly } from 'svelte/transition';
   import { page } from '$app/state';
   import { formatArticleSnoozedUntil } from '#lib/article-snooze.ts';
   import {
@@ -87,7 +89,7 @@
 
   {#if articles.length === 0}
     <div
-      class="flex flex-col items-center justify-center gap-3 rounded-sm border border-white/10 bg-white/[0.02] px-6 py-14 text-center"
+      class="glass-card flex flex-col items-center justify-center gap-3 rounded-none px-6 py-14 text-center"
       data-snoozed-empty
     >
       <svg
@@ -100,7 +102,7 @@
         stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
-        class="text-surface-400"
+        class="text-[var(--fmm-ink-muted)]"
         aria-hidden="true"
       >
         <circle cx="12" cy="13" r="8" />
@@ -108,28 +110,41 @@
         <path d="M5 3 2 6" />
         <path d="m22 6-3-3" />
       </svg>
-      <p class="text-base font-medium text-surface-100">No snoozed articles</p>
-      <p class="max-w-md text-sm text-surface-400">
+      <p class="text-base font-medium text-[var(--fmm-ink)]">
+        No snoozed articles
+      </p>
+      <p class="max-w-md text-sm text-[var(--fmm-ink-muted)]">
         Use the overflow menu on any article card or the Snooze button in the
         reader toolbar to defer an article for later.
       </p>
     </div>
   {:else}
-    <ul class="flex flex-col gap-3" data-snoozed-list>
-      {#each articles as article (article.id)}
+    <ul
+      class="divide-y divide-[var(--fmm-rule)] border border-[var(--fmm-rule)] bg-[var(--fmm-surface)]"
+      data-snoozed-list
+    >
+      {#each articles as article, i (article.id)}
         {@const readingTime = formatReadingTimeMinutes(
           article.reading_time_minutes,
         )}
         <li
-          class="flex flex-col gap-3 rounded-sm border border-white/10 bg-white/[0.02] p-4 transition-colors hover:border-white/20 sm:flex-row sm:items-start sm:justify-between"
+          in:fly={{
+            y: 8,
+            duration: 180,
+            delay: Math.min(i, 6) * 20,
+            easing: cubicOut,
+          }}
+          class="flex flex-col gap-3 p-4 transition-colors hover:bg-[var(--fmm-surface-hover)] sm:flex-row sm:items-start sm:justify-between"
           data-snoozed-article={article.id}
         >
           <div class="min-w-0 flex-1 space-y-1.5">
             <div
-              class="flex flex-wrap items-center gap-2 text-xs text-surface-400"
+              class="flex flex-wrap items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
             >
               {#if article.feed_title}
-                <span class="truncate font-medium text-surface-300">
+                <span
+                  class="truncate font-medium text-[var(--fmm-ink-secondary)]"
+                >
                   {article.feed_title}
                 </span>
               {/if}
@@ -138,13 +153,15 @@
                 <span>{readingTime}</span>
               {/if}
               <span
-                class="inline-flex items-center gap-1 rounded-full border border-primary-500/30 bg-primary-500/10 px-2 py-0.5 text-[11px] font-medium text-primary-300"
+                class="inline-flex items-center gap-1 rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-2 py-0.5 text-[11px] font-medium text-[var(--fmm-accent-fg)]"
                 data-snoozed-return-time
               >
                 Returns {formatArticleSnoozedUntil(article.snoozed_until)}
               </span>
             </div>
-            <h2 class="text-base font-semibold leading-snug text-surface-50">
+            <h2
+              class="text-base font-semibold leading-snug text-[var(--fmm-ink)]"
+            >
               <a
                 href="/articles/{article.id}"
                 class="no-underline hover:underline"
@@ -153,7 +170,7 @@
               </a>
             </h2>
             {#if article.summary}
-              <p class="line-clamp-2 text-sm text-surface-300">
+              <p class="line-clamp-2 text-sm text-[var(--fmm-ink-secondary)]">
                 {article.summary}
               </p>
             {/if}
@@ -161,7 +178,7 @@
           <div class="flex shrink-0 items-center gap-2 sm:pt-1">
             <button
               type="button"
-              class="btn btn-sm preset-tonal-surface min-h-9 rounded-sm px-3 text-sm font-medium"
+              class="btn btn-sm preset-tonal-surface min-h-9 rounded-none px-3 text-sm font-medium"
               data-unsnooze-btn={article.id}
               aria-label="Unsnooze {article.title}"
               disabled={Boolean(pendingIds[article.id])}

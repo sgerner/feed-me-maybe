@@ -874,10 +874,10 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
       expect(opt).toBeTruthy();
       expect(opt.getAttribute('aria-disabled')).toBe('true');
       expect(opt.textContent).toContain('Offline');
-      const badge = opt.querySelector('span.rounded-full');
+      const badge = opt.querySelector('[data-quick-jump-badge]');
       expect(badge?.textContent?.trim()).toBe('Offline');
-      expect(badge?.className).toContain('text-surface-300');
-      expect(badge?.className).not.toContain('text-primary-300');
+      expect(badge?.className).toContain('text-[var(--fmm-ink-muted)]');
+      expect(badge?.className).not.toContain('text-[var(--fmm-accent-fg)]');
     }
 
     // Clicking a disabled settings view does not navigate or close the modal

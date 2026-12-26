@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getContext, tick, untrack } from 'svelte';
+  import { slide } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
@@ -1034,16 +1035,16 @@
 
   {#snippet clearScopeDetails()}
     <div
-      class="flex flex-wrap items-center gap-1.5 text-xs text-surface-300"
+      class="flex flex-wrap items-center gap-1.5 text-xs text-[var(--fmm-ink-muted)]"
       data-history-clear-scope
     >
-      <span class="font-medium text-surface-300">Scope:</span>
+      <span class="font-medium text-[var(--fmm-ink-muted)]">Scope:</span>
       {#each activeClearScopeItems as item, index (item)}
         {#if index > 0}
-          <span aria-hidden="true" class="text-surface-400">·</span>
+          <span aria-hidden="true" class="text-[var(--fmm-ink-muted)]">·</span>
         {/if}
         <span
-          class="inline-flex items-center rounded-full border border-surface-500/40 bg-surface-800/70 px-2.5 py-0.5 text-xs font-medium text-surface-100"
+          class="inline-flex items-center rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] px-2.5 py-0.5 text-xs font-medium text-[var(--fmm-ink)]"
         >
           {item}
         </span>
@@ -1158,7 +1159,8 @@
     {#snippet filters()}
       {#if currentRange === 'custom'}
         <div
-          class="flex flex-wrap items-center gap-2 text-xs text-surface-300"
+          transition:slide={{ duration: 160 }}
+          class="flex flex-wrap items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
           data-history-custom-range
         >
           <label class="inline-flex items-center gap-1.5">
@@ -1190,12 +1192,12 @@
             />
           </label>
           {#if customRangeInvalid || data.invalidCustomRange}
-            <span class="text-xs text-error-300" role="alert">
+            <span class="text-xs text-[var(--fmm-error-fg)]" role="alert">
               Start date must be on or before end date.
             </span>
           {:else if customRangeIncomplete}
             <span
-              class="text-xs text-surface-300"
+              class="text-xs text-[var(--fmm-ink-muted)]"
               role="status"
               data-history-custom-range-hint
             >

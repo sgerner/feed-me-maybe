@@ -160,7 +160,7 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     domEnv.cleanup();
   });
 
-  it('renders 6 themes, rotates open-aware disclosure chevrons, and shows busy + polite saved confirmations on /settings', async () => {
+  it('renders 24 themes, rotates open-aware disclosure chevrons, and shows busy + polite saved confirmations on /settings', async () => {
     mounted = mount(SettingsGeneralPage, {
       target: domEnv.container,
       props: {
@@ -178,11 +178,11 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     flushSync();
     await tick();
 
-    // 1. Appearance shows 6 themes instead of 22 themes
+    // 1. Appearance shows all 24 Skeleton v5 themes
     const appearanceSection = domEnv.container.querySelector(
       'section[aria-labelledby="appearance-heading"]',
     );
-    expect(appearanceSection?.textContent).toContain('6 themes');
+    expect(appearanceSection?.textContent).toContain('24 themes');
     expect(appearanceSection?.textContent).not.toContain('22 themes');
 
     // 2. Both <details> summaries replace static "+" with open-aware rotating chevron SVGs

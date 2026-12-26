@@ -507,28 +507,19 @@
 <div class="mt-8 grid grid-cols-3 gap-4">
   <div class="stat-card" in:fly={{ y: 12, duration: 300 }}>
     <p class="stat-value">{pageData.feedCount}</p>
-    <p
-      class="mt-1 text-xs font-medium"
-      style="color: var(--color-surface-300);"
-    >
+    <p class="mt-1 text-xs font-medium" style="color: var(--fmm-ink-muted);">
       Feeds
     </p>
   </div>
   <div class="stat-card" in:fly={{ y: 12, duration: 300, delay: 60 }}>
     <p class="stat-value">{pageData.articleCount}</p>
-    <p
-      class="mt-1 text-xs font-medium"
-      style="color: var(--color-surface-300);"
-    >
+    <p class="mt-1 text-xs font-medium" style="color: var(--fmm-ink-muted);">
       Articles
     </p>
   </div>
   <div class="stat-card" in:fly={{ y: 12, duration: 300, delay: 120 }}>
     <p class="stat-value">{pageData.jobCount}</p>
-    <p
-      class="mt-1 text-xs font-medium"
-      style="color: var(--color-surface-300);"
-    >
+    <p class="mt-1 text-xs font-medium" style="color: var(--fmm-ink-muted);">
       Pending Jobs
     </p>
     {#if pageData.oldestQueuedJobAt}
@@ -543,20 +534,20 @@
 </div>
 
 {#if pageData.unreadableCredentialFeeds?.length}
-  <h3 class="mb-3 mt-8 text-sm font-semibold text-warning-300">
+  <h3 class="mb-3 mt-8 text-sm font-semibold text-[var(--fmm-warning-fg)]">
     Unreadable feed credentials
   </h3>
   <div
     class="glass-card border p-4 text-xs"
     style="border-color: color-mix(in oklch, var(--color-warning-500) 24%, transparent);"
   >
-    <p class="text-surface-200">
+    <p class="text-[var(--fmm-ink-secondary)]">
       Stored feed credentials cannot be decrypted with the current
       <code>APP_SECRET</code>. Outbound feed polls and publisher extractions are
       blocked for affected feeds until you restore the matching
       <code>APP_SECRET</code> or replace credentials in feed settings.
     </p>
-    <ul class="mt-3 divide-y divide-white/10">
+    <ul class="mt-3 divide-y divide-[var(--fmm-rule)]">
       {#each pageData.unreadableCredentialFeeds as feed (feed.id)}
         <li class="flex flex-wrap items-center justify-between gap-3 py-2.5">
           <div class="min-w-0 break-words">
@@ -567,7 +558,7 @@
               {#if feed.auth_password_unreadable}
                 <span
                   class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-                  style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+                  style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
                 >
                   Password unreadable
                 </span>
@@ -575,22 +566,22 @@
               {#if feed.cookie_header_unreadable}
                 <span
                   class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-                  style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+                  style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
                 >
                   Cookie unreadable
                 </span>
               {/if}
               {#if !feed.enabled}
                 <span
-                  class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-surface-300"
-                  style="background: color-mix(in oklch, var(--color-surface-200) 10%, transparent); border-radius: 2px;"
+                  class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
+                  style="background: color-mix(in oklch, var(--color-surface-200) 10%, transparent); border-radius: 0;"
                 >
                   Paused
                 </span>
               {/if}
             </div>
             {#if feed.error}
-              <p class="mt-0.5 text-warning-300">{feed.error}</p>
+              <p class="mt-0.5 text-[var(--fmm-warning-fg)]">{feed.error}</p>
             {/if}
           </div>
           <a
@@ -617,7 +608,7 @@
         void handleBulkRetryFeeds('errored', event.currentTarget)}
     />
   </div>
-  <ul class="glass-card divide-y divide-white/10 px-3">
+  <ul class="glass-card divide-y divide-[var(--fmm-rule)] px-3">
     {#each pageData.failingFeeds as feed (feed.id)}
       {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
       <li class="flex items-center justify-between gap-3 py-3 text-sm">
@@ -629,7 +620,7 @@
           >
             {feed.title || 'Untitled feed'}
           </a>
-          <p class="text-error-300">
+          <p class="text-[var(--fmm-error-fg)]">
             {displayErrorCount} failed {displayErrorCount === 1
               ? 'attempt'
               : 'attempts'}{feed.last_error ? ` · ${feed.last_error}` : ''}
@@ -663,7 +654,7 @@
       />
     {/if}
   </div>
-  <ul class="glass-card divide-y divide-white/10 px-3">
+  <ul class="glass-card divide-y divide-[var(--fmm-rule)] px-3">
     {#each pageData.suspendedFeeds as feed (feed.id)}
       <li
         class="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
@@ -678,19 +669,19 @@
               {feed.title || 'Untitled feed'}
             </a>
             <span
-              class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider {feed.poll_suspended_reason ===
+              class="rounded-none px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider {feed.poll_suspended_reason ===
               'gone_410'
-                ? 'bg-error-500/10 text-error-300'
-                : 'bg-warning-500/10 text-warning-300'}"
+                ? 'bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)]'
+                : 'bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]'}"
             >
               {suspensionBadgeLabel(feed.poll_suspended_reason)}
             </span>
           </div>
-          <p class="mt-0.5 text-xs text-surface-300">
+          <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
             {suspensionSummary(feed)}
           </p>
           {#if feed.colliding_feed}
-            <p class="mt-1 text-xs text-warning-200">
+            <p class="mt-1 text-xs text-[var(--fmm-warning-fg)]">
               Matches existing subscription:
               <a
                 class="font-medium underline"
@@ -761,21 +752,23 @@
         onclick={(event) => void handleRetryFailedCrawls(event.currentTarget)}
       />
     </div>
-    <p style="color: var(--color-surface-300);">
+    <p style="color: var(--fmm-ink-muted);">
       Publisher full-text crawls run separately from feed polling so extraction
       errors never increment feed error backoff.
     </p>
     {#if pageData.crawl.recentFailures.length > 0}
-      <div class="space-y-2 border-t border-white/10 pt-2">
+      <div class="space-y-2 border-t border-[var(--fmm-rule)] pt-2">
         <p class="font-medium">Recent crawl issues</p>
         {#each pageData.crawl.recentFailures as failure (failure.id)}
-          <div class="border-t border-white/5 pt-2 first:border-t-0 first:pt-0">
+          <div
+            class="border-t border-[var(--fmm-rule)] pt-2 first:border-t-0 first:pt-0"
+          >
             <div class="flex flex-wrap items-center gap-2">
               <span
                 class="inline-flex items-center px-1.5 py-0.5 font-medium"
                 style={failure.retryable === false
-                  ? 'background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300); border-radius: 2px;'
-                  : 'background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
+                  ? 'background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--fmm-error-fg); border-radius: 0;'
+                  : 'background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;'}
               >
                 {failure.status === 'queued'
                   ? 'retrying'
@@ -784,19 +777,19 @@
                     : 'failed'}
               </span>
               {#if failure.httpStatus}
-                <span style="color: var(--color-surface-300);">
+                <span style="color: var(--fmm-ink-muted);">
                   HTTP {failure.httpStatus}
                 </span>
               {/if}
-              <span style="color: var(--color-surface-300);">
+              <span style="color: var(--fmm-ink-muted);">
                 attempt {failure.attempts}/{failure.maxAttempts}
               </span>
               {#if failure.status === 'queued' && failure.scheduledAt}
-                <span style="color: var(--color-surface-300);">
+                <span style="color: var(--fmm-ink-muted);">
                   next retry {new Date(failure.scheduledAt).toLocaleString()}
                 </span>
               {:else if failure.cooldownUntil}
-                <span style="color: var(--color-surface-300);">
+                <span style="color: var(--fmm-ink-muted);">
                   cooldown until {new Date(
                     failure.cooldownUntil,
                   ).toLocaleString()}
@@ -814,7 +807,7 @@
               {#if failure.feedId}
                 ·
                 <a
-                  class="underline text-surface-300"
+                  class="underline text-[var(--fmm-ink-muted)]"
                   href="/feeds/{failure.feedId}"
                 >
                   {failure.feedTitle || 'Feed'}
@@ -822,7 +815,9 @@
               {/if}
             </p>
             {#if failure.errorMessage}
-              <p class="mt-0.5 text-error-300">{failure.errorMessage}</p>
+              <p class="mt-0.5 text-[var(--fmm-error-fg)]">
+                {failure.errorMessage}
+              </p>
             {/if}
           </div>
         {/each}
@@ -857,43 +852,45 @@
         Manage webhooks
       </a>
     </div>
-    <p style="color: var(--color-surface-300);">
+    <p style="color: var(--fmm-ink-muted);">
       Outbound webhook deliveries retry up to 4 attempts and retain each
       webhook's latest delivery across 30-day cleanup.
     </p>
     {#if pageData.webhooks.activeFailures.length > 0}
-      <div class="space-y-2 border-t border-white/10 pt-2">
+      <div class="space-y-2 border-t border-[var(--fmm-rule)] pt-2">
         <p class="font-medium">Active webhook issues</p>
         {#each pageData.webhooks.activeFailures as failure (failure.id)}
-          <div class="border-t border-white/5 pt-2 first:border-t-0 first:pt-0">
+          <div
+            class="border-t border-[var(--fmm-rule)] pt-2 first:border-t-0 first:pt-0"
+          >
             <div class="flex flex-wrap items-center gap-2">
               <span
                 class="inline-flex items-center px-1.5 py-0.5 font-medium"
                 style={failure.status === 'failed'
-                  ? 'background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300); border-radius: 2px;'
-                  : 'background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
+                  ? 'background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--fmm-error-fg); border-radius: 0;'
+                  : 'background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;'}
               >
                 {failure.status}
               </span>
               {#if failure.responseStatus != null}
-                <span style="color: var(--color-surface-300);">
+                <span style="color: var(--fmm-ink-muted);">
                   HTTP {failure.responseStatus}
                 </span>
               {/if}
               {#if failure.attempts != null && failure.maxAttempts != null}
-                <span style="color: var(--color-surface-300);">
+                <span style="color: var(--fmm-ink-muted);">
                   attempt {failure.attempts}/{failure.maxAttempts}
                   {#if failure.event}
                     · {formatWebhookEvent(failure.event)}
                   {/if}
                 </span>
               {:else if failure.event}
-                <span style="color: var(--color-surface-300);">
+                <span style="color: var(--fmm-ink-muted);">
                   {formatWebhookEvent(failure.event)}
                 </span>
               {/if}
               {#if failure.status === 'retrying' && failure.nextRetryAt}
-                <span style="color: var(--color-surface-300);">
+                <span style="color: var(--fmm-ink-muted);">
                   next retry {new Date(failure.nextRetryAt).toLocaleString()}
                 </span>
               {/if}
@@ -903,7 +900,9 @@
                 {failure.name || 'Untitled webhook'}
               </a>
               {#if failure.errorMessage}
-                <span class="ml-2 text-error-300">{failure.errorMessage}</span>
+                <span class="ml-2 text-[var(--fmm-error-fg)]">
+                  {failure.errorMessage}
+                </span>
               {/if}
             </p>
           </div>
@@ -968,7 +967,9 @@
             <span class="mr-3">{group.count} {group.status}</span>
           {/each}
         {:else}
-          <span class="text-surface-300">No queued ranking jobs</span>
+          <span class="text-[var(--fmm-ink-muted)]">
+            No queued ranking jobs
+          </span>
         {/if}
       </p>
       <SpinnerButton
@@ -986,7 +987,9 @@
     </div>
     {#if jevRetryMessage}
       <p
-        class={jevRetryFailed ? 'text-error-300' : 'text-success-300'}
+        class={jevRetryFailed
+          ? 'text-[var(--fmm-error-fg)]'
+          : 'text-[var(--fmm-success-fg)]'}
         role={jevRetryFailed ? 'alert' : 'status'}
         aria-live="polite"
       >
@@ -998,7 +1001,7 @@
       retry budget is exhausted.
     </p>
     {#each pageData.jev.recentJobs as job (job.id)}
-      <div class="border-t border-white/10 pt-2">
+      <div class="border-t border-[var(--fmm-rule)] pt-2">
         <p>
           {#if job.article_id}
             <a class="underline" href="/articles/{job.article_id}">
@@ -1009,16 +1012,16 @@
           {job.status} · attempt {job.attempts}/{job.max_attempts}{#if job.status === 'queued' && job.scheduled_at}
             · scheduled {new Date(job.scheduled_at).toLocaleString()}{/if}
         </p>
-        {#if job.error_message}<p class="text-error-300">
+        {#if job.error_message}<p class="text-[var(--fmm-error-fg)]">
             {job.error_message}
           </p>{/if}
       </div>
     {/each}
     {#if pageData.jev.errors?.length}
-      <div class="space-y-1 border-t border-white/10 pt-2">
+      <div class="space-y-1 border-t border-[var(--fmm-rule)] pt-2">
         <p class="font-medium">Recent ranking errors</p>
         {#each pageData.jev.errors as item (item.id)}
-          <p class="text-error-300">
+          <p class="text-[var(--fmm-error-fg)]">
             <a class="underline" href="/articles/{item.id}">
               {item.title || 'Untitled article'}
             </a>
@@ -1033,7 +1036,7 @@
 {#if (pageData.recentJobs ?? []).length > 0}
   <h3
     class="mb-3 mt-8 flex items-center gap-2 text-sm font-semibold"
-    style="color: var(--color-surface-100);"
+    style="color: var(--fmm-ink);"
   >
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -1060,10 +1063,10 @@
           <span
             class="inline-flex items-center gap-1 px-2 py-0.5 font-medium"
             style={job.status === 'success'
-              ? 'background: color-mix(in oklch, var(--color-success-500) 12%, transparent); color: var(--color-success-300); border-radius: 2px;'
+              ? 'background: color-mix(in oklch, var(--color-success-500) 12%, transparent); color: var(--fmm-success-fg); border-radius: 0;'
               : job.status === 'canceled'
-                ? 'background: color-mix(in oklch, var(--color-surface-200) 12%, transparent); color: var(--color-surface-300); border-radius: 2px;'
-                : 'background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
+                ? 'background: color-mix(in oklch, var(--color-surface-200) 12%, transparent); color: var(--fmm-ink-muted); border-radius: 0;'
+                : 'background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--fmm-warning-fg); border-radius: 0;'}
           >
             {#if job.status === 'success'}
               <svg
@@ -1116,23 +1119,25 @@
           </span>
           {#if job.feed_id}
             <a
-              class="font-medium underline text-surface-100"
+              class="font-medium underline text-[var(--fmm-ink)]"
               href="/feeds/{job.feed_id}"
             >
               {job.feed_title || 'Untitled feed'}
             </a>
           {:else if job.feed_title}
-            <span class="font-medium text-surface-100">{job.feed_title}</span>
+            <span class="font-medium text-[var(--fmm-ink)]">
+              {job.feed_title}
+            </span>
           {/if}
-          <span style="color: var(--color-surface-100);">
+          <span style="color: var(--fmm-ink);">
             {new Date(job.created_at).toLocaleString()}
           </span>
-          <span style="color: var(--color-surface-300);">
+          <span style="color: var(--fmm-ink-muted);">
             {job.articles_found || 0} found, {job.articles_new || 0} new
           </span>
         </div>
         {#if job.error_message}
-          <p class="text-error-300">{job.error_message}</p>
+          <p class="text-[var(--fmm-error-fg)]">{job.error_message}</p>
         {/if}
       </div>
     {/each}
@@ -1142,7 +1147,7 @@
 {#if (pageData.recentErrors ?? []).length > 0}
   <h3
     class="mb-3 mt-8 flex items-center gap-2 text-sm font-semibold"
-    style="color: var(--color-surface-100);"
+    style="color: var(--fmm-ink);"
   >
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -1199,27 +1204,27 @@
         <div class="flex flex-wrap items-center gap-2">
           <span
             class="inline-flex items-center gap-1 px-2 py-0.5 font-medium"
-            style="background: color-mix(in oklch, var(--color-error-500) 12%, transparent); color: var(--color-error-300); border-radius: 2px;"
+            style="background: color-mix(in oklch, var(--color-error-500) 12%, transparent); color: var(--fmm-error-fg); border-radius: 0;"
           >
             {errorRow.source}
           </span>
           {#each badges as badge, badgeIndex (`${badge}-${badgeIndex}`)}
             <span
-              class="inline-flex items-center rounded bg-surface-200/10 px-2 py-0.5 text-[11px] font-medium text-surface-200"
+              class="inline-flex items-center rounded-none bg-surface-200/10 px-2 py-0.5 text-[11px] font-medium text-[var(--fmm-ink-secondary)]"
             >
               {badge}
             </span>
           {/each}
-          <span style="color: var(--color-surface-100);">
+          <span style="color: var(--fmm-ink);">
             {new Date(errorRow.created_at).toLocaleString()}
           </span>
           {#if errorRow.method}
-            <span style="color: var(--color-surface-300);">
+            <span style="color: var(--fmm-ink-muted);">
               {errorRow.method}
             </span>
           {/if}
           {#if errorRow.path}
-            <span style="color: var(--color-surface-300);">
+            <span style="color: var(--fmm-ink-muted);">
               {errorRow.path}
             </span>
           {/if}
@@ -1231,20 +1236,22 @@
         </div>
         {#if feedRef || articleRef || webhookRef}
           <div
-            class="flex flex-wrap items-center gap-3 text-[11px] text-surface-300"
+            class="flex flex-wrap items-center gap-3 text-[11px] text-[var(--fmm-ink-muted)]"
           >
             {#if feedRef}
               <span>
                 Feed:
                 {#if feedRef.linked !== false}
                   <a
-                    class="underline text-surface-100"
+                    class="underline text-[var(--fmm-ink)]"
                     href="/feeds/{feedRef.id}"
                   >
                     {feedRef.title}
                   </a>
                 {:else}
-                  <span class="text-surface-200">{feedRef.title}</span>
+                  <span class="text-[var(--fmm-ink-secondary)]">
+                    {feedRef.title}
+                  </span>
                 {/if}
               </span>
             {/if}
@@ -1253,20 +1260,25 @@
                 Article:
                 {#if articleRef.linked !== false}
                   <a
-                    class="underline text-surface-100"
+                    class="underline text-[var(--fmm-ink)]"
                     href="/articles/{articleRef.id}"
                   >
                     {articleRef.title}
                   </a>
                 {:else}
-                  <span class="text-surface-200">{articleRef.title}</span>
+                  <span class="text-[var(--fmm-ink-secondary)]">
+                    {articleRef.title}
+                  </span>
                 {/if}
               </span>
             {/if}
             {#if webhookRef}
               <span>
                 Webhook:
-                <a class="underline text-surface-100" href="/settings/webhooks">
+                <a
+                  class="underline text-[var(--fmm-ink)]"
+                  href="/settings/webhooks"
+                >
                   {webhookRef.name}
                 </a>
               </span>
@@ -1276,7 +1288,7 @@
         {#if diagnostics.length > 0}
           <details class="group mt-0.5">
             <summary
-              class="inline-flex cursor-pointer list-none items-center gap-1 text-[11px] text-surface-300 hover:text-surface-100"
+              class="inline-flex cursor-pointer list-none items-center gap-1 text-[11px] text-[var(--fmm-ink-muted)] hover:text-[var(--fmm-ink)]"
             >
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -1294,12 +1306,16 @@
               Diagnostic details
             </summary>
             <dl
-              class="mt-1.5 grid grid-cols-1 gap-1 rounded-sm p-2 text-[11px] sm:grid-cols-[auto_1fr] sm:gap-x-3"
+              class="mt-1.5 grid grid-cols-1 gap-1 rounded-none p-2 text-[11px] sm:grid-cols-[auto_1fr] sm:gap-x-3"
               style="background: color-mix(in oklch, var(--color-surface-800) 30%, transparent);"
             >
               {#each diagnostics as entry (entry.key)}
-                <dt class="font-medium text-surface-300">{entry.key}</dt>
-                <dd class="break-all text-surface-200">{entry.value}</dd>
+                <dt class="font-medium text-[var(--fmm-ink-muted)]">
+                  {entry.key}
+                </dt>
+                <dd class="break-all text-[var(--fmm-ink-secondary)]">
+                  {entry.value}
+                </dd>
               {/each}
             </dl>
           </details>

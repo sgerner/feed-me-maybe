@@ -46,12 +46,16 @@
 
 <div class="flex flex-col items-center gap-3 py-8">
   {#if summary}
-    <p class="text-center text-xs text-surface-300">
+    <p class="text-center text-xs text-[var(--fmm-ink-muted)]">
       {summary}
     </p>
   {/if}
   {#if error}
-    <p class="text-center text-sm text-error-300" role="alert">
+    <p
+      class="text-center text-sm"
+      style="color: var(--fmm-error-fg);"
+      role="alert"
+    >
       {error}
     </p>
   {/if}

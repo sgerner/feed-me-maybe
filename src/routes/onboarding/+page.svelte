@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import { tick, untrack } from 'svelte';
   import { fly } from 'svelte/transition';
+  import { themeStore } from '#lib/stores/theme.svelte.ts';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import type { OpmlImportPreviewState } from '#lib/client/opml-import.ts';
@@ -408,13 +409,58 @@
 <div class="container mx-auto max-w-lg px-4 py-5 sm:py-8">
   <div class="mb-5 flex items-center justify-between gap-4 sm:mb-6">
     <p
-      class="text-xs font-semibold uppercase tracking-[0.2em] text-surface-300"
+      class="text-xs font-semibold uppercase tracking-[0.2em] text-[var(--fmm-ink-muted)]"
     >
       Set up Feed Me Maybe
     </p>
-    <p class="text-xs text-surface-300" aria-live="polite">
-      Step {step} of {totalSteps}
-    </p>
+    <div class="flex items-center gap-3">
+      <p class="text-xs text-[var(--fmm-ink-muted)]" aria-live="polite">
+        Step {step} of {totalSteps}
+      </p>
+      <button
+        type="button"
+        data-color-mode-toggle
+        class="inline-flex h-8 w-8 items-center justify-center border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-secondary)] transition-colors hover:bg-[var(--fmm-surface-hover)] hover:text-[var(--fmm-ink)]"
+        onclick={() => themeStore.toggleMode()}
+        aria-label={themeStore.resolvedMode === 'dark'
+          ? 'Switch to light mode'
+          : 'Switch to dark mode'}
+        title={themeStore.resolvedMode === 'dark'
+          ? 'Switch to light mode'
+          : 'Switch to dark mode'}
+      >
+        {#if themeStore.resolvedMode === 'dark'}
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="4" />
+            <path
+              d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l1.41 1.41"
+            />
+          </svg>
+        {:else}
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            aria-hidden="true"
+          >
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+        {/if}
+      </button>
+    </div>
   </div>
 
   <ol class="sr-only" aria-label="Setup progress">
@@ -426,7 +472,7 @@
     <div class="glass-card p-5 sm:p-6 md:p-7" in:fly={{ y: 16, duration: 350 }}>
       <div class="mb-5 flex items-start gap-3.5 sm:gap-4">
         <div
-          class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full"
+          class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-none"
           style="background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-400);"
           aria-hidden="true"
         >
@@ -446,7 +492,7 @@
         </div>
         <div>
           <h1 class="gradient-text text-2xl font-bold">Add your feeds</h1>
-          <p class="mt-1.5 text-sm text-surface-300">
+          <p class="mt-1.5 text-sm text-[var(--fmm-ink-muted)]">
             Preview and add your favorite sources, or import an existing OPML
             list. Continue whenever you're ready.
           </p>
@@ -478,16 +524,16 @@
       {#if addedFeeds.length > 0}
         <section
           aria-labelledby="onboarding-added-feeds-heading"
-          class="mt-5 rounded-sm border border-success-500/25 bg-success-500/8 p-3.5"
+          class="mt-5 rounded-none border border-[var(--fmm-success-border)] bg-[var(--fmm-success-bg)] p-3.5"
         >
           <div class="flex items-center justify-between gap-2">
             <h2
               id="onboarding-added-feeds-heading"
-              class="text-xs font-semibold uppercase tracking-wider text-success-300"
+              class="text-xs font-semibold uppercase tracking-wider text-[var(--fmm-success-fg)]"
             >
               Added feeds ({addedFeeds.length})
             </h2>
-            <span class="text-xs text-surface-300">
+            <span class="text-xs text-[var(--fmm-ink-muted)]">
               Add another above or continue
             </span>
           </div>
@@ -495,25 +541,25 @@
           <ul
             tabindex="0"
             aria-labelledby="onboarding-added-feeds-heading"
-            class="mt-2.5 max-h-40 space-y-1.5 overflow-y-auto rounded-sm pr-1"
+            class="mt-2.5 max-h-40 space-y-1.5 overflow-y-auto rounded-none pr-1"
           >
             {#each addedFeeds as added (added.id)}
               <li
-                class="flex items-center justify-between gap-2 rounded-sm border border-white/8 bg-white/5 px-2.5 py-1.5 text-xs"
+                class="flex items-center justify-between gap-2 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-2.5 py-1.5 text-xs"
               >
                 <div class="min-w-0 flex-1">
-                  <p class="truncate font-medium text-surface-100">
+                  <p class="truncate font-medium text-[var(--fmm-ink)]">
                     {added.title}
                   </p>
                   {#if added.url && added.url !== added.title}
-                    <p class="truncate text-[11px] text-surface-400">
+                    <p class="truncate text-[11px] text-[var(--fmm-ink-muted)]">
                       {added.url}
                     </p>
                   {/if}
                 </div>
                 {#if added.category}
                   <span
-                    class="shrink-0 rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-surface-200"
+                    class="shrink-0 rounded-none bg-[var(--fmm-surface-hover)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--fmm-ink-secondary)]"
                   >
                     {added.category}
                   </span>
@@ -524,7 +570,7 @@
         </section>
       {/if}
 
-      <div class="mt-5 space-y-3 border-t border-white/10 pt-5">
+      <div class="mt-5 space-y-3 border-t border-[var(--fmm-rule)] pt-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex flex-wrap items-center gap-3">
             <button
@@ -546,7 +592,7 @@
             <button
               bind:this={importFromUrlButtonEl}
               type="button"
-              class="min-h-11 px-2 py-2 text-xs font-medium text-surface-300 transition hover:text-surface-100"
+              class="min-h-11 px-2 py-2 text-xs font-medium text-[var(--fmm-ink-muted)] transition hover:text-[var(--fmm-ink)]"
               aria-expanded={showRemoteOpml}
               aria-controls="onboarding-remote-opml-form"
               aria-disabled={stepOneBusy}
@@ -581,7 +627,7 @@
             <button
               bind:this={skipButtonEl}
               type="button"
-              class="min-h-11 px-2 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
+              class="min-h-11 px-2 py-2 text-sm text-[var(--fmm-ink-muted)] underline decoration-surface-500 underline-offset-4 hover:text-[var(--fmm-ink)]"
               aria-disabled={stepOneBusy}
               onclick={(event) => {
                 if (guardAriaDisabledClick(event, stepOneBusy)) return;
@@ -653,7 +699,11 @@
         />
       {/if}
       {#if opmlError}
-        <p id="opml-error" class="mt-3 text-sm text-error-300" role="alert">
+        <p
+          id="opml-error"
+          class="mt-3 text-sm text-[var(--fmm-error-fg)]"
+          role="alert"
+        >
           {opmlError}
         </p>
       {/if}
@@ -664,8 +714,8 @@
       in:fly={{ y: 16, duration: 350 }}
     >
       <div
-        class="mx-auto mb-6 inline-flex h-16 w-16 items-center justify-center rounded-full"
-        style="background: color-mix(in oklch, var(--color-success-500) 12%, transparent); box-shadow: 0 0 30px -5px color-mix(in oklch, var(--color-success-500) 30%, transparent); color: var(--color-success-400);"
+        class="mx-auto mb-6 inline-flex h-16 w-16 items-center justify-center rounded-none"
+        style="background: color-mix(in oklch, var(--color-success-500) 12%, transparent); box-shadow: 0 0 30px -5px color-mix(in oklch, var(--color-success-500) 30%, transparent); color: var(--fmm-success-fg);"
         aria-hidden="true"
       >
         <svg
@@ -680,14 +730,16 @@
           <path d="M20 6 9 17l-5-5" />
         </svg>
       </div>
-      <h1 class="text-2xl font-bold text-surface-50">You're ready to read</h1>
+      <h1 class="text-2xl font-bold text-[var(--fmm-ink)]">
+        You're ready to read
+      </h1>
       {#if addedFeeds.length > 0}
-        <p class="mx-auto mt-2 text-sm text-success-300">
+        <p class="mx-auto mt-2 text-sm text-[var(--fmm-success-fg)]">
           {addedFeeds.length}
           {addedFeeds.length === 1 ? 'feed' : 'feeds'} added so far.
         </p>
       {/if}
-      <p class="mx-auto mt-3 max-w-sm text-surface-300">
+      <p class="mx-auto mt-3 max-w-sm text-[var(--fmm-ink-muted)]">
         AI summaries and recommendations are optional. You can configure them in
         Settings.
       </p>
@@ -734,18 +786,22 @@
             void finishSetup('/settings/ai', event.currentTarget);
           }}
           onkeydown={(event) => guardAriaDisabledKeydown(event, finishingSetup)}
-          class="min-h-11 px-3 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
+          class="min-h-11 px-3 py-2 text-sm text-[var(--fmm-ink-muted)] underline decoration-surface-500 underline-offset-4 hover:text-[var(--fmm-ink)]"
           aria-describedby={setupError ? 'setup-error' : undefined}
         >
           Configure AI
         </button>
       </div>
       {#if setupError}
-        <p id="setup-error" class="mt-4 text-sm text-error-300" role="alert">
+        <p
+          id="setup-error"
+          class="mt-4 text-sm text-[var(--fmm-error-fg)]"
+          role="alert"
+        >
           {setupError}
         </p>
       {/if}
-      <p class="mt-5 text-xs text-surface-300">
+      <p class="mt-5 text-xs text-[var(--fmm-ink-muted)]">
         You can also add more feeds anytime from the Feeds page.
       </p>
     </div>

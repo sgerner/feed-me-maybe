@@ -829,7 +829,7 @@
       ? 'var(--color-error-300)'
       : 'var(--color-success-300)'}; border: 1px solid color-mix(in oklch, var({failed
       ? '--color-error-500'
-      : '--color-success-500'}) 20%, transparent); border-radius: 2px;"
+      : '--color-success-500'}) 20%, transparent); border-radius: 0;"
     in:fly={{ y: 6, duration: 220 }}
   >
     {msg}
@@ -839,11 +839,11 @@
 {#if preferences.length === 0 && activeTotal === 0}
   <div
     class="glass-card mt-8 p-8 text-center text-sm"
-    style="color: var(--color-surface-300);"
+    style="color: var(--fmm-ink-muted);"
     in:fade={{ duration: 300 }}
   >
     <div
-      class="mb-4 inline-flex h-16 w-16 items-center justify-center rounded-full"
+      class="mb-4 inline-flex h-16 w-16 items-center justify-center rounded-none"
       style="background: color-mix(in oklch, var(--color-tertiary-500) 10%, transparent);"
     >
       <svg
@@ -864,14 +864,14 @@
         /><path d="M7 14v.01" />
       </svg>
     </div>
-    <p class="font-medium" style="color: var(--color-surface-100);">
+    <p class="font-medium" style="color: var(--fmm-ink);">
       No preferences learned yet
     </p>
     <p class="mt-1">Interact with articles to build your profile.</p>
   </div>
 {:else}
   <div
-    class="mt-6 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4"
+    class="mt-6 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--fmm-rule)] pb-4"
   >
     <div
       class="flex flex-wrap items-center gap-2"
@@ -910,7 +910,7 @@
         ↓ Avoided ({negativeTotal})
       </button>
     </div>
-    <span class="text-xs text-surface-300">
+    <span class="text-xs text-[var(--fmm-ink-muted)]">
       45-day half-life decay active
     </span>
   </div>
@@ -935,7 +935,7 @@
           <div class="flex flex-wrap items-center gap-2">
             {#if p.polarity === 'positive'}
               <span
-                class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-success-300"
+                class="inline-flex items-center gap-1 rounded-none px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-[var(--fmm-success-fg)]"
                 style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent);"
               >
                 <svg
@@ -954,7 +954,7 @@
               </span>
             {:else}
               <span
-                class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-warning-300"
+                class="inline-flex items-center gap-1 rounded-none px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-[var(--fmm-warning-fg)]"
                 style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent);"
               >
                 <svg
@@ -973,19 +973,16 @@
               </span>
             {/if}
             <span
-              class="inline-flex items-center rounded bg-surface-200/10 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-surface-300"
+              class="inline-flex items-center rounded-none bg-surface-200/10 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
             >
               {typeLabel}
             </span>
           </div>
-          <div
-            class="text-sm font-semibold"
-            style="color: var(--color-surface-50);"
-          >
+          <div class="text-sm font-semibold" style="color: var(--fmm-ink);">
             {label}
           </div>
           {#if p.explanation && p.explanation.trim()}
-            <p class="text-xs leading-relaxed text-surface-300">
+            <p class="text-xs leading-relaxed text-[var(--fmm-ink-muted)]">
               {p.explanation}
             </p>
           {/if}
@@ -994,7 +991,7 @@
         <div class="flex flex-none items-center gap-2">
           {#if confirmingDeleteId === p.id}
             <div
-              class="flex flex-wrap items-center gap-2 rounded border border-error-500/30 bg-error-500/10 px-2.5 py-1"
+              class="flex flex-wrap items-center gap-2 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] px-2.5 py-1"
               role="group"
               aria-label={`Confirm deleting preference "${label}"`}
               use:escapeDismiss={{
@@ -1002,7 +999,7 @@
                 onEscape: () => void cancelDeletePreference(p.id),
               }}
             >
-              <span class="text-xs text-error-300">Remove?</span>
+              <span class="text-xs text-[var(--fmm-error-fg)]">Remove?</span>
               <button
                 type="button"
                 id="confirm-delete-pref-{p.id}"
@@ -1041,7 +1038,7 @@
               type="button"
               id="delete-pref-{p.id}"
               class="flex h-8 w-8 items-center justify-center text-xs transition-colors hover:bg-surface-100/10"
-              style="color: var(--color-surface-300); border-radius: 2px;"
+              style="color: var(--fmm-ink-muted); border-radius: 0;"
               aria-label={`Delete preference "${label}"`}
               aria-disabled={pending}
               onclick={(event) => {
@@ -1074,11 +1071,11 @@
 
       <div
         class="mt-3 flex flex-wrap items-center gap-3 text-xs"
-        style="color: var(--color-surface-300);"
+        style="color: var(--fmm-ink-muted);"
       >
         <div
           class="h-2 w-28 overflow-hidden"
-          style="background: color-mix(in oklch, var(--color-surface-100) 8%, transparent); border-radius: 2px;"
+          style="background: color-mix(in oklch, var(--color-surface-100) 8%, transparent); border-radius: 0;"
         >
           <div
             class="h-2 transition-all duration-500"
@@ -1087,7 +1084,7 @@
               Math.max(0, p.strength * 100),
             )}%; background: {p.polarity === 'positive'
               ? 'linear-gradient(90deg, var(--color-success-500), var(--color-primary-500))'
-              : 'linear-gradient(90deg, var(--color-warning-500), var(--color-error-500))'}; border-radius: 2px;"
+              : 'linear-gradient(90deg, var(--color-warning-500), var(--color-error-500))'}; border-radius: 0;"
           ></div>
         </div>
         <span>
@@ -1113,10 +1110,10 @@
   {#if filteredPreferences.length === 0}
     <div
       class="glass-card mt-6 p-6 text-center text-sm"
-      style="color: var(--color-surface-300);"
+      style="color: var(--fmm-ink-muted);"
       in:fade={{ duration: 220 }}
     >
-      <p class="font-medium" style="color: var(--color-surface-100);">
+      <p class="font-medium" style="color: var(--fmm-ink);">
         No {polarityFilter === 'positive' ? 'preferred' : 'avoided'} preferences match
         this filter.
       </p>
@@ -1141,7 +1138,7 @@
         Learned topics, authors, and signals
       </h3>
       {#if primaryTotal > primaryPreferences.length}
-        <p class="mb-3 text-xs text-surface-300">
+        <p class="mb-3 text-xs text-[var(--fmm-ink-muted)]">
           Showing {primaryPreferences.length} of {primaryTotal} topics, authors, and
           signals, strongest first.
         </p>
@@ -1156,23 +1153,23 @@
 
   {#if phrasePreferences.length > 0}
     <section
-      class="mt-6 rounded-2xl border border-surface-200/10 bg-surface-900/20 p-4"
+      class="mt-6 rounded-none border border-surface-200/10 bg-[var(--fmm-surface)]/20 p-4"
       aria-labelledby="phrase-preferences-heading"
     >
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3
             id="phrase-preferences-heading"
-            class="text-sm font-semibold text-surface-100"
+            class="text-sm font-semibold text-[var(--fmm-ink)]"
           >
             Learned Title Phrases ({phraseTotal})
           </h3>
-          <p class="mt-0.5 text-xs text-surface-300">
+          <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
             Keyword combinations extracted from explicitly liked, saved, or
             disliked article titles.
           </p>
           {#if phraseTotal > phrasePreferences.length}
-            <p class="mt-0.5 text-xs text-surface-300">
+            <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
               Showing {phrasePreferences.length} of {phraseTotal}, strongest
               first.
             </p>
@@ -1215,7 +1212,7 @@
 <div class="mt-6">
   {#if confirmingReset}
     <div
-      class="glass-card space-y-3 border border-error-500/30 p-4"
+      class="glass-card space-y-3 border border-[var(--fmm-error-border)] p-4"
       role="group"
       aria-labelledby="confirm-reset-heading"
       use:escapeDismiss={{
@@ -1225,11 +1222,11 @@
     >
       <h3
         id="confirm-reset-heading"
-        class="text-sm font-semibold text-error-300"
+        class="text-sm font-semibold text-[var(--fmm-error-fg)]"
       >
         Reset learned preferences and ranking feedback?
       </h3>
-      <p class="text-xs leading-relaxed text-surface-300">
+      <p class="text-xs leading-relaxed text-[var(--fmm-ink-muted)]">
         This clears interaction history used for learning, while reading status,
         saved articles, and article reactions stay intact.
       </p>
@@ -1270,7 +1267,7 @@
     <button
       type="button"
       id="reset-training-trigger"
-      class="action-btn px-4 py-2 text-error-300"
+      class="action-btn px-4 py-2 text-[var(--fmm-error-fg)]"
       style="border-color: color-mix(in oklch, var(--color-error-500) 15%, transparent);"
       disabled={!hasTrainingHistory}
       aria-disabled={pending}
@@ -1302,18 +1299,18 @@
 
 {#if archivedTotal > 0}
   <section
-    class="mt-8 rounded-2xl border border-surface-200/10 bg-surface-900/20 p-4"
+    class="mt-8 rounded-none border border-surface-200/10 bg-[var(--fmm-surface)]/20 p-4"
     aria-labelledby="archived-preferences-heading"
   >
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
         <h3
           id="archived-preferences-heading"
-          class="text-sm font-semibold text-surface-100"
+          class="text-sm font-semibold text-[var(--fmm-ink)]"
         >
           Archived Preferences ({archivedTotal})
         </h3>
-        <p class="mt-0.5 text-xs text-surface-300">
+        <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
           Removed rules and preferences archived during training resets can be
           restored into active scoring.
         </p>
@@ -1353,7 +1350,7 @@
 
     {#if confirmingClearArchived}
       <div
-        class="mt-4 space-y-2 rounded border border-error-500/30 bg-error-500/10 p-3"
+        class="mt-4 space-y-2 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] p-3"
         role="group"
         aria-labelledby="confirm-clear-archived-heading"
         use:escapeDismiss={{
@@ -1363,13 +1360,13 @@
       >
         <p
           id="confirm-clear-archived-heading"
-          class="text-xs font-semibold text-error-300"
+          class="text-xs font-semibold text-[var(--fmm-error-fg)]"
         >
           Permanently clear {archivedTotal} archived {archivedTotal === 1
             ? 'preference'
             : 'preferences'}?
         </p>
-        <p class="text-xs text-surface-300">
+        <p class="text-xs text-[var(--fmm-ink-muted)]">
           Cleared rules cannot be restored later.
         </p>
         <div class="flex flex-wrap items-center gap-2">
@@ -1420,11 +1417,11 @@
         class="input glass-input w-full text-xs"
       />
       {#if archiveTruncated && normalizedArchiveQuery !== serverArchiveQuery.toLowerCase()}
-        <p class="mt-2 text-xs text-surface-300">
+        <p class="mt-2 text-xs text-[var(--fmm-ink-muted)]">
           Press Enter to search all {archivedTotal} archived preferences.
         </p>
       {:else if archivedMatches > archivedPreferences.length}
-        <p class="mt-2 text-xs text-surface-300">
+        <p class="mt-2 text-xs text-[var(--fmm-ink-muted)]">
           Showing the newest {archivedPreferences.length} of {archivedMatches}
           {serverArchiveQuery ? 'matches' : 'archived preferences'}.
         </p>
@@ -1433,10 +1430,10 @@
 
     {#if filteredArchivedPreferences.length === 0}
       <div
-        class="glass-card mt-4 p-5 text-center text-xs text-surface-300"
+        class="glass-card mt-4 p-5 text-center text-xs text-[var(--fmm-ink-muted)]"
         in:fade={{ duration: 180 }}
       >
-        <p class="font-medium text-surface-100">
+        <p class="font-medium text-[var(--fmm-ink)]">
           No archived preferences match "{archiveSearchQuery.trim()}".
         </p>
         <button
@@ -1472,32 +1469,32 @@
                 <div class="flex flex-wrap items-center gap-2">
                   {#if item.polarity === 'positive'}
                     <span
-                      class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-success-300"
+                      class="inline-flex items-center gap-1 rounded-none px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-[var(--fmm-success-fg)]"
                       style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent);"
                     >
                       Preferred
                     </span>
                   {:else if item.polarity === 'neutral'}
                     <span
-                      class="inline-flex items-center gap-1 rounded border border-white/10 bg-surface-200/10 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-surface-200"
+                      class="inline-flex items-center gap-1 rounded-none border border-[var(--fmm-rule)] bg-surface-200/10 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-[var(--fmm-ink-secondary)]"
                     >
                       Balanced
                     </span>
                   {:else}
                     <span
-                      class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-warning-300"
+                      class="inline-flex items-center gap-1 rounded-none px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-[var(--fmm-warning-fg)]"
                       style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent);"
                     >
                       Avoided
                     </span>
                   {/if}
                   <span
-                    class="inline-flex items-center rounded bg-surface-200/10 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-surface-300"
+                    class="inline-flex items-center rounded-none bg-surface-200/10 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
                   >
                     {typeLabel}
                   </span>
                   <span
-                    class="inline-flex items-center rounded bg-surface-200/10 px-2 py-0.5 text-[11px] text-surface-300"
+                    class="inline-flex items-center rounded-none bg-surface-200/10 px-2 py-0.5 text-[11px] text-[var(--fmm-ink-muted)]"
                   >
                     {item.archive_reason === 'reset_training'
                       ? 'Training reset'
@@ -1506,16 +1503,18 @@
                 </div>
                 <div
                   class="text-sm font-semibold"
-                  style="color: var(--color-surface-50);"
+                  style="color: var(--fmm-ink);"
                 >
                   {label}
                 </div>
                 {#if item.explanation && item.explanation.trim()}
-                  <p class="text-xs leading-relaxed text-surface-300">
+                  <p
+                    class="text-xs leading-relaxed text-[var(--fmm-ink-muted)]"
+                  >
                     {item.explanation}
                   </p>
                 {/if}
-                <p class="text-xs text-surface-300">
+                <p class="text-xs text-[var(--fmm-ink-muted)]">
                   {#if item.polarity === 'neutral' || (item.opposing_evidence_count && item.opposing_evidence_count > 0)}
                     {(item.strength * 100).toFixed(0)}% net strength · {item.evidence_count}
                     {item.polarity === 'negative' ? 'negative' : 'positive'} · {item.opposing_evidence_count ??

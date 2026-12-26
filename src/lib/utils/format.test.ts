@@ -1201,7 +1201,7 @@ describe('reader prose styles, heading outline extraction, and [ shortcut guards
     expect(css).toMatch(/^\.stat-card\s*\{\s*background-color:/m);
 
     expect(css).toMatch(
-      /@media \(pointer: coarse\), \(max-width: 1024px\)\s*\{[\s\S]*?\.glass-card,\s*\.glass-sidebar\s*\{\s*background:\s*color-mix\(in oklch, var\(--color-surface-950\) 94%, transparent\);\s*border-color:\s*color-mix\(\s*in oklch,\s*var\(--color-primary-500\) 16%,\s*var\(--color-surface-100\) 6%\s*\);\s*\}/,
+      /@media \(pointer: coarse\), \(max-width: 1024px\)\s*\{[\s\S]*?\.glass-card,\s*\.glass-sidebar\s*\{\s*background-color:\s*var\(--fmm-surface\);\s*border-color:\s*var\(--fmm-rule\);\s*\}/,
     );
 
     const aiSettingsSource = readFileSync(

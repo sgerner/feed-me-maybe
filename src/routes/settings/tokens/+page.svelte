@@ -704,7 +704,7 @@
 <div class="space-y-6">
   {#if revealedSecret && revealedToken}
     <section
-      class="glass-card border border-warning-400/40 bg-warning-500/[0.06] p-5 md:p-6"
+      class="glass-card border border-[var(--fmm-warning-border)] bg-warning-500/[0.06] p-5 md:p-6"
       aria-labelledby="created-token-secret-heading"
       in:fly={{ y: 8, duration: 240 }}
     >
@@ -713,11 +713,11 @@
           <h2
             id="created-token-secret-heading"
             tabindex="-1"
-            class="text-sm font-semibold text-warning-200"
+            class="text-sm font-semibold text-[var(--fmm-warning-fg)]"
           >
             Save token secret for "{revealedToken.name}" now
           </h2>
-          <p class="mt-1 text-xs text-surface-200">
+          <p class="mt-1 text-xs text-[var(--fmm-ink-secondary)]">
             This secret is shown only once. Feed Me Maybe stores only its
             SHA-256 digest and prefix (<code>
               {revealedToken.tokenPrefix}…
@@ -725,7 +725,7 @@
           </p>
         </div>
         <span
-          class="rounded-full border border-warning-400/30 bg-warning-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-warning-200"
+          class="rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--fmm-warning-fg)]"
         >
           {scopeBadgeLabel(revealedToken.scope)}
         </span>
@@ -743,7 +743,7 @@
           readonly
           value={revealedSecret}
           aria-label="Newly generated token secret"
-          class="input glass-input flex-1 font-mono text-xs text-primary-200"
+          class="input glass-input flex-1 font-mono text-xs text-[var(--fmm-accent-fg)]"
           onclick={(event) => event.currentTarget.select()}
         />
         <div class="flex flex-wrap items-center gap-2">
@@ -774,7 +774,7 @@
     <h2
       id="create-token-heading"
       tabindex="-1"
-      class="mb-1 flex items-center gap-2 text-sm font-semibold text-surface-100"
+      class="mb-1 flex items-center gap-2 text-sm font-semibold text-[var(--fmm-ink)]"
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"
@@ -792,7 +792,7 @@
       </svg>
       Create Read Token
     </h2>
-    <p class="mb-4 text-xs text-surface-300">
+    <p class="mb-4 text-xs text-[var(--fmm-ink-muted)]">
       Issue revocable read-only tokens for external RSS readers, automation
       scripts, and personal dashboards without sharing your admin session.
     </p>
@@ -806,7 +806,9 @@
         : undefined}
     >
       <label class="label" for="token-name">
-        <span class="mb-1 block text-xs font-medium text-surface-200">
+        <span
+          class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+        >
           Token Label
         </span>
         <input
@@ -828,23 +830,26 @@
             ? 'token-name-help token-create-error'
             : 'token-name-help'}
         />
-        <span id="token-name-help" class="mt-1 block text-xs text-surface-400">
+        <span
+          id="token-name-help"
+          class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
+        >
           Required. Name the app or device so you can audit or revoke it
           independently.
         </span>
       </label>
 
       <fieldset class="space-y-2">
-        <legend class="text-xs font-medium text-surface-200">
+        <legend class="text-xs font-medium text-[var(--fmm-ink-secondary)]">
           Access Scope
         </legend>
         <div class="grid gap-2.5 sm:grid-cols-2">
           {#each SCOPE_OPTIONS as option (option.value)}
             <label
-              class="flex cursor-pointer items-start gap-2.5 rounded-sm border p-3 text-xs transition {tokenScope ===
+              class="flex cursor-pointer items-start gap-2.5 rounded-none border p-3 text-xs transition {tokenScope ===
               option.value
-                ? 'border-primary-400/50 bg-primary-500/10 text-surface-100'
-                : 'border-white/10 bg-white/[0.02] text-surface-300 hover:border-white/20'}"
+                ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-ink)]'
+                : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-muted)] hover:border-[var(--fmm-rule)]'}"
             >
               <input
                 type="radio"
@@ -854,10 +859,12 @@
                 class="radio mt-0.5"
               />
               <span class="block">
-                <span class="block font-semibold text-surface-100">
+                <span class="block font-semibold text-[var(--fmm-ink)]">
                   {option.label}
                 </span>
-                <span class="mt-1 block leading-relaxed text-surface-300">
+                <span
+                  class="mt-1 block leading-relaxed text-[var(--fmm-ink-muted)]"
+                >
                   {option.description}
                 </span>
               </span>
@@ -867,7 +874,11 @@
       </fieldset>
 
       {#if createError}
-        <p id="token-create-error" class="text-sm text-error-300" role="alert">
+        <p
+          id="token-create-error"
+          class="text-sm text-[var(--fmm-error-fg)]"
+          role="alert"
+        >
           {createError}
         </p>
       {/if}
@@ -894,27 +905,29 @@
       <h2
         id="active-tokens-heading"
         tabindex="-1"
-        class="text-sm font-semibold text-surface-100"
+        class="text-sm font-semibold text-[var(--fmm-ink)]"
       >
         Active Read Tokens ({tokens.length})
       </h2>
-      <span class="text-xs text-surface-400">
+      <span class="text-xs text-[var(--fmm-ink-muted)]">
         Revoking deletes the SHA-256 digest immediately
       </span>
     </div>
 
     {#if actionError}
-      <p class="mb-3 text-sm text-error-300" role="alert">{actionError}</p>
+      <p class="mb-3 text-sm text-[var(--fmm-error-fg)]" role="alert">
+        {actionError}
+      </p>
     {/if}
 
     {#if tokens.length === 0}
       <div
-        class="rounded-sm border border-white/10 bg-white/[0.02] p-6 text-center"
+        class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-6 text-center"
       >
-        <p class="text-sm font-medium text-surface-200">
+        <p class="text-sm font-medium text-[var(--fmm-ink-secondary)]">
           No active read tokens
         </p>
-        <p class="mt-1 text-xs text-surface-400">
+        <p class="mt-1 text-xs text-[var(--fmm-ink-muted)]">
           Create a token above to subscribe to outbound RSS, Atom, or JSON Feeds
           or query the read-only API.
         </p>
@@ -923,30 +936,30 @@
       <div class="space-y-2.5">
         {#each tokens as token (token.id)}
           <div
-            class="flex flex-col justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.025] p-3.5 sm:flex-row sm:items-center"
+            class="flex flex-col justify-between gap-3 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3.5 sm:flex-row sm:items-center"
             data-token-row={token.id}
           >
             <div class="min-w-0 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="font-semibold text-surface-100 break-words">
+                <span class="font-semibold text-[var(--fmm-ink)] break-words">
                   {token.name}
                 </span>
                 <code
-                  class="rounded bg-white/10 px-2 py-0.5 font-mono text-[11px] text-primary-200"
+                  class="rounded-none bg-[var(--fmm-surface-hover)] px-2 py-0.5 font-mono text-[11px] text-[var(--fmm-accent-fg)]"
                 >
                   {token.tokenPrefix}…
                 </code>
                 <span
-                  class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium {token.scope ===
+                  class="rounded-none border px-2.5 py-0.5 text-[11px] font-medium {token.scope ===
                   'api'
                     ? 'border-secondary-400/40 bg-secondary-500/15 text-secondary-200'
-                    : 'border-primary-400/40 bg-primary-500/15 text-primary-200'}"
+                    : 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'}"
                 >
                   {scopeBadgeLabel(token.scope)}
                 </span>
               </div>
               <div
-                class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-surface-400"
+                class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--fmm-ink-muted)]"
               >
                 <span>Created: {formatTimestamp(token.createdAt)}</span>
                 <span data-token-last-used={token.id}>
@@ -1030,11 +1043,11 @@
     <h2
       id="feed-builder-heading"
       tabindex="-1"
-      class="mb-1 text-sm font-semibold text-surface-100"
+      class="mb-1 text-sm font-semibold text-[var(--fmm-ink)]"
     >
       Feed URL Builder
     </h2>
-    <p class="mb-4 text-xs text-surface-300">
+    <p class="mb-4 text-xs text-[var(--fmm-ink-muted)]">
       Build authenticated RSS 2.0, Atom 1.0, or JSON Feed 1.1 subscription URLs
       for any external feed reader, newsletter tool, or automation workflow.
     </p>
@@ -1042,7 +1055,9 @@
     <div class="grid gap-4">
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <label class="label" for="builder-stream">
-          <span class="mb-1 block text-xs font-medium text-surface-200">
+          <span
+            class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+          >
             Curated Stream
           </span>
           <select
@@ -1057,7 +1072,9 @@
         </label>
 
         <label class="label" for="builder-format">
-          <span class="mb-1 block text-xs font-medium text-surface-200">
+          <span
+            class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+          >
             Syndication Format
           </span>
           <select
@@ -1075,7 +1092,9 @@
       {#if builderStream === 'saved'}
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label class="label" for="builder-saved-filter">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               Filter
             </span>
             <select
@@ -1094,7 +1113,9 @@
           </label>
 
           <label class="label" for="builder-saved-sort">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               Order
             </span>
             <select
@@ -1111,7 +1132,9 @@
       {:else if builderStream === 'category'}
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <label class="label" for="builder-category">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               Category
             </span>
             <input
@@ -1130,7 +1153,9 @@
           </label>
 
           <label class="label" for="builder-category-filter">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               Filter
             </span>
             <select
@@ -1149,7 +1174,9 @@
           </label>
 
           <label class="label" for="builder-category-sort">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               Order
             </span>
             <select
@@ -1172,10 +1199,10 @@
           >
             <button
               type="button"
-              class="rounded-full border px-3 py-1 text-xs font-semibold transition {builderSearchMode ===
+              class="rounded-none border px-3 py-1 text-xs font-semibold transition {builderSearchMode ===
               'saved'
-                ? 'border-primary-400/50 bg-primary-500/15 text-primary-200'
-                : 'border-white/10 bg-white/5 text-surface-300'}"
+                ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
+                : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-muted)]'}"
               aria-pressed={builderSearchMode === 'saved'}
               onclick={() => (builderSearchMode = 'saved')}
             >
@@ -1183,10 +1210,10 @@
             </button>
             <button
               type="button"
-              class="rounded-full border px-3 py-1 text-xs font-semibold transition {builderSearchMode ===
+              class="rounded-none border px-3 py-1 text-xs font-semibold transition {builderSearchMode ===
               'query'
-                ? 'border-primary-400/50 bg-primary-500/15 text-primary-200'
-                : 'border-white/10 bg-white/5 text-surface-300'}"
+                ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
+                : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-muted)]'}"
               aria-pressed={builderSearchMode === 'query'}
               onclick={() => (builderSearchMode = 'query')}
             >
@@ -1196,7 +1223,9 @@
 
           {#if builderSearchMode === 'saved'}
             <label class="label" for="builder-saved-search">
-              <span class="mb-1 block text-xs font-medium text-surface-200">
+              <span
+                class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+              >
                 Saved Search
               </span>
               {#if savedSearches.length > 0}
@@ -1213,10 +1242,13 @@
                 </select>
               {:else}
                 <p
-                  class="rounded-sm border border-white/10 bg-white/[0.02] p-3 text-xs text-surface-300"
+                  class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3 text-xs text-[var(--fmm-ink-muted)]"
                 >
                   No saved searches yet. Create one on the
-                  <a class="text-primary-300 underline" href="/search">
+                  <a
+                    class="text-[var(--fmm-accent-fg)] underline"
+                    href="/search"
+                  >
                     Search
                   </a>
                   page or switch to a custom query above.
@@ -1226,7 +1258,9 @@
           {:else}
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-[1fr_10rem]">
               <label class="label" for="builder-search-query">
-                <span class="mb-1 block text-xs font-medium text-surface-200">
+                <span
+                  class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+                >
                   Search Query
                 </span>
                 <input
@@ -1239,7 +1273,9 @@
               </label>
 
               <label class="label" for="builder-search-sort">
-                <span class="mb-1 block text-xs font-medium text-surface-200">
+                <span
+                  class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+                >
                   Sort
                 </span>
                 <select
@@ -1258,7 +1294,9 @@
       {:else if builderStream === 'briefing'}
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label class="label" for="builder-briefing-days">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               Lookback Window
             </span>
             <select
@@ -1276,7 +1314,9 @@
           </label>
 
           <label class="label" for="builder-briefing-category">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               Category Filter (Optional)
             </span>
             <input
@@ -1294,7 +1334,7 @@
       <div class="space-y-1.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <label
-            class="text-xs font-medium text-surface-200"
+            class="text-xs font-medium text-[var(--fmm-ink-secondary)]"
             for="builder-token"
           >
             Read Token Secret (for RSS Reader <code>?token=</code> Auth)
@@ -1303,9 +1343,9 @@
             data-builder-token-status={hasAttachedToken
               ? 'attached'
               : 'required'}
-            class="rounded-full border px-2.5 py-0.5 text-[11px] font-semibold {hasAttachedToken
-              ? 'border-success-400/40 bg-success-500/15 text-success-200'
-              : 'border-warning-400/40 bg-warning-500/15 text-warning-200'}"
+            class="rounded-none border px-2.5 py-0.5 text-[11px] font-semibold {hasAttachedToken
+              ? 'border-[var(--fmm-success-border)] bg-[var(--fmm-success-bg)] text-[var(--fmm-success-fg)]'
+              : 'border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]'}"
           >
             {hasAttachedToken
               ? 'Token attached'
@@ -1336,21 +1376,23 @@
           />
         </div>
         {#if builderTokenError}
-          <p class="text-xs text-error-300" role="alert">
+          <p class="text-xs text-[var(--fmm-error-fg)]" role="alert">
             {builderTokenError}
           </p>
         {/if}
-        <span class="block text-xs text-surface-400">
+        <span class="block text-xs text-[var(--fmm-ink-muted)]">
           Query-string <code>?token=</code> authentication is accepted
           exclusively on <code>/syndication/*</code> routes so feed readers that cannot
           set HTTP headers can subscribe safely.
         </span>
       </div>
 
-      <div class="rounded-sm border border-white/10 bg-surface-950/60 p-3.5">
+      <div
+        class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3.5"
+      >
         <label
           for="builder-feed-url"
-          class="mb-1.5 block text-xs font-semibold text-surface-200"
+          class="mb-1.5 block text-xs font-semibold text-[var(--fmm-ink-secondary)]"
         >
           Subscription URL
         </label>
@@ -1361,7 +1403,7 @@
             type="text"
             readonly
             value={generatedFeedUrl}
-            class="input glass-input flex-1 font-mono text-xs text-primary-200"
+            class="input glass-input flex-1 font-mono text-xs text-[var(--fmm-accent-fg)]"
             onclick={(event) => event.currentTarget.select()}
           />
           <button
@@ -1377,8 +1419,8 @@
         {#if builderValidationHint}
           <p
             class="mt-2 text-xs {hasAttachedToken
-              ? 'text-surface-400'
-              : 'text-warning-200'}"
+              ? 'text-[var(--fmm-ink-muted)]'
+              : 'text-[var(--fmm-warning-fg)]'}"
           >
             {builderValidationHint}
           </p>
@@ -1395,11 +1437,11 @@
     <h2
       id="api-usage-heading"
       tabindex="-1"
-      class="mb-1 text-sm font-semibold text-surface-100"
+      class="mb-1 text-sm font-semibold text-[var(--fmm-ink)]"
     >
       Read-Only JSON API Usage
     </h2>
-    <p class="mb-3 text-xs text-surface-300">
+    <p class="mb-3 text-xs text-[var(--fmm-ink-muted)]">
       Tokens created with the <strong>Read API + Feeds</strong> scope can query
       allowlisted read-only endpoints via <code>GET</code> or <code>HEAD</code>
       with zero session cookies:
@@ -1411,7 +1453,7 @@
       role="region"
       aria-labelledby="api-usage-heading"
       tabindex="0"
-      class="overflow-x-auto rounded-sm border border-white/10 bg-surface-950/70 p-3 font-mono text-xs text-surface-200"><code
+      class="overflow-x-auto rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3 font-mono text-xs text-[var(--fmm-ink-secondary)]"><code
         >curl -H "Authorization: Bearer fmm_your_token" \
   "{currentOrigin}/api/articles?saved=1&amp;limit=25"
 

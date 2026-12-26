@@ -119,7 +119,7 @@
 
 {#if open && preview}
   <div
-    class="fixed inset-0 z-[110] flex items-center justify-center bg-black/65 p-4 backdrop-blur-md"
+    class="fixed inset-0 z-[110] flex items-center justify-center bg-black/55 p-4"
     role="presentation"
     onclick={(event) => {
       if (event.target === event.currentTarget && !busy) {
@@ -129,7 +129,7 @@
   >
     <div
       bind:this={dialogEl}
-      class="glass-card flex max-h-[88dvh] w-full max-w-2xl flex-col p-6 text-left shadow-2xl"
+      class="glass-card flex max-h-[88dvh] w-full max-w-2xl flex-col border-[var(--fmm-rule-strong)] p-6 text-left"
       role="dialog"
       aria-modal="true"
       aria-labelledby="opml-preview-title"
@@ -150,7 +150,7 @@
           class="-mt-2 {preview.discoveredFromUrl &&
           preview.discoveredFromUrl !== sourceLabel
             ? 'mb-0.5'
-            : 'mb-3'} truncate text-xs text-surface-300"
+            : 'mb-3'} truncate text-xs text-[var(--fmm-ink-muted)]"
           title={sourceLabel}
         >
           {sourceLabel}
@@ -158,7 +158,7 @@
       {/if}
       {#if preview.discoveredFromUrl && preview.discoveredFromUrl !== sourceLabel}
         <p
-          class="mb-3 truncate text-[11px] text-surface-400"
+          class="mb-3 truncate text-[11px] text-[var(--fmm-ink-muted)]"
           title="Discovered from {preview.discoveredFromUrl}"
         >
           Discovered from {preview.discoveredFromUrl}
@@ -166,27 +166,28 @@
       {/if}
 
       <div
-        class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/5 px-3.5 py-2.5 text-xs text-surface-200"
+        class="mb-4 flex flex-wrap items-center justify-between gap-2 border-y border-[var(--fmm-rule)] py-2.5 text-xs text-[var(--fmm-ink-secondary)]"
       >
-        <p class="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span class="font-semibold text-success-300">
+        <p class="flex flex-wrap items-center gap-x-2 gap-y-1 tabular-nums">
+          <span class="font-semibold" style="color: var(--fmm-success-fg);">
             {preview.summary.newCount} new
           </span>
           <span aria-hidden="true">·</span>
-          <span class="text-surface-200">
+          <span class="text-[var(--fmm-ink-secondary)]">
             {preview.summary.existingCount} already subscribed
           </span>
           <span aria-hidden="true">·</span>
           <span
-            class={preview.summary.invalidCount > 0
-              ? 'font-semibold text-error-300'
-              : 'text-surface-300'}
+            class={preview.summary.invalidCount > 0 ? 'font-semibold' : ''}
+            style={preview.summary.invalidCount > 0
+              ? 'color: var(--fmm-error-fg);'
+              : 'color: var(--fmm-ink-muted);'}
           >
             {preview.summary.invalidCount} invalid
           </span>
           {#if preview.summary.duplicateCount > 0}
             <span aria-hidden="true">·</span>
-            <span class="text-warning-300">
+            <span style="color: var(--fmm-warning-fg);">
               {preview.summary.duplicateCount}
               {preview.summary.duplicateCount === 1
                 ? 'duplicate'
@@ -223,7 +224,7 @@
 
       {#if preview.summary.newCount === 0 && preview.summary.existingCount > 0}
         <p
-          class="mb-3 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-xs text-surface-200"
+          class="fmm-callout mb-3 px-3 py-2 text-xs text-[var(--fmm-ink-secondary)]"
           role="status"
         >
           All valid feeds in this OPML are already subscribed. Select any
@@ -231,21 +232,22 @@
         </p>
       {/if}
 
-      <div class="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
+      <div class="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
         {#if preview.new.length > 0}
           <section aria-labelledby="opml-preview-new-heading">
             <h4
               id="opml-preview-new-heading"
-              class="mb-2 text-xs font-semibold uppercase tracking-wide text-success-300"
+              class="mb-2 text-xs font-semibold uppercase tracking-wide"
+              style="color: var(--fmm-success-fg);"
             >
               New feeds ({preview.new.length})
             </h4>
-            <ul class="space-y-1.5">
+            <ul
+              class="divide-y divide-[var(--fmm-rule)] border-y border-[var(--fmm-rule)]"
+            >
               {#each preview.new as entry (entry.url)}
                 {@const checked = selectedUrls.has(entry.url)}
-                <li
-                  class="rounded-lg border border-white/10 bg-white/5 px-3 py-2"
-                >
+                <li class="px-2 py-2.5">
                   <label class="flex cursor-pointer items-start gap-3">
                     <input
                       type="checkbox"
@@ -256,26 +258,27 @@
                     />
                     <span class="min-w-0 flex-1">
                       <span class="flex flex-wrap items-center gap-1.5">
-                        <span class="text-sm font-medium text-surface-50">
+                        <span class="text-sm font-medium text-[var(--fmm-ink)]">
                           {entry.title}
                         </span>
                         {#if entry.category}
                           <span
-                            class="rounded-full border border-primary-400/30 bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-200"
+                            class="fmm-chip fmm-chip-active px-2 py-0.5 text-[11px] font-medium"
                           >
                             {entry.category}
                           </span>
                         {/if}
                         {#if entry.duplicateCount > 0}
                           <span
-                            class="rounded-full border border-warning-400/30 bg-warning-500/15 px-2 py-0.5 text-[11px] font-medium text-warning-200"
+                            class="border px-2 py-0.5 text-[11px] font-medium"
+                            style="border-color: var(--fmm-warning-border); background: var(--fmm-warning-bg); color: var(--fmm-warning-fg);"
                           >
                             Duplicate in OPML (+{entry.duplicateCount})
                           </span>
                         {/if}
                       </span>
                       <span
-                        class="mt-0.5 block truncate text-xs text-surface-300"
+                        class="mt-0.5 block truncate text-xs text-[var(--fmm-ink-muted)]"
                       >
                         {entry.displayUrl}
                       </span>
@@ -291,16 +294,16 @@
           <section aria-labelledby="opml-preview-existing-heading">
             <h4
               id="opml-preview-existing-heading"
-              class="mb-2 text-xs font-semibold uppercase tracking-wide text-surface-300"
+              class="mb-2 text-xs font-semibold uppercase tracking-wide text-[var(--fmm-ink-muted)]"
             >
               Already subscribed ({preview.existing.length})
             </h4>
-            <ul class="space-y-1.5">
+            <ul
+              class="divide-y divide-[var(--fmm-rule)] border-y border-[var(--fmm-rule)]"
+            >
               {#each preview.existing as entry (entry.url)}
                 {@const checked = selectedUrls.has(entry.url)}
-                <li
-                  class="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2"
-                >
+                <li class="px-2 py-2.5">
                   <label class="flex cursor-pointer items-start gap-3">
                     <input
                       type="checkbox"
@@ -311,31 +314,30 @@
                     />
                     <span class="min-w-0 flex-1">
                       <span class="flex flex-wrap items-center gap-1.5">
-                        <span class="text-sm font-medium text-surface-100">
+                        <span class="text-sm font-medium text-[var(--fmm-ink)]">
                           {entry.title}
                         </span>
-                        <span
-                          class="rounded-full border border-white/15 bg-white/10 px-2 py-0.5 text-[11px] text-surface-200"
-                        >
+                        <span class="fmm-chip px-2 py-0.5 text-[11px]">
                           Already subscribed
                         </span>
                         {#if entry.category}
                           <span
-                            class="rounded-full border border-primary-400/30 bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-200"
+                            class="fmm-chip fmm-chip-active px-2 py-0.5 text-[11px] font-medium"
                           >
                             {entry.category}
                           </span>
                         {/if}
                         {#if entry.duplicateCount > 0}
                           <span
-                            class="rounded-full border border-warning-400/30 bg-warning-500/15 px-2 py-0.5 text-[11px] font-medium text-warning-200"
+                            class="border px-2 py-0.5 text-[11px] font-medium"
+                            style="border-color: var(--fmm-warning-border); background: var(--fmm-warning-bg); color: var(--fmm-warning-fg);"
                           >
                             Duplicate in OPML (+{entry.duplicateCount})
                           </span>
                         {/if}
                       </span>
                       <span
-                        class="mt-0.5 block truncate text-xs text-surface-300"
+                        class="mt-0.5 block truncate text-xs text-[var(--fmm-ink-muted)]"
                       >
                         {entry.displayUrl}
                       </span>
@@ -351,14 +353,19 @@
           <section aria-labelledby="opml-preview-invalid-heading">
             <h4
               id="opml-preview-invalid-heading"
-              class="mb-2 text-xs font-semibold uppercase tracking-wide text-error-300"
+              class="mb-2 text-xs font-semibold uppercase tracking-wide"
+              style="color: var(--fmm-error-fg);"
             >
               Invalid outlines ({preview.invalid.length})
             </h4>
-            <ul class="space-y-1.5">
+            <ul
+              class="divide-y border-y"
+              style="border-color: var(--fmm-error-border);"
+            >
               {#each preview.invalid as entry, idx (`${idx}:${entry.displayUrl}`)}
                 <li
-                  class="rounded-lg border border-error-500/25 bg-error-500/10 px-3 py-2 opacity-85"
+                  class="px-2 py-2.5 opacity-90"
+                  style="background: var(--fmm-error-bg);"
                 >
                   <div class="flex items-start gap-3">
                     <input
@@ -370,28 +377,34 @@
                     />
                     <div class="min-w-0 flex-1">
                       <div class="flex flex-wrap items-center gap-1.5">
-                        <span class="text-sm font-medium text-surface-100">
+                        <span class="text-sm font-medium text-[var(--fmm-ink)]">
                           {entry.title || entry.displayUrl}
                         </span>
                         <span
-                          class="rounded-full border border-error-400/30 bg-error-500/20 px-2 py-0.5 text-[11px] font-medium text-error-200"
+                          class="border px-2 py-0.5 text-[11px] font-medium"
+                          style="border-color: var(--fmm-error-border); color: var(--fmm-error-fg);"
                         >
                           Invalid
                         </span>
                         {#if entry.category}
                           <span
-                            class="rounded-full border border-primary-400/30 bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-200"
+                            class="fmm-chip fmm-chip-active px-2 py-0.5 text-[11px] font-medium"
                           >
                             {entry.category}
                           </span>
                         {/if}
                       </div>
                       {#if entry.title && entry.displayUrl !== entry.title}
-                        <p class="mt-0.5 truncate text-xs text-surface-300">
+                        <p
+                          class="mt-0.5 truncate text-xs text-[var(--fmm-ink-muted)]"
+                        >
                           {entry.displayUrl}
                         </p>
                       {/if}
-                      <p class="mt-1 text-xs text-error-200">
+                      <p
+                        class="mt-1 text-xs"
+                        style="color: var(--fmm-error-fg);"
+                      >
                         {entry.reason}
                       </p>
                     </div>
@@ -404,7 +417,7 @@
       </div>
 
       <div
-        class="mt-5 flex flex-wrap items-center justify-end gap-2.5 border-t border-white/10 pt-4"
+        class="mt-5 flex flex-wrap items-center justify-end gap-2.5 border-t border-[var(--fmm-rule)] pt-4"
       >
         <button
           type="button"

@@ -95,6 +95,7 @@
     removeToast,
     resumeToast,
   } from '#lib/stores/toast.svelte.ts';
+  import { themeStore } from '#lib/stores/theme.svelte.ts';
   import { fade, fly } from 'svelte/transition';
   import { afterNavigate, goto, invalidate, refreshAll } from '$app/navigation';
   import AudioMiniPlayer from '#lib/components/AudioMiniPlayer.svelte';
@@ -4610,7 +4611,8 @@
       <!-- Sidebar overlay (mobile) -->
       {#if sidebarOpen}
         <div
-          class="fixed inset-0 z-40 bg-black/60 backdrop-blur-sm md:hidden"
+          class="fixed inset-0 z-40 bg-black/50 md:hidden"
+          transition:fade={{ duration: 150 }}
           onclick={() => closeSidebar(true)}
           onkeydown={(event) => {
             if (event.key === 'Enter' || event.key === ' ') {
@@ -4641,30 +4643,77 @@
         aria-modal={isMobileViewport && sidebarOpen ? 'true' : undefined}
         aria-label="Application navigation"
       >
-        <div class="flex items-center justify-between gap-2 p-2">
+        <div
+          class="flex items-center justify-between gap-2 border-b border-[var(--fmm-rule)] px-3 py-2.5"
+        >
           <a
             href={withPreservedArticleSort('/', page.url, {
               defaultSort: defaultArticleSort,
             })}
             data-sveltekit-preload-data
-            class="hidden items-center gap-2 no-underline md:inline-flex"
+            class="hidden min-w-0 items-center gap-2 no-underline md:inline-flex"
           >
             <BrandMark
-              size={32}
+              size={28}
               loading="lazy"
               decoding="async"
               class="shrink-0"
             />
-            <span class="gradient-text text-lg font-bold tracking-tight">
+            <span
+              class="gradient-text truncate text-base font-bold tracking-tight"
+            >
               Feed Me <span class="italic">Maybe</span>
             </span>
           </a>
           <button
             type="button"
+            data-color-mode-toggle
+            class="hidden h-8 w-8 shrink-0 items-center justify-center border border-[var(--fmm-rule)] bg-transparent text-[var(--fmm-ink-secondary)] transition-colors hover:bg-[var(--fmm-surface-hover)] hover:text-[var(--fmm-ink)] md:inline-flex"
+            onclick={() => themeStore.toggleMode()}
+            aria-label={themeStore.resolvedMode === 'dark'
+              ? 'Switch to light mode'
+              : 'Switch to dark mode'}
+            title={themeStore.resolvedMode === 'dark'
+              ? 'Switch to light mode'
+              : 'Switch to dark mode'}
+          >
+            {#if themeStore.resolvedMode === 'dark'}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="4" />
+                <path
+                  d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"
+                />
+              </svg>
+            {:else}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+              </svg>
+            {/if}
+          </button>
+          <button
+            type="button"
             data-quick-jump-trigger
             aria-haspopup="dialog"
             title="Quick jump (⌘K)"
-            class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-medium md:hidden"
+            class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-none px-3 text-xs font-medium md:hidden"
             onclick={openQuickJumpModal}
           >
             <svg
@@ -4681,6 +4730,49 @@
               <path d="m20 20-4-4" />
             </svg>
             <span>Jump</span>
+          </button>
+          <button
+            type="button"
+            data-color-mode-toggle
+            class="inline-flex h-9 w-9 shrink-0 items-center justify-center border border-[var(--fmm-rule)] bg-transparent text-[var(--fmm-ink-secondary)] transition-colors hover:bg-[var(--fmm-surface-hover)] hover:text-[var(--fmm-ink)] md:hidden"
+            onclick={() => themeStore.toggleMode()}
+            aria-label={themeStore.resolvedMode === 'dark'
+              ? 'Switch to light mode'
+              : 'Switch to dark mode'}
+            title={themeStore.resolvedMode === 'dark'
+              ? 'Switch to light mode'
+              : 'Switch to dark mode'}
+          >
+            {#if themeStore.resolvedMode === 'dark'}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="4" />
+                <path
+                  d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"
+                />
+              </svg>
+            {:else}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+              </svg>
+            {/if}
           </button>
           {#if isMobileViewport && sidebarOpen}
             <button
@@ -4732,7 +4824,7 @@
               <div class="mt-4 flex items-center justify-between px-3 pb-1">
                 <div
                   class="text-[10px] font-bold uppercase tracking-widest"
-                  style="color: var(--color-surface-300);"
+                  style="color: var(--fmm-ink-muted);"
                 >
                   Saved searches
                 </div>
@@ -4753,7 +4845,7 @@
                       (isActive ? ' nav-item-active' : '')}
                   >
                     <span
-                      class="flex h-5 w-5 shrink-0 items-center justify-center rounded-sm bg-white/5"
+                      class="flex h-5 w-5 shrink-0 items-center justify-center bg-[var(--fmm-surface-hover)]"
                     >
                       <svg
                         xmlns="http://www.w3.org/2000/svg"
@@ -4765,7 +4857,7 @@
                         stroke-width="2"
                         stroke-linecap="round"
                         stroke-linejoin="round"
-                        style="color: var(--color-surface-300);"
+                        style="color: var(--fmm-ink-muted);"
                       >
                         <circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" />
                       </svg>
@@ -4781,7 +4873,7 @@
             <div class="mt-4 flex items-center justify-between gap-2 px-3 pb-1">
               <div
                 class="text-[10px] font-bold uppercase tracking-widest"
-                style="color: var(--color-surface-300);"
+                style="color: var(--fmm-ink-muted);"
               >
                 Sources
               </div>
@@ -4795,10 +4887,10 @@
                       sidebarUnreadOnly = !sidebarUnreadOnly;
                       setSidebarUnreadOnly(sidebarUnreadOnly);
                     }}
-                    class={'inline-flex min-h-7 items-center rounded-full px-2.5 text-[11px] font-semibold transition-colors max-md:min-h-9 max-md:px-3 ' +
+                    class={'inline-flex min-h-7 items-center border px-2.5 text-[11px] font-semibold transition-colors max-md:min-h-9 max-md:px-3 ' +
                       (sidebarUnreadOnly
-                        ? 'bg-primary-500/20 text-primary-300 ring-1 ring-primary-400/40'
-                        : 'bg-white/5 text-surface-300 hover:bg-white/10 hover:text-surface-100')}
+                        ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
+                        : 'border-[var(--fmm-rule)] bg-transparent text-[var(--fmm-ink-muted)] hover:bg-[var(--fmm-surface-hover)] hover:text-[var(--fmm-ink)]')}
                   >
                     Unread
                   </button>
@@ -4834,7 +4926,7 @@
               )}
               <div class="mt-1 flex flex-col gap-1" data-sidebar-sources>
                 {#if sidebarFilteredSources.groups.length === 0}
-                  <p class="px-3 py-2 text-xs text-surface-300">
+                  <p class="px-3 py-2 text-xs text-[var(--fmm-ink-muted)]">
                     No unread sources
                   </p>
                 {:else}
@@ -5050,7 +5142,7 @@
               <a
                 href="/feeds"
                 data-sveltekit-preload-data
-                class="nav-item nav-item-subtle text-xs text-surface-300"
+                class="nav-item nav-item-subtle text-xs text-[var(--fmm-ink-muted)]"
               >
                 <span>
                   {effectivePausedFeeds} paused {effectivePausedFeeds === 1
@@ -5094,7 +5186,7 @@
 
           <nav
             class="mt-auto flex flex-col gap-1 border-t pt-3"
-            style="border-color: color-mix(in oklch, var(--color-surface-100) 5%, transparent);"
+            style="border-color: var(--fmm-rule);"
             aria-label="More"
           >
             <button
@@ -5106,7 +5198,7 @@
             >
               <span class="flex items-center gap-3">
                 <span
-                  class="flex h-5 w-5 items-center justify-center text-surface-300"
+                  class="flex h-5 w-5 items-center justify-center text-[var(--fmm-ink-muted)]"
                 >
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
@@ -5345,7 +5437,7 @@
     {#if offlineState !== 'online'}
       <div
         bind:this={mobileSyncStatusEl}
-        class="mobile-status-strip bg-surface-900 px-3 py-1 text-center text-xs text-surface-200 md:hidden {isArticleView
+        class="mobile-status-strip bg-[var(--fmm-surface)] px-3 py-1 text-center text-xs text-[var(--fmm-ink-secondary)] md:hidden {isArticleView
           ? 'bottom-[calc(var(--fmm-reader-bar-height)+1px+env(safe-area-inset-bottom))]'
           : 'bottom-[calc(var(--fmm-mobile-nav-height)+env(safe-area-inset-bottom))]'}"
         role="status"
@@ -5458,26 +5550,26 @@
 
     {#if navigating.to?.url?.pathname?.startsWith('/articles/')}
       <div
-        class="fixed inset-0 z-[60] flex flex-col items-center justify-center gap-4 bg-surface-950/80 backdrop-blur-sm"
-        transition:fade={{ duration: 200 }}
+        class="fixed inset-0 z-[60] flex flex-col items-center justify-center gap-4 bg-[var(--fmm-canvas)]/90"
+        transition:fade={{ duration: 160 }}
         role="status"
         aria-live="polite"
         aria-atomic="true"
       >
         <div
-          class="h-8 w-8 animate-spin rounded-full border-4 border-primary-500 border-t-transparent"
+          class="h-8 w-8 animate-spin rounded-full border-4 border-[var(--fmm-accent)] border-t-transparent"
         ></div>
-        <p class="text-sm font-medium text-surface-200">
+        <p class="text-sm font-medium text-[var(--fmm-ink)]">
           {navigating.to?.url?.searchParams?.get('mode') === 'archive'
             ? 'Loading from Archive...'
             : 'Loading article...'}
         </p>
         {#if navigating.to?.url?.searchParams?.get('mode') === 'archive'}
-          <p class="max-w-xs text-center text-xs text-surface-300">
+          <p class="max-w-xs text-center text-xs text-[var(--fmm-ink-muted)]">
             This may take a few moments as we retrieve the archived version.
           </p>
         {:else}
-          <p class="max-w-xs text-center text-xs text-surface-300">
+          <p class="max-w-xs text-center text-xs text-[var(--fmm-ink-muted)]">
             We’re opening the article in the reader.
           </p>
         {/if}
@@ -5487,7 +5579,7 @@
     <dialog
       bind:this={cachedReader}
       aria-labelledby="offline-article-title"
-      class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 px-5 py-0 text-surface-100 backdrop:bg-black/70 md:px-8"
+      class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] px-5 py-0 text-[var(--fmm-ink)] backdrop:bg-black/60 md:px-8"
       onclick={handleCachedReaderClick}
       oncancel={(event) => {
         if (cachedPreviewImage) {
@@ -5527,9 +5619,13 @@
       <form
         method="dialog"
         inert={Boolean(cachedPreviewImage)}
-        class="sticky top-0 z-20 mb-4 flex items-center justify-between gap-3 bg-surface-900 pt-4 pb-2 md:pt-6"
+        class="sticky top-0 z-20 mb-4 flex items-center justify-between gap-3 border-b border-[var(--fmm-rule)] bg-[var(--fmm-surface)] pt-4 pb-2 md:pt-6"
       >
-        <span class="text-sm text-surface-300">Offline article</span>
+        <span
+          class="text-xs font-bold uppercase tracking-widest text-[var(--fmm-ink-muted)]"
+        >
+          Offline article
+        </span>
         <div class="flex items-center gap-2">
           {#if cachedQueueNeighbors.previous || cachedQueueNeighbors.next}
             {@const cachedQueuePrevDisabled =
@@ -5614,7 +5710,7 @@
         )}
         <div inert={Boolean(cachedPreviewImage)}>
           {#if showCachedHero && cachedHeroSrc}
-            <div class="mb-4 overflow-hidden rounded-sm">
+            <div class="mb-4 overflow-hidden rounded-none">
               <img
                 src={cachedHeroSrc}
                 alt={`Illustration for ${cachedArticle.title}`}
@@ -5634,7 +5730,9 @@
             {cachedArticle.title}
           </h1>
           {#if offlineByline}
-            <p class="mb-4 text-sm text-surface-300">{offlineByline}</p>
+            <p class="mb-4 text-sm text-[var(--fmm-ink-muted)]">
+              {offlineByline}
+            </p>
           {/if}
           {#if cachedEnclosure}
             <section
@@ -5643,11 +5741,11 @@
               aria-label={cachedEnclosure.kind === 'video'
                 ? 'Attached video'
                 : 'Attached audio'}
-              class="mb-4 rounded-sm border border-white/10 bg-surface-950/60 p-3 text-sm text-surface-200"
+              class="mb-4 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3 text-sm text-[var(--fmm-ink-secondary)]"
             >
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <span
-                  class="text-xs font-medium tracking-wide text-surface-200 uppercase"
+                  class="text-xs font-medium tracking-wide text-[var(--fmm-ink-secondary)] uppercase"
                 >
                   {cachedEnclosure.kind === 'video'
                     ? 'Attached video'
@@ -5660,12 +5758,14 @@
                   target="_blank"
                   rel="noopener noreferrer"
                   download
-                  class="text-xs font-medium text-primary-300 underline"
+                  class="text-xs font-medium text-[var(--fmm-accent-fg)] underline"
                 >
                   Download when online
                 </a>
               </div>
-              <p class="mt-1.5 text-xs leading-snug text-surface-300">
+              <p
+                class="mt-1.5 text-xs leading-snug text-[var(--fmm-ink-muted)]"
+              >
                 Streaming {cachedEnclosure.kind} requires a connection — media files
                 are not cached offline.
               </p>
@@ -5681,7 +5781,7 @@
               cachedSpeechRate >= MAX_SPEECH_RATE}
             <div
               bind:this={cachedSpeechControlsEl}
-              class="mb-4 flex flex-col gap-2 rounded-sm border border-white/10 bg-surface-950/60 p-3"
+              class="mb-4 flex flex-col gap-2 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3"
               role="group"
               aria-label="Read aloud controls"
             >
@@ -5780,7 +5880,7 @@
                   Slower
                 </button>
                 <span
-                  class="inline-flex min-h-11 min-w-14 items-center justify-center rounded border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300"
+                  class="inline-flex min-h-11 min-w-14 items-center justify-center rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-2.5 text-xs font-semibold tabular-nums text-[var(--fmm-accent-fg)]"
                   role="status"
                   aria-live="polite"
                 >
@@ -5808,7 +5908,9 @@
                 </button>
               </div>
               <div class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
-                <label class="flex items-center gap-2 text-xs text-surface-300">
+                <label
+                  class="flex items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
+                >
                   <span class="shrink-0 font-medium">Voice</span>
                   <select
                     data-cached-reader-speech-voice
@@ -5855,7 +5957,7 @@
                   accessibleLabel="Auto-advance to next article"
                   title="Automatically continue reading the next cached article"
                   class="btn preset-tonal min-h-11 px-3 text-xs"
-                  pressedClass="!border-primary-400/40 !bg-primary-500/15 !text-primary-300"
+                  pressedClass="!border-[var(--fmm-accent-border)] !bg-[var(--fmm-surface-active)] !text-[var(--fmm-accent-fg)]"
                   onclick={toggleCachedSpeechAutoAdvance}
                 />
               </div>
@@ -5865,11 +5967,11 @@
               <nav
                 aria-label="Table of contents"
                 class="mb-4 border"
-                style="overflow-anchor: none; background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
+                style="overflow-anchor: none; background: var(--fmm-surface); border-color: var(--fmm-rule); border-radius: 0;"
               >
                 <button
                   type="button"
-                  class="flex min-h-11 w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide text-surface-200 transition-colors hover:bg-white/[0.03]"
+                  class="flex min-h-11 w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide text-[var(--fmm-ink-secondary)] transition-colors hover:bg-[var(--fmm-surface-hover)]"
                   aria-expanded={cachedOutlineOpen}
                   aria-controls="cached-reader-outline-list"
                   onclick={() => {
@@ -5899,7 +6001,7 @@
                     </svg>
                     <span>Table of contents</span>
                     <span
-                      class="rounded bg-white/10 px-1.5 py-0.5 text-[11px] font-medium text-surface-300"
+                      class="rounded-none bg-[var(--fmm-surface-hover)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--fmm-ink-muted)]"
                     >
                       {cachedOutlineHeadings.length}
                     </span>
@@ -5925,7 +6027,7 @@
                 {#if cachedOutlineOpen}
                   <ol
                     id="cached-reader-outline-list"
-                    class="max-h-60 overflow-y-auto border-t border-white/10 px-2 py-2 text-sm"
+                    class="max-h-60 overflow-y-auto border-t border-[var(--fmm-rule)] px-2 py-2 text-sm"
                   >
                     {#each cachedOutlineHeadings as heading (heading.id)}
                       {@const depth = Math.max(
@@ -5937,7 +6039,7 @@
                           href={`#${heading.id}`}
                           onclick={(event) =>
                             handleCachedOutlineLinkClick(event, heading.id)}
-                          class="block truncate rounded-sm border-l-2 border-transparent py-1.5 pr-2.5 text-[13px] leading-snug text-surface-200 no-underline transition-colors hover:bg-white/[0.04]"
+                          class="block truncate rounded-none border-l-2 border-transparent py-1.5 pr-2.5 text-[13px] leading-snug text-[var(--fmm-ink-secondary)] no-underline transition-colors hover:bg-[var(--fmm-surface-hover)]"
                           style="padding-left: {(0.625 + depth * 0.875).toFixed(
                             3,
                           )}rem;"
@@ -5978,7 +6080,7 @@
             <p>This article’s text is unavailable offline.</p>
           {/if}
           <div
-            class="sticky bottom-0 z-20 mt-4 flex flex-col gap-2.5 border-t border-white/10 bg-surface-900 pt-3 pb-5 md:pb-6"
+            class="sticky bottom-0 z-20 mt-4 flex flex-col gap-2.5 border-t border-[var(--fmm-rule)] bg-[var(--fmm-surface)] pt-3 pb-5 md:pb-6"
           >
             {#if toasts.length > 0}
               <div
@@ -6090,7 +6192,7 @@
             <button
               type="button"
               bind:this={cachedPreviewCloseBtn}
-              class="action-btn h-10 w-10 rounded-full !bg-white/10 !p-0 !text-white hover:!bg-white/15"
+              class="action-btn h-10 w-10 rounded-none !border-white/25 !bg-white/15 !p-0 !text-white hover:!bg-white/25"
               aria-label="Close image viewer"
               onclick={() => closeCachedImagePreview(true)}
             >
@@ -6127,7 +6229,7 @@
           {#if cachedPreviewImage.caption || cachedPreviewImage.linkHref}
             <div
               data-cached-preview-footer
-              class="border-t border-white/10 bg-black/65 px-4 py-3 backdrop-blur-md"
+              class="border-t border-white/15 bg-black/65 px-4 py-3"
             >
               <div
                 class="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3"
@@ -6144,7 +6246,7 @@
                     href={cachedPreviewImage.linkHref}
                     target="_blank"
                     rel="noopener noreferrer"
-                    class="action-btn ml-auto shrink-0 rounded-full !bg-white/10 px-3.5 !text-white no-underline hover:!bg-white/15"
+                    class="action-btn ml-auto shrink-0 rounded-none !border-white/25 !bg-white/15 px-3.5 !text-white no-underline hover:!bg-white/25"
                   >
                     <span>Open link</span>
                   </a>
@@ -6177,9 +6279,9 @@
 
     {#if showAddFeedModal}
       <div
-        class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-md"
+        class="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4"
         inert={!showAddFeedModal || addFeedBlogrollPreviewOpen}
-        transition:fade={{ duration: 200 }}
+        transition:fade={{ duration: 160 }}
         onclick={(event) => {
           if (event.target === event.currentTarget && !addFeedModalBusy) {
             showAddFeedModal = false;
@@ -6189,8 +6291,8 @@
       >
         <div
           bind:this={addFeedDialogEl}
-          class="glass-card max-h-[90dvh] w-full max-w-md overflow-y-auto p-6 shadow-2xl"
-          transition:fly={{ y: 20, duration: 300 }}
+          class="glass-card max-h-[90dvh] w-full max-w-md overflow-y-auto border-[var(--fmm-rule-strong)] p-6"
+          transition:fly={{ y: 12, duration: 220 }}
           role="dialog"
           aria-modal={showAddFeedModal && !addFeedBlogrollPreviewOpen
             ? 'true'
@@ -6294,7 +6396,7 @@
       {@render children()}
     {:else}
       <div
-        class="flex min-h-dvh flex-col items-center justify-center gap-3 p-6 text-center text-surface-200"
+        class="flex min-h-dvh flex-col items-center justify-center gap-3 p-6 text-center text-[var(--fmm-ink-secondary)]"
       >
         <p class="text-sm font-medium">You have been signed out.</p>
         <a
@@ -6323,7 +6425,7 @@
   <div
     in:fly={{ y: 12, duration: 280, delay: 60 }}
     out:fade={{ duration: 120 }}
-    class="toast-glass flex items-center gap-2 rounded-[2px] px-3 py-2 text-sm font-medium text-white shadow-xl transition-all duration-300"
+    class="toast-glass flex items-center gap-2 rounded-none px-3 py-2 text-sm font-medium text-white shadow-xl transition-all duration-300"
     role={toast.type === 'error' ? 'alert' : 'status'}
     class:toast-success={toast.type === 'success'}
     class:toast-error={toast.type === 'error'}
@@ -6370,7 +6472,7 @@
     {/if}
     <button
       type="button"
-      class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white/75 transition hover:bg-white/10 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-white"
+      class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-none text-white/75 transition hover:bg-white/20 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-white"
       aria-label="Dismiss notification"
       onclick={(event) => {
         if (document.activeElement === event.currentTarget) {

@@ -3103,7 +3103,7 @@
   {#if isDirty}
     <span
       data-dirty-badge
-      class="ml-1.5 inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300"
+      class="ml-1.5 inline-flex items-center rounded-none px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300"
       style="background: color-mix(in oklch, var(--color-warning-500) 16%, transparent);"
     >
       Modified
@@ -3125,20 +3125,22 @@
       {#if plainFeedDescription || validatedSiteUrl || hasPollDiagnostics}
         <div class="mt-1.5 space-y-1.5">
           {#if plainFeedDescription}
-            <p class="max-w-3xl text-sm leading-relaxed text-surface-200">
+            <p
+              class="max-w-3xl text-sm leading-relaxed text-[var(--fmm-ink-secondary)]"
+            >
               {plainFeedDescription}
             </p>
           {/if}
           {#if validatedSiteUrl || hasPollDiagnostics}
             <div
-              class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-300"
+              class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--fmm-ink-muted)]"
             >
               {#if validatedSiteUrl}
                 <a
                   href={validatedSiteUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="inline-flex items-center gap-1 font-medium text-primary-300 underline decoration-primary-400/40 underline-offset-2 hover:text-primary-200"
+                  class="inline-flex items-center gap-1 font-medium text-[var(--fmm-accent-fg)] underline decoration-primary-400/40 underline-offset-2 hover:text-primary-200"
                 >
                   <span>{siteDisplayLabel}</span>
                   <span aria-hidden="true">↗</span>
@@ -3179,11 +3181,11 @@
         {#if meta}
           <div
             class="mt-1 flex flex-wrap items-center gap-2 text-xs"
-            style="color: var(--color-surface-300);"
+            style="color: var(--fmm-ink-muted);"
           >
             <span
               class="inline-flex items-center gap-1 px-1.5 py-0.5 font-medium"
-              style="background: color-mix(in oklch, var(--color-primary-500) 10%, transparent); color: var(--color-primary-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-primary-500) 10%, transparent); color: var(--color-primary-300); border-radius: 0;"
             >
               Reddit
             </span>
@@ -3211,7 +3213,7 @@
             <span
               data-snooze-badge
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Snoozed until {formatSnoozedUntil(snoozedUntil)}
             </span>
@@ -3219,42 +3221,42 @@
           {#if !feed.enabled}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Disabled
             </span>
           {:else if feed.poll_suspended_reason === 'gone_410'}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--fmm-error-fg); border-radius: 0;"
             >
               Retired (410)
             </span>
           {:else if feed.poll_suspended_reason === 'auth_redirect'}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Reauth needed
             </span>
           {:else if feed.poll_suspended_reason === 'credentials_unreadable'}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Credentials unreadable
             </span>
           {:else if feed.poll_suspended_reason}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Auto-paused
             </span>
           {:else if pageData.feedHealth?.status === 'dormant'}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Dormant
             </span>
@@ -3262,7 +3264,7 @@
           {#if feed.redirected_from_url}
             <span
               class="inline-flex max-w-full items-center gap-1 truncate px-2 py-0.5 text-[10px] font-medium"
-              style="background: color-mix(in oklch, var(--color-surface-400) 14%, transparent); color: var(--color-surface-200); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-surface-400) 14%, transparent); color: var(--fmm-ink-secondary); border-radius: 0;"
               title="Migrated from {feed.redirected_from_url}"
             >
               Migrated from {feed.redirected_from_url}
@@ -3271,7 +3273,7 @@
           {#if feed.use_proxy}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-300); border-radius: 0;"
             >
               Proxy
             </span>
@@ -3279,7 +3281,7 @@
           {#if feed.fetch_full_text}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-success-500) 14%, transparent); color: var(--color-success-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-success-500) 14%, transparent); color: var(--fmm-success-fg); border-radius: 0;"
             >
               Full Text
             </span>
@@ -3287,14 +3289,14 @@
           {#if feed.auth_password_unreadable}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Password unreadable
             </span>
           {:else if feed.auth_username || feed.has_auth_password}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-primary-500) 14%, transparent); color: var(--color-primary-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-primary-500) 14%, transparent); color: var(--color-primary-300); border-radius: 0;"
             >
               Basic Auth
             </span>
@@ -3302,14 +3304,14 @@
           {#if feed.cookie_header_unreadable}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Cookie unreadable
             </span>
           {:else if feed.has_cookie_header}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-secondary-500) 14%, transparent); color: var(--color-secondary-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-secondary-500) 14%, transparent); color: var(--color-secondary-300); border-radius: 0;"
             >
               Cookie
             </span>
@@ -3317,7 +3319,7 @@
           {#if feed.user_agent}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-surface-200) 14%, transparent); color: var(--color-surface-200); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-surface-200) 14%, transparent); color: var(--fmm-ink-secondary); border-radius: 0;"
             >
               User-Agent
             </span>
@@ -3326,7 +3328,7 @@
             <span
               data-hidden-count-badge
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-secondary-500) 12%, transparent); color: var(--color-secondary-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-secondary-500) 12%, transparent); color: var(--color-secondary-300); border-radius: 0;"
             >
               Hidden · {totalHiddenArticles}
             </span>
@@ -3336,7 +3338,7 @@
       {#if !showRedirectBanner && !showSuspensionBanner && (feed.error_count > 0 || feed.last_fetch_status === 'error')}
         {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
         <div
-          class="mt-3 flex flex-wrap items-start justify-between gap-2 text-sm text-error-300"
+          class="mt-3 flex flex-wrap items-start justify-between gap-2 text-sm text-[var(--fmm-error-fg)]"
         >
           <p class="min-w-0 flex-1 break-words">
             {displayErrorCount} failed {displayErrorCount === 1
@@ -3349,7 +3351,7 @@
           {#if feed.source_type !== 'web_scrape'}
             <button
               type="button"
-              class="shrink-0 rounded-lg border border-error-500/35 bg-error-950/40 px-3 py-1.5 text-xs font-medium text-error-200 transition-colors hover:bg-error-900/50 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              class="shrink-0 rounded-none border border-[var(--fmm-error-border)] bg-error-950/40 px-3 py-1.5 text-xs font-medium text-[var(--fmm-error-fg)] transition-colors hover:bg-error-900/50 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
               aria-disabled={bannerBusy || saving || syncing}
               aria-busy={bannerAction === 'discover' || undefined}
               onclick={(event) => {
@@ -3373,14 +3375,14 @@
           {/if}
         </div>
         {#if bannerError}
-          <p class="mt-2 text-xs text-error-300" role="alert">
+          <p class="mt-2 text-xs text-[var(--fmm-error-fg)]" role="alert">
             {bannerError}
           </p>
         {/if}
       {/if}
 
       {#if !showRedirectBanner && (Number(pageData.feedHealth?.crawlFailureCount || 0) > 0 || Number(pageData.feedHealth?.crawlPendingCount || 0) > 0)}
-        <p class="mt-3 break-words text-xs text-warning-300">
+        <p class="mt-3 break-words text-xs text-[var(--fmm-warning-fg)]">
           {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0}
             {pageData.feedHealth?.crawlFailureCount} failed full-text {pageData
               .feedHealth?.crawlFailureCount === 1
@@ -3397,7 +3399,7 @@
               : 'crawls'} pending
           {/if}
           {#if pageData.feedHealth?.lastCrawlError}
-            <span class="block text-surface-300">
+            <span class="block text-[var(--fmm-ink-muted)]">
               {pageData.feedHealth.lastCrawlError}
             </span>
           {/if}
@@ -3436,7 +3438,7 @@
       />
       <ToggleButton
         class="btn flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
-        pressedClass="border border-primary-400/45 bg-primary-500/20 text-primary-100"
+        pressedClass="border border-primary-400/45 bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]"
         unpressedClass="preset-filled-surface-200-800"
         onclick={toggleHiddenContent}
         pressed={Boolean(pageData.showHiddenContent)}
@@ -3524,7 +3526,7 @@
     <div
       data-feed-signin-notice
       role="alert"
-      class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+      class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-4 py-3 text-sm text-[var(--fmm-warning-fg)]"
     >
       <span>Session expired — sign in to manage this feed.</span>
       <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
@@ -3536,24 +3538,26 @@
   {#if recentFetchLogs !== null}
     <details
       data-sync-history
-      class="glass-card mb-6 px-4 py-3 text-xs text-surface-200"
+      class="glass-card mb-6 px-4 py-3 text-xs text-[var(--fmm-ink-secondary)]"
     >
       <summary
-        class="flex cursor-pointer items-center justify-between gap-3 font-medium text-surface-100 select-none"
+        class="flex cursor-pointer items-center justify-between gap-3 font-medium text-[var(--fmm-ink)] select-none"
       >
         <span class="flex flex-wrap items-center gap-2">
           <span>Sync history</span>
-          <span class="text-surface-400">
+          <span class="text-[var(--fmm-ink-muted)]">
             ({recentFetchLogs.length}
             {recentFetchLogs.length === 1 ? 'recent poll' : 'recent polls'})
           </span>
         </span>
-        <span class="text-[11px] text-surface-400">Toggle logs</span>
+        <span class="text-[11px] text-[var(--fmm-ink-muted)]">Toggle logs</span>
       </summary>
       {#if recentFetchLogs.length === 0}
-        <p class="mt-3 text-surface-400">No sync attempts recorded yet.</p>
+        <p class="mt-3 text-[var(--fmm-ink-muted)]">
+          No sync attempts recorded yet.
+        </p>
       {:else}
-        <ul class="mt-3 divide-y divide-white/10">
+        <ul class="mt-3 divide-y divide-[var(--fmm-rule)]">
           {#each recentFetchLogs as log (log.id)}
             {@const logTimestamp =
               log.completedAt ?? log.startedAt ?? log.createdAt}
@@ -3564,28 +3568,26 @@
                 <div class="flex flex-wrap items-center gap-2">
                   <span
                     class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-                    style="{fetchLogStatusStyle(
-                      log.status,
-                    )} border-radius: 2px;"
+                    style="{fetchLogStatusStyle(log.status)} border-radius: 0;"
                   >
                     {formatFetchLogStatus(log.status)}
                   </span>
                   <time
                     datetime={new Date(logTimestamp).toISOString()}
-                    class="text-surface-200"
+                    class="text-[var(--fmm-ink-secondary)]"
                   >
                     {formatFetchLogTimestamp(log)}
                   </time>
-                  <span class="text-surface-400">
+                  <span class="text-[var(--fmm-ink-muted)]">
                     ({formatDiagnosticPastTime(logTimestamp)})
                   </span>
                 </div>
-                <span class="text-surface-300">
+                <span class="text-[var(--fmm-ink-muted)]">
                   {log.articlesFound} found · {log.articlesNew} new
                 </span>
               </div>
               {#if log.errorMessage}
-                <p class="mt-1 break-words text-error-300">
+                <p class="mt-1 break-words text-[var(--fmm-error-fg)]">
                   {log.errorMessage}
                 </p>
               {/if}
@@ -3599,7 +3601,7 @@
   {#if showRedirectBanner}
     <section
       aria-labelledby="feed-redirect-banner-heading"
-      class="mb-6 rounded-xl border border-amber-500/30 bg-amber-950/25 px-5 py-4 shadow-sm"
+      class="mb-6 rounded-none border border-amber-500/30 bg-amber-950/25 px-5 py-4 shadow-sm"
     >
       <div
         class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"
@@ -3674,7 +3676,7 @@
           {/if}
 
           {#if bannerError}
-            <p class="pt-1 text-xs text-error-300" role="alert">
+            <p class="pt-1 text-xs text-[var(--fmm-error-fg)]" role="alert">
               {bannerError}
             </p>
           {/if}
@@ -3683,7 +3685,7 @@
         <div class="flex shrink-0 flex-wrap items-center gap-2">
           {#if pageData.collidingFeed && feed.poll_suspended_reason === 'duplicate_redirect'}
             <a
-              class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 no-underline transition-colors hover:bg-amber-900/60"
+              class="rounded-none border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 no-underline transition-colors hover:bg-amber-900/60"
               href="/feeds/{pageData.collidingFeed.id}"
             >
               Open duplicate feed
@@ -3692,7 +3694,7 @@
           <button
             bind:this={authorizeRedirectBtnEl}
             type="button"
-            class="rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+            class="rounded-none bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
             aria-disabled={bannerBusy || saving}
             aria-busy={bannerAction === 'authorize' || undefined}
             onclick={(event) => {
@@ -3708,7 +3710,7 @@
           </button>
           <button
             type="button"
-            class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+            class="rounded-none border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
             aria-disabled={bannerBusy || saving}
             onclick={(event) => {
               if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
@@ -3722,7 +3724,7 @@
           <button
             bind:this={pauseRedirectBtnEl}
             type="button"
-            class="rounded-lg px-3 py-2 text-xs font-medium text-amber-300/80 transition-colors hover:bg-amber-950/40 hover:text-amber-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+            class="rounded-none px-3 py-2 text-xs font-medium text-amber-300/80 transition-colors hover:bg-amber-950/40 hover:text-amber-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
             aria-disabled={bannerBusy || saving}
             aria-busy={bannerAction === 'pause' || undefined}
             onclick={(event) => {
@@ -3747,7 +3749,7 @@
       Boolean(feed.cookie_header_unreadable)}
     <section
       aria-labelledby="feed-suspension-banner-heading"
-      class="mb-6 rounded-xl border px-5 py-4 shadow-sm {isGone410
+      class="mb-6 rounded-none border px-5 py-4 shadow-sm {isGone410
         ? 'border-rose-500/30 bg-rose-950/25'
         : 'border-amber-500/30 bg-amber-950/25'}"
     >
@@ -3818,7 +3820,7 @@
           {/if}
 
           {#if bannerError}
-            <p class="pt-1 text-xs text-error-300" role="alert">
+            <p class="pt-1 text-xs text-[var(--fmm-error-fg)]" role="alert">
               {bannerError}
             </p>
           {/if}
@@ -3829,7 +3831,7 @@
             {#if feed.source_type !== 'web_scrape'}
               <button
                 type="button"
-                class="rounded-lg bg-rose-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-rose-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+                class="rounded-none bg-rose-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-rose-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
                 aria-disabled={bannerBusy || saving || syncing}
                 aria-busy={bannerAction === 'discover' || undefined}
                 onclick={(event) => {
@@ -3856,7 +3858,7 @@
             {/if}
             <button
               type="button"
-              class="rounded-lg border border-rose-500/30 bg-rose-950/60 px-3.5 py-2 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              class="rounded-none border border-rose-500/30 bg-rose-950/60 px-3.5 py-2 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
               aria-disabled={bannerBusy || saving}
               onclick={(event) => {
                 if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
@@ -3872,7 +3874,7 @@
           {:else if isCredentialsUnreadable}
             <button
               type="button"
-              class="rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              class="rounded-none bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
               aria-disabled={bannerBusy || saving}
               onclick={(event) => {
                 if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
@@ -3886,7 +3888,7 @@
           {:else}
             <button
               type="button"
-              class="rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              class="rounded-none bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
               aria-disabled={bannerBusy || saving || syncing}
               aria-busy={syncing || undefined}
               onclick={(event) => {
@@ -3908,7 +3910,7 @@
             {#if feed.source_type !== 'web_scrape'}
               <button
                 type="button"
-                class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+                class="rounded-none border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
                 aria-disabled={bannerBusy || saving || syncing}
                 aria-busy={bannerAction === 'discover' || undefined}
                 onclick={(event) => {
@@ -3935,7 +3937,7 @@
             {/if}
             <button
               type="button"
-              class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              class="rounded-none border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
               aria-disabled={bannerBusy || saving}
               onclick={(event) => {
                 if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
@@ -3950,7 +3952,7 @@
           <button
             bind:this={pauseRedirectBtnEl}
             type="button"
-            class="rounded-lg px-3 py-2 text-xs font-medium transition-colors aria-disabled:cursor-not-allowed aria-disabled:opacity-60 {isGone410
+            class="rounded-none px-3 py-2 text-xs font-medium transition-colors aria-disabled:cursor-not-allowed aria-disabled:opacity-60 {isGone410
               ? 'text-rose-200/80 hover:bg-rose-950/40 hover:text-rose-100'
               : 'text-amber-300/80 hover:bg-amber-950/40 hover:text-amber-200'}"
             aria-disabled={bannerBusy || saving}
@@ -3971,7 +3973,7 @@
 
   {#if pageData.showHiddenContent}
     <div
-      class="mb-6 overflow-hidden rounded-sm border"
+      class="mb-6 overflow-hidden rounded-none border"
       style="border-color: color-mix(in oklch, var(--color-secondary-500) 18%, transparent); background: linear-gradient(135deg, color-mix(in oklch, var(--color-secondary-500) 14%, transparent), color-mix(in oklch, var(--color-primary-500) 8%, transparent));"
     >
       <div
@@ -3979,7 +3981,7 @@
       >
         <div class="flex min-w-0 items-start gap-3">
           <div
-            class="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
+            class="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-none"
             style="background: color-mix(in oklch, var(--color-secondary-500) 16%, transparent); color: var(--color-secondary-300);"
           >
             <svg
@@ -3997,7 +3999,7 @@
             </svg>
           </div>
           <div class="min-w-0">
-            <p class="text-sm font-semibold text-surface-50">
+            <p class="text-sm font-semibold text-[var(--fmm-ink)]">
               Auto-hidden review · {totalHiddenArticles}
               {totalHiddenArticles === 1 ? 'article' : 'articles'}
             </p>
@@ -4022,7 +4024,7 @@
           </a>
           <span
             class="inline-flex items-center gap-1 px-2 py-1 font-medium"
-            style="border-radius: 2px; background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-200);"
+            style="border-radius: 0; background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-200);"
           >
             Boost removes it from this view
           </span>
@@ -4041,7 +4043,7 @@
       {#if saveError && !showPreviewDrawer}
         <p
           id="feed-settings-error"
-          class="mb-4 text-sm text-error-300"
+          class="mb-4 text-sm text-[var(--fmm-error-fg)]"
           role="alert"
         >
           {saveError}
@@ -4070,16 +4072,16 @@
         {#if isSelectingCandidate}
           <div class="space-y-3 md:col-span-2">
             <div
-              class="flex items-start justify-between gap-3 rounded-sm border border-white/10 bg-white/5 px-3 py-2.5 text-xs text-surface-200"
+              class="flex items-start justify-between gap-3 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2.5 text-xs text-[var(--fmm-ink-secondary)]"
             >
               <div class="min-w-0">
-                <p class="font-semibold text-surface-100">
+                <p class="font-semibold text-[var(--fmm-ink)]">
                   {urlCandidates.length === 1
                     ? '1 feed found'
                     : `Multiple feeds found (${urlCandidates.length})`}
                 </p>
                 <p
-                  class="mt-0.5 truncate text-surface-300"
+                  class="mt-0.5 truncate text-[var(--fmm-ink-muted)]"
                   title={submittedDiscoveryUrl}
                 >
                   Choose a stream from {submittedDiscoveryUrl}
@@ -4088,7 +4090,7 @@
               <button
                 bind:this={changeCandidateUrlBtnEl}
                 type="button"
-                class="shrink-0 text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+                class="shrink-0 text-xs font-medium text-[var(--fmm-accent-fg)] underline underline-offset-2 hover:text-primary-200"
                 aria-disabled={saving}
                 onclick={(event) => {
                   if (guardAriaDisabledClick(event, saving)) return;
@@ -4106,18 +4108,20 @@
               aria-busy={saving || undefined}
               aria-disabled={saving ? 'true' : undefined}
             >
-              <legend class="mb-1 block text-sm font-medium text-surface-200">
+              <legend
+                class="mb-1 block text-sm font-medium text-[var(--fmm-ink-secondary)]"
+              >
                 Select a feed stream
               </legend>
               {#each urlCandidates as candidate (candidate.url)}
                 {@const isSelected = selectedCandidateUrl === candidate.url}
                 {@const isSubscribed = Boolean(candidate.alreadySubscribed)}
                 <label
-                  class="flex items-start gap-3 rounded-sm border p-3 transition {isSubscribed
-                    ? 'cursor-not-allowed border-white/10 bg-white/[0.03] opacity-60'
+                  class="flex items-start gap-3 rounded-none border p-3 transition {isSubscribed
+                    ? 'cursor-not-allowed border-[var(--fmm-rule)] bg-[var(--fmm-surface)] opacity-60'
                     : isSelected
-                      ? 'cursor-pointer border-primary-400/60 bg-primary-500/12'
-                      : 'cursor-pointer border-white/10 bg-white/5 hover:border-white/25'}"
+                      ? 'cursor-pointer border-primary-400/60 bg-[var(--fmm-surface-active)]'
+                      : 'cursor-pointer border-[var(--fmm-rule)] bg-[var(--fmm-surface)] hover:border-[var(--fmm-rule)]'}"
                 >
                   <input
                     type="radio"
@@ -4144,24 +4148,24 @@
                   />
                   <span class="min-w-0 flex-1">
                     <span class="flex flex-wrap items-center gap-2">
-                      <span class="font-medium text-sm text-surface-100">
+                      <span class="font-medium text-sm text-[var(--fmm-ink)]">
                         {candidate.title}
                       </span>
                       <span
-                        class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-surface-200"
+                        class="rounded-none bg-[var(--fmm-surface-hover)] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[var(--fmm-ink-secondary)]"
                       >
                         {formatBadgeLabel(candidate.format ?? candidate.type)}
                       </span>
                       {#if candidate.streamLabel}
                         <span
-                          class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary-200"
+                          class="rounded-none bg-[var(--fmm-surface-active)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--fmm-accent-fg)]"
                         >
                           {candidate.streamLabel}
                         </span>
                       {/if}
                       {#if isSubscribed}
                         <span
-                          class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
+                          class="rounded-none bg-[var(--fmm-warning-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--fmm-warning-fg)]"
                         >
                           Subscribed
                         </span>
@@ -4169,17 +4173,19 @@
                     </span>
                     {#if candidate.description}
                       <span
-                        class="mt-1 block line-clamp-2 text-xs text-surface-200"
+                        class="mt-1 block line-clamp-2 text-xs text-[var(--fmm-ink-secondary)]"
                       >
                         {candidate.description}
                       </span>
                     {/if}
-                    <span class="mt-1 block break-all text-xs text-surface-300">
+                    <span
+                      class="mt-1 block break-all text-xs text-[var(--fmm-ink-muted)]"
+                    >
                       {candidate.url}
                     </span>
                     {#if candidate.redirectedFromUrl}
                       <span
-                        class="mt-1 block truncate text-xs text-surface-400"
+                        class="mt-1 block truncate text-xs text-[var(--fmm-ink-muted)]"
                         title="Redirected from {candidate.redirectedFromUrl}"
                       >
                         Redirected from {candidate.redirectedFromUrl}
@@ -4192,7 +4198,7 @@
 
             {#if allCandidatesSubscribed}
               <p
-                class="rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+                class="rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-3 py-2 text-xs text-[var(--fmm-warning-fg)]"
                 role="status"
               >
                 You're already subscribed to every other feed discovered at this
@@ -4231,7 +4237,7 @@
                   : undefined}
               />
             </label>
-            <p class="mt-1 text-xs text-surface-300">
+            <p class="mt-1 text-xs text-[var(--fmm-ink-muted)]">
               Supports websites, GitHub, YouTube, Mastodon (<code>
                 @user@domain
               </code>), or <code>feed://</code> URLs.
@@ -4344,7 +4350,7 @@
           />
           <span
             id="feed-auto-mark-read-days-help"
-            class="mt-1 block text-xs text-surface-300"
+            class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
           >
             Leave blank for global default, or enter 0 for Never (1–365 days).
           </span>
@@ -4376,7 +4382,7 @@
               Hide from global stream{@render dirtyBadge(hideGloballyDirty)}
             </span>
           </label>
-          <p class="text-xs" style="color: var(--color-surface-300);">
+          <p class="text-xs" style="color: var(--fmm-ink-muted);">
             Keep polling in the background, but omit articles from unscoped
             global views, unread totals, and digests.
           </p>
@@ -4387,13 +4393,13 @@
             {#if isSnoozed && snoozedUntil !== null}
               <span
                 class="text-xs font-medium"
-                style="color: var(--color-warning-300);"
+                style="color: var(--fmm-warning-fg);"
               >
                 Snoozed until {formatSnoozedUntil(snoozedUntil)}
               </span>
             {/if}
           </div>
-          <p class="text-xs" style="color: var(--color-surface-300);">
+          <p class="text-xs" style="color: var(--fmm-ink-muted);">
             Temporarily hide this feed from unscoped global views, unread
             totals, and digests. It automatically resumes when the snooze
             expires.
@@ -4428,7 +4434,7 @@
             {#if isSnoozed}
               <button
                 type="button"
-                class="btn preset-tonal-warning border border-warning-500/40 min-h-7 px-3 py-1 text-xs"
+                class="btn preset-tonal-warning border border-[var(--fmm-warning-border)] min-h-7 px-3 py-1 text-xs"
                 aria-disabled={snoozeBusy || saving ? 'true' : undefined}
                 aria-busy={snoozeBusy}
                 onclick={(event) => {
@@ -4471,11 +4477,11 @@
             </span>
           </label>
           {#if !pageData.proxyAvailable}
-            <p class="text-xs" style="color: var(--color-surface-300);">
+            <p class="text-xs" style="color: var(--fmm-ink-muted);">
               Proxy fetching is not enabled on this server.
             </p>
           {:else if useProxy && hasConfiguredSensitiveHeaders}
-            <p class="text-xs" style="color: var(--color-warning-300);">
+            <p class="text-xs" style="color: var(--fmm-warning-fg);">
               Direct requests are used automatically while Basic Auth or Cookie
               headers are configured so credentials are not stripped by the
               proxy.
@@ -4498,7 +4504,7 @@
               )}
             </span>
           </label>
-          <p class="text-xs" style="color: var(--color-surface-300);">
+          <p class="text-xs" style="color: var(--fmm-ink-muted);">
             Queue background publisher extraction for summary-only articles.
           </p>
         </div>
@@ -4531,7 +4537,7 @@
           <span
             id="feed-css-selector-help"
             class="mt-1 block text-xs"
-            style="color: var(--color-surface-300);"
+            style="color: var(--fmm-ink-muted);"
           >
             Tried before Readability when extracting publisher pages. Leave
             blank to use automatic Readability extraction.
@@ -4540,14 +4546,14 @@
 
         {#if feed.source_type === 'web_scrape'}
           <div
-            class="rounded-sm border border-primary-400/25 bg-primary-500/8 p-4 md:col-span-2"
+            class="rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] p-4 md:col-span-2"
           >
             <div class="mb-4 flex flex-wrap items-start justify-between gap-2">
               <div>
-                <h2 class="text-sm font-semibold text-surface-100">
+                <h2 class="text-sm font-semibold text-[var(--fmm-ink)]">
                   Web Page Scrape Selectors
                 </h2>
-                <p class="mt-0.5 text-xs text-surface-300">
+                <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
                   CSS selectors used to extract items from this HTML page on
                   each poll.
                 </p>
@@ -4692,7 +4698,7 @@
             {#if scrapePreviewError}
               <p
                 role="alert"
-                class="mt-3 rounded-sm border border-error-500/30 bg-error-500/10 px-3 py-2 text-xs text-error-300"
+                class="mt-3 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] px-3 py-2 text-xs text-[var(--fmm-error-fg)]"
               >
                 {scrapePreviewError}
               </p>
@@ -4700,9 +4706,9 @@
 
             {#if scrapePreviewCandidate}
               <div
-                class="mt-3 rounded-sm border border-white/10 bg-black/20 p-3 text-xs"
+                class="mt-3 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] p-3 text-xs"
               >
-                <p class="font-medium text-primary-200">
+                <p class="font-medium text-[var(--fmm-accent-fg)]">
                   Preview: {scrapePreviewCandidate.totalItems} item{scrapePreviewCandidate.totalItems ===
                   1
                     ? ''
@@ -4717,13 +4723,15 @@
                           href={sampleItem.url}
                           target="_blank"
                           rel="noopener noreferrer"
-                          class="min-w-0 flex-1 truncate text-surface-100 hover:text-primary-300 hover:underline"
+                          class="min-w-0 flex-1 truncate text-[var(--fmm-ink)] hover:text-primary-300 hover:underline"
                           title={sampleItem.title}
                         >
                           {sampleItem.title}
                         </a>
                         {#if sampleItem.publishedAt !== null}
-                          <span class="shrink-0 text-[11px] text-surface-400">
+                          <span
+                            class="shrink-0 text-[11px] text-[var(--fmm-ink-muted)]"
+                          >
                             {formatPreviewPostDate(sampleItem.publishedAt)}
                           </span>
                         {/if}
@@ -4737,13 +4745,13 @@
         {/if}
 
         <div
-          class="rounded-sm border border-white/10 bg-white/[0.03] p-4 md:col-span-2"
+          class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-4 md:col-span-2"
         >
           <div class="mb-4">
-            <h2 class="text-sm font-semibold text-surface-100">
+            <h2 class="text-sm font-semibold text-[var(--fmm-ink)]">
               Authentication &amp; Request Headers
             </h2>
-            <p class="mt-0.5 text-xs text-surface-300">
+            <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
               Passwords and cookies are encrypted at rest and omitted from OPML
               exports. Leave secret fields blank to keep saved values.
             </p>
@@ -4796,10 +4804,10 @@
                 {#if feed.has_auth_password || feed.auth_password_unreadable}
                   <div class="flex items-center gap-2">
                     <span
-                      class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                      class="rounded-none px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
                       style={clearAuthPassword || feed.auth_password_unreadable
-                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);'
-                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);'}
+                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--fmm-warning-fg);'
+                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--fmm-success-fg);'}
                     >
                       {clearAuthPassword
                         ? 'Will clear on save'
@@ -4808,9 +4816,9 @@
                           : 'Saved ••••••••'}
                     </span>
                     <ToggleButton
-                      class="rounded-sm border px-2 py-0.5 text-xs font-medium transition"
-                      pressedClass="border-warning-400/45 bg-warning-500/20 text-warning-200"
-                      unpressedClass="border-error-400/35 bg-error-500/10 text-error-300 hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
+                      class="rounded-none border px-2 py-0.5 text-xs font-medium transition"
+                      pressedClass="border-warning-400/45 bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]"
+                      unpressedClass="border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)] hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
                       pressed={clearAuthPassword}
                       label="Clear password"
                       disabled={saving}
@@ -4879,10 +4887,10 @@
                 {#if feed.has_cookie_header || feed.cookie_header_unreadable}
                   <div class="flex items-center gap-2">
                     <span
-                      class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                      class="rounded-none px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
                       style={clearCookieHeader || feed.cookie_header_unreadable
-                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);'
-                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);'}
+                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--fmm-warning-fg);'
+                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--fmm-success-fg);'}
                     >
                       {clearCookieHeader
                         ? 'Will clear on save'
@@ -4891,9 +4899,9 @@
                           : 'Saved ••••••••'}
                     </span>
                     <ToggleButton
-                      class="rounded-sm border px-2 py-0.5 text-xs font-medium transition"
-                      pressedClass="border-warning-400/45 bg-warning-500/20 text-warning-200"
-                      unpressedClass="border-error-400/35 bg-error-500/10 text-error-300 hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
+                      class="rounded-none border px-2 py-0.5 text-xs font-medium transition"
+                      pressedClass="border-warning-400/45 bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]"
+                      unpressedClass="border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)] hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
                       pressed={clearCookieHeader}
                       label="Clear cookie"
                       disabled={saving}
@@ -5007,8 +5015,8 @@
                 <div
                   id="feed-connection-test-status"
                   role="status"
-                  class="flex min-w-0 flex-1 items-center gap-2 rounded-sm border px-3 py-1.5 text-xs"
-                  style="border-color: color-mix(in oklch, var(--color-success-500) 35%, transparent); background: color-mix(in oklch, var(--color-success-500) 12%, transparent); color: var(--color-success-300);"
+                  class="flex min-w-0 flex-1 items-center gap-2 rounded-none border px-3 py-1.5 text-xs"
+                  style="border-color: color-mix(in oklch, var(--color-success-500) 35%, transparent); background: color-mix(in oklch, var(--color-success-500) 12%, transparent); color: var(--fmm-success-fg);"
                 >
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
@@ -5043,8 +5051,8 @@
                 <div
                   id="feed-connection-test-status"
                   role="alert"
-                  class="flex min-w-0 flex-1 items-center gap-2 rounded-sm border px-3 py-1.5 text-xs"
-                  style="border-color: color-mix(in oklch, var(--color-error-500) 35%, transparent); background: color-mix(in oklch, var(--color-error-500) 12%, transparent); color: var(--color-error-300);"
+                  class="flex min-w-0 flex-1 items-center gap-2 rounded-none border px-3 py-1.5 text-xs"
+                  style="border-color: color-mix(in oklch, var(--color-error-500) 35%, transparent); background: color-mix(in oklch, var(--color-error-500) 12%, transparent); color: var(--fmm-error-fg);"
                 >
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
@@ -5102,19 +5110,21 @@
           <span
             id="feed-remove-selector-help"
             class="mt-1 block text-xs"
-            style="color: var(--color-surface-300);"
+            style="color: var(--fmm-ink-muted);"
           >
             Strips matching nodes before HTML sanitization in both selector and
             Readability modes.
           </span>
         </label>
         <div
-          class="flex flex-col gap-3 rounded-sm border p-4 md:col-span-2 md:flex-row md:items-end md:justify-between"
-          style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent); background: color-mix(in oklch, var(--color-surface-900) 45%, transparent);"
+          class="flex flex-col gap-3 rounded-none border p-4 md:col-span-2 md:flex-row md:items-end md:justify-between"
+          style="border-color: var(--fmm-rule); background: var(--fmm-surface);"
         >
           <div class="min-w-0 flex-1">
             <label class="label block">
-              <span class="mb-1 block text-xs font-medium text-surface-200">
+              <span
+                class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+              >
                 Sample article for selector preview
               </span>
               {#if previewSampleArticles.length > 0}
@@ -5136,7 +5146,7 @@
                   {/each}
                 </select>
               {:else}
-                <p class="text-xs text-warning-300">
+                <p class="text-xs text-[var(--fmm-warning-fg)]">
                   No stored articles available yet. Refresh this feed to fetch
                   at least one article before previewing selectors.
                 </p>
@@ -5222,7 +5232,7 @@
           <span
             id="feed-block-rules-help"
             class="mt-1 block text-xs"
-            style="color: var(--color-surface-300);"
+            style="color: var(--fmm-ink-muted);"
           >
             One case-insensitive rule per line. Matching new items are hidden on
             ingest (overrides keep rules). Optional prefixes: <code>
@@ -5258,7 +5268,7 @@
           <span
             id="feed-keep-rules-help"
             class="mt-1 block text-xs"
-            style="color: var(--color-surface-300);"
+            style="color: var(--fmm-ink-muted);"
           >
             One case-insensitive rule per line. When set, new items must match
             at least one rule to stay visible.
@@ -5293,7 +5303,7 @@
           <span
             id="feed-mark-read-rules-help"
             class="mt-1 block text-xs"
-            style="color: var(--color-surface-300);"
+            style="color: var(--fmm-ink-muted);"
           >
             One case-insensitive rule per line. Matching visible new items are
             marked read on ingest while remaining searchable. Optional prefixes:
@@ -5330,7 +5340,7 @@
           <span
             id="feed-auto-save-rules-help"
             class="mt-1 block text-xs"
-            style="color: var(--color-surface-300);"
+            style="color: var(--fmm-ink-muted);"
           >
             One case-insensitive rule per line. Matching visible new items are
             saved automatically on ingest and stay unread (overrides mark-read
@@ -5340,33 +5350,38 @@
         </label>
         {#if validatedBlogrollUrl}
           <div
-            class="flex flex-col gap-3 rounded-sm border p-4 md:col-span-2 md:flex-row md:items-center md:justify-between"
-            style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent); background: color-mix(in oklch, var(--color-surface-900) 45%, transparent);"
+            class="flex flex-col gap-3 rounded-none border p-4 md:col-span-2 md:flex-row md:items-center md:justify-between"
+            style="border-color: var(--fmm-rule); background: var(--fmm-surface);"
           >
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
-                <p class="text-sm font-medium text-surface-100">Blogroll</p>
+                <p class="text-sm font-medium text-[var(--fmm-ink)]">
+                  Blogroll
+                </p>
                 {#if isBlogrollFollowed}
                   <span
-                    class="rounded-sm bg-success-500/15 px-1.5 py-0.5 text-[11px] font-medium text-success-300"
+                    class="rounded-none border border-[var(--fmm-success-border)] bg-[var(--fmm-success-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--fmm-success-fg)]"
                   >
                     Following
                   </span>
                 {/if}
               </div>
               <p
-                class="mt-0.5 truncate text-xs text-surface-300"
+                class="mt-0.5 truncate text-xs text-[var(--fmm-ink-muted)]"
                 title={validatedBlogrollUrl}
               >
                 {validatedBlogrollUrl}
               </p>
               {#if blogrollFollowNotice}
-                <p class="mt-1 text-xs text-success-300" role="status">
+                <p
+                  class="mt-1 text-xs text-[var(--fmm-success-fg)]"
+                  role="status"
+                >
                   {blogrollFollowNotice}
                 </p>
               {/if}
               {#if blogrollFollowError}
-                <p class="mt-1 text-xs text-error-300" role="alert">
+                <p class="mt-1 text-xs text-[var(--fmm-error-fg)]" role="alert">
                   {blogrollFollowError}
                 </p>
               {/if}
@@ -5476,7 +5491,7 @@
           {#if saveSuccess}
             <span
               id="feed-settings-saved"
-              class="text-sm text-success-400"
+              class="text-sm text-[var(--fmm-success-fg)]"
               role="status"
               in:fade
             >
@@ -5489,7 +5504,7 @@
             bind:this={clearButtonEl}
             type="button"
             class="btn action-btn"
-            style="border-color: color-mix(in oklch, var(--color-warning-500) 20%, transparent); background: color-mix(in oklch, var(--color-warning-500) 10%, transparent); color: var(--color-warning-300);"
+            style="border-color: color-mix(in oklch, var(--color-warning-500) 20%, transparent); background: color-mix(in oklch, var(--color-warning-500) 10%, transparent); color: var(--fmm-warning-fg);"
             aria-disabled={clearing || deleting}
             aria-busy={clearing}
             onclick={(event) => {
@@ -5651,7 +5666,7 @@
     <div
       bind:this={previewDrawerEl}
       class="flex h-full w-full max-w-2xl flex-col overflow-hidden border-l shadow-2xl"
-      style="background: var(--color-surface-950, #0d1117); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent);"
+      style="background: var(--color-surface-950, #0d1117); border-color: var(--fmm-rule);"
       role="dialog"
       aria-modal="true"
       aria-labelledby="selector-preview-drawer-title"
@@ -5660,16 +5675,16 @@
     >
       <div
         class="flex items-start justify-between gap-4 border-b px-5 py-4"
-        style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
+        style="border-color: var(--fmm-rule);"
       >
         <div class="min-w-0">
           <h2
             id="selector-preview-drawer-title"
-            class="text-base font-bold text-surface-50"
+            class="text-base font-bold text-[var(--fmm-ink)]"
           >
             Live Selector Preview
           </h2>
-          <p class="mt-0.5 truncate text-xs text-surface-300">
+          <p class="mt-0.5 truncate text-xs text-[var(--fmm-ink-muted)]">
             Test inclusion and removal selectors without mutating stored
             articles.
           </p>
@@ -5686,11 +5701,13 @@
 
       <div
         class="space-y-3 border-b px-5 py-4"
-        style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent); background: color-mix(in oklch, var(--color-surface-900) 60%, transparent);"
+        style="border-color: var(--fmm-rule); background: var(--fmm-surface);"
       >
         {#if previewSampleArticles.length > 0}
           <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               Stored article
             </span>
             <select
@@ -5717,7 +5734,9 @@
 
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               CSS Selector Rules
             </span>
             <input
@@ -5742,7 +5761,9 @@
             />
           </label>
           <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
               Remove Elements Selector
             </span>
             <input
@@ -5789,7 +5810,7 @@
             <ToggleButton
               bind:buttonEl={previewModeToggleEl}
               class="btn px-3 py-1.5 text-xs"
-              pressedClass="border border-primary-400/45 bg-primary-500/20 text-primary-100"
+              pressedClass="border border-primary-400/45 bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]"
               unpressedClass="preset-tonal"
               pressed={showPreviewHtmlSource}
               label="Sanitized HTML"
@@ -5838,7 +5859,7 @@
           <div
             id="selector-preview-save-error"
             role="alert"
-            class="mb-4 rounded-sm border px-3 py-2.5 text-sm text-error-300"
+            class="mb-4 rounded-none border px-3 py-2.5 text-sm text-[var(--fmm-error-fg)]"
             style="background: color-mix(in oklch, var(--color-error-500) 10%, transparent); border-color: color-mix(in oklch, var(--color-error-500) 24%, transparent);"
           >
             {saveError}
@@ -5847,7 +5868,7 @@
         {#if previewError}
           <div
             role="alert"
-            class="mb-4 rounded-sm border px-3 py-2.5 text-sm text-error-300"
+            class="mb-4 rounded-none border px-3 py-2.5 text-sm text-[var(--fmm-error-fg)]"
             style="background: color-mix(in oklch, var(--color-error-500) 10%, transparent); border-color: color-mix(in oklch, var(--color-error-500) 24%, transparent);"
           >
             {previewError}
@@ -5855,16 +5876,16 @@
         {/if}
 
         {#if previewLoading && !previewResult}
-          <p class="text-sm text-surface-300" role="status">
+          <p class="text-sm text-[var(--fmm-ink-muted)]" role="status">
             Fetching publisher page and evaluating selectors…
           </p>
         {:else if previewResult}
           <div class="mb-4 flex flex-wrap items-center gap-2 text-xs">
             <span
-              class="rounded-sm px-2 py-1 font-semibold"
+              class="rounded-none px-2 py-1 font-semibold"
               style={previewResult.usedFallback
-                ? 'background: color-mix(in oklch, var(--color-warning-500) 16%, transparent); color: var(--color-warning-300);'
-                : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);'}
+                ? 'background: color-mix(in oklch, var(--color-warning-500) 16%, transparent); color: var(--fmm-warning-fg);'
+                : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--fmm-success-fg);'}
             >
               {#if previewResult.mode === 'selector'}
                 CSS Selector Mode
@@ -5877,17 +5898,17 @@
               {/if}
             </span>
             <span
-              class="rounded-sm border border-white/10 bg-white/5 px-2 py-1 text-surface-200"
+              class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-2 py-1 text-[var(--fmm-ink-secondary)]"
             >
               Selector matches: <strong>{previewResult.selectorMatches}</strong>
             </span>
             <span
-              class="rounded-sm border border-white/10 bg-white/5 px-2 py-1 text-surface-200"
+              class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-2 py-1 text-[var(--fmm-ink-secondary)]"
             >
               Removed: <strong>{previewResult.removedMatches}</strong>
             </span>
             <span
-              class="rounded-sm border border-white/10 bg-white/5 px-2 py-1 text-surface-200"
+              class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-2 py-1 text-[var(--fmm-ink-secondary)]"
             >
               Plain text:
               <strong>
@@ -5896,20 +5917,20 @@
             </span>
           </div>
 
-          <div class="mb-3 border-b border-white/10 pb-3">
-            <h3 class="text-base font-semibold text-surface-50">
+          <div class="mb-3 border-b border-[var(--fmm-rule)] pb-3">
+            <h3 class="text-base font-semibold text-[var(--fmm-ink)]">
               {previewResult.title || previewResult.article.title}
             </h3>
-            <p class="mt-0.5 break-all text-xs text-surface-300">
+            <p class="mt-0.5 break-all text-xs text-[var(--fmm-ink-muted)]">
               {previewResult.finalUrl || previewResult.article.url}
             </p>
           </div>
 
           {#if showPreviewHtmlSource}
             <pre
-              class="overflow-x-auto rounded-sm border border-white/10 bg-black/40 p-3 font-mono text-xs text-surface-200 whitespace-pre-wrap break-words">{previewResult.content}</pre>
+              class="overflow-x-auto rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] p-3 font-mono text-xs text-[var(--fmm-ink-secondary)] whitespace-pre-wrap break-words">{previewResult.content}</pre>
           {:else}
-            <div class="article-prose max-w-none text-sm text-surface-100">
+            <div class="article-prose max-w-none text-sm text-[var(--fmm-ink)]">
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
               {@html previewResult.content}
             </div>

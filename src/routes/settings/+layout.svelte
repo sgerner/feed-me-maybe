@@ -7,7 +7,7 @@
   <h1 class="section-title">Settings</h1>
   <nav
     class="mt-5 mb-8 flex flex-wrap gap-x-5 gap-y-2 border-b pb-0"
-    style="border-color: color-mix(in oklch, var(--color-surface-100) 8%, transparent);"
+    style="border-color: var(--fmm-rule);"
     aria-label="Settings sections"
   >
     <a

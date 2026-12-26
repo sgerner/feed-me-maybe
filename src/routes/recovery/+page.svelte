@@ -423,29 +423,31 @@
         return {
           label: 'Auto-hidden',
           classes:
-            'border border-warning-400/35 bg-warning-500/15 text-warning-200',
+            'border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]',
         };
       case 'filter_rule':
         return {
           label: 'Filter rule',
           classes:
-            'border border-tertiary-400/35 bg-tertiary-500/15 text-tertiary-200',
+            'border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]',
         };
       case 'manual_hide':
         return {
           label: 'Manual',
           classes:
-            'border border-secondary-400/35 bg-secondary-500/15 text-secondary-200',
+            'border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface-hover)] text-[var(--fmm-ink-secondary)]',
         };
       case 'rejected':
         return {
           label: 'Rejected',
-          classes: 'border border-error-400/35 bg-error-500/15 text-error-200',
+          classes:
+            'border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)]',
         };
       case 'hide_on_open':
         return {
           label: 'Hidden on open',
-          classes: 'border border-white/15 bg-white/5 text-surface-200',
+          classes:
+            'border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-secondary)]',
         };
     }
   }
@@ -2500,7 +2502,7 @@
         </label>
         <svg
           aria-hidden="true"
-          class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-surface-300"
+          class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--fmm-ink-muted)]"
           xmlns="http://www.w3.org/2000/svg"
           width="18"
           height="18"
@@ -2565,7 +2567,7 @@
         <button
           type="button"
           data-kind-filter="hidden"
-          class="inline-flex items-center gap-1.5 rounded-full border border-secondary-400/45 bg-secondary-500/20 px-3 py-1.5 text-xs font-semibold text-secondary-100 transition"
+          class="inline-flex items-center gap-1.5 rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-3 py-1.5 text-xs font-semibold text-[var(--fmm-accent-fg)] transition"
           aria-pressed={true}
           onclick={(event) =>
             handleReasonChange('actionable', event.currentTarget)}
@@ -2580,17 +2582,17 @@
         <button
           type="button"
           data-reason-filter={option.value}
-          class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition {isActive
-            ? 'border-secondary-400/45 bg-secondary-500/20 text-secondary-100'
-            : 'border-white/10 bg-white/5 text-surface-300 hover:border-white/20 hover:text-surface-100'}"
+          class="inline-flex items-center gap-1.5 rounded-none border px-3 py-1.5 text-xs font-semibold transition {isActive
+            ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
+            : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-muted)] hover:border-[var(--fmm-rule-strong)] hover:text-[var(--fmm-ink)]'}"
           aria-pressed={isActive}
           onclick={() => handleReasonChange(option.value)}
         >
           <span>{option.label}</span>
           <span
-            class="rounded-full px-1.5 py-0.5 text-[11px] leading-none {isActive
-              ? 'bg-secondary-400/25 text-secondary-100'
-              : 'bg-white/10 text-surface-300'}"
+            class="rounded-none px-1.5 py-0.5 text-[11px] leading-none tabular-nums {isActive
+              ? 'bg-[var(--fmm-canvas)] text-[var(--fmm-accent-fg)]'
+              : 'bg-[var(--fmm-surface-hover)] text-[var(--fmm-ink-muted)]'}"
           >
             {count}
           </span>
@@ -2603,16 +2605,16 @@
     <div
       bind:this={offlineBannerEl}
       data-offline-banner
-      class="mb-6 flex flex-col gap-3 rounded-2xl border border-secondary-400/30 bg-secondary-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
+      class="mb-6 flex flex-col gap-3 rounded-none border border-secondary-400/30 bg-secondary-500/10 p-4 text-sm text-[var(--fmm-ink)] sm:flex-row sm:items-center sm:justify-between"
       role="status"
     >
       <div class="flex flex-wrap items-start gap-3 sm:items-center">
         <span
-          class="inline-flex flex-none items-center rounded-full border border-secondary-400/30 bg-secondary-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-secondary-200"
+          class="inline-flex flex-none items-center rounded-none border border-secondary-400/30 bg-secondary-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-secondary-200"
         >
           Offline cache
         </span>
-        <p class="leading-relaxed text-surface-200">
+        <p class="leading-relaxed text-[var(--fmm-ink-secondary)]">
           {#if browserOffline}
             You’re offline. Showing cached recovery items from this device. Live
             restores and preference archiving resume once you reconnect.
@@ -2658,7 +2660,7 @@
 
   {#if errorMessage && !nextCursor && articles.length === 0}
     <div class="glass-card p-8 text-center">
-      <p class="text-error-300" role="alert">{errorMessage}</p>
+      <p class="text-[var(--fmm-error-fg)]" role="alert">{errorMessage}</p>
       <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
         {#if recoveryUnauthorized}
           <a
@@ -2706,9 +2708,11 @@
       class="glass-card p-10 text-center focus:outline-none"
     >
       {#if errorMessage}
-        <p class="mb-3 text-sm text-error-300" role="alert">{errorMessage}</p>
+        <p class="mb-3 text-sm text-[var(--fmm-error-fg)]" role="alert">
+          {errorMessage}
+        </p>
       {/if}
-      <p class="text-lg font-semibold text-surface-100" role="status">
+      <p class="text-lg font-semibold text-[var(--fmm-ink)]" role="status">
         {emptyState.heading}
       </p>
       <p class="section-subtitle mt-2">
@@ -2745,17 +2749,17 @@
       <!-- Batch Selection & Restore Bar -->
       <div
         class="sticky -top-3 z-20 -mt-2 mb-3 pt-2 md:-top-8 md:pt-3"
-        style="background: linear-gradient(to bottom, var(--body-background-color-dark, var(--color-surface-950)) 82%, transparent);"
+        style="background: linear-gradient(to bottom, var(--fmm-canvas) 82%, transparent);"
       >
         <div
-          class="glass-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 shadow-lg md:px-5"
-          style="background-color: var(--color-surface-950);"
+          class="glass-card flex flex-wrap items-center justify-between gap-3 border-[var(--fmm-rule-strong)] px-4 py-3 md:px-5"
+          style="background-color: var(--fmm-surface);"
           role="region"
           aria-label="Batch selection actions"
         >
           <div class="flex flex-wrap items-center gap-3">
             <label
-              class="inline-flex cursor-pointer items-center gap-2.5 text-sm font-medium text-surface-100"
+              class="inline-flex cursor-pointer items-center gap-2.5 text-sm font-medium text-[var(--fmm-ink)]"
               for="select-all-recovery"
             >
               <input
@@ -2777,7 +2781,7 @@
               </span>
             </label>
             {#if selectedCount > 0}
-              <span class="text-xs text-surface-300">
+              <span class="text-xs text-[var(--fmm-ink-muted)]">
                 {selectedCount} selected{#if selectedCount >= MAX_BATCH_RESTORE}
                   (limit reached){/if}
               </span>
@@ -2805,7 +2809,7 @@
               id="batch-boost-button"
               bind:this={batchBoostButtonEl}
               type="button"
-              class="inline-flex items-center gap-2 rounded-sm border border-primary-500/30 bg-primary-500/10 px-3.5 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {isBatchRestoreInactive
+              class="inline-flex items-center gap-2 rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-3.5 py-2 text-sm font-semibold text-[var(--fmm-accent-fg)] transition hover:border-primary-400/60 hover:bg-[var(--fmm-surface-active)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {isBatchRestoreInactive
                 ? 'cursor-not-allowed'
                 : ''}"
               aria-busy={batchRestoring && batchActionType === 'boost'}
@@ -2955,11 +2959,11 @@
               </div>
               <div class="min-w-0 flex-1">
                 <div
-                  class="mb-2 flex flex-wrap items-center gap-2 text-xs text-surface-300"
+                  class="mb-2 flex flex-wrap items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
                 >
                   <span
                     data-hide-reason={reason}
-                    class="rounded-full px-2.5 py-0.5 font-medium {badge.classes}"
+                    class="rounded-none px-2.5 py-0.5 font-medium {badge.classes}"
                   >
                     {badge.label}
                   </span>
@@ -2973,7 +2977,7 @@
                 </div>
                 <a
                   id="recovery-title-{article.id}"
-                  class="block font-semibold text-surface-100 no-underline transition hover:text-primary-300"
+                  class="block font-semibold text-[var(--fmm-ink)] no-underline transition hover:text-primary-300"
                   href={recoveryArticleHref(article.id)}
                   onfocus={() => {
                     focusedArticleId = article.id;
@@ -2991,7 +2995,7 @@
                 {#if summaryText}
                   <p
                     data-recovery-summary
-                    class="mt-1.5 line-clamp-2 text-sm leading-relaxed text-surface-300"
+                    class="mt-1.5 line-clamp-2 text-sm leading-relaxed text-[var(--fmm-ink-muted)]"
                   >
                     {summaryText}
                   </p>
@@ -3012,7 +3016,7 @@
                 {#if reason === 'filter_rule' && article.filterRuleMatch}
                   <p
                     data-filter-rule-match
-                    class="mt-1.5 text-xs text-surface-300"
+                    class="mt-1.5 text-xs text-[var(--fmm-ink-muted)]"
                   >
                     <span class="font-medium text-tertiary-200">
                       {article.filterRuleType === 'keep'
@@ -3024,7 +3028,7 @@
                           : 'Matched block rule:'}
                     </span>
                     <code
-                      class="ml-1 rounded bg-white/5 px-1.5 py-0.5 font-mono text-[11px] text-surface-100"
+                      class="ml-1 rounded-none bg-[var(--fmm-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--fmm-ink)]"
                     >
                       {article.filterRuleMatch}
                     </code>
@@ -3037,7 +3041,7 @@
                       target="_blank"
                       rel="noopener noreferrer"
                       aria-label="Open source for {article.title}"
-                      class="inline-flex min-h-6 items-center gap-1 py-0.5 text-primary-300 underline decoration-primary-400/30 underline-offset-2 hover:text-primary-200"
+                      class="inline-flex min-h-6 items-center gap-1 py-0.5 text-[var(--fmm-accent-fg)] underline decoration-primary-400/30 underline-offset-2 hover:text-primary-200"
                     >
                       <span>Open source</span><span aria-hidden="true">↗</span>
                     </a>
@@ -3067,9 +3071,7 @@
                 <button
                   type="button"
                   id="boost-{article.id}"
-                  class="inline-flex items-center gap-2 rounded-sm border px-3.5 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbsUp
-                    ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
-                    : 'border-primary-500/20 bg-primary-500/10'} {isRowPending
+                  class="inline-flex items-center gap-2 rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-3.5 py-2 text-sm font-semibold text-[var(--fmm-accent-fg)] transition hover:border-primary-400/60 hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {isRowPending
                     ? 'cursor-not-allowed'
                     : ''}"
                   aria-label={isRowBoosting

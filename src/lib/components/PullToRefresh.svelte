@@ -257,16 +257,16 @@
 >
   <div
     class={'flex items-center justify-center overflow-hidden transition-all duration-200' +
-      (bannerHeight > 0 ? ' border-b border-surface-800/70' : '') +
+      (bannerHeight > 0 ? ' border-b border-[var(--fmm-rule)]' : '') +
       (mobileOnly ? ' md:hidden' : '')}
     aria-hidden="true"
     style="height: {bannerHeight}px; opacity: {bannerOpacity};"
   >
     <div
-      class={'flex items-center gap-2.5 ' +
-        (browserOffline && !isSyncing
-          ? 'text-warning-400'
-          : 'text-surface-200')}
+      class="flex items-center gap-2.5"
+      style={browserOffline && !isSyncing
+        ? 'color: var(--fmm-warning-fg);'
+        : 'color: var(--fmm-ink-secondary);'}
     >
       {#if isSyncing}
         <svg

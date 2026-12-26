@@ -46,7 +46,7 @@
     onpointerup={(event) => event.stopPropagation()}
     onclick={(event) => event.stopPropagation()}
   >
-    <span class="font-medium text-surface-400">Hidden by:</span>
+    <span class="font-medium text-[var(--fmm-ink-muted)]">Hidden by:</span>
     {#each features as feature (`${feature.type}|${feature.label}|${feature.id}`)}
       {@const typeLabel = formatPreferenceType(feature.type, 'negative')}
       {@const displayLabel = formatPreferenceLabel(feature.label, feature.type)}
@@ -56,15 +56,16 @@
         data-attribution-chip
         data-attribution-active={feature.active ? 'true' : 'false'}
         data-pref-id={feature.id}
-        class="inline-flex items-center rounded border py-0.5 {feature.active
-          ? 'gap-1.5 border-warning-500/30 bg-warning-500/10 pl-2 pr-1 text-warning-200'
-          : 'gap-1 border-surface-400/20 bg-surface-500/10 px-2 text-surface-300'}"
+        class="inline-flex items-center border py-0.5 {feature.active
+          ? 'gap-1.5 pl-2 pr-1'
+          : 'gap-1 border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] px-2 text-[var(--fmm-ink-muted)]'}"
+        style={feature.active
+          ? 'border-color: var(--fmm-warning-border); background: var(--fmm-warning-bg); color: var(--fmm-warning-fg);'
+          : undefined}
       >
         <a
           href={`/settings/memory?pref=${encodeURIComponent(feature.id)}`}
-          class="no-underline transition-colors hover:underline focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 {feature.active
-            ? 'hover:text-warning-100 focus-visible:ring-warning-400/70'
-            : 'hover:text-surface-100 focus-visible:ring-primary-400/60'}"
+          class="no-underline transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fmm-focus-ring)]"
           title={feature.active
             ? `Inspect "${typeLabel}: ${displayLabel}" in Memory settings`
             : `View archived preference "${typeLabel}: ${displayLabel}" in Memory settings`}
@@ -74,7 +75,8 @@
         {#if feature.active}
           <button
             type="button"
-            class="rounded px-1.5 py-0.5 text-[11px] font-semibold text-warning-200 transition-colors hover:bg-warning-500/20 hover:text-warning-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning-400/70 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+            class="px-1.5 py-0.5 text-[11px] font-semibold transition-colors hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fmm-focus-ring)] aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+            style="color: var(--fmm-warning-fg);"
             aria-disabled={isDisabled}
             aria-busy={isArchiving}
             aria-label={`Archive preference ${typeLabel}: ${displayLabel}`}
@@ -102,7 +104,9 @@
             {isArchiving ? 'Archiving…' : 'Archive'}
           </button>
         {:else}
-          <span class="text-[10px] uppercase tracking-wider text-surface-400">
+          <span
+            class="text-[10px] uppercase tracking-wider text-[var(--fmm-ink-muted)]"
+          >
             Archived
           </span>
         {/if}
@@ -111,7 +115,7 @@
     {#if showMemoryLink}
       <a
         href={memoryHref}
-        class="ml-auto whitespace-nowrap text-surface-300 no-underline transition-colors hover:text-surface-100 hover:underline focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60"
+        class="ml-auto whitespace-nowrap text-[var(--fmm-ink-muted)] no-underline transition-colors hover:text-[var(--fmm-ink)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fmm-focus-ring)]"
       >
         Memory settings →
       </a>

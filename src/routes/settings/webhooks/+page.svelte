@@ -1144,7 +1144,7 @@
   <section class="glass-card p-5 md:p-6" in:fly={{ y: 12, duration: 320 }}>
     <h2
       class="mb-4 flex items-center gap-2 text-sm font-semibold"
-      style="color: var(--color-surface-100);"
+      style="color: var(--fmm-ink);"
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"
@@ -1294,10 +1294,14 @@
         </label>
       </div>
 
-      <div class="space-y-2 rounded border border-white/10 bg-white/[0.02] p-3">
+      <div
+        class="space-y-2 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3"
+      >
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <span class="block text-xs font-semibold text-surface-200">
+            <span
+              class="block text-xs font-semibold text-[var(--fmm-ink-secondary)]"
+            >
               Encrypted Custom Headers (Optional)
             </span>
             <span class="block text-xs opacity-60">
@@ -1391,7 +1395,11 @@
       </fieldset>
 
       {#if addError}
-        <p id="webhook-add-error" class="text-sm text-error-300" role="alert">
+        <p
+          id="webhook-add-error"
+          class="text-sm text-[var(--fmm-error-fg)]"
+          role="alert"
+        >
           {addError}
         </p>
       {/if}
@@ -1430,7 +1438,7 @@
       id="active-webhooks-heading"
       tabindex="-1"
       class="mb-4 flex items-center gap-2 text-sm font-semibold"
-      style="color: var(--color-surface-100);"
+      style="color: var(--fmm-ink);"
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"
@@ -1449,7 +1457,7 @@
 
     {#if actionError}
       <p
-        class="mb-3 rounded border border-error-500/30 bg-error-500/10 px-3 py-2 text-sm text-error-300"
+        class="mb-3 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] px-3 py-2 text-sm text-[var(--fmm-error-fg)]"
         role="alert"
       >
         {actionError}
@@ -1465,42 +1473,44 @@
     {:else}
       <div class="grid gap-3">
         {#each data.webhooks as hook (hook.id)}
-          <div class="glass-card p-4 transition-all hover:bg-white/5">
+          <div
+            class="glass-card p-4 transition-all hover:bg-[var(--fmm-surface)]"
+          >
             <div
               class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between"
             >
               <div class="min-w-0 flex-1 space-y-2">
                 <div class="flex flex-wrap items-center gap-2">
-                  <span class="text-sm font-bold text-surface-50">
+                  <span class="text-sm font-bold text-[var(--fmm-ink)]">
                     {hook.name}
                   </span>
                   {#if !hook.enabled}
                     <span
-                      class="rounded-full bg-surface-200/15 px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wider text-surface-300"
+                      class="rounded-none bg-surface-200/15 px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
                     >
                       Disabled
                     </span>
                   {:else}
                     <span
-                      class="rounded-full bg-success-500/15 px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wider text-success-300"
+                      class="rounded-none bg-[var(--fmm-success-bg)] px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wider text-[var(--fmm-success-fg)]"
                     >
                       Active
                     </span>
                   {/if}
                   <span
-                    class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-200"
+                    class="rounded-none bg-[var(--fmm-surface-active)] px-2.5 py-0.5 text-xs font-semibold text-[var(--fmm-accent-fg)]"
                   >
                     {presetLabel(hook.preset)}
                   </span>
                   {#if hook.headers_unreadable}
                     <span
-                      class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                      class="rounded-none bg-[var(--fmm-warning-bg)] px-2.5 py-0.5 text-xs font-semibold text-[var(--fmm-warning-fg)]"
                     >
                       Headers unreadable
                     </span>
                   {:else if hook.has_headers}
                     <span
-                      class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-300"
+                      class="rounded-none bg-[var(--fmm-surface-active)] px-2.5 py-0.5 text-xs font-semibold text-[var(--fmm-accent-fg)]"
                     >
                       Encrypted headers{typeof hook.header_count === 'number' &&
                       hook.header_count > 0
@@ -1510,54 +1520,54 @@
                   {/if}
                   {#if hook.secret_unreadable}
                     <span
-                      class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                      class="rounded-none bg-[var(--fmm-warning-bg)] px-2.5 py-0.5 text-xs font-semibold text-[var(--fmm-warning-fg)]"
                     >
                       Secret unreadable
                     </span>
                   {:else if hook.has_secret}
                     <span
-                      class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-300"
+                      class="rounded-none bg-[var(--fmm-surface-active)] px-2.5 py-0.5 text-xs font-semibold text-[var(--fmm-accent-fg)]"
                     >
                       Signed (HMAC-SHA256)
                     </span>
                   {:else}
                     <span
-                      class="rounded-full bg-surface-200/10 px-2.5 py-0.5 text-xs text-surface-300"
+                      class="rounded-none bg-surface-200/10 px-2.5 py-0.5 text-xs text-[var(--fmm-ink-muted)]"
                     >
                       Unsigned
                     </span>
                   {/if}
                   {#if hook.last_error && ((!hook.secret_unreadable && !hook.headers_unreadable) || hook.last_error_at)}
                     <span
-                      class="rounded-full px-2.5 py-0.5 text-xs font-semibold {hook.enabled
-                        ? 'bg-error-500/15 text-error-300'
-                        : 'bg-surface-200/10 text-surface-400'}"
+                      class="rounded-none px-2.5 py-0.5 text-xs font-semibold {hook.enabled
+                        ? 'bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)]'
+                        : 'bg-surface-200/10 text-[var(--fmm-ink-muted)]'}"
                     >
                       Delivery failed
                     </span>
                     {#if (hook.paused_deliveries_count ?? 0) > 0}
                       <span
-                        class="rounded-full px-2.5 py-0.5 text-xs font-semibold {hook.enabled
-                          ? 'bg-warning-500/15 text-warning-300'
-                          : 'bg-surface-200/10 text-surface-400'}"
+                        class="rounded-none px-2.5 py-0.5 text-xs font-semibold {hook.enabled
+                          ? 'bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]'
+                          : 'bg-surface-200/10 text-[var(--fmm-ink-muted)]'}"
                       >
                         {hook.paused_deliveries_count} paused
                       </span>
                     {/if}
                   {:else if (hook.failed_deliveries_count ?? 0) > 0 && (hook.paused_deliveries_count ?? 0) > 0}
                     <span
-                      class="rounded-full px-2.5 py-0.5 text-xs font-semibold {hook.enabled
-                        ? 'bg-warning-500/15 text-warning-300'
-                        : 'bg-surface-200/10 text-surface-400'}"
+                      class="rounded-none px-2.5 py-0.5 text-xs font-semibold {hook.enabled
+                        ? 'bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]'
+                        : 'bg-surface-200/10 text-[var(--fmm-ink-muted)]'}"
                     >
                       {hook.failed_deliveries_count} failed · {hook.paused_deliveries_count}
                       paused
                     </span>
                   {:else if hook.failed_deliveries_count > 0}
                     <span
-                      class="rounded-full px-2.5 py-0.5 text-xs font-semibold {hook.enabled
-                        ? 'bg-warning-500/15 text-warning-300'
-                        : 'bg-surface-200/10 text-surface-400'}"
+                      class="rounded-none px-2.5 py-0.5 text-xs font-semibold {hook.enabled
+                        ? 'bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]'
+                        : 'bg-surface-200/10 text-[var(--fmm-ink-muted)]'}"
                     >
                       {hook.failed_deliveries_count} failed {hook.failed_deliveries_count ===
                       1
@@ -1566,16 +1576,16 @@
                     </span>
                   {:else if (hook.paused_deliveries_count ?? 0) > 0}
                     <span
-                      class="rounded-full px-2.5 py-0.5 text-xs font-semibold {hook.enabled
-                        ? 'bg-warning-500/15 text-warning-300'
-                        : 'bg-surface-200/10 text-surface-400'}"
+                      class="rounded-none px-2.5 py-0.5 text-xs font-semibold {hook.enabled
+                        ? 'bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]'
+                        : 'bg-surface-200/10 text-[var(--fmm-ink-muted)]'}"
                     >
                       {hook.paused_deliveries_count} paused
                     </span>
                   {/if}
                 </div>
                 <code
-                  class="block max-w-full break-all text-xs text-surface-300"
+                  class="block max-w-full break-all text-xs text-[var(--fmm-ink-muted)]"
                   title={hook.url}
                 >
                   {hook.url}
@@ -1583,7 +1593,7 @@
                 <div class="flex flex-wrap gap-1.5">
                   {#each hook.events as event (event)}
                     <span
-                      class="rounded bg-primary-500/10 px-2 py-0.5 text-xs font-medium text-primary-300"
+                      class="rounded-none bg-[var(--fmm-surface-active)] px-2 py-0.5 text-xs font-medium text-[var(--fmm-accent-fg)]"
                       title={event}
                     >
                       {eventLabel(event)}
@@ -1593,8 +1603,8 @@
                 {#if hook.last_error}
                   <p
                     class="text-xs {hook.enabled
-                      ? 'text-error-300'
-                      : 'text-surface-400'}"
+                      ? 'text-[var(--fmm-error-fg)]'
+                      : 'text-[var(--fmm-ink-muted)]'}"
                     role={hook.enabled ? 'status' : undefined}
                   >
                     Last failure: {hook.last_error}
@@ -1604,8 +1614,8 @@
                   {@const testResult = testResults[hook.id]}
                   <p
                     class="text-xs {testResult.ok
-                      ? 'text-success-300'
-                      : 'text-error-300'}"
+                      ? 'text-[var(--fmm-success-fg)]'
+                      : 'text-[var(--fmm-error-fg)]'}"
                     role="status"
                   >
                     {#if testResult.ok}
@@ -1666,7 +1676,7 @@
                 {/if}
                 {#if confirmingDeleteId === hook.id}
                   <div
-                    class="flex flex-wrap items-center gap-2 rounded border border-error-500/30 bg-error-500/10 px-2.5 py-1"
+                    class="flex flex-wrap items-center gap-2 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] px-2.5 py-1"
                     role="group"
                     aria-label="Confirm deleting webhook {hook.name}"
                     use:escapeDismiss={{
@@ -1682,7 +1692,9 @@
                       },
                     }}
                   >
-                    <span class="text-xs text-error-300">Delete?</span>
+                    <span class="text-xs text-[var(--fmm-error-fg)]">
+                      Delete?
+                    </span>
                     <SpinnerButton
                       id="webhook-confirm-delete-{hook.id}"
                       data-webhook-confirm-delete={hook.id}
@@ -1731,12 +1743,12 @@
             {#if Array.isArray(hook.deliveries) && hook.deliveries.length > 0}
               <div
                 role="group"
-                class="mt-3 space-y-2 border-t border-white/10 pt-3"
+                class="mt-3 space-y-2 border-t border-[var(--fmm-rule)] pt-3"
                 aria-label="Recent deliveries for {hook.name}"
               >
                 <div class="flex items-center justify-between">
                   <span
-                    class="text-xs font-semibold uppercase tracking-wider text-surface-300"
+                    class="text-xs font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
                   >
                     Recent Deliveries ({hook.deliveries.length})
                   </span>
@@ -1744,57 +1756,59 @@
                 <div class="grid gap-1.5">
                   {#each hook.deliveries as delivery (delivery.id)}
                     <div
-                      class="flex flex-col gap-2 rounded border border-white/10 bg-black/20 px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
+                      class="flex flex-col gap-2 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
                       data-delivery-id={delivery.id}
                     >
                       <div class="min-w-0 flex-1 space-y-0.5">
                         <div class="flex flex-wrap items-center gap-2">
                           <span
-                            class="rounded px-2 py-0.5 font-semibold uppercase tracking-wider {delivery.status ===
+                            class="rounded-none px-2 py-0.5 font-semibold uppercase tracking-wider {delivery.status ===
                             'delivered'
-                              ? 'bg-success-500/15 text-success-300'
+                              ? 'bg-[var(--fmm-success-bg)] text-[var(--fmm-success-fg)]'
                               : delivery.status === 'retrying' ||
                                   (!hook.enabled &&
                                     delivery.status === 'queued')
-                                ? 'bg-warning-500/15 text-warning-300'
+                                ? 'bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]'
                                 : delivery.status === 'failed'
-                                  ? 'bg-error-500/15 text-error-300'
-                                  : 'bg-surface-200/15 text-surface-300'}"
+                                  ? 'bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)]'
+                                  : 'bg-surface-200/15 text-[var(--fmm-ink-muted)]'}"
                           >
                             {delivery.status}
                           </span>
                           {#if !hook.enabled && (delivery.status === 'queued' || delivery.status === 'retrying')}
-                            <span class="text-warning-300">Paused</span>
+                            <span class="text-[var(--fmm-warning-fg)]">
+                              Paused
+                            </span>
                           {/if}
-                          <code class="text-primary-300">
+                          <code class="text-[var(--fmm-accent-fg)]">
                             {delivery.event_type}
                           </code>
                           {#if delivery.response_status != null}
-                            <span class="text-surface-300">
+                            <span class="text-[var(--fmm-ink-muted)]">
                               HTTP {delivery.response_status}
                             </span>
                           {/if}
                           {#if delivery.duration_ms != null}
-                            <span class="text-surface-400">
+                            <span class="text-[var(--fmm-ink-muted)]">
                               {delivery.duration_ms}ms
                             </span>
                           {/if}
-                          <span class="text-surface-400">
+                          <span class="text-[var(--fmm-ink-muted)]">
                             attempt {delivery.attempts}/{delivery.max_attempts}
                           </span>
                           {#if delivery.created_at}
-                            <span class="text-surface-400">
+                            <span class="text-[var(--fmm-ink-muted)]">
                               · {formatTimestamp(delivery.created_at)}
                             </span>
                           {/if}
                         </div>
                         {#if delivery.article_title || delivery.article_url}
-                          <p class="truncate text-surface-200">
+                          <p class="truncate text-[var(--fmm-ink-secondary)]">
                             {delivery.article_title || delivery.article_url}
                           </p>
                         {/if}
                         {#if delivery.error_message}
-                          <p class="text-error-300">
+                          <p class="text-[var(--fmm-error-fg)]">
                             {delivery.error_message}
                             {#if delivery.status === 'retrying' && delivery.next_retry_at}
                               (next retry {formatTimestamp(
@@ -1813,11 +1827,13 @@
                         <div class="flex shrink-0 items-center gap-2">
                           {#if confirmingReplayDeliveryId === delivery.id}
                             <div
-                              class="flex flex-wrap items-center gap-1.5 rounded border border-warning-500/30 bg-warning-500/10 px-2.5 py-1"
+                              class="flex flex-wrap items-center gap-1.5 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-2.5 py-1"
                               role="group"
                               aria-label="Confirm replaying {delivery.event_type} delivery for {hook.name}"
                             >
-                              <span class="text-xs text-warning-200">
+                              <span
+                                class="text-xs text-[var(--fmm-warning-fg)]"
+                              >
                                 {!hook.enabled &&
                                 delivery.status === 'delivered'
                                   ? 'Disabled & delivered — send anyway?'
@@ -1887,13 +1903,13 @@
               <form
                 id="webhook-edit-form-{hook.id}"
                 aria-label="Edit webhook {hook.name}"
-                class="mt-4 grid gap-3 border-t border-white/10 pt-4"
+                class="mt-4 grid gap-3 border-t border-[var(--fmm-rule)] pt-4"
                 onsubmit={(event) => saveEdit(event, hook)}
               >
                 <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
                   <label class="label">
                     <span
-                      class="mb-1 block text-xs font-medium text-surface-200"
+                      class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
                     >
                       Service Preset
                     </span>
@@ -1922,7 +1938,7 @@
                   </label>
                   <label class="label">
                     <span
-                      class="mb-1 block text-xs font-medium text-surface-200"
+                      class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
                     >
                       Name
                     </span>
@@ -1936,7 +1952,7 @@
                   </label>
                   <label class="label">
                     <span
-                      class="mb-1 block text-xs font-medium text-surface-200"
+                      class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
                     >
                       Target URL
                     </span>
@@ -1953,7 +1969,7 @@
                   <div class="space-y-2">
                     <label class="label">
                       <span
-                        class="mb-1 block text-xs font-medium text-surface-200"
+                        class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
                       >
                         Rotate Signing Secret (Optional)
                       </span>
@@ -1985,7 +2001,7 @@
                           }}
                           class="checkbox"
                         />
-                        <span class="text-surface-200">
+                        <span class="text-[var(--fmm-ink-secondary)]">
                           Clear stored signing secret (send unsigned webhooks)
                         </span>
                       </label>
@@ -1994,7 +2010,7 @@
                   <div class="space-y-2">
                     <label class="label">
                       <span
-                        class="mb-1 block text-xs font-medium text-surface-200"
+                        class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
                       >
                         Rotate {editPresetInfo.authLabel}
                       </span>
@@ -2024,7 +2040,7 @@
                       {editPresetInfo.authHelp}
                     </p>
                     {#if hook.has_auth_header && !editClearAuthHeader}
-                      <p class="text-xs text-surface-400">
+                      <p class="text-xs text-[var(--fmm-ink-muted)]">
                         Stored Authorization token kept when left blank.
                       </p>
                     {/if}
@@ -2041,7 +2057,7 @@
                           }}
                           class="checkbox"
                         />
-                        <span class="text-surface-200">
+                        <span class="text-[var(--fmm-ink-secondary)]">
                           Clear stored Authorization token
                         </span>
                       </label>
@@ -2050,12 +2066,14 @@
                 </div>
 
                 <div
-                  class="space-y-2 rounded border border-white/10 bg-white/[0.02] p-3"
+                  class="space-y-2 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3"
                 >
                   <div
                     class="flex flex-wrap items-center justify-between gap-2"
                   >
-                    <span class="text-xs font-medium text-surface-200">
+                    <span
+                      class="text-xs font-medium text-[var(--fmm-ink-secondary)]"
+                    >
                       Encrypted Custom Headers
                     </span>
                     <button
@@ -2079,7 +2097,7 @@
                     </button>
                   </div>
                   {#if hook.headers_unreadable}
-                    <p class="text-xs text-warning-300">
+                    <p class="text-xs text-[var(--fmm-warning-fg)]">
                       Stored encrypted headers are unreadable. Replace or clear
                       both the Authorization token and custom headers on save.
                     </p>
@@ -2097,18 +2115,18 @@
                         )}
                         <div
                           data-retained-header={headerName}
-                          class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs {markedRemoved
-                            ? 'border-error-500/30 bg-error-500/10 text-error-200'
-                            : 'border-white/10 bg-white/5 text-surface-200'}"
+                          class="inline-flex items-center gap-1.5 rounded-none border px-2.5 py-1 text-xs {markedRemoved
+                            ? 'border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)]'
+                            : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-secondary)]'}"
                         >
                           <code
                             class={markedRemoved
                               ? 'line-through opacity-75'
-                              : 'text-primary-200'}
+                              : 'text-[var(--fmm-accent-fg)]'}
                           >
                             {headerName}
                           </code>
-                          <span class="text-surface-400">
+                          <span class="text-[var(--fmm-ink-muted)]">
                             · {markedRemoved ? 'Remove on save' : 'Stored'}
                           </span>
                           <button
@@ -2118,9 +2136,9 @@
                             aria-label="{markedRemoved
                               ? 'Keep'
                               : 'Remove'} stored header {headerName}"
-                            class="ml-0.5 rounded px-1.5 py-0.5 text-xs font-medium {markedRemoved
-                              ? 'text-surface-200 hover:bg-white/10'
-                              : 'text-error-300 hover:bg-error-500/15'}"
+                            class="ml-0.5 rounded-none px-1.5 py-0.5 text-xs font-medium {markedRemoved
+                              ? 'text-[var(--fmm-ink-secondary)] hover:bg-[var(--fmm-surface-hover)]'
+                              : 'text-[var(--fmm-error-fg)] hover:bg-[var(--fmm-error-bg)]'}"
                           >
                             {markedRemoved ? 'Keep' : 'Remove'}
                           </button>
@@ -2174,14 +2192,16 @@
                         bind:checked={editClearCustomHeaders}
                         class="checkbox"
                       />
-                      <span class="text-surface-300">
+                      <span class="text-[var(--fmm-ink-muted)]">
                         Clear stored custom headers on save
                       </span>
                     </label>
                   {/if}
                 </div>
                 <fieldset class="space-y-1.5">
-                  <legend class="text-xs font-medium text-surface-200">
+                  <legend
+                    class="text-xs font-medium text-[var(--fmm-ink-secondary)]"
+                  >
                     Events
                   </legend>
                   <div class="flex flex-wrap gap-3">
@@ -2193,13 +2213,15 @@
                           bind:group={editEvents}
                           class="checkbox"
                         />
-                        <span class="text-surface-200">{option.label}</span>
+                        <span class="text-[var(--fmm-ink-secondary)]">
+                          {option.label}
+                        </span>
                       </label>
                     {/each}
                   </div>
                 </fieldset>
                 {#if editError}
-                  <p class="text-xs text-error-300" role="alert">
+                  <p class="text-xs text-[var(--fmm-error-fg)]" role="alert">
                     {editError}
                   </p>
                 {/if}
@@ -2241,7 +2263,7 @@
     style="border-color: rgba(var(--color-primary-500) / 0.2); background: rgba(var(--color-primary-500) / 0.03);"
   >
     <h2
-      class="mb-3 flex items-center gap-2 text-sm font-semibold text-primary-400"
+      class="mb-3 flex items-center gap-2 text-sm font-semibold text-[var(--fmm-accent)]"
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"
@@ -2269,7 +2291,7 @@
           href="https://github.com/opencclaw"
           target="_blank"
           rel="noopener noreferrer"
-          class="text-primary-400 hover:underline"
+          class="text-[var(--fmm-accent)] hover:underline"
         >
           OpenCCLaw
         </a>).
@@ -2331,7 +2353,7 @@
           role="region"
           aria-labelledby="webhook-payload-example-heading"
           tabindex="0"
-          class="m-0 overflow-auto rounded bg-black/30 p-3 text-xs text-primary-200 sm:text-sm"><code
+          class="m-0 overflow-auto rounded-none bg-[var(--fmm-canvas)] p-3 text-xs text-[var(--fmm-accent-fg)] sm:text-sm"><code
             >{`{
   "type": "article.manual_save",
   "timestamp": 1732147200000,

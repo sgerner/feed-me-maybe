@@ -91,24 +91,25 @@
 
 <div
   bind:this={element}
-  class="glass-card flex flex-col gap-3 border p-4 md:flex-row md:items-center md:justify-between {tone ===
-  'warning'
-    ? 'border-warning-500/30 bg-warning-500/10'
-    : 'border-error-500/30 bg-error-500/10'} {extraClass}"
+  class="glass-card flex flex-col gap-3 border border-l-2 p-4 md:flex-row md:items-center md:justify-between {extraClass}"
+  style={tone === 'warning'
+    ? 'border-color: var(--fmm-warning-border); border-left-color: var(--fmm-warning-fg); background-color: var(--fmm-warning-bg);'
+    : 'border-color: var(--fmm-error-border); border-left-color: var(--fmm-error-fg); background-color: var(--fmm-error-bg);'}
   role="alertdialog"
   aria-labelledby={headingId}
   aria-describedby={describedByIds}
 >
-  <div class="text-sm text-surface-100">
+  <div class="text-sm text-[var(--fmm-ink)]">
     <h2
       id={headingId}
-      class="text-sm font-semibold {tone === 'warning'
-        ? 'text-warning-300'
-        : 'text-error-300'}"
+      class="text-sm font-semibold"
+      style={tone === 'warning'
+        ? 'color: var(--fmm-warning-fg);'
+        : 'color: var(--fmm-error-fg);'}
     >
       {heading}
     </h2>
-    <p id={descriptionId} class="mt-1">
+    <p id={descriptionId} class="mt-1 text-[var(--fmm-ink-secondary)]">
       {description}
     </p>
     {#if details}
@@ -117,7 +118,11 @@
       </div>
     {/if}
     {#if hasWarning}
-      <p id={warningId} class="mt-1 text-xs font-medium text-warning-300">
+      <p
+        id={warningId}
+        class="mt-1 text-xs font-medium"
+        style="color: var(--fmm-warning-fg);"
+      >
         {warning}
       </p>
     {/if}
@@ -129,7 +134,7 @@
         ? 'action-btn'
         : 'preset-tonal-error'}"
       style={tone === 'warning'
-        ? 'border-color: color-mix(in oklch, var(--color-warning-500) 28%, transparent); background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-200);'
+        ? 'border-color: var(--fmm-warning-border); background: var(--fmm-warning-bg); color: var(--fmm-warning-fg);'
         : undefined}
       aria-disabled={busy}
       aria-busy={busy}
