@@ -75,19 +75,52 @@
     color-mix(in oklch, var(--color-surface-950) 24%, transparent),
     color-mix(in oklch, var(--color-surface-50) 22%, transparent)
   );
-  --fmm-accent-rule: light-dark(
-    var(--color-primary-600),
-    var(--color-primary-400)
-  );
+  --fmm-accent-rule: var(--fmm-accent);
 
-  /* Ink & accent hierarchy */
-  --fmm-ink: var(--color-surface-950-50);
-  --fmm-ink-secondary: var(--color-surface-700-300);
-  --fmm-ink-muted: var(--color-surface-600-400);
-  --fmm-accent: light-dark(var(--color-primary-600), var(--color-primary-400));
+  /* Atmosphere: theme hues at a fixed lightness near the canvas, so the glows
+     add saturation without eroding text contrast. */
+  --fmm-glow-primary: light-dark(
+    oklch(from var(--color-primary-500) 0.97 min(c, 0.05) h / 90%),
+    oklch(from var(--color-primary-500) 0.25 min(c, 0.11) h / 90%)
+  );
+  --fmm-glow-secondary: light-dark(
+    oklch(from var(--color-secondary-500) 0.97 min(c, 0.05) h / 80%),
+    oklch(from var(--color-secondary-500) 0.25 min(c, 0.11) h / 80%)
+  );
+  --fmm-glow-tertiary: light-dark(
+    oklch(from var(--color-tertiary-500) 0.97 min(c, 0.05) h / 80%),
+    oklch(from var(--color-tertiary-500) 0.25 min(c, 0.11) h / 80%)
+  );
+  --fmm-spectrum:
+    light-dark(var(--color-primary-600), var(--color-primary-400)),
+    light-dark(var(--color-secondary-500), var(--color-secondary-400)),
+    light-dark(var(--color-tertiary-500), var(--color-tertiary-400));
+
+  /* Ink & accent hierarchy. Lightness limits only adjust theme colors that
+     would be too faint to read. */
+  --fmm-ink: light-dark(
+    oklch(from var(--color-surface-950) min(l, 0.3) c h),
+    oklch(from var(--color-surface-50) max(l, 0.94) c h)
+  );
+  --fmm-ink-secondary: light-dark(
+    oklch(from var(--color-surface-700) min(l, 0.4) c h),
+    oklch(from var(--color-surface-300) max(l, 0.87) c h)
+  );
+  --fmm-ink-muted: light-dark(
+    oklch(from var(--color-surface-600) min(l, 0.45) c h),
+    oklch(from var(--color-surface-400) max(l, 0.83) c h)
+  );
+  --fmm-accent: light-dark(
+    oklch(from var(--color-primary-600) min(l, 0.45) c h),
+    oklch(from var(--color-primary-400) max(l, 0.78) c h)
+  );
   --fmm-accent-fg: light-dark(
-    var(--color-primary-700),
-    var(--color-primary-300)
+    oklch(from var(--color-primary-700) min(l, 0.39) c h),
+    oklch(from var(--color-primary-300) max(l, 0.82) c h)
+  );
+  --fmm-accent-secondary: light-dark(
+    oklch(from var(--color-secondary-600) min(l, 0.45) c h),
+    oklch(from var(--color-secondary-400) max(l, 0.78) c h)
   );
   --fmm-accent-border: light-dark(
     color-mix(in oklch, var(--color-primary-600) 38%, transparent),
@@ -130,7 +163,7 @@
   );
 
   --fmm-focus-ring: light-dark(
-    var(--color-primary-600),
+    var(--fmm-accent),
     color-mix(in oklch, var(--color-primary-300) 88%, white 12%)
   );
   --fmm-mark-bg: color-mix(in oklch, var(--color-warning-300) 86%, white 14%);
@@ -334,7 +367,7 @@ mark {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* ── Restrained Top Atmospheric Wash (Dual-Mode) ── */
+/* ── Theme-Colored Gradient Canvas (Dual-Mode) ── */
 .cinematic-bg {
   position: fixed;
   inset: 0;
@@ -342,20 +375,19 @@ mark {
   background-color: var(--fmm-canvas);
   background-image:
     radial-gradient(
-      90% 420px at 14% 0%,
-      light-dark(
-        color-mix(in oklch, var(--color-primary-500) 7%, transparent),
-        color-mix(in oklch, var(--color-primary-500) 13%, transparent)
-      ),
-      transparent 72%
+      75% 70% at 12% 0%,
+      var(--fmm-glow-primary),
+      transparent 100%
     ),
     radial-gradient(
-      70% 360px at 88% 0%,
-      light-dark(
-        color-mix(in oklch, var(--color-secondary-500) 5%, transparent),
-        color-mix(in oklch, var(--color-secondary-500) 10%, transparent)
-      ),
-      transparent 70%
+      65% 75% at 100% 12%,
+      var(--fmm-glow-secondary),
+      transparent 100%
+    ),
+    radial-gradient(
+      80% 60% at 70% 100%,
+      var(--fmm-glow-tertiary),
+      transparent 100%
     );
   overflow: hidden;
   pointer-events: none;
@@ -427,6 +459,18 @@ mark {
   }
 }
 
+/* Mouse-first screens: separate cards. Touch keeps the tight swipe stack. */
+@media (min-width: 768px) and (hover: hover) and (pointer: fine) {
+  .article-feed-grid:not(.article-feed-grid-compact) {
+    gap: 1.25rem;
+    border: 0;
+  }
+
+  .article-card:not(.article-card-compact) {
+    border: 1px solid var(--fmm-rule);
+  }
+}
+
 .article-card.article-card-compact {
   contain-intrinsic-size: auto 56px;
   background-color: transparent;
@@ -458,6 +502,14 @@ mark {
     rgb(9 9 11 / 64%) 66%,
     rgb(9 9 11 / 90%) 86%,
     rgb(9 9 11 / 96%) 100%
+  );
+}
+
+.article-card:not(.article-card-has-media, .article-card-compact) {
+  background-image: radial-gradient(
+    60% 100% at 100% 0%,
+    color-mix(in oklch, var(--fmm-glow-secondary) 60%, transparent),
+    transparent 100%
   );
 }
 
@@ -708,6 +760,12 @@ mark {
 /* ── Architectural Navigation Rail ── */
 .glass-sidebar {
   background-color: var(--fmm-surface);
+  background-image: linear-gradient(
+    180deg,
+    var(--fmm-surface-active),
+    transparent 45%,
+    color-mix(in oklch, var(--fmm-glow-tertiary) 50%, transparent)
+  );
   border-right: 1px solid var(--fmm-rule);
   isolation: isolate;
   padding-bottom: env(safe-area-inset-bottom);
@@ -753,9 +811,9 @@ mark {
   left: 0;
   top: 0;
   bottom: 0;
-  width: 2px;
+  width: 3px;
   border-radius: 0;
-  background: var(--fmm-accent-rule);
+  background: linear-gradient(180deg, var(--fmm-spectrum));
 }
 
 .nav-item-subtle {
@@ -1875,9 +1933,10 @@ body:has([data-reader-return-pill]) .app-toasts-reader {
 }
 
 .mobile-core-nav-link-active {
-  background: var(--fmm-surface-active);
+  background:
+    linear-gradient(90deg, var(--fmm-spectrum)) top / 100% 3px no-repeat,
+    var(--fmm-surface-active);
   color: var(--fmm-accent);
-  box-shadow: inset 0 2px 0 0 var(--fmm-accent-rule);
 }
 
 .mobile-core-nav-icon {
@@ -1927,12 +1986,27 @@ main:focus-visible {
   outline-offset: -2px;
 }
 
+/* ── Page Header Accent Rule ── */
+.stream-header {
+  position: relative;
+}
+
+.stream-header::after {
+  content: '';
+  position: absolute;
+  bottom: -2px;
+  left: 0;
+  width: 6rem;
+  height: 3px;
+  background: linear-gradient(90deg, var(--fmm-spectrum));
+}
+
 /* ── Gradient Text ── */
 .gradient-text {
   background: linear-gradient(
     135deg,
-    light-dark(var(--color-primary-600), var(--color-primary-400)),
-    light-dark(var(--color-secondary-600), var(--color-secondary-400))
+    var(--fmm-accent),
+    var(--fmm-accent-secondary)
   );
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
@@ -1964,8 +2038,8 @@ main:focus-visible {
   font-variant-numeric: tabular-nums;
   background: linear-gradient(
     135deg,
-    light-dark(var(--color-primary-600), var(--color-primary-400)),
-    light-dark(var(--color-secondary-600), var(--color-secondary-400))
+    var(--fmm-accent),
+    var(--fmm-accent-secondary)
   );
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
@@ -3169,9 +3243,9 @@ main::-webkit-scrollbar-thumb,
   right: 0;
   bottom: -1px;
   left: 0;
-  height: 2px;
+  height: 3px;
   border-radius: 0;
-  background: var(--fmm-accent-rule);
+  background: linear-gradient(90deg, var(--fmm-spectrum));
 }
 
 @media (hover: hover) and (pointer: fine) {

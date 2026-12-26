@@ -5880,7 +5880,7 @@
           class={isCompact
             ? 'glass-card glass-card-hover article-card article-card-compact group relative flex min-h-12 flex-col overflow-visible p-0'
             : i === 0
-              ? `glass-card glass-card-hover article-card article-card-lead group relative flex min-h-[240px] flex-col overflow-visible p-0 md:min-h-[320px]${hasCardMedia ? ' article-card-has-media' : ''}`
+              ? `glass-card glass-card-hover article-card article-card-lead group relative flex flex-col overflow-visible p-0 ${hasCardMedia ? 'min-h-[240px] md:min-h-[320px] article-card-has-media' : 'min-h-[180px] md:min-h-[224px]'}`
               : `glass-card glass-card-hover article-card group relative flex min-h-[180px] flex-col overflow-visible p-0 md:min-h-[224px]${hasCardMedia ? ' article-card-has-media' : ''}`}
           style="touch-action: pan-y pinch-zoom; --swipe-offset: {swipeOffset}px;"
           class:article-swiping={activeSwipeId === article.id &&

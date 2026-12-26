@@ -247,7 +247,7 @@
 
 <div
   bind:this={containerEl}
-  class="mx-auto max-w-7xl"
+  class="mx-auto max-w-4xl"
   role="presentation"
   style="overscroll-behavior-y: contain; touch-action: pan-y pinch-zoom;"
   ontouchstart={handleTouchStart}
