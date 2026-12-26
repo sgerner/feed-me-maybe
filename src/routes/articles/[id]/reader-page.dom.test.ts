@@ -7490,4 +7490,105 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     ).toBeNull();
     await identicalMount.unmountPage();
   });
+
+  it('renders article.author as a clickable search link in the reader header and falls back to plain text when unsearchable', async () => {
+    const linkedMount = await mountReaderPage({
+      articleOverrides: {
+        author: 'Jane "The Boss" Doe',
+      },
+    });
+    const authorLink = linkedMount.target.querySelector(
+      '[data-author-search-link]',
+    ) as HTMLAnchorElement | null;
+    expect(authorLink).not.toBeNull();
+    expect(authorLink?.getAttribute('href')).toBe(
+      '/search?q=author%3A%22Jane%20%22%22The%20Boss%22%22%20Doe%22',
+    );
+    expect(authorLink?.textContent).toContain('Jane "The Boss" Doe');
+    await linkedMount.unmountPage();
+
+    const punctuationMount = await mountReaderPage({
+      articleOverrides: {
+        author: '---',
+      },
+    });
+    expect(
+      punctuationMount.target.querySelector('[data-author-search-link]'),
+    ).toBeNull();
+    expect(punctuationMount.target.textContent).toContain('---');
+    await punctuationMount.unmountPage();
+  });
+
+  it('renders the compact Also covered by section only when sibling coverage exists', async () => {
+    const now = Date.UTC(2026, 4, 15, 12, 0, 0);
+    const withSiblings = await mountReaderPage({
+      pageDataOverrides: {
+        siblingCoverage: [
+          {
+            id: 'art-sib-hn',
+            feed_id: 'feed-hn',
+            feed_title: 'Hacker News',
+            title: 'HN: Cross-Feed Story',
+            read: true,
+            published_at: now,
+            comments_url: 'https://news.ycombinator.com/item?id=999',
+          },
+          {
+            id: 'art-sib-blog',
+            feed_id: 'feed-blog',
+            feed_title: 'Tech Blog',
+            title: 'Test Article',
+            read: false,
+            published_at: null,
+            comments_url: null,
+          },
+        ],
+      },
+    });
+
+    const section = withSiblings.target.querySelector(
+      '[data-sibling-coverage]',
+    );
+    expect(section).not.toBeNull();
+    expect(section?.textContent).toContain('Also covered by');
+
+    const hnLink = section?.querySelector(
+      '[data-sibling-article-link="art-sib-hn"]',
+    ) as HTMLAnchorElement | null;
+    expect(hnLink?.getAttribute('href')).toBe('/articles/art-sib-hn');
+    expect(hnLink?.textContent).toContain('Hacker News');
+    expect(hnLink?.textContent).toContain('HN: Cross-Feed Story');
+
+    const hnDiscussion = section?.querySelector(
+      '[data-sibling-discussion-link="art-sib-hn"]',
+    ) as HTMLAnchorElement | null;
+    expect(hnDiscussion?.getAttribute('href')).toBe(
+      'https://news.ycombinator.com/item?id=999',
+    );
+    expect(hnDiscussion?.getAttribute('target')).toBe('_blank');
+
+    expect(
+      section?.querySelector('[data-sibling-read-badge]')?.textContent,
+    ).toContain('Read');
+
+    const blogLink = section?.querySelector(
+      '[data-sibling-article-link="art-sib-blog"]',
+    ) as HTMLAnchorElement | null;
+    expect(blogLink?.getAttribute('href')).toBe('/articles/art-sib-blog');
+    expect(
+      section?.querySelector('[data-sibling-discussion-link="art-sib-blog"]'),
+    ).toBeNull();
+
+    await withSiblings.unmountPage();
+
+    const withoutSiblings = await mountReaderPage({
+      pageDataOverrides: {
+        siblingCoverage: [],
+      },
+    });
+    expect(
+      withoutSiblings.target.querySelector('[data-sibling-coverage]'),
+    ).toBeNull();
+    await withoutSiblings.unmountPage();
+  });
 });

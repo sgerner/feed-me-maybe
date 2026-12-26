@@ -146,6 +146,10 @@
               key: 'Shift+G',
               description: 'Summarize or regenerate AI summary',
             },
+            {
+              key: 'Q',
+              description: 'Translate article or show original',
+            },
             { key: 'p', description: 'Listen, pause, or resume speech' },
             { key: 'Shift+P', description: 'Stop speech playback' },
             { key: ',', description: 'Decrease speech speed' },

@@ -36,6 +36,12 @@ import {
   getAiConfigRevision,
 } from '#lib/server/ai/config-revision.ts';
 import {
+  AI_PROVIDER_CATALOG_SNAPSHOT_SETTING,
+  clearPersistedCatalogProviderSnapshot,
+  readPersistedCatalogProviderSnapshot,
+  savePersistedCatalogProviderSnapshot,
+} from '#lib/server/ai/runtime.ts';
+import {
   canAnalyzeExistingArticle,
   hasInteractiveCrawlUpgrade,
   settlePendingAiMetadataAsSkipped,
@@ -57,6 +63,10 @@ import {
   markTrackedReadyRowsWithChangedPromptsStale,
 } from '#lib/server/ai/prompt-snapshots.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import {
+  getPreferredReadingLanguage,
+  setPreferredReadingLanguage,
+} from '#lib/server/ai/translation.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -363,19 +373,47 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
 
     let provider;
+    let catalogUnavailable = false;
     const activeIsCustom = isCustomAiProviderId(activeConfig.provider_id);
     if (!activeIsCustom) {
       try {
         provider = await getProvider(activeConfig.provider_id);
       } catch {
         provider = undefined;
+        catalogUnavailable = true;
       }
+    }
+    const persistedFallback =
+      !activeIsCustom &&
+      !provider &&
+      catalogUnavailable &&
+      !activeConfig.custom_base_url
+        ? readPersistedCatalogProviderSnapshot(activeConfig.provider_id, db)
+        : null;
+    const hasValidModelId = isValidCustomModelId(activeConfig.model_id.trim());
+    if (
+      !activeIsCustom &&
+      !provider &&
+      catalogUnavailable &&
+      !activeConfig.custom_base_url &&
+      !persistedFallback &&
+      hasValidModelId
+    ) {
+      return Response.json(
+        {
+          error:
+            'AI provider catalog (models.dev) is temporarily unreachable. Please retry shortly.',
+          retryable: true,
+        },
+        { status: 503 },
+      );
     }
     const currentModelAvailable = Boolean(
       (activeIsCustom
         ? Boolean(activeConfig.custom_base_url)
-        : Boolean(provider || activeConfig.custom_base_url)) &&
-      isValidCustomModelId(activeConfig.model_id.trim()),
+        : Boolean(
+            provider || persistedFallback || activeConfig.custom_base_url,
+          )) && hasValidModelId,
     );
     if (!currentModelAvailable) {
       return Response.json(
@@ -672,6 +710,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     replaceUnreadableCredentials,
     enabled,
     clear,
+    preferredReadingLanguage,
   } = body as {
     providerId: unknown;
     modelId: unknown;
@@ -681,7 +720,46 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     replaceUnreadableCredentials?: unknown;
     enabled?: unknown;
     clear?: unknown;
+    preferredReadingLanguage?: unknown;
   };
+
+  if (
+    preferredReadingLanguage !== undefined &&
+    providerId === undefined &&
+    modelId === undefined &&
+    config === undefined &&
+    customBaseUrl === undefined &&
+    enabled === undefined &&
+    clear === undefined
+  ) {
+    if (typeof preferredReadingLanguage !== 'string') {
+      return Response.json(
+        {
+          error:
+            'Preferred reading language must be a valid BCP-47 language tag (e.g. "en", "es", "ja").',
+        },
+        { status: 400 },
+      );
+    }
+    const normalized = setPreferredReadingLanguage(
+      preferredReadingLanguage,
+      Date.now(),
+      getDb(),
+    );
+    if (!normalized) {
+      return Response.json(
+        {
+          error:
+            'Preferred reading language must be a valid BCP-47 language tag (e.g. "en", "es", "ja").',
+        },
+        { status: 400 },
+      );
+    }
+    return Response.json({
+      success: true,
+      preferredReadingLanguage: normalized,
+    });
+  }
 
   if (
     typeof enabled === 'boolean' &&
@@ -746,8 +824,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       const deleted = db.prepare('DELETE FROM provider_configs').run();
       db.prepare(
         `DELETE FROM app_settings
-         WHERE key IN (?, 'provider_cooldown_ai_process_secret_fingerprint')`,
-      ).run(AI_SECRET_KEY_FINGERPRINT_SETTING);
+         WHERE key IN (?, 'provider_cooldown_ai_process_secret_fingerprint', ?)`,
+      ).run(
+        AI_SECRET_KEY_FINGERPRINT_SETTING,
+        AI_PROVIDER_CATALOG_SNAPSHOT_SETTING,
+      );
       if (deleted.changes > 0) {
         advanceAiConfigRevision(now, db);
       } else {
@@ -965,6 +1046,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
        VALUES ('ai_last_configured_model', ?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     ).run(nextModelKey, now);
+    if (!isCustomAiProviderId(providerIdValue) && provider) {
+      savePersistedCatalogProviderSnapshot(provider, modelIdValue, now, db);
+    } else if (
+      isCustomAiProviderId(providerIdValue) ||
+      !readPersistedCatalogProviderSnapshot(providerIdValue, db)
+    ) {
+      clearPersistedCatalogProviderSnapshot(db);
+    }
     if (secretFingerprint) {
       db.prepare(
         `INSERT INTO app_settings (key, value, updated_at)
@@ -1110,15 +1199,33 @@ export const GET: RequestHandler = async ({ locals }) => {
   const activeIsCustom = Boolean(
     configs[0] && isCustomAiProviderId(configs[0].provider_id),
   );
-  const activeProvider =
-    configs[0] && !activeIsCustom
-      ? await getProvider(configs[0].provider_id).catch(() => undefined)
-      : undefined;
+  let activeProvider;
+  let activeCatalogUnavailable = false;
+  if (configs[0] && !activeIsCustom) {
+    try {
+      activeProvider = await getProvider(configs[0].provider_id);
+    } catch {
+      activeProvider = undefined;
+      activeCatalogUnavailable = true;
+    }
+  }
+  const activePersistedFallback =
+    configs[0] &&
+    !activeIsCustom &&
+    !activeProvider &&
+    activeCatalogUnavailable &&
+    !configs[0].custom_base_url
+      ? readPersistedCatalogProviderSnapshot(configs[0].provider_id, db)
+      : null;
   const activeModelAvailable = Boolean(
     configs[0] &&
     (activeIsCustom
       ? Boolean(configs[0].custom_base_url)
-      : Boolean(activeProvider || configs[0].custom_base_url)) &&
+      : Boolean(
+          activeProvider ||
+          activePersistedFallback ||
+          configs[0].custom_base_url,
+        )) &&
     isValidCustomModelId(configs[0].model_id.trim()),
   );
   if (configs[0]) configs[0].model_available = activeModelAvailable;
@@ -1424,6 +1531,7 @@ export const GET: RequestHandler = async ({ locals }) => {
     hasUnreadableCredentials,
     unreadableProviderIds,
     aiEnabled: setting?.value !== 'false',
+    preferredReadingLanguage: getPreferredReadingLanguage(db),
     aiConfigured: configRows.some(
       (row, index) =>
         hasUsableProviderAuth(
