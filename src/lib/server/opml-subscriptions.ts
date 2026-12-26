@@ -15,6 +15,8 @@ import { normalizeExplicitFeedUriOrHandle } from './source-url.ts';
 
 export const DEFAULT_OPML_SYNC_MAX_ADDITIONS = 50;
 export const OPML_SUBSCRIPTION_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const OPML_SUBSCRIPTION_FAILURE_COOLDOWN_MS = 60 * 60 * 1000;
+export const OPML_SUBSCRIPTION_SYNC_CONCURRENCY = 2;
 
 type OpmlSubscriptionRow = {
   id: string;
@@ -280,15 +282,17 @@ export function updateOpmlSubscription(
     updates.category !== undefined
       ? normalizeCategory(updates.category)
       : existing.category;
+  const reEnabled = updates.enabled === true && !existing.enabled;
+  const nextLastError = reEnabled ? '' : existing.last_error;
   const now = Date.now();
 
   getDb()
     .prepare(
       `UPDATE opml_subscriptions
-       SET enabled = ?, title = ?, category = ?, updated_at = ?
+       SET enabled = ?, title = ?, category = ?, last_error = ?, updated_at = ?
        WHERE id = ?`,
     )
-    .run(nextEnabled, nextTitle, nextCategory, now, id);
+    .run(nextEnabled, nextTitle, nextCategory, nextLastError, now, id);
 
   return getOpmlSubscriptionById(id);
 }
@@ -457,9 +461,22 @@ export async function syncOpmlSubscription(
 
 export async function syncDueOpmlSubscriptions(
   now = Date.now(),
-  options: { intervalMs?: number; maxAdditions?: number } = {},
+  options: {
+    intervalMs?: number;
+    maxAdditions?: number;
+    failureCooldownMs?: number;
+    concurrency?: number;
+  } = {},
 ): Promise<SyncDueOpmlSubscriptionsResult> {
   const intervalMs = options.intervalMs ?? OPML_SUBSCRIPTION_SYNC_INTERVAL_MS;
+  const failureCooldownMs =
+    options.failureCooldownMs ?? OPML_SUBSCRIPTION_FAILURE_COOLDOWN_MS;
+  const rawConcurrency =
+    typeof options.concurrency === 'number' &&
+    Number.isFinite(options.concurrency)
+      ? Math.floor(options.concurrency)
+      : OPML_SUBSCRIPTION_SYNC_CONCURRENCY;
+  const concurrency = Math.max(1, rawConcurrency);
   const db = getDb();
   const dueRows = db
     .prepare(
@@ -467,31 +484,53 @@ export async function syncDueOpmlSubscriptions(
        FROM opml_subscriptions
        WHERE enabled = 1
          AND (last_synced_at IS NULL OR ? - last_synced_at >= ?)
+         AND (
+           COALESCE(last_error, '') = ''
+           OR ? - updated_at >= ?
+         )
        ORDER BY COALESCE(last_synced_at, 0) ASC, created_at ASC`,
     )
-    .all(now, intervalMs) as Array<{ id: string }>;
+    .all(now, intervalMs, now, failureCooldownMs) as Array<{ id: string }>;
 
   let synced = 0;
   let notModified = 0;
   let failed = 0;
   let added = 0;
 
-  for (const row of dueRows) {
-    const result = await syncOpmlSubscriptionInternal(row.id, {
-      now,
-      maxAdditions: options.maxAdditions,
-      requireEnabled: true,
-    });
-    if (!result) continue;
-    if (result.status === 'synced') {
-      synced += 1;
-      added += result.added;
-    } else if (result.status === 'not_modified') {
-      notModified += 1;
-    } else {
-      failed += 1;
-    }
+  if (dueRows.length === 0) {
+    return {
+      checked: 0,
+      synced: 0,
+      notModified: 0,
+      failed: 0,
+      added: 0,
+    };
   }
+
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, dueRows.length);
+  const runWorker = async (): Promise<void> => {
+    while (nextIndex < dueRows.length) {
+      const row = dueRows[nextIndex]!;
+      nextIndex += 1;
+      const result = await syncOpmlSubscriptionInternal(row.id, {
+        now,
+        maxAdditions: options.maxAdditions,
+        requireEnabled: true,
+      });
+      if (!result) continue;
+      if (result.status === 'synced') {
+        synced += 1;
+        added += result.added;
+      } else if (result.status === 'not_modified') {
+        notModified += 1;
+      } else {
+        failed += 1;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
   return {
     checked: dueRows.length,
