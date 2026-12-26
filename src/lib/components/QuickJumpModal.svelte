@@ -289,9 +289,9 @@
 
 {#if open}
   <div
-    class="fixed inset-0 z-[100] flex items-start justify-center bg-black/60 p-4 pt-[10dvh] backdrop-blur-md"
+    class="fixed inset-0 z-[100] flex items-start justify-center bg-black/50 p-4 pt-[10dvh]"
     inert={!open}
-    transition:fade={{ duration: 160 }}
+    transition:fade={{ duration: 140 }}
     onclick={(event) => {
       if (event.target === event.currentTarget) open = false;
     }}
@@ -300,20 +300,25 @@
     <div
       bind:this={dialogEl}
       data-quick-jump-dialog
-      class="glass-card flex max-h-[75dvh] w-full max-w-xl flex-col overflow-hidden p-4 shadow-2xl"
-      transition:fly={{ y: 14, duration: 220 }}
+      class="glass-card flex max-h-[75dvh] w-full max-w-xl flex-col overflow-hidden border-[var(--fmm-rule-strong)] p-4"
+      transition:fly={{ y: -10, duration: 180 }}
       role="dialog"
       aria-modal={open ? 'true' : undefined}
       aria-labelledby="quick-jump-title"
       tabindex="-1"
     >
-      <div class="mb-3 flex items-center justify-between gap-2">
-        <h3 id="quick-jump-title" class="text-sm font-bold text-surface-100">
+      <div
+        class="mb-3 flex items-center justify-between gap-2 border-b border-[var(--fmm-rule)] pb-2.5"
+      >
+        <h3
+          id="quick-jump-title"
+          class="text-xs font-bold uppercase tracking-[0.12em] text-[var(--fmm-ink)]"
+        >
           Quick jump
         </h3>
         <button
           type="button"
-          class="btn-icon"
+          class="btn-icon text-[var(--fmm-ink-secondary)] hover:text-[var(--fmm-ink)]"
           onclick={() => (open = false)}
           aria-label="Close quick jump"
         >
@@ -333,7 +338,7 @@
 
       <div class="relative mb-3">
         <svg
-          class="glass-input-icon pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-surface-300"
+          class="glass-input-icon pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-[var(--fmm-ink-muted)]"
           xmlns="http://www.w3.org/2000/svg"
           width="16"
           height="16"
@@ -370,7 +375,7 @@
         aria-live="polite"
         aria-atomic="true"
         class={displayedItems.length === 0
-          ? 'px-3 py-6 text-center text-sm text-surface-300'
+          ? 'px-3 py-6 text-center text-sm text-[var(--fmm-ink-muted)]'
           : 'sr-only'}
       >
         {statusMessage}
@@ -382,7 +387,7 @@
         role="listbox"
         aria-label="Quick jump destinations and commands"
         hidden={displayedItems.length === 0}
-        class="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1"
+        class="min-h-0 flex-1 space-y-0.5 overflow-y-auto pr-1"
       >
         {#each displayedItems as item, index (item.id)}
           {@const isDisabled = Boolean(item.disabled)}
@@ -393,7 +398,7 @@
           {#if isFallbackSeparator}
             <div
               aria-hidden="true"
-              class="my-1.5 border-t border-white/10"
+              class="my-1.5 border-t border-[var(--fmm-rule)]"
             ></div>
           {/if}
           <button
@@ -403,11 +408,11 @@
             aria-selected={index === activeIndex}
             aria-disabled={isDisabled ? 'true' : undefined}
             tabindex="-1"
-            class={'flex w-full items-center justify-between gap-3 rounded-[2px] px-3 py-2 text-left transition-colors ' +
+            class={'flex w-full items-center justify-between gap-3 px-3 py-2 text-left transition-colors ' +
               (isDisabled ? 'cursor-not-allowed opacity-50 ' : '') +
               (index === activeIndex
-                ? 'bg-primary-500/15 text-surface-50 ring-1 ring-primary-400/35'
-                : 'text-surface-200 hover:bg-white/5')}
+                ? 'bg-[var(--fmm-surface-active)] text-[var(--fmm-ink)] shadow-[inset_2px_0_0_0_var(--fmm-accent-rule)]'
+                : 'text-[var(--fmm-ink-secondary)] hover:bg-[var(--fmm-surface-hover)] hover:text-[var(--fmm-ink)]')}
             onmouseenter={() => (activeIndex = index)}
             onclick={() => void selectItem(item)}
           >
@@ -417,24 +422,27 @@
                   {item.label}
                 </span>
                 <span
-                  class="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-surface-300"
+                  class="shrink-0 border border-[var(--fmm-rule)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
                 >
                   {kindLabel(item.kind)}
                 </span>
               </div>
-              <p class="truncate text-xs text-surface-300">{item.subtitle}</p>
+              <p class="truncate text-xs text-[var(--fmm-ink-muted)]">
+                {item.subtitle}
+              </p>
             </div>
             {#if item.badge}
               <span
+                data-quick-jump-badge
                 class={item.kind === 'command'
-                  ? 'shrink-0 rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[11px] font-medium ' +
+                  ? 'shrink-0 border px-1.5 py-0.5 text-[11px] font-medium ' +
                     (item.badge === 'On'
-                      ? 'text-primary-300'
-                      : 'text-surface-300')
-                  : 'shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium ' +
+                      ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
+                      : 'border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] text-[var(--fmm-ink-muted)]')
+                  : 'shrink-0 border px-2 py-0.5 text-[11px] font-medium ' +
                     (item.badge === 'Paused' || item.badge === 'Offline'
-                      ? 'text-surface-300'
-                      : 'text-primary-300')}
+                      ? 'border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] text-[var(--fmm-ink-muted)]'
+                      : 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]')}
               >
                 {item.badge}
               </span>
@@ -444,7 +452,7 @@
       </div>
 
       <div
-        class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5 text-[11px] text-surface-300"
+        class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--fmm-rule)] pt-2.5 text-[11px] text-[var(--fmm-ink-muted)]"
       >
         <span>↑↓ to navigate · Enter to run or open · Esc to close</span>
         <span>Cmd/Ctrl+K or g c</span>

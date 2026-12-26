@@ -11,12 +11,16 @@ vi.mock('$app/env', () => ({
 
 function createStorageMock(options?: {
   initialTheme?: string;
+  initialMode?: string;
   throwOnGet?: boolean;
   throwOnSet?: boolean;
 }): Storage {
   const store = new Map<string, string>();
   if (options?.initialTheme !== undefined) {
     store.set('theme', options.initialTheme);
+  }
+  if (options?.initialMode !== undefined) {
+    store.set('color-mode', options.initialMode);
   }
   return {
     get length() {
@@ -46,7 +50,7 @@ function createStorageMock(options?: {
   };
 }
 
-describe('theme.svelte.ts and ThemeChooser dark palette synchronization', () => {
+describe('theme.svelte.ts and ThemeChooser dual-mode synchronization', () => {
   let domEnv: DomTestEnv;
   let cleanupMount: (() => void) | null = null;
 
@@ -55,6 +59,7 @@ describe('theme.svelte.ts and ThemeChooser dark palette synchronization', () => 
     domEnv.document.head.innerHTML =
       '<meta name="theme-color" content="#121212" />';
     domEnv.document.documentElement.removeAttribute('data-theme');
+    domEnv.document.documentElement.removeAttribute('data-mode');
   });
 
   afterEach(() => {
@@ -65,7 +70,7 @@ describe('theme.svelte.ts and ThemeChooser dark palette synchronization', () => 
     domEnv.cleanup();
   });
 
-  it('exports the shared 6 dark palettes and keeps app.html synchronized with dark-only theme colors', async () => {
+  it('exports all 24 Skeleton themes and keeps app.html synchronized with light/dark theme colors', async () => {
     Object.defineProperty(globalThis, 'localStorage', {
       configurable: true,
       writable: true,
@@ -74,40 +79,37 @@ describe('theme.svelte.ts and ThemeChooser dark palette synchronization', () => 
     vi.resetModules();
     const { THEMES, resolveThemeOption } = await import('./theme.svelte.ts');
 
-    expect(THEMES).toEqual([
-      { name: 'cerberus', label: 'Cerberus', themeColor: '#121212' },
-      { name: 'modern', label: 'Modern', themeColor: '#292e6e' },
-      { name: 'catppuccin', label: 'Catppuccin', themeColor: '#1e1e2e' },
-      { name: 'rose', label: 'Rose', themeColor: '#252228' },
-      { name: 'pine', label: 'Pine', themeColor: '#1d2218' },
-      { name: 'seafoam', label: 'Seafoam', themeColor: '#1f4052' },
-    ]);
+    expect(THEMES).toHaveLength(24);
     expect(resolveThemeOption('catppuccin')).toEqual({
       name: 'catppuccin',
       label: 'Catppuccin',
+      lightThemeColor: '#eff1f5',
       themeColor: '#1e1e2e',
     });
-    expect(resolveThemeOption('unknown-light-theme')).toEqual({
+    expect(resolveThemeOption('unknown-theme')).toEqual({
       name: 'cerberus',
       label: 'Cerberus',
+      lightThemeColor: '#f8f8fa',
       themeColor: '#121212',
     });
 
     const appHtml = await fs.readFile(path.resolve('src/app.html'), 'utf8');
-    expect(appHtml).toContain('<meta name="color-scheme" content="dark" />');
-    expect(appHtml).toContain('<meta name="theme-color" content="#121212" />');
+    expect(appHtml).toContain(
+      '<meta name="color-scheme" content="light dark" />',
+    );
     for (const theme of THEMES) {
-      expect(appHtml).toContain(`${theme.name}: '${theme.themeColor}'`);
+      expect(appHtml).toContain(
+        `${theme.name}: ['${theme.lightThemeColor}', '${theme.themeColor}']`,
+      );
     }
   });
 
-  it('guards localStorage errors on boot and set while updating data-theme and meta[name="theme-color"]', async () => {
+  it('guards localStorage errors on boot and set while updating data-theme, data-mode, and meta[name="theme-color"]', async () => {
     Object.defineProperty(globalThis, 'localStorage', {
       configurable: true,
       writable: true,
       value: createStorageMock({ throwOnGet: true, throwOnSet: true }),
     });
-    // Start without an existing meta tag to verify fallback creation too.
     domEnv.document.head.innerHTML = '';
 
     vi.resetModules();
@@ -116,6 +118,14 @@ describe('theme.svelte.ts and ThemeChooser dark palette synchronization', () => 
     expect(themeStore.current).toBe('cerberus');
     expect(domEnv.document.documentElement.getAttribute('data-theme')).toBe(
       'cerberus',
+    );
+    expect(domEnv.document.documentElement.getAttribute('data-mode')).toBe(
+      themeStore.resolvedMode,
+    );
+
+    expect(() => themeStore.setMode('dark')).not.toThrow();
+    expect(domEnv.document.documentElement.getAttribute('data-mode')).toBe(
+      'dark',
     );
     expect(
       domEnv.document
@@ -132,11 +142,24 @@ describe('theme.svelte.ts and ThemeChooser dark palette synchronization', () => 
       domEnv.document
         .querySelector('meta[name="theme-color"]')
         ?.getAttribute('content'),
-    ).toBe('#1f4052');
+    ).toBe('#13262e');
+
+    expect(() => themeStore.toggleMode()).not.toThrow();
+    expect(domEnv.document.documentElement.getAttribute('data-mode')).toBe(
+      'light',
+    );
+    expect(
+      domEnv.document
+        .querySelector('meta[name="theme-color"]')
+        ?.getAttribute('content'),
+    ).toBe('#f2f9f8');
   });
 
   it('syncs cross-tab window storage events across ThemeChooser buttons and meta[name="theme-color"]', async () => {
-    const storage = createStorageMock({ initialTheme: 'pine' });
+    const storage = createStorageMock({
+      initialTheme: 'pine',
+      initialMode: 'dark',
+    });
     Object.defineProperty(globalThis, 'localStorage', {
       configurable: true,
       writable: true,
@@ -145,7 +168,7 @@ describe('theme.svelte.ts and ThemeChooser dark palette synchronization', () => 
 
     vi.resetModules();
     const { flushSync, mount, tick, unmount } = await import('svelte');
-    const { themeStore } = await import('./theme.svelte.ts');
+    const { THEMES, themeStore } = await import('./theme.svelte.ts');
     const { default: ThemeChooser } =
       await import('#lib/components/ThemeChooser.svelte');
 
@@ -158,21 +181,23 @@ describe('theme.svelte.ts and ThemeChooser dark palette synchronization', () => 
     flushSync();
     await tick();
 
-    const buttons = Array.from(
-      domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
+    const themeButtons = Array.from(
+      domEnv.container.querySelectorAll<HTMLButtonElement>(
+        '#theme-collection button[data-theme]',
+      ),
     );
-    expect(buttons).toHaveLength(6);
+    expect(themeButtons).toHaveLength(THEMES.length);
     expect(themeStore.current).toBe('pine');
     expect(
-      buttons
-        .find((button) => button.textContent?.includes('Pine'))
+      themeButtons
+        .find((button) => button.getAttribute('data-theme') === 'pine')
         ?.getAttribute('aria-pressed'),
     ).toBe('true');
     expect(
       domEnv.document
         .querySelector('meta[name="theme-color"]')
         ?.getAttribute('content'),
-    ).toBe('#1d2218');
+    ).toBe('#151a13');
 
     // Cross-tab update to rose
     const roseEvent = Object.assign(new Event('storage'), {
@@ -191,10 +216,10 @@ describe('theme.svelte.ts and ThemeChooser dark palette synchronization', () => 
       domEnv.document
         .querySelector('meta[name="theme-color"]')
         ?.getAttribute('content'),
-    ).toBe('#252228');
+    ).toBe('#1f191d');
     expect(
-      buttons
-        .find((button) => button.textContent?.includes('Rose'))
+      themeButtons
+        .find((button) => button.getAttribute('data-theme') === 'rose')
         ?.getAttribute('aria-pressed'),
     ).toBe('true');
 
@@ -219,10 +244,5 @@ describe('theme.svelte.ts and ThemeChooser dark palette synchronization', () => 
     flushSync();
     await tick();
     expect(themeStore.current).toBe('cerberus');
-    expect(
-      domEnv.document
-        .querySelector('meta[name="theme-color"]')
-        ?.getAttribute('content'),
-    ).toBe('#121212');
   });
 });

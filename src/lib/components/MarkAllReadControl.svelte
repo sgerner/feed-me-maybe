@@ -303,7 +303,7 @@
     bind:this={primaryButtonEl}
     type="button"
     data-mark-all-read-trigger
-    class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-r-none border-r border-surface-100/15 px-3 text-xs font-medium whitespace-nowrap"
+    class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-none border-r border-[var(--fmm-rule)] px-3 text-xs font-medium whitespace-nowrap"
     aria-disabled={busy}
     aria-busy={busy}
     title="Mark all unread as read (Shift+A)"
@@ -339,7 +339,7 @@
     }}
   >
     <summary
-      class="btn preset-tonal inline-flex h-9 list-none items-center justify-center rounded-l-none px-2 text-xs"
+      class="btn preset-tonal inline-flex h-9 list-none items-center justify-center rounded-none px-2 text-xs"
       aria-label="Mark read age options"
       title="Mark older articles as read"
     >
@@ -361,12 +361,11 @@
     <div
       bind:this={optionsEl}
       data-mark-all-read-options
-      class="absolute top-full z-40 mt-1.5 flex min-w-44 flex-col gap-1 rounded-sm border p-1.5 whitespace-nowrap shadow-2xl backdrop-blur-xl {alignMenuLeft
+      class="absolute top-full z-40 mt-1 flex min-w-44 flex-col gap-0.5 border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] p-1 whitespace-nowrap shadow-md {alignMenuLeft
         ? 'left-0'
         : 'right-0'}"
       role="group"
       aria-label="Mark as read options"
-      style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
     >
       {#each AGE_OPTIONS as option (option.label)}
         <button

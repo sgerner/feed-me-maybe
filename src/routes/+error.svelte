@@ -14,7 +14,7 @@
 </svelte:head>
 
 <section class="glass-card mx-auto max-w-lg p-8 text-center">
-  <p class="text-sm text-surface-300">Error {page.status}</p>
+  <p class="text-sm text-[var(--fmm-ink-muted)]">Error {page.status}</p>
   <h1 class="section-title mt-2">
     {page.error?.message ?? 'Something went wrong'}
   </h1>

@@ -278,7 +278,7 @@ describe('/saved page callout dismissal, header feed actions, and offline in-pro
       '[data-saved-feed-token-callout]',
     );
     expect(callout).not.toBeNull();
-    expect(callout?.className).toContain('border-white/10');
+    expect(callout?.className).toContain('fmm-callout');
     expect(callout?.className).not.toContain('border-l-warning-400');
 
     const builderLink = callout?.querySelector('a');

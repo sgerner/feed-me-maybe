@@ -25,8 +25,8 @@
   const containerClass = $derived(
     customClass ||
       (variant === 'sidebar'
-        ? 'flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden rounded-sm bg-white/5'
-        : 'flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-md bg-white/5 ring-1 ring-white/10'),
+        ? 'flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden bg-[var(--fmm-surface-hover)]'
+        : 'flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)]'),
   );
 
   function markBroken(url: string) {
@@ -80,7 +80,7 @@
       stroke="currentColor"
       stroke-width="2"
       aria-hidden="true"
-      style="color: var(--color-surface-300);"
+      style="color: var(--fmm-ink-muted);"
     >
       <path d="M4 11a9 9 0 0 1 9 9" /><path d="M4 4a16 16 0 0 1 16 16" /><circle
         cx="5"
@@ -89,6 +89,8 @@
       />
     </svg>
   {:else}
-    <span class="text-lg text-primary-300" aria-hidden="true">✦</span>
+    <span class="text-lg" style="color: var(--fmm-accent);" aria-hidden="true">
+      ✦
+    </span>
   {/if}
 </span>

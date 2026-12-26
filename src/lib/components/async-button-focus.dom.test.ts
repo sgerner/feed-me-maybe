@@ -190,8 +190,24 @@ vi.mock('#lib/client/pwa.ts', () => ({
 }));
 
 vi.mock('#lib/stores/theme.svelte.ts', () => ({
-  THEMES: [{ name: 'cerberus', label: 'Cerberus', themeColor: '#121212' }],
-  themeStore: { current: 'cerberus', set() {}, init() {} },
+  COLOR_MODES: ['system', 'light', 'dark'],
+  THEMES: [
+    {
+      name: 'cerberus',
+      label: 'Cerberus',
+      lightThemeColor: '#f8f8fa',
+      themeColor: '#121212',
+    },
+  ],
+  themeStore: {
+    current: 'cerberus',
+    mode: 'system',
+    resolvedMode: 'dark',
+    set() {},
+    setMode() {},
+    toggleMode() {},
+    init() {},
+  },
 }));
 
 vi.mock('#lib/stores/toast.svelte.ts', () => ({

@@ -3656,7 +3656,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(bulkRegion.className).toContain('top-3');
     expect(bulkRegion.className).toContain('z-20');
     expect(bulkRegion.className).toContain('shadow-lg');
-    expect(bulkRegion.className).toContain('backdrop-blur-xl');
+    expect(bulkRegion.className).toContain('glass-card');
   });
 
   it('refreshes a single feed with busy state, data reload, and focus retention', async () => {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getContext, tick, untrack } from 'svelte';
+  import { slide } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
   import { page } from '$app/state';
   import { SvelteSet } from 'svelte/reactivity';
@@ -1034,7 +1035,7 @@
   <form
     data-save-url-form
     onsubmit={(event) => void handleSaveUrlSubmit(event)}
-    class="mb-4 rounded-lg border border-white/10 bg-white/[0.03] px-3.5 py-2.5 backdrop-blur-md"
+    class="mb-4 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3.5 py-2.5"
   >
     <div class="flex flex-wrap items-center gap-2">
       <label class="sr-only" for="save-page-url-input">Save web page URL</label>
@@ -1049,7 +1050,7 @@
         placeholder="Paste a web page URL to save (https://…)"
         bind:value={saveUrlInput}
         disabled={saveUrlSubmitting}
-        class="h-9 min-w-[200px] flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-3 text-xs text-surface-100 placeholder:text-surface-400 transition-colors focus:border-primary-400 focus:outline-none disabled:opacity-60"
+        class="h-9 min-w-[200px] flex-1 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 text-xs text-[var(--fmm-ink)] placeholder:text-[var(--fmm-ink-muted)] transition-colors focus:border-primary-400 focus:outline-none disabled:opacity-60"
       />
       <button
         type="submit"
@@ -1062,15 +1063,16 @@
     </div>
     {#if saveUrlFeedback}
       <div
+        transition:slide={{ duration: 160 }}
         data-save-url-feedback={saveUrlFeedback.kind}
         role={saveUrlFeedback.kind === 'error' ? 'alert' : 'status'}
         aria-live="polite"
         class={`mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs ${
           saveUrlFeedback.kind === 'error'
-            ? 'text-error-300'
+            ? 'text-[var(--fmm-error-fg)]'
             : saveUrlFeedback.kind === 'duplicate'
-              ? 'text-primary-200'
-              : 'text-success-300'
+              ? 'text-[var(--fmm-accent-fg)]'
+              : 'text-[var(--fmm-success-fg)]'
         }`}
       >
         <span>{saveUrlFeedback.message}</span>
@@ -1078,7 +1080,7 @@
           <a
             href={`/articles/${saveUrlFeedback.articleId}`}
             data-save-url-open-link
-            class="font-medium underline underline-offset-2 hover:text-white"
+            class="font-medium underline underline-offset-2 hover:text-[var(--fmm-ink)]"
           >
             Open in reader
           </a>
@@ -1124,7 +1126,7 @@
         data-saved-sort-select
         onchange={(event) =>
           setSavedSort(parseSavedArticleSort(event.currentTarget.value))}
-        class="h-9 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-surface-200 transition-colors hover:border-white/20 focus:border-primary-400 focus:outline-none"
+        class="h-9 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-2.5 text-xs font-medium text-[var(--fmm-ink-secondary)] transition-colors hover:border-[var(--fmm-rule)] focus:border-primary-400 focus:outline-none"
       >
         <option value="newest" selected={currentSort === 'newest'}>
           Newest
@@ -1148,10 +1150,10 @@
       <button
         type="button"
         data-saved-tag-chip=""
-        class={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+        class={`inline-flex items-center rounded-none border px-2.5 py-1 text-xs font-medium transition-colors ${
           !currentTagKey
-            ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
-            : 'border-white/10 bg-white/[0.04] text-surface-300 hover:border-white/25 hover:text-surface-100'
+            ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
+            : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-muted)] hover:border-[var(--fmm-rule)] hover:text-[var(--fmm-ink)]'
         }`}
         aria-pressed={!currentTagKey}
         onclick={() => setSavedTag(null)}
@@ -1163,10 +1165,10 @@
         <button
           type="button"
           data-saved-tag-chip={tagItem.tag}
-          class={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+          class={`inline-flex items-center gap-1.5 rounded-none border px-2.5 py-1 text-xs font-medium transition-colors ${
             isActive
-              ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
-              : 'border-white/10 bg-white/[0.04] text-surface-300 hover:border-white/25 hover:text-surface-100'
+              ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'
+              : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-muted)] hover:border-[var(--fmm-rule)] hover:text-[var(--fmm-ink)]'
           }`}
           aria-pressed={isActive}
           onclick={() => setSavedTag(isActive ? null : tagItem.tag)}
@@ -1181,7 +1183,7 @@
         <button
           type="button"
           data-saved-tag-chip={currentTag}
-          class="inline-flex items-center gap-1.5 rounded-full border border-primary-400/50 bg-primary-500/20 px-2.5 py-1 text-xs font-medium text-primary-100 transition-colors"
+          class="inline-flex items-center gap-1.5 rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-2.5 py-1 text-xs font-medium text-[var(--fmm-accent-fg)] transition-colors"
           aria-pressed={true}
           onclick={() => setSavedTag(null)}
         >
@@ -1193,10 +1195,11 @@
   {/if}
   {#if !cachedFeedToken && !feedTokenCalloutDismissed}
     <section
+      transition:slide={{ duration: 160 }}
       bind:this={feedTokenCalloutEl}
       aria-label="Feed token notice"
       data-saved-feed-token-callout
-      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/10 bg-white/[0.03] px-3.5 py-2.5 backdrop-blur-md"
+      class="fmm-callout mb-4 flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
     >
       <div class="flex min-w-0 items-center gap-2.5">
         <svg
@@ -1209,14 +1212,16 @@
           stroke-width="1.75"
           stroke-linecap="round"
           stroke-linejoin="round"
-          class="shrink-0 text-surface-400"
+          class="shrink-0 text-[var(--fmm-ink-muted)]"
           aria-hidden="true"
         >
           <circle cx="12" cy="12" r="10" />
           <path d="M12 16v-4" />
           <path d="M12 8h.01" />
         </svg>
-        <p class="text-xs text-surface-200">{savedFeedCalloutText}</p>
+        <p class="text-xs text-[var(--fmm-ink-secondary)]">
+          {savedFeedCalloutText}
+        </p>
       </div>
       <div class="flex shrink-0 items-center gap-2">
         <a

@@ -40,6 +40,8 @@
 </script>
 
 <script lang="ts">
+  import { fly, slide } from 'svelte/transition';
+  import { cubicOut } from 'svelte/easing';
   import {
     addToast,
     getToasts,
@@ -5624,25 +5626,27 @@
     in:fade={{ duration: 300 }}
   >
     <div
-      class="mb-4 inline-flex h-16 w-16 items-center justify-center rounded-full"
-      style="background: color-mix(in oklch, var(--color-primary-500) 10%, transparent);"
+      class="mb-4 inline-flex h-14 w-14 items-center justify-center border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)]"
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        width="28"
-        height="28"
+        width="26"
+        height="26"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
         stroke-width="1.5"
-        class="text-primary-400"
+        style="color: var(--fmm-accent);"
       >
         <path d="M4 11a9 9 0 0 1 9 9" /><path
           d="M4 4a16 16 0 0 1 16 16"
         /><circle cx="5" cy="19" r="1" />
       </svg>
     </div>
-    <p id={emptyStateTitleId} class="text-surface-300 mb-2 text-lg font-medium">
+    <p
+      id={emptyStateTitleId}
+      class="mb-2 text-lg font-medium text-[var(--fmm-ink)]"
+    >
       {resolvedEmptyTitle}
     </p>
     <p class="section-subtitle mb-6">{resolvedEmptyMessage}</p>
@@ -5763,8 +5767,15 @@
       {@const readingTimeLabel = formatReadingTimeMinutes(
         article.reading_time_minutes,
       )}
+      {@const hasCardMedia =
+        !isCompact &&
+        Boolean(
+          article.image_url &&
+          shouldShowCardThumbnail(article, brokenThumbnails),
+        )}
       <div
-        class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
+        in:fly={{ y: 8, duration: 200, easing: cubicOut }}
+        class="article-card-wrapper relative overflow-x-clip"
         class:z-[38]={isOverflowOpen}
         class:overflow-visible={isOverflowOpen}
       >
@@ -5840,7 +5851,9 @@
           onfocusin={() => (focusedIndex = i)}
           class={isCompact
             ? 'glass-card glass-card-hover article-card article-card-compact group relative flex min-h-12 flex-col overflow-visible p-0'
-            : 'glass-card glass-card-hover article-card group relative flex min-h-[172px] flex-col overflow-visible p-0 md:min-h-[260px]'}
+            : i === 0
+              ? `glass-card glass-card-hover article-card article-card-lead group relative flex min-h-[240px] flex-col overflow-visible p-0 md:min-h-[320px]${hasCardMedia ? ' article-card-has-media' : ''}`
+              : `glass-card glass-card-hover article-card group relative flex min-h-[180px] flex-col overflow-visible p-0 md:min-h-[224px]${hasCardMedia ? ' article-card-has-media' : ''}`}
           style="touch-action: pan-y pinch-zoom; --swipe-offset: {swipeOffset}px;"
           class:article-swiping={activeSwipeId === article.id &&
             swipeDirection === 'horizontal'}
@@ -5849,14 +5862,14 @@
           onpointerup={(e) => handlePointerUp(e, article.id)}
           onpointercancel={(e) => handlePointerCancel(e, article.id)}
         >
-          {#if !isCompact && article.image_url && shouldShowCardThumbnail(article, brokenThumbnails)}
+          {#if hasCardMedia && article.image_url}
             <div
-              class="article-card-media pointer-events-none absolute inset-0 z-0 overflow-hidden bg-surface-950 md:rounded-[2px]"
+              class="article-card-media pointer-events-none absolute inset-0 z-0 overflow-hidden bg-surface-950"
             >
               <img
                 src={article.image_url}
                 alt=""
-                class="article-card-image h-full w-full object-cover opacity-85"
+                class="article-card-image h-full w-full object-cover opacity-90"
                 loading={i < 2 ? 'eager' : 'lazy'}
                 decoding="async"
                 fetchpriority={i < 2 ? 'high' : 'low'}
@@ -5874,14 +5887,15 @@
           {#snippet clusterPanelBlock()}
             {#if clusterMembers.length > 0 && isClusterExpanded}
               <div
+                transition:slide={{ duration: 180, easing: cubicOut }}
                 id="cluster-sources-{article.id}"
                 data-cluster-panel={article.id}
                 data-card-action-cluster
                 role="region"
                 aria-label="Other feeds covering {article.title}"
                 class={isCompact
-                  ? 'mx-[var(--fmm-mobile-gutter)] mb-2 rounded-md border border-surface-700/80 bg-surface-950/75 px-3 py-2 text-xs text-surface-200 backdrop-blur-sm md:mx-3.5'
-                  : 'mb-2.5 rounded-md border border-surface-700/80 bg-surface-950/75 px-3 py-2 text-xs text-surface-200 backdrop-blur-sm'}
+                  ? 'mx-[var(--fmm-mobile-gutter)] mb-2 border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] px-3 py-2 text-xs text-[var(--fmm-ink-secondary)] md:mx-3.5'
+                  : 'mb-2.5 border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2 text-xs text-[var(--fmm-ink-secondary)]'}
               >
                 <ul class="space-y-1.5">
                   {#each clusterMembers as member (member.id)}
@@ -5893,7 +5907,7 @@
                           href={buildReaderArticleHref(member.id, {
                             from: currentStreamOrigin(),
                           })}
-                          class="inline-flex min-h-11 min-w-0 items-center py-2 font-medium text-surface-100 underline-offset-2 hover:text-primary-300 hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 md:min-h-0 md:py-0"
+                          class="inline-flex min-h-11 min-w-0 items-center py-2 font-medium text-[var(--fmm-ink)] underline-offset-2 hover:text-[var(--fmm-accent)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)] md:min-h-0 md:py-0"
                           onauxclick={(e) => {
                             e.stopPropagation();
                             if (e.button === 1 && !e.altKey) {
@@ -5908,7 +5922,9 @@
                           </span>
                         </a>
                         {#if member.read}
-                          <span class="text-[10px] text-surface-400">Read</span>
+                          <span class="text-[10px] text-[var(--fmm-ink-muted)]">
+                            Read
+                          </span>
                         {/if}
                       </div>
                       {#if member.commentsUrl}
@@ -5964,15 +5980,21 @@
               use:bindCardBody={article}
               class={isCompact
                 ? 'article-card-body relative z-10 flex min-h-11 min-w-0 flex-1 cursor-pointer flex-col justify-center gap-1 px-[var(--fmm-mobile-gutter)] py-2 md:flex-row md:items-center md:gap-2.5 md:px-3.5 md:py-1.5'
-                : 'article-card-body relative z-10 flex flex-1 cursor-pointer flex-col px-[var(--fmm-mobile-gutter)] pt-3.5 md:px-5 md:pt-5'}
+                : hasCardMedia
+                  ? i === 0
+                    ? 'article-card-body relative z-10 flex flex-1 cursor-pointer flex-col justify-between gap-10 px-[var(--fmm-mobile-gutter)] pt-3.5 md:gap-14 md:px-7 md:pt-5'
+                    : 'article-card-body relative z-10 flex flex-1 cursor-pointer flex-col justify-between gap-7 px-[var(--fmm-mobile-gutter)] pt-3.5 md:gap-10 md:px-6 md:pt-4'
+                  : i === 0
+                    ? 'article-card-body relative z-10 flex flex-1 cursor-pointer flex-col px-[var(--fmm-mobile-gutter)] pt-5 md:px-7 md:pt-7'
+                    : 'article-card-body relative z-10 flex flex-1 cursor-pointer flex-col px-[var(--fmm-mobile-gutter)] pt-4 md:px-6 md:pt-5'}
             >
               {#if isCompact}
                 <div
                   class="flex min-w-0 flex-1 flex-col gap-1 md:flex-row md:items-center md:gap-2.5"
                 >
                   <span
-                    class="article-source-badge inline-flex w-fit max-w-[9rem] shrink-0 items-center truncate px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white"
-                    style="background: var(--color-primary-500); border-radius: 2px;"
+                    class="article-source-badge inline-flex w-fit max-w-[9rem] shrink-0 items-center truncate text-[11px] font-bold uppercase tracking-[0.06em]"
+                    style="color: var(--fmm-accent);"
                   >
                     <span class="truncate">
                       {#if article.feed_title_highlight}
@@ -5987,8 +6009,8 @@
                   <h2
                     id="article-title-{article.id}"
                     class="min-w-0 flex-1 text-sm font-semibold leading-snug md:truncate"
-                    class:opacity-75={!isBoostReview && article.read}
-                    style="color: var(--color-surface-50);"
+                    class:opacity-65={!isBoostReview && article.read}
+                    style="color: var(--fmm-ink);"
                   >
                     <a
                       href={articleHref(article)}
@@ -6015,7 +6037,7 @@
 
                   <div
                     class="flex shrink-0 flex-wrap items-center gap-2 text-xs"
-                    style="color: var(--color-surface-300);"
+                    style="color: var(--fmm-ink-muted);"
                   >
                     {#if clusterMembers.length > 0}
                       <button
@@ -6024,8 +6046,7 @@
                         data-card-action
                         aria-expanded={isClusterExpanded}
                         aria-controls="cluster-sources-{article.id}"
-                        class="article-cluster-badge inline-flex min-h-11 items-center gap-1 rounded px-2.5 py-2 text-[11px] font-medium text-surface-100 transition-colors hover:bg-surface-700/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 md:min-h-0 md:px-2 md:py-0.5"
-                        style="background: rgb(255 255 255 / 14%); border: 1px solid rgb(255 255 255 / 20%);"
+                        class="article-cluster-badge inline-flex min-h-11 items-center gap-1 rounded-none px-2.5 py-2 text-[11px] font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)] md:min-h-0 md:px-2 md:py-0.5"
                         onpointerdown={(e) => e.stopPropagation()}
                         onpointerup={(e) => e.stopPropagation()}
                         onclick={(e) => {
@@ -6058,7 +6079,7 @@
                     {#if showSavedProgress && readingProgressPercent !== null}
                       <span
                         data-reading-progress-cue
-                        class="inline-flex max-w-[10rem] items-center gap-1 truncate rounded-full bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-300"
+                        class="inline-flex max-w-[10rem] items-center gap-1 truncate border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-2 py-0.5 text-[11px] font-medium text-[var(--fmm-accent-fg)]"
                         title={readingProgressHeading
                           ? `${readingProgressPercent}% · ${readingProgressHeading}`
                           : `${readingProgressPercent}% read`}
@@ -6075,7 +6096,7 @@
                       </span>
                     {:else if !isBoostReview && article.read}
                       <span
-                        class="inline-flex items-center gap-1 text-[11px] font-medium text-surface-300"
+                        class="article-read-cue inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fmm-ink-muted)]"
                       >
                         <svg
                           xmlns="http://www.w3.org/2000/svg"
@@ -6114,8 +6135,7 @@
                       <span
                         data-enclosure-badge
                         data-enclosure-kind={enclosureKind}
-                        class="article-enclosure-badge inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-surface-100"
-                        style="background: rgb(255 255 255 / 12%); border: 1px solid rgb(255 255 255 / 18%);"
+                        class="article-enclosure-badge inline-flex items-center gap-1 rounded-none px-1.5 py-0.5 text-[11px] font-medium"
                       >
                         {enclosureKind === 'video' ? 'Video' : 'Audio'}
                         {#if enclosureDurationLabel}
@@ -6156,12 +6176,17 @@
                 </div>
               {:else}
                 <div
-                  class="mb-2 flex flex-wrap items-center gap-2 text-xs"
-                  style="color: var(--color-surface-200); text-shadow: 0 1px 3px rgb(0 0 0 / 75%);"
+                  class="article-card-meta flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
+                  class:mb-2={!hasCardMedia}
+                  style={hasCardMedia
+                    ? undefined
+                    : 'color: var(--fmm-ink-muted);'}
                 >
                   <span
-                    class="article-source-badge inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white"
-                    style="background: var(--color-primary-500); border-radius: 2px;"
+                    class="article-source-badge inline-flex items-center text-[11px] font-bold uppercase tracking-[0.08em]"
+                    style={hasCardMedia
+                      ? undefined
+                      : 'color: var(--fmm-accent);'}
                   >
                     <span>
                       {#if article.feed_title_highlight}
@@ -6179,8 +6204,7 @@
                       data-card-action
                       aria-expanded={isClusterExpanded}
                       aria-controls="cluster-sources-{article.id}"
-                      class="article-cluster-badge inline-flex min-h-11 items-center gap-1 rounded px-2.5 py-2 text-[11px] font-medium text-surface-100 transition-colors hover:bg-surface-700/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 md:min-h-0 md:px-2 md:py-0.5"
-                      style="background: rgb(255 255 255 / 14%); border: 1px solid rgb(255 255 255 / 20%);"
+                      class="article-cluster-badge inline-flex min-h-11 items-center gap-1 rounded-none px-2.5 py-2 text-[11px] font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)] md:min-h-0 md:px-2 md:py-0.5"
                       onpointerdown={(e) => e.stopPropagation()}
                       onpointerup={(e) => e.stopPropagation()}
                       onclick={(e) => {
@@ -6230,8 +6254,7 @@
                     <span
                       data-enclosure-badge
                       data-enclosure-kind={enclosureKind}
-                      class="article-enclosure-badge inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-surface-100"
-                      style="background: rgb(255 255 255 / 12%); border: 1px solid rgb(255 255 255 / 18%);"
+                      class="article-enclosure-badge inline-flex items-center gap-1 rounded-none px-1.5 py-0.5 text-[11px] font-medium"
                     >
                       {enclosureKind === 'video' ? 'Video' : 'Audio'}
                       {#if enclosureDurationLabel}
@@ -6251,7 +6274,7 @@
                   {#if showSavedProgress && readingProgressPercent !== null}
                     <span
                       data-reading-progress-cue
-                      class="ml-auto inline-flex max-w-[16rem] items-center gap-1 truncate rounded-full bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-300"
+                      class="ml-auto inline-flex max-w-[16rem] items-center gap-1 truncate border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-2 py-0.5 text-[11px] font-medium text-[var(--fmm-accent-fg)]"
                       title={readingProgressHeading
                         ? `${readingProgressPercent}% · ${readingProgressHeading}`
                         : `${readingProgressPercent}% read`}
@@ -6268,7 +6291,7 @@
                     </span>
                   {:else if !isBoostReview && article.read}
                     <span
-                      class="ml-auto inline-flex items-center gap-1 text-[11px] font-medium text-surface-300"
+                      class="article-read-cue ml-auto inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fmm-ink-muted)]"
                     >
                       <svg
                         xmlns="http://www.w3.org/2000/svg"
@@ -6289,46 +6312,56 @@
                   {/if}
                 </div>
 
-                {@render clusterPanelBlock()}
+                <div class="flex flex-col">
+                  {@render clusterPanelBlock()}
 
-                <h2
-                  id="article-title-{article.id}"
-                  class="text-lg font-bold leading-snug md:text-xl"
-                  style="color: var(--color-surface-50); text-shadow: 0 1px 4px rgb(0 0 0 / 65%);"
-                >
-                  <a
-                    href={articleHref(article)}
-                    target={articleMode(article) === 'tab'
-                      ? '_blank'
-                      : undefined}
-                    rel={articleMode(article) === 'tab'
-                      ? 'noopener noreferrer'
-                      : undefined}
-                    class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
-                    onfocus={() => (focusedIndex = i)}
-                    onauxclick={(e) => handleArticleLinkActivation(e, article)}
-                    onclick={(e) => handleArticleLinkActivation(e, article)}
+                  <h2
+                    id="article-title-{article.id}"
+                    class={i === 0
+                      ? 'max-w-3xl text-2xl font-extrabold leading-tight tracking-tight md:text-3xl'
+                      : 'max-w-3xl text-lg font-bold leading-snug tracking-tight md:text-xl'}
+                    class:opacity-65={!isBoostReview && article.read}
+                    style={hasCardMedia ? undefined : 'color: var(--fmm-ink);'}
                   >
-                    {#if article.title_highlight}
+                    <a
+                      href={articleHref(article)}
+                      target={articleMode(article) === 'tab'
+                        ? '_blank'
+                        : undefined}
+                      rel={articleMode(article) === 'tab'
+                        ? 'noopener noreferrer'
+                        : undefined}
+                      class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
+                      onfocus={() => (focusedIndex = i)}
+                      onauxclick={(e) =>
+                        handleArticleLinkActivation(e, article)}
+                      onclick={(e) => handleArticleLinkActivation(e, article)}
+                    >
+                      {#if article.title_highlight}
+                        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                        {@html sanitizeHtml(article.title_highlight)}
+                      {:else}
+                        {article.title}
+                      {/if}
+                    </a>
+                  </h2>
+
+                  {#if formattedSummary}
+                    <div
+                      class={i === 0
+                        ? 'article-card-summary mt-2 max-w-3xl line-clamp-3 text-sm leading-relaxed prose prose-sm md:text-[0.9375rem]'
+                        : 'article-card-summary mt-1.5 max-w-3xl line-clamp-2 text-sm leading-relaxed prose prose-sm'}
+                      style={hasCardMedia
+                        ? undefined
+                        : 'color: var(--fmm-ink-secondary);'}
+                    >
                       <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                      {@html sanitizeHtml(article.title_highlight)}
-                    {:else}
-                      {article.title}
-                    {/if}
-                  </a>
-                </h2>
+                      {@html formattedSummary}
+                    </div>
+                  {/if}
 
-                {#if formattedSummary}
-                  <div
-                    class="mt-1.5 line-clamp-2 text-sm leading-snug prose prose-sm max-w-none"
-                    style="color: var(--color-surface-200); text-shadow: 0 1px 3px rgb(0 0 0 / 65%);"
-                  >
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html formattedSummary}
-                  </div>
-                {/if}
-
-                {@render autoHideAttributionBlock()}
+                  {@render autoHideAttributionBlock()}
+                </div>
               {/if}
             </div>
 
@@ -6415,10 +6448,10 @@
                 >
                   <button
                     type="button"
-                    class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up ||
+                    class="card-boost-btn inline-flex items-center gap-2 rounded-none border px-4 py-2 text-sm font-semibold text-[var(--fmm-accent-fg)] transition hover:border-primary-400/60 hover:bg-[var(--fmm-surface-active)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up ||
                     article.boosted
-                      ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
-                      : 'border-primary-500/20 bg-primary-500/10'}"
+                      ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)]'
+                      : 'border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)]'}"
                     aria-disabled={isPending}
                     aria-busy={isPending}
                     onpointerdown={(e) => e.stopPropagation()}
@@ -6726,15 +6759,15 @@
                     </summary>
                     <div
                       data-article-overflow-menu
-                      class="absolute right-0 z-40 flex min-w-56 flex-col gap-1 overflow-y-auto overscroll-contain whitespace-nowrap rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
+                      class="absolute right-0 z-40 flex min-w-56 flex-col gap-0.5 overflow-y-auto overscroll-contain whitespace-nowrap border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] p-1 shadow-md {overflowPlacement ===
                       'down'
                         ? 'top-full mt-1.5'
                         : 'bottom-full mb-1.5'}"
                       role="group"
                       aria-label="Article actions"
-                      style="{overflowMaxHeight !== null
-                        ? `max-height: ${overflowMaxHeight}px; `
-                        : ''}background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+                      style={overflowMaxHeight !== null
+                        ? `max-height: ${overflowMaxHeight}px;`
+                        : undefined}
                     >
                       {#if articleMode(article) === 'tab'}
                         <a
@@ -7032,7 +7065,7 @@
                         {@const muteTags = parseArticleTags(article.categories)}
                         {#if muteAuthorName || muteTags.length > 0}
                           <div
-                            class="my-0.5 border-t border-white/10"
+                            class="my-0.5 border-t border-[var(--fmm-rule)]"
                             role="separator"
                           ></div>
                           {#if muteAuthorName}
@@ -7134,7 +7167,7 @@
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={readingProgressPercent}
-              class="relative z-20 h-[3px] w-full overflow-hidden rounded-b-[inherit] bg-white/[0.06]"
+              class="relative z-20 h-[3px] w-full overflow-hidden rounded-b-[inherit] bg-[var(--fmm-surface)]"
             >
               <div
                 class="h-full bg-primary-500 transition-[width] duration-200"
@@ -7152,19 +7185,20 @@
       class="pointer-events-none fixed inset-x-0 top-20 z-[70] flex justify-center px-4"
     >
       <div
-        class="flex items-center gap-3 rounded-sm border px-4 py-3 shadow-2xl backdrop-blur-xl"
-        style="background: color-mix(in oklch, var(--color-surface-900) 86%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+        class="flex items-center gap-3 border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] px-4 py-3 shadow-md"
         in:fade={{ duration: 160 }}
         out:fade={{ duration: 160 }}
       >
         <div
-          class="h-4 w-4 animate-spin rounded-full border-2 border-primary-500 border-t-transparent"
+          class="h-4 w-4 animate-spin rounded-full border-2 border-[var(--fmm-accent)] border-t-transparent"
         ></div>
         <div class="flex flex-col">
-          <span class="text-sm font-semibold text-surface-50">
+          <span class="text-sm font-semibold text-[var(--fmm-ink)]">
             {openingArticle.label}
           </span>
-          <span class="text-xs text-surface-300">Please wait a moment.</span>
+          <span class="text-xs text-[var(--fmm-ink-muted)]">
+            Please wait a moment.
+          </span>
         </div>
       </div>
     </div>

@@ -558,18 +558,18 @@
       <div
         role="status"
         class="flex items-center gap-2 py-4 text-sm"
-        style="color: var(--color-surface-300);"
+        style="color: var(--fmm-ink-muted);"
       >
         <div
-          class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-primary-500 border-t-transparent"
+          class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-[var(--fmm-accent)] border-t-transparent"
         ></div>
         Loading comments...
       </div>
     {:else if error}
       <div
         role="alert"
-        class="flex flex-wrap items-center justify-between gap-3 rounded-sm border px-3 py-2.5 text-sm"
-        style="color: var(--color-error-300); border-color: color-mix(in oklch, var(--color-error-500) 28%, transparent); background: color-mix(in oklch, var(--color-error-500) 8%, transparent);"
+        class="flex flex-wrap items-center justify-between gap-3 border border-l-2 px-3 py-2.5 text-sm"
+        style="color: var(--fmm-error-fg); border-color: var(--fmm-error-border); border-left-color: var(--fmm-error-fg); background: var(--fmm-error-bg);"
       >
         <span>{error}</span>
         <div class="flex flex-wrap items-center gap-2">
@@ -596,7 +596,7 @@
     {:else if !hasLoaded}
       <!-- Deferred until scrolled near viewport or toggled -->
     {:else if comments.length === 0}
-      <div class="py-3 text-sm italic" style="color: var(--color-surface-300);">
+      <div class="py-3 text-sm italic" style="color: var(--fmm-ink-muted);">
         No comments yet.
       </div>
     {:else}
@@ -620,8 +620,8 @@
             href={effectiveThreadUrl}
             target="_blank"
             rel="noopener noreferrer"
-            class="inline-flex items-center gap-1.5 rounded-sm border px-3 py-1.5 text-xs font-medium no-underline transition hover:border-primary-400/50 hover:text-primary-300"
-            style="border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent); background: color-mix(in oklch, var(--color-surface-800) 35%, transparent); color: var(--color-primary-300);"
+            class="inline-flex items-center gap-1.5 border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] px-3 py-1.5 text-xs font-medium no-underline transition hover:border-[var(--fmm-accent-border)]"
+            style="color: var(--fmm-accent-fg);"
           >
             View {moreCount} more {moreCount === 1 ? 'comment' : 'comments'} on Reddit
             <span aria-hidden="true">→</span>
@@ -654,42 +654,39 @@
       <li
         id="{commentsId}-comment-{comment.id}"
         tabindex="-1"
-        class="min-w-0 rounded-sm px-2.5 py-2 focus:outline-none focus-visible:ring-1 focus-visible:ring-primary-400/60 sm:px-3"
+        class="min-w-0 px-2.5 py-2 focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--fmm-focus-ring)] sm:px-3"
         style={depth > 0
-          ? 'border-left: 2px solid color-mix(in oklch, var(--color-primary-500) 20%, transparent);'
-          : 'background: color-mix(in oklch, var(--color-surface-800) 30%, transparent);'}
+          ? 'border-left: 2px solid var(--fmm-rule-strong);'
+          : 'border-top: 1px solid var(--fmm-rule); background: transparent;'}
       >
         <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2 text-[11px]">
             {#if depth > MAX_VISUAL_INDENT_DEPTH}
               <span
-                class="rounded px-1 py-0.5 text-[10px]"
-                style="background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-300);"
+                class="px-1 py-0.5 text-[10px]"
+                style="background: var(--fmm-surface-active); color: var(--fmm-accent-fg);"
                 title="Reply depth {depth}"
               >
                 ↳ {depth}
               </span>
             {/if}
-            <span
-              class="font-semibold"
-              style="color: var(--color-primary-300);"
-            >
+            <span class="font-semibold" style="color: var(--fmm-accent-fg);">
               u/{comment.author}
             </span>
             {#if comment.isSubmitter}
               <span
-                class="rounded-sm px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide"
-                style="background: color-mix(in oklch, var(--color-primary-500) 22%, transparent); color: var(--color-primary-200);"
+                class="border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide"
+                style="border-color: var(--fmm-accent-border); background: var(--fmm-surface-active); color: var(--fmm-accent-fg);"
                 title="Original poster"
               >
                 OP
               </span>
             {/if}
-            <span style="color: var(--color-surface-300);">
+            <span style="color: var(--fmm-ink-muted);">
               {comment.score} pts
             </span>
             {#if comment.createdAt}
-              <span style="color: var(--color-surface-300);">
+              <span style="color: var(--fmm-ink-muted);">
                 {timeAgo(comment.createdAt)}
               </span>
             {/if}
@@ -698,8 +695,8 @@
                 href={comment.permalink}
                 target="_blank"
                 rel="noopener noreferrer"
-                class="underline decoration-white/25 underline-offset-2 transition hover:text-primary-300"
-                style="color: var(--color-surface-300);"
+                class="underline underline-offset-2 transition hover:text-[var(--fmm-accent-fg)]"
+                style="color: var(--fmm-ink-muted);"
                 aria-label="Permalink to comment by {comment.author}"
               >
                 Permalink
@@ -709,8 +706,8 @@
           <button
             id="{commentsId}-toggle-{comment.id}"
             type="button"
-            class="inline-flex min-h-6 min-w-6 items-center justify-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium transition hover:bg-white/10"
-            style="color: var(--color-surface-300);"
+            class="inline-flex min-h-6 min-w-6 items-center justify-center gap-1 px-1.5 py-0.5 text-[11px] font-medium transition hover:bg-[var(--fmm-surface-hover)]"
+            style="color: var(--fmm-ink-muted);"
             aria-expanded={!isCollapsed}
             aria-controls={bodyId}
             aria-label={isCollapsed
@@ -732,7 +729,7 @@
         <div id={bodyId} class="space-y-2" hidden={isCollapsed}>
           <div
             class="prose prose-sm prose-glass max-w-none min-w-0 overflow-x-auto break-words text-sm leading-relaxed"
-            style="color: color-mix(in oklch, var(--color-surface-100) 85%, transparent);"
+            style="color: var(--fmm-ink-secondary);"
           >
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             {@html getFormattedCommentBody(comment)}
@@ -755,18 +752,15 @@
               <button
                 id="{commentsId}-more-replies-{comment.id}"
                 type="button"
-                class="inline-flex min-h-6 items-center gap-1 rounded px-2 py-1 text-xs font-medium transition hover:bg-white/10"
-                style="color: var(--color-primary-300);"
+                class="inline-flex min-h-6 items-center gap-1 px-2 py-1 text-xs font-medium transition hover:bg-[var(--fmm-surface-hover)]"
+                style="color: var(--fmm-accent-fg);"
                 aria-label="{replyButtonText} to u/{comment.author}"
                 onclick={(event) =>
                   void showMoreReplies(comment, depth, event.currentTarget)}
               >
                 {replyButtonText}
                 {#if remainingRepliesCount > nextBatchCount}
-                  <span
-                    aria-hidden="true"
-                    style="color: var(--color-surface-300);"
-                  >
+                  <span aria-hidden="true" style="color: var(--fmm-ink-muted);">
                     ({remainingRepliesCount} remaining)
                   </span>
                 {/if}

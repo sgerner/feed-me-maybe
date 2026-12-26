@@ -34,12 +34,12 @@
   {/if}
 {:else}
   <header
-    class={`mb-4 flex flex-col gap-3 md:mb-6 lg:flex-row lg:items-start lg:justify-between ${className}`.trim()}
+    class={`mb-4 flex flex-col gap-3 border-b border-[var(--fmm-rule-strong)] pb-4 md:mb-6 lg:flex-row lg:items-start lg:justify-between ${className}`.trim()}
   >
     <div class="min-w-0 flex-1">
       {#if eyebrow}
         {#if typeof eyebrow === 'string'}
-          <p class="eyebrow text-primary-300">{eyebrow}</p>
+          <p class="eyebrow text-[var(--fmm-accent)]">{eyebrow}</p>
         {:else}
           {@render eyebrow()}
         {/if}
@@ -76,7 +76,7 @@
             type="button"
             data-quick-jump-trigger
             aria-haspopup="dialog"
-            class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-medium md:hidden"
+            class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-none px-3 text-xs font-medium md:hidden"
             onclick={() => openQuickJump()}
             title="Quick jump (⌘K)"
           >

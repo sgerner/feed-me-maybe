@@ -45,15 +45,53 @@ vi.mock('#lib/stores/toast.svelte.ts', () => ({
 }));
 
 vi.mock('#lib/stores/theme.svelte.ts', () => ({
+  COLOR_MODES: ['system', 'light', 'dark'],
   THEMES: [
-    { name: 'cerberus', label: 'Cerberus', themeColor: '#121212' },
-    { name: 'modern', label: 'Modern', themeColor: '#292e6e' },
-    { name: 'catppuccin', label: 'Catppuccin', themeColor: '#1e1e2e' },
-    { name: 'rose', label: 'Rose', themeColor: '#252228' },
-    { name: 'pine', label: 'Pine', themeColor: '#1d2218' },
-    { name: 'seafoam', label: 'Seafoam', themeColor: '#1f4052' },
+    {
+      name: 'cerberus',
+      label: 'Cerberus',
+      lightThemeColor: '#f8f8fa',
+      themeColor: '#121212',
+    },
+    {
+      name: 'modern',
+      label: 'Modern',
+      lightThemeColor: '#f4f5fc',
+      themeColor: '#1a1d3b',
+    },
+    {
+      name: 'catppuccin',
+      label: 'Catppuccin',
+      lightThemeColor: '#eff1f5',
+      themeColor: '#1e1e2e',
+    },
+    {
+      name: 'rose',
+      label: 'Rose',
+      lightThemeColor: '#faf5f7',
+      themeColor: '#1f191d',
+    },
+    {
+      name: 'pine',
+      label: 'Pine',
+      lightThemeColor: '#f4f7f2',
+      themeColor: '#151a13',
+    },
+    {
+      name: 'seafoam',
+      label: 'Seafoam',
+      lightThemeColor: '#f2f9f8',
+      themeColor: '#13262e',
+    },
   ],
-  themeStore: { current: 'cerberus', set() {} },
+  themeStore: {
+    current: 'cerberus',
+    mode: 'system',
+    resolvedMode: 'dark',
+    set() {},
+    setMode() {},
+    toggleMode() {},
+  },
 }));
 
 vi.mock('#lib/feeds.ts', () => ({

@@ -8471,7 +8471,7 @@
 <div
   data-embedded-container={isEmbeddedMode ? '' : undefined}
   class={isEmbeddedMode
-    ? 'absolute inset-x-0 top-[env(safe-area-inset-top)] bottom-[calc(var(--fmm-reader-bar-height)+env(safe-area-inset-bottom))] z-0 flex flex-col bg-surface-950 md:bottom-0'
+    ? 'absolute inset-x-0 top-[env(safe-area-inset-top)] bottom-[calc(var(--fmm-reader-bar-height)+env(safe-area-inset-bottom))] z-0 flex flex-col bg-[var(--fmm-surface)] md:bottom-0'
     : 'mx-auto w-full max-w-[var(--reader-max-width,56rem)]'}
   style={isEmbeddedMode
     ? undefined
@@ -8481,11 +8481,11 @@
     <div class="flex min-h-0 flex-1 flex-col">
       {#if !iframeNoticeDismissed}
         <div
-          class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-surface-950/95 px-2 py-1 text-xs text-surface-200"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-2 py-1 text-xs text-[var(--fmm-ink-secondary)]"
           role="region"
           aria-label="Blocked frame recovery"
         >
-          <span class="text-surface-300">Blocked?</span>
+          <span class="text-[var(--fmm-ink-muted)]">Blocked?</span>
           <div class="flex flex-wrap items-center gap-1">
             {#each READER_MODE_SWITCHES as option (option.mode)}
               {@const isCurrentMode = mode === option.mode}
@@ -8503,8 +8503,8 @@
                 title={isModeDisabledOffline
                   ? `${option.label} mode requires an internet connection`
                   : `Switch to ${option.label} mode`}
-                class="action-btn min-h-11 rounded-full px-2.5 no-underline {isCurrentMode
-                  ? '!text-primary-300 !bg-primary-500/12 !border-primary-400/40'
+                class="action-btn min-h-11 rounded-none px-2.5 no-underline {isCurrentMode
+                  ? '!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]'
                   : ''}"
               >
                 {option.label}
@@ -8513,7 +8513,7 @@
             <button
               bind:this={iframeNoticeDismissButtonEl}
               type="button"
-              class="action-btn min-h-11 min-w-11 rounded-full !p-0"
+              class="action-btn min-h-11 min-w-11 rounded-none !p-0"
               onclick={(event) => void dismissIframeNotice(event.currentTarget)}
               aria-label="Dismiss frame notice"
               title="Dismiss notice"
@@ -8539,14 +8539,14 @@
         {#if iframeLoading}
           <div
             bind:this={iframeLoadingOverlayEl}
-            class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-surface-950/50 p-4 backdrop-blur-sm"
+            class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-[var(--fmm-surface)] p-4"
             role="status"
             aria-live="polite"
           >
             <div
               class="h-8 w-8 animate-spin rounded-full border-4 border-primary-500 border-t-transparent"
             ></div>
-            <p class="text-sm font-medium text-surface-200">
+            <p class="text-sm font-medium text-[var(--fmm-ink-secondary)]">
               {mode === 'proxy'
                 ? 'Fetching via Proxy...'
                 : 'Loading Article...'}
@@ -8554,7 +8554,7 @@
             <button
               bind:this={iframeLoadingDismissButtonEl}
               type="button"
-              class="action-btn min-h-11 rounded-full px-4"
+              class="action-btn min-h-11 rounded-none px-4"
               onclick={() => void dismissIframeLoading()}
             >
               Dismiss
@@ -8588,10 +8588,11 @@
         <div
           class="pointer-events-none sticky top-3 z-30 mx-4 mt-3 flex justify-center"
           aria-live="polite"
+          transition:fade={{ duration: 140 }}
         >
           <span
-            class="rounded-full border px-3 py-1 text-xs font-semibold shadow-lg backdrop-blur-md"
-            style="background: color-mix(in oklch, var(--color-surface-900) 90%, transparent); border-color: color-mix(in oklch, var(--color-primary-400) 40%, transparent); color: var(--color-surface-100);"
+            class="rounded-none border px-3 py-1 text-xs font-semibold shadow-lg"
+            style="background: var(--fmm-surface); border-color: color-mix(in oklch, var(--color-primary-400) 40%, transparent); color: var(--fmm-ink);"
           >
             {swipeHintLabel}
           </span>
@@ -8605,8 +8606,8 @@
               role="tablist"
               aria-label="Article content source"
               tabindex="-1"
-              class="inline-flex items-center rounded-lg border p-0.5"
-              style="background: color-mix(in oklch, var(--color-surface-950) 72%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
+              class="inline-flex items-center rounded-none border p-0.5"
+              style="background: var(--fmm-surface); border-color: var(--fmm-rule);"
               onkeydown={handleSourceTablistKeydown}
             >
               <button
@@ -8616,10 +8617,10 @@
                 aria-selected={activeContentSource === 'feed'}
                 aria-controls="reader-article-panel"
                 tabindex={activeContentSource === 'feed' ? 0 : -1}
-                class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+                class="rounded-none px-3 py-1.5 text-xs font-medium transition-colors"
                 style={activeContentSource === 'feed'
                   ? 'background: color-mix(in oklch, var(--color-primary-500) 18%, transparent); color: var(--color-primary-200); border: 1px solid color-mix(in oklch, var(--color-primary-400) 32%, transparent);'
-                  : 'color: var(--color-surface-300); border: 1px solid transparent;'}
+                  : 'color: var(--fmm-ink-muted); border: 1px solid transparent;'}
                 onclick={() => {
                   selectedContentSource = 'feed';
                 }}
@@ -8633,10 +8634,10 @@
                 aria-selected={activeContentSource === 'full'}
                 aria-controls="reader-article-panel"
                 tabindex={activeContentSource === 'full' ? 0 : -1}
-                class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+                class="rounded-none px-3 py-1.5 text-xs font-medium transition-colors"
                 style={activeContentSource === 'full'
                   ? 'background: color-mix(in oklch, var(--color-primary-500) 18%, transparent); color: var(--color-primary-200); border: 1px solid color-mix(in oklch, var(--color-primary-400) 32%, transparent);'
-                  : 'color: var(--color-surface-300); border: 1px solid transparent;'}
+                  : 'color: var(--fmm-ink-muted); border: 1px solid transparent;'}
                 onclick={() => {
                   if (hasLoadedFullText) {
                     selectedContentSource = 'full';
@@ -8654,10 +8655,10 @@
                 aria-selected={activeContentSource === 'archive'}
                 aria-controls="reader-article-panel"
                 tabindex={activeContentSource === 'archive' ? 0 : -1}
-                class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+                class="rounded-none px-3 py-1.5 text-xs font-medium transition-colors"
                 style={activeContentSource === 'archive'
                   ? 'background: color-mix(in oklch, var(--color-primary-500) 18%, transparent); color: var(--color-primary-200); border: 1px solid color-mix(in oklch, var(--color-primary-400) 32%, transparent);'
-                  : 'color: var(--color-surface-300); border: 1px solid transparent;'}
+                  : 'color: var(--fmm-ink-muted); border: 1px solid transparent;'}
                 onclick={() => {
                   if (hasLoadedArchiveSnapshot) {
                     selectedContentSource = 'archive';
@@ -8745,7 +8746,7 @@
             <kbd
               aria-hidden="true"
               title="Shortcut: d"
-              class="hidden rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[10.5px] leading-none text-surface-300 sm:inline-block"
+              class="hidden rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-1.5 py-0.5 font-mono text-[10.5px] leading-none text-[var(--fmm-ink-muted)] sm:inline-block"
             >
               d
             </kbd>
@@ -8781,7 +8782,7 @@
                 {:else}
                   <span>{visibleAiSummary ? 'Regenerate' : 'Summarize'}</span>
                   <kbd
-                    class="rounded border border-white/15 bg-white/5 px-1.5 py-0.5 font-mono text-[11px] opacity-75"
+                    class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-1.5 py-0.5 font-mono text-[11px] opacity-75"
                   >
                     Shift+G
                   </kbd>
@@ -8794,7 +8795,7 @@
           <p
             role="status"
             aria-live="polite"
-            class="flex w-full items-center gap-2 rounded-lg border px-3.5 py-2 text-xs"
+            class="flex w-full items-center gap-2 rounded-none border px-3.5 py-2 text-xs"
             style="color: var(--color-primary-200); border-color: color-mix(in oklch, var(--color-primary-400) 24%, transparent); background: color-mix(in oklch, var(--color-primary-500) 10%, transparent);"
           >
             <span
@@ -8806,7 +8807,7 @@
         {:else if mode === 'app' && crawlStatus === 'failed' && !hasLoadedFullText && !fetchContentError}
           <div
             role="status"
-            class="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-xs"
+            class="flex w-full flex-wrap items-center justify-between gap-2 rounded-none border px-3.5 py-2 text-xs"
             style="color: var(--color-warning-200, var(--color-surface-200)); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
           >
             <span class="flex items-center gap-2">
@@ -8851,7 +8852,7 @@
         {#if fetchContentError}
           <div
             role="alert"
-            class="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-xs"
+            class="flex w-full flex-wrap items-center justify-between gap-2 rounded-none border px-3.5 py-2 text-xs"
             style="color: var(--color-warning-200, var(--color-error-200)); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
           >
             <span class="flex items-center gap-2">
@@ -8902,8 +8903,8 @@
           <div
             role="alert"
             data-summarize-error
-            class="flex w-full flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs"
-            style="color: var(--color-error-200); border-color: color-mix(in oklch, var(--color-error-400) 30%, transparent); background: color-mix(in oklch, var(--color-error-500) 12%, transparent);"
+            class="flex w-full flex-wrap items-center justify-between gap-3 rounded-none border px-3.5 py-2.5 text-xs"
+            style="color: var(--fmm-error-fg); border-color: color-mix(in oklch, var(--color-error-400) 30%, transparent); background: color-mix(in oklch, var(--color-error-500) 12%, transparent);"
           >
             <span>{summarizeErrorDisplay}</span>
             <div class="flex flex-wrap items-center gap-2">
@@ -8941,7 +8942,7 @@
         {#if mode === 'archive' && pageData.archiveFailed && !archiveSnapshotConfirmed}
           <div
             role="status"
-            class="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-xs"
+            class="flex w-full flex-wrap items-center justify-between gap-2 rounded-none border px-3.5 py-2 text-xs"
             style="color: var(--color-warning-200, var(--color-surface-200)); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
           >
             <span>
@@ -8992,13 +8993,13 @@
         <div class="mb-6">
           <div
             class="flex flex-wrap items-center gap-2 text-xs"
-            style="color: var(--color-surface-300);"
+            style="color: var(--fmm-ink-muted);"
           >
             {#if parentFeedHref}
               <a
                 href={parentFeedHref}
                 title={`Open ${article.feed_title || 'feed'} (F)`}
-                class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-0.5 font-medium no-underline transition-colors hover:brightness-110"
+                class="inline-flex items-center gap-1.5 rounded-none border px-2.5 py-0.5 font-medium no-underline transition-colors hover:brightness-110"
                 style="background: color-mix(in oklch, var(--color-primary-500) 15%, transparent); border-color: color-mix(in oklch, var(--color-primary-400) 28%, transparent); color: var(--color-primary-300);"
               >
                 <span>{article.feed_title || 'Unknown Feed'}</span>
@@ -9019,7 +9020,7 @@
                 </svg>
                 <kbd
                   aria-hidden="true"
-                  class="hidden rounded border px-1 py-0.5 font-mono text-[10px] leading-none sm:inline-block"
+                  class="hidden rounded-none border px-1 py-0.5 font-mono text-[10px] leading-none sm:inline-block"
                   style="background: color-mix(in oklch, var(--color-primary-400) 15%, transparent); border-color: color-mix(in oklch, var(--color-primary-300) 25%, transparent); color: var(--color-primary-200);"
                 >
                   F
@@ -9028,7 +9029,7 @@
             {:else}
               <span
                 class="inline-flex items-center gap-1.5 px-2 py-0.5 font-medium"
-                style="background: color-mix(in oklch, var(--color-primary-500) 10%, transparent); color: var(--color-primary-300); border-radius: 2px;"
+                style="background: color-mix(in oklch, var(--color-primary-500) 10%, transparent); color: var(--color-primary-300); border-radius: 0;"
               >
                 {article.feed_title || 'Unknown Feed'}
               </span>
@@ -9192,7 +9193,7 @@
             {#if hasRevisionHistory}
               <span
                 data-article-edited-badge
-                class="reader-edited-badge inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium"
+                class="reader-edited-badge inline-flex items-center gap-1 rounded-none border px-2 py-0.5 font-medium"
                 title={editedFullTimestamp
                   ? `Updated ${editedFullTimestamp}${revisionCount > 1 ? ` (${revisionCount} edits)` : ''}`
                   : 'Article updated by publisher'}
@@ -9223,7 +9224,7 @@
                   data-toggle-article-changes
                   data-no-reader-swipe
                   aria-pressed={isShowingArticleChanges}
-                  class="reader-diff-toggle inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium transition-colors"
+                  class="reader-diff-toggle inline-flex items-center gap-1 rounded-none border px-2 py-0.5 font-medium transition-colors"
                   class:is-active={isShowingArticleChanges}
                   onclick={() => (showArticleChanges = !showArticleChanges)}
                 >
@@ -9237,7 +9238,7 @@
               bind:this={articleTitleEl}
               tabindex="-1"
               class="mt-3 font-bold leading-tight focus:outline-none"
-              style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
+              style="color: var(--fmm-ink); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
                 1.5 * fontScale
               ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
             >
@@ -9327,13 +9328,13 @@
             data-no-reader-swipe
             data-tts-ignore
             aria-label="Auto-hidden notice"
-            class="mb-6 flex flex-col justify-between gap-3 rounded-xl border px-4 py-3.5 text-sm sm:flex-row sm:items-center"
+            class="mb-6 flex flex-col justify-between gap-3 rounded-none border px-4 py-3.5 text-sm sm:flex-row sm:items-center"
             style="background: color-mix(in oklch, var(--color-warning-500) 10%, transparent); border-color: color-mix(in oklch, var(--color-warning-400) 35%, transparent);"
           >
             <div class="min-w-0 flex-1">
               <div
                 class="flex items-center gap-2 font-semibold"
-                style="color: var(--color-warning-300);"
+                style="color: var(--fmm-warning-fg);"
               >
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
@@ -9377,7 +9378,7 @@
                   bind:this={restoreStoryBannerButtonEl}
                   type="button"
                   data-auto-hide-restore
-                  class="rounded-lg border border-warning-400/40 bg-warning-500/20 px-3 py-1.5 text-xs font-semibold text-warning-100 transition-colors hover:bg-warning-500/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning-400/70 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                  class="rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-3 py-1.5 text-xs font-semibold text-[var(--fmm-warning-fg)] transition-colors hover:bg-warning-500/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning-400/70 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                   aria-disabled={Boolean(pendingAction)}
                   aria-busy={pendingAction === 'hide'}
                   onclick={(event) =>
@@ -9396,7 +9397,7 @@
               <a
                 bind:this={attributionMemoryLinkEl}
                 href={attributionMemoryHref}
-                class="whitespace-nowrap text-xs text-surface-300 no-underline transition-colors hover:text-warning-200 hover:underline focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning-400/70"
+                class="whitespace-nowrap text-xs text-[var(--fmm-ink-muted)] no-underline transition-colors hover:text-warning-200 hover:underline focus-visible:rounded-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning-400/70"
               >
                 Memory settings →
               </a>
@@ -9413,7 +9414,7 @@
             role="region"
             aria-label="Reading checkpoint"
             class="mb-6 flex flex-wrap items-center justify-between gap-3 border px-4 py-3 text-sm"
-            style="background: color-mix(in oklch, var(--color-primary-500) 8%, transparent); border-color: color-mix(in oklch, var(--color-primary-400) 24%, transparent); border-radius: 2px;"
+            style="background: color-mix(in oklch, var(--color-primary-500) 8%, transparent); border-color: color-mix(in oklch, var(--color-primary-400) 24%, transparent); border-radius: 0;"
           >
             <div class="min-w-0 flex-1">
               <div
@@ -9424,7 +9425,7 @@
               </div>
               <p
                 class="mt-0.5 truncate text-xs"
-                style="color: var(--color-surface-200);"
+                style="color: var(--fmm-ink-secondary);"
               >
                 {#if resumeCheckpoint.headingText}
                   Saved at “{resumeCheckpoint.headingText}” ({Math.round(
@@ -9463,7 +9464,7 @@
           <section
             data-ai-summary-card
             class="mb-6 border p-5"
-            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 15%, transparent); border-radius: 2px;"
+            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 15%, transparent); border-radius: 0;"
           >
             <div class="mb-2 flex items-center justify-between gap-3">
               <div
@@ -9509,7 +9510,7 @@
             aria-live="polite"
             data-summarize-loading
             class="mb-6 flex items-center gap-2.5 border px-4 py-3 text-sm"
-            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 18%, transparent); color: var(--color-secondary-200); border-radius: 2px;"
+            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 18%, transparent); color: var(--color-secondary-200); border-radius: 0;"
           >
             <span
               class="inline-block h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent"
@@ -9521,7 +9522,7 @@
           <div
             data-ai-summary-stale
             class="mb-6 flex flex-wrap items-center justify-between gap-3 border px-4 py-3 text-xs"
-            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 18%, transparent); color: var(--color-secondary-200); border-radius: 2px;"
+            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 18%, transparent); color: var(--color-secondary-200); border-radius: 0;"
           >
             <span>
               Full article text loaded. Regenerate the AI summary to cover the
@@ -9530,7 +9531,7 @@
             <button
               type="button"
               data-regenerate-summary
-              class="btn btn-sm border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-white/[0.06]"
+              class="btn btn-sm border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)]"
               style="border-color: color-mix(in oklch, var(--color-secondary-400) 35%, transparent); color: var(--color-secondary-200);"
               onclick={() => void summarizeArticle({ force: true })}
             >
@@ -9545,13 +9546,13 @@
             aria-label="Table of contents"
             data-no-reader-swipe
             class="mb-6 border"
-            style="overflow-anchor: none; background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
+            style="overflow-anchor: none; background: var(--fmm-surface); border-color: var(--fmm-rule); border-radius: 0;"
           >
             <button
               bind:this={readerOutlineButton}
               type="button"
-              class="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide transition-colors hover:bg-white/[0.03]"
-              style="color: var(--color-surface-200);"
+              class="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide transition-colors hover:bg-[var(--fmm-surface-hover)]"
+              style="color: var(--fmm-ink-secondary);"
               aria-expanded={outlineOpen}
               aria-controls="reader-outline-list"
               onclick={() => void toggleOutline(readerOutlineButton)}
@@ -9579,8 +9580,8 @@
                 </svg>
                 <span>Table of contents</span>
                 <span
-                  class="rounded px-1.5 py-0.5 text-[11px] font-medium"
-                  style="background: color-mix(in oklch, var(--color-surface-100) 8%, transparent); color: var(--color-surface-300);"
+                  class="rounded-none px-1.5 py-0.5 text-[11px] font-medium"
+                  style="background: color-mix(in oklch, var(--color-surface-100) 8%, transparent); color: var(--fmm-ink-muted);"
                 >
                   {outlineHeadings.length}
                 </span>
@@ -9588,7 +9589,7 @@
               <span class="flex items-center gap-2">
                 <kbd
                   aria-hidden="true"
-                  class="hidden rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[11px] font-normal text-surface-300 sm:inline-block"
+                  class="hidden rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-1.5 py-0.5 font-mono text-[11px] font-normal text-[var(--fmm-ink-muted)] sm:inline-block"
                   title="Press [ to toggle table of contents"
                 >
                   [
@@ -9618,7 +9619,7 @@
                 bind:this={readerOutlineList}
                 id="reader-outline-list"
                 class="max-h-60 scroll-mt-14 overflow-y-auto border-t px-2 py-2 text-sm"
-                style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
+                style="border-color: var(--fmm-rule);"
               >
                 {#each outlineHeadings as heading (heading.id)}
                   {@const isActive = activeHeadingId === heading.id}
@@ -9632,7 +9633,7 @@
                       onclick={(event) =>
                         handleOutlineLinkClick(event, heading.id)}
                       aria-current={isActive ? 'location' : undefined}
-                      class="block truncate rounded-sm border-l-2 py-1 pr-2.5 text-[13px] leading-snug no-underline transition-colors hover:bg-white/[0.04]"
+                      class="block truncate rounded-none border-l-2 py-1 pr-2.5 text-[13px] leading-snug no-underline transition-colors hover:bg-[var(--fmm-surface-hover)]"
                       style="padding-left: {(0.625 + depth * 0.875).toFixed(
                         3,
                       )}rem; border-color: {isActive
@@ -9660,13 +9661,13 @@
             aria-label={resolvedEnclosure.kind === 'video'
               ? 'Attached video'
               : 'Attached audio'}
-            class="mb-6 rounded-xl border p-4"
-            style="border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); background: color-mix(in oklch, var(--color-surface-900) 55%, transparent);"
+            class="mb-6 rounded-none border p-4"
+            style="border-color: var(--fmm-rule); background: var(--fmm-surface);"
           >
             <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div
                 class="flex items-center gap-2 text-xs font-medium tracking-wide uppercase"
-                style="color: var(--color-surface-200);"
+                style="color: var(--fmm-ink-secondary);"
               >
                 {#if resolvedEnclosure.kind === 'video'}
                   <svg
@@ -9724,8 +9725,8 @@
                 target="_blank"
                 rel="noopener noreferrer"
                 download
-                class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium no-underline transition-colors hover:bg-white/[0.06]"
-                style="border-color: color-mix(in oklch, var(--color-surface-100) 14%, transparent); color: var(--color-primary-300);"
+                class="inline-flex items-center gap-1.5 rounded-none border px-2.5 py-1 text-xs font-medium no-underline transition-colors hover:bg-[var(--fmm-surface-hover)]"
+                style="border-color: var(--fmm-rule); color: var(--color-primary-300);"
               >
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
@@ -9752,7 +9753,7 @@
             {#if isOfflineReader}
               <p
                 id="reader-enclosure-offline-hint"
-                class="mb-3 text-xs leading-snug text-surface-300"
+                class="mb-3 text-xs leading-snug text-[var(--fmm-ink-muted)]"
               >
                 Streaming {resolvedEnclosure.kind} requires a connection — media files
                 are not cached offline. Use the download link when you’re back online.
@@ -9767,7 +9768,7 @@
                   controls
                   preload="none"
                   playsinline
-                  class="max-h-[70vh] w-full rounded-lg bg-black"
+                  class="max-h-[70vh] w-full rounded-none bg-black"
                   src={resolvedEnclosure.url}
                   onloadedmetadata={handleEnclosureLoadedMetadata}
                   onplay={handleEnclosurePlay}
@@ -9794,13 +9795,13 @@
               <div
                 id="reader-enclosure-audio-bar"
                 data-enclosure-url={resolvedEnclosure.url}
-                class="flex items-center gap-3 rounded-lg border px-3 py-2.5"
-                style="border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); background: color-mix(in oklch, var(--color-surface-950) 55%, transparent);"
+                class="flex items-center gap-3 rounded-none border px-3 py-2.5"
+                style="border-color: var(--fmm-rule); background: var(--fmm-surface);"
               >
                 <button
                   id="reader-enclosure-play-toggle"
                   type="button"
-                  class="reader-enclosure-control inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-full border transition-colors hover:bg-primary-500/30 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                  class="reader-enclosure-control inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-none border transition-colors hover:bg-primary-500/30 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
                   style="border-color: color-mix(in oklch, var(--color-primary-400) 40%, transparent); background: color-mix(in oklch, var(--color-primary-500) 20%, transparent); color: var(--color-primary-200);"
                   aria-label={isCurrentAudioPlaying
                     ? 'Pause audio'
@@ -9834,7 +9835,9 @@
                 </button>
 
                 <div class="flex min-w-0 flex-1 items-center gap-2">
-                  <span class="shrink-0 text-xs tabular-nums text-surface-300">
+                  <span
+                    class="shrink-0 text-xs tabular-nums text-[var(--fmm-ink-muted)]"
+                  >
                     {formatAudioTime(displayedAudioTime)}
                   </span>
                   <input
@@ -9856,7 +9859,9 @@
                     class="w-full min-w-0 accent-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
                     oninput={handleAudioSeekInput}
                   />
-                  <span class="shrink-0 text-xs tabular-nums text-surface-300">
+                  <span
+                    class="shrink-0 text-xs tabular-nums text-[var(--fmm-ink-muted)]"
+                  >
                     {displayedAudioDuration > 0
                       ? formatAudioTime(displayedAudioDuration)
                       : '--:--'}
@@ -9874,8 +9879,8 @@
                   id="reader-enclosure-skip-back"
                   type="button"
                   disabled={isOfflineReader || !isEnclosureSkipReady}
-                  class="reader-enclosure-control inline-flex min-h-8 items-center justify-center rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
-                  style="border-color: color-mix(in oklch, var(--color-surface-100) 14%, transparent); color: var(--color-surface-100);"
+                  class="reader-enclosure-control inline-flex min-h-8 items-center justify-center rounded-none border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
+                  style="border-color: var(--fmm-rule); color: var(--fmm-ink);"
                   aria-label="Skip back 15 seconds"
                   onclick={() => seekEnclosureBy(-15)}
                 >
@@ -9885,8 +9890,8 @@
                   id="reader-enclosure-skip-forward"
                   type="button"
                   disabled={isOfflineReader || !isEnclosureSkipReady}
-                  class="reader-enclosure-control inline-flex min-h-8 items-center justify-center rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
-                  style="border-color: color-mix(in oklch, var(--color-surface-100) 14%, transparent); color: var(--color-surface-100);"
+                  class="reader-enclosure-control inline-flex min-h-8 items-center justify-center rounded-none border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
+                  style="border-color: var(--fmm-rule); color: var(--fmm-ink);"
                   aria-label="Skip forward 30 seconds"
                   onclick={() => seekEnclosureBy(30)}
                 >
@@ -9895,7 +9900,7 @@
               </div>
 
               <label
-                class="inline-flex items-center gap-2 text-xs text-surface-300"
+                class="inline-flex items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
               >
                 <span>Speed</span>
                 <select
@@ -9914,8 +9919,8 @@
                       applyEnclosurePlaybackRate(matched);
                     }
                   }}
-                  class="reader-enclosure-control min-h-8 rounded-lg border bg-surface-900/90 px-2 py-1 text-xs font-medium tabular-nums text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
-                  style="border-color: color-mix(in oklch, var(--color-surface-100) 14%, transparent);"
+                  class="reader-enclosure-control min-h-8 rounded-none border bg-[var(--fmm-surface)] px-2 py-1 text-xs font-medium tabular-nums text-[var(--fmm-ink)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                  style="border-color: var(--fmm-rule);"
                 >
                   {#each ENCLOSURE_PLAYBACK_RATES as rate (rate)}
                     <option
@@ -9933,7 +9938,7 @@
               <p
                 id="reader-enclosure-playback-error"
                 role="alert"
-                class="mt-3 text-xs leading-snug text-error-300"
+                class="mt-3 text-xs leading-snug text-[var(--fmm-error-fg)]"
               >
                 {#if isAudioEnclosure && audioPlaybackErrorMessage}
                   {audioPlaybackErrorMessage}
@@ -9998,7 +10003,7 @@
                 <p
                   data-tts-ignore
                   class="italic"
-                  style="color: var(--color-surface-300);"
+                  style="color: var(--fmm-ink-muted);"
                 >
                   No body text changes detected.
                 </p>
@@ -10020,7 +10025,7 @@
             <p
               data-tts-ignore
               class="italic"
-              style="color: var(--color-surface-300);"
+              style="color: var(--fmm-ink-muted);"
             >
               No content available.
             </p>
@@ -10170,7 +10175,7 @@
           </div>
           <button
             type="button"
-            class="action-btn h-10 w-10 rounded-full !p-0 !bg-white/10 !text-white hover:!bg-white/15"
+            class="action-btn h-10 w-10 rounded-none !border-white/25 !bg-white/15 !p-0 !text-white hover:!bg-white/25"
             onclick={closeLightbox}
             aria-label="Close image viewer"
           >
@@ -10202,7 +10207,7 @@
           {#if articleImages.length > 1}
             <button
               type="button"
-              class="absolute left-3 top-1/2 z-10 -translate-y-1/2 rounded-full border border-white/10 bg-black/40 p-3 text-white/90 backdrop-blur-sm transition hover:bg-black/60 md:left-6"
+              class="absolute left-3 top-1/2 z-10 -translate-y-1/2 rounded-none border border-white/20 bg-black/40 p-3 text-white/90 transition hover:bg-black/60 md:left-6"
               onclick={() => goToLightboxImage(-1)}
               aria-label="Previous image"
             >
@@ -10242,7 +10247,7 @@
           {#if articleImages.length > 1}
             <button
               type="button"
-              class="absolute right-3 top-1/2 z-10 -translate-y-1/2 rounded-full border border-white/10 bg-black/40 p-3 text-white/90 backdrop-blur-sm transition hover:bg-black/60 md:right-6"
+              class="absolute right-3 top-1/2 z-10 -translate-y-1/2 rounded-none border border-white/20 bg-black/40 p-3 text-white/90 transition hover:bg-black/60 md:right-6"
               onclick={() => goToLightboxImage(1)}
               aria-label="Next image"
             >
@@ -10264,7 +10269,7 @@
         {#if activeLightboxCaption || activeLightboxImage.linkHref || articleImages.length > 1}
           <div
             data-lightbox-keep-open
-            class="border-t border-white/10 bg-black/65 px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-md md:px-6"
+            class="border-t border-white/20 bg-black/65 px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6"
           >
             {#if activeLightboxCaption || activeLightboxImage.linkHref}
               <div
@@ -10286,7 +10291,7 @@
                     target="_blank"
                     rel="noopener noreferrer"
                     referrerpolicy="no-referrer"
-                    class="action-btn ml-auto shrink-0 rounded-full !bg-white/10 px-3.5 !text-white no-underline hover:!bg-white/15"
+                    class="action-btn ml-auto shrink-0 rounded-none !border-white/25 !bg-white/15 px-3.5 !text-white no-underline hover:!bg-white/25"
                   >
                     <span>Open link</span>
                     <svg
@@ -10317,10 +10322,10 @@
                 {#each articleImages as image, index (image.src)}
                   <button
                     type="button"
-                    class="relative h-16 w-24 flex-none overflow-hidden rounded-sm border transition md:h-20 md:w-28 {index ===
+                    class="relative h-16 w-24 flex-none overflow-hidden rounded-none border transition md:h-20 md:w-28 {index ===
                     lightboxIndex
                       ? 'border-primary-400 ring-1 ring-primary-400'
-                      : 'border-white/10 opacity-70 hover:opacity-100'}"
+                      : 'border-[var(--fmm-rule)] opacity-70 hover:opacity-100'}"
                     onclick={() => (lightboxIndex = index)}
                     aria-label={`Show image ${index + 1}`}
                     aria-pressed={index === lightboxIndex}
@@ -10347,7 +10352,7 @@
   <!-- Floating Action Bar -->
   {#if isReaderMode}
     <div
-      class="pointer-events-none fixed left-0 right-0 top-0 z-[60] h-1 bg-surface-950/40"
+      class="pointer-events-none fixed left-0 right-0 top-0 z-[60] h-1 bg-[var(--fmm-surface)]"
       aria-hidden="true"
     >
       <div
@@ -11284,15 +11289,15 @@
         <div
           id="reader-more-actions"
           bind:this={readerMoreActionsEl}
-          class="absolute bottom-full left-1/2 z-40 mb-2 flex w-[min(24rem,calc(100vw-1rem))] -translate-x-1/2 flex-col items-stretch justify-start gap-1.5 overflow-y-auto overscroll-contain rounded-sm border p-2 shadow-2xl backdrop-blur-xl"
+          class="absolute bottom-full left-1/2 z-40 mb-2 flex w-[min(24rem,calc(100vw-1rem))] -translate-x-1/2 flex-col items-stretch justify-start gap-1.5 overflow-y-auto overscroll-contain rounded-none border p-2 shadow-2xl"
           role="group"
           aria-label="Additional reader controls"
-          style="max-height: max(5rem, min(28rem, calc(100dvh - var(--fmm-reader-toast-bottom, 6rem) - 1rem - env(safe-area-inset-top)))); background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+          style="max-height: max(5rem, min(28rem, calc(100dvh - var(--fmm-reader-toast-bottom, 6rem) - 1rem - env(safe-area-inset-top)))); background: var(--fmm-surface); border-color: var(--fmm-rule);"
         >
           <div class="flex w-full items-center gap-1">
             <ToggleButton
-              class="action-btn min-h-11 flex-1 rounded-full px-3"
-              pressedClass="!text-primary-300 !bg-primary-500/10 !border-primary-500/30"
+              class="action-btn min-h-11 flex-1 rounded-none px-3"
+              pressedClass="!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]"
               busy={pendingAction === 'thumbs_up'}
               disabled={Boolean(pendingAction) || reactionsLocked}
               onclick={() => {
@@ -11324,8 +11329,8 @@
             </ToggleButton>
             <button
               type="button"
-              class="action-btn min-h-11 flex-1 rounded-full px-3 {disliked
-                ? '!text-error-300 !bg-error-500/10 !border-error-500/30'
+              class="action-btn min-h-11 flex-1 rounded-none px-3 {disliked
+                ? '!text-[var(--fmm-error-fg)] !bg-[var(--fmm-error-bg)] !border-[var(--fmm-error-border)]'
                 : ''}"
               aria-disabled={Boolean(pendingAction) || reactionsLocked}
               aria-busy={pendingAction === 'thumbs_down'}
@@ -11369,19 +11374,19 @@
             {@const decreaseScaleDisabled = fontScale <= MIN_FONT_SCALE}
             {@const increaseScaleDisabled = fontScale >= MAX_FONT_SCALE}
             <div
-              class="flex w-full flex-col gap-1.5 rounded-sm border border-white/10 bg-white/[0.02] p-1.5"
+              class="flex w-full flex-col gap-1.5 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-1.5"
               role="group"
               aria-label="Reading typography"
             >
               <div class="flex items-center justify-between gap-2 px-1">
                 <span
-                  class="text-[11px] font-semibold tracking-wider text-surface-300 uppercase"
+                  class="text-[11px] font-semibold tracking-wider text-[var(--fmm-ink-muted)] uppercase"
                 >
                   Typography
                 </span>
                 <button
                   type="button"
-                  class="action-btn min-h-8 rounded-full px-2.5 text-xs"
+                  class="action-btn min-h-8 rounded-none px-2.5 text-xs"
                   aria-disabled={isDefaultTypography}
                   aria-label="Reset typography"
                   title="Reset typography to defaults"
@@ -11404,7 +11409,7 @@
               >
                 <button
                   type="button"
-                  class="action-btn min-h-10 flex-1 rounded-full px-3"
+                  class="action-btn min-h-10 flex-1 rounded-none px-3"
                   aria-disabled={decreaseScaleDisabled}
                   onclick={(event) =>
                     runGuardedButtonClick(event, decreaseScaleDisabled, () =>
@@ -11435,14 +11440,14 @@
                 </button>
                 <span
                   data-reader-font-scale-value
-                  class="min-w-12 text-center text-xs font-medium tabular-nums text-surface-200"
+                  class="min-w-12 text-center text-xs font-medium tabular-nums text-[var(--fmm-ink-secondary)]"
                   aria-live="polite"
                 >
                   {Math.round(fontScale * 100)}%
                 </span>
                 <button
                   type="button"
-                  class="action-btn min-h-10 flex-1 rounded-full px-3"
+                  class="action-btn min-h-10 flex-1 rounded-none px-3"
                   aria-disabled={increaseScaleDisabled}
                   onclick={(event) =>
                     runGuardedButtonClick(event, increaseScaleDisabled, () =>
@@ -11483,8 +11488,8 @@
                   {@const active = typography.fontFamily === option.value}
                   <button
                     type="button"
-                    class="action-btn min-h-9 rounded-full px-2 text-xs {active
-                      ? '!text-primary-300 !bg-primary-500/10 !border-primary-500/30'
+                    class="action-btn min-h-9 rounded-none px-2 text-xs {active
+                      ? '!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]'
                       : ''}"
                     aria-pressed={active}
                     onclick={() => setFontFamily(option.value)}
@@ -11503,8 +11508,8 @@
                   {@const active = typography.lineSpacing === option.value}
                   <button
                     type="button"
-                    class="action-btn min-h-9 rounded-full px-2 text-xs {active
-                      ? '!text-primary-300 !bg-primary-500/10 !border-primary-500/30'
+                    class="action-btn min-h-9 rounded-none px-2 text-xs {active
+                      ? '!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]'
                       : ''}"
                     aria-pressed={active}
                     onclick={() => setLineSpacing(option.value)}
@@ -11523,8 +11528,8 @@
                   {@const active = typography.columnWidth === option.value}
                   <button
                     type="button"
-                    class="action-btn min-h-9 rounded-full px-2 text-xs {active
-                      ? '!text-primary-300 !bg-primary-500/10 !border-primary-500/30'
+                    class="action-btn min-h-9 rounded-none px-2 text-xs {active
+                      ? '!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]'
                       : ''}"
                     aria-pressed={active}
                     onclick={() => setColumnWidth(option.value)}
@@ -11543,8 +11548,8 @@
                   {@const active = typography.surfaceTheme === option.value}
                   <button
                     type="button"
-                    class="action-btn min-h-9 justify-start gap-2 rounded-full px-2.5 text-xs {active
-                      ? '!text-primary-300 !bg-primary-500/10 !border-primary-500/30'
+                    class="action-btn min-h-9 justify-start gap-2 rounded-none px-2.5 text-xs {active
+                      ? '!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]'
                       : ''}"
                     aria-pressed={active}
                     data-reader-theme-option={option.value}
@@ -11552,7 +11557,7 @@
                   >
                     <span
                       aria-hidden="true"
-                      class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[9px] font-bold leading-none"
+                      class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-none border text-[9px] font-bold leading-none"
                       style="background-color: {option.swatchBg}; color: {option.swatchFg}; border-color: {option.swatchBorder};"
                     >
                       A
@@ -11566,7 +11571,7 @@
             {#if hasOutline}
               <button
                 type="button"
-                class="action-btn min-h-11 w-full rounded-full px-3"
+                class="action-btn min-h-11 w-full rounded-none px-3"
                 onclick={() => void jumpToReaderOutline()}
                 aria-controls={outlineOpen ? 'reader-outline-list' : undefined}
                 aria-label={`Outline (${outlineHeadings.length}) — jump to table of contents`}
@@ -11596,7 +11601,7 @@
             {/if}
 
             <div
-              class="flex w-full flex-col gap-1 border-y border-white/10 py-1.5"
+              class="flex w-full flex-col gap-1 border-y border-[var(--fmm-rule)] py-1.5"
               role="group"
               aria-label="Read aloud controls"
             >
@@ -11604,7 +11609,7 @@
                 {#if !isSpeechActive}
                   {@render ttsActionButton({
                     refSlot: 'moreListen',
-                    className: 'action-btn min-h-11 flex-1 rounded-full px-3',
+                    className: 'action-btn min-h-11 flex-1 rounded-none px-3',
                     onclick: () => {
                       closeReaderMore();
                       startSpeech();
@@ -11618,7 +11623,7 @@
                 {:else}
                   {@render ttsActionButton({
                     refSlot: 'moreSpeechToggle',
-                    className: 'action-btn min-h-11 flex-1 rounded-full px-3',
+                    className: 'action-btn min-h-11 flex-1 rounded-none px-3',
                     onclick: toggleSpeech,
                     ariaLabel: speechToggleAriaLabel,
                     title: speechToggleTitle,
@@ -11631,7 +11636,7 @@
                 {#if isSpeechActive}
                   {@render ttsActionButton({
                     refSlot: 'moreStop',
-                    className: 'action-btn min-h-11 flex-1 rounded-full px-3',
+                    className: 'action-btn min-h-11 flex-1 rounded-none px-3',
                     onclick: () => {
                       closeReaderMore();
                       stopSpeech();
@@ -11652,7 +11657,7 @@
                   class="flex w-full items-center gap-1"
                 >
                   {@render ttsActionButton({
-                    className: 'action-btn min-h-11 flex-1 rounded-full px-2.5',
+                    className: 'action-btn min-h-11 flex-1 rounded-none px-2.5',
                     inactive: atFirstSpeechBlock,
                     onclick: () => skipSpeechBlock(-1),
                     ariaLabel: 'Previous spoken block',
@@ -11660,7 +11665,7 @@
                     visibleLabel: 'Previous',
                   })}
                   {@render ttsActionButton({
-                    className: 'action-btn min-h-11 flex-1 rounded-full px-2.5',
+                    className: 'action-btn min-h-11 flex-1 rounded-none px-2.5',
                     inactive: atLastSpeechBlock,
                     onclick: () => skipSpeechBlock(1),
                     ariaLabel: 'Next spoken block',
@@ -11669,7 +11674,7 @@
                   })}
                   {@render ttsActionButton({
                     className:
-                      'action-btn min-h-11 flex-[1.3] rounded-full px-2.5',
+                      'action-btn min-h-11 flex-[1.3] rounded-none px-2.5',
                     onclick: () => {
                       closeReaderMore({ focusSummary: false });
                       if (!jumpToSpokenBlock()) {
@@ -11685,7 +11690,7 @@
 
               <div class="flex w-full items-center gap-1">
                 {@render ttsActionButton({
-                  className: 'action-btn min-h-11 flex-1 rounded-full px-3',
+                  className: 'action-btn min-h-11 flex-1 rounded-none px-3',
                   inactive: atMinSpeechRate,
                   onclick: stepSpeechRateDown,
                   ariaLabel: 'Slower speech speed',
@@ -11696,11 +11701,11 @@
                   labelClass: 'ml-1',
                 })}
                 {@render ttsRateStatus(
-                  'inline-flex min-h-11 min-w-14 items-center justify-center rounded-full border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300',
+                  'inline-flex min-h-11 min-w-14 items-center justify-center rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-2.5 text-xs font-semibold tabular-nums text-[var(--fmm-accent-fg)]',
                   false,
                 )}
                 {@render ttsActionButton({
-                  className: 'action-btn min-h-11 flex-1 rounded-full px-3',
+                  className: 'action-btn min-h-11 flex-1 rounded-none px-3',
                   inactive: atMaxSpeechRate,
                   onclick: stepSpeechRateUp,
                   ariaLabel: 'Faster speech speed',
@@ -11713,12 +11718,14 @@
               </div>
 
               <label class="flex w-full flex-col gap-1 px-1 pt-0.5">
-                <span class="text-[0.6875rem] font-medium text-surface-300">
+                <span
+                  class="text-[0.6875rem] font-medium text-[var(--fmm-ink-muted)]"
+                >
                   Voice
                 </span>
                 <select
                   data-reader-speech-voice
-                  class="select glass-input min-h-11 w-full rounded-xl px-3 text-xs"
+                  class="select glass-input min-h-11 w-full rounded-none px-3 text-xs"
                   use:syncSelectElementValue={{
                     value: selectedSpeechVoiceValue,
                     count: groupedSpeechVoices.length,
@@ -11759,8 +11766,8 @@
                 label="Auto-advance"
                 accessibleLabel="Auto-advance to next article"
                 title="Automatically continue reading the next queued article"
-                class="action-btn min-h-11 w-full rounded-full px-3"
-                pressedClass="!border-primary-400/40 !bg-primary-500/12 !text-primary-300"
+                class="action-btn min-h-11 w-full rounded-none px-3"
+                pressedClass="!border-[var(--fmm-accent-border)] !bg-[var(--fmm-surface-active)] !text-[var(--fmm-accent-fg)]"
                 onclick={toggleSpeechAutoAdvance}
               />
             </div>
@@ -11790,8 +11797,8 @@
                 title={isModeDisabledOffline
                   ? `${option.label} mode requires an internet connection`
                   : `Switch to ${option.label} mode`}
-                class="action-btn min-h-11 rounded-full px-3 no-underline {isCurrentMode
-                  ? '!text-primary-300 !bg-primary-500/12 !border-primary-400/40'
+                class="action-btn min-h-11 rounded-none px-3 no-underline {isCurrentMode
+                  ? '!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]'
                   : ''}"
               >
                 {option.label}
@@ -11801,7 +11808,7 @@
           {#if isOfflineReader}
             <p
               id="reader-offline-mode-hint"
-              class="px-2 text-center text-[11px] leading-snug text-surface-300"
+              class="px-2 text-center text-[11px] leading-snug text-[var(--fmm-ink-muted)]"
             >
               Proxy and Archive require a connection — server extraction is
               unavailable offline.
@@ -11809,14 +11816,14 @@
           {/if}
 
           <div
-            class="flex w-full flex-col gap-1 border-t border-white/10 pt-1.5"
+            class="flex w-full flex-col gap-1 border-t border-[var(--fmm-rule)] pt-1.5"
             role="group"
             aria-label="Export article"
           >
             <button
               type="button"
               data-reader-copy-markdown
-              class="action-btn min-h-11 w-full rounded-full px-3"
+              class="action-btn min-h-11 w-full rounded-none px-3"
               aria-disabled={!canExportArticleMarkdown}
               onclick={(event) =>
                 runGuardedButtonClick(event, !canExportArticleMarkdown, () => {
@@ -11850,7 +11857,7 @@
             <button
               type="button"
               data-reader-download-markdown
-              class="action-btn min-h-11 w-full rounded-full px-3"
+              class="action-btn min-h-11 w-full rounded-none px-3"
               aria-disabled={!canExportArticleMarkdown}
               onclick={(event) =>
                 runGuardedButtonClick(event, !canExportArticleMarkdown, () => {
@@ -11887,7 +11894,7 @@
             target="_blank"
             rel="noopener noreferrer"
             referrerpolicy="no-referrer"
-            class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
+            class="action-btn min-h-11 w-full rounded-none px-3 no-underline hover:!text-[var(--fmm-accent-fg)]"
             onclick={() => closeReaderMore()}
             aria-label={mode === 'archive'
               ? 'Source (archived)'
@@ -11924,7 +11931,7 @@
               target="_blank"
               rel="noopener noreferrer"
               referrerpolicy="no-referrer"
-              class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
+              class="action-btn min-h-11 w-full rounded-none px-3 no-underline hover:!text-[var(--fmm-accent-fg)]"
               onclick={() => closeReaderMore()}
               aria-label="Discussion thread"
               title="Open Discussion Thread"
@@ -11952,7 +11959,7 @@
           <button
             type="button"
             data-reader-send-external
-            class="action-btn min-h-11 w-full rounded-full px-3 hover:!text-primary-300"
+            class="action-btn min-h-11 w-full rounded-none px-3 hover:!text-[var(--fmm-accent-fg)]"
             aria-disabled={sendingExternalService}
             aria-busy={sendingExternalService}
             onclick={(event) =>
@@ -11986,7 +11993,7 @@
           {#if discoverableLinkedSite}
             <button
               type="button"
-              class="action-btn min-h-11 w-full rounded-full px-3 hover:!text-primary-300"
+              class="action-btn min-h-11 w-full rounded-none px-3 hover:!text-[var(--fmm-accent-fg)]"
               onclick={() => handleDiscoverLinkedSite({ fromMoreMenu: true })}
               title={`Find feed for ${discoverableLinkedSite.host}`}
             >
@@ -12014,7 +12021,7 @@
 
           {#if muteAuthorName || muteTags.length > 0}
             <div
-              class="flex w-full flex-col gap-1 border-t border-white/10 pt-1.5"
+              class="flex w-full flex-col gap-1 border-t border-[var(--fmm-rule)] pt-1.5"
               role="group"
               aria-label="Mute rules"
             >
@@ -12022,7 +12029,7 @@
                 <button
                   type="button"
                   data-reader-mute-author
-                  class="action-btn min-h-11 w-full rounded-full px-3"
+                  class="action-btn min-h-11 w-full rounded-none px-3"
                   aria-disabled={Boolean(mutingRuleKey)}
                   onclick={(event) =>
                     runGuardedButtonClick(event, Boolean(mutingRuleKey), () => {
@@ -12060,7 +12067,7 @@
                 <button
                   type="button"
                   data-reader-mute-tag={tag}
-                  class="action-btn min-h-11 w-full rounded-full px-3"
+                  class="action-btn min-h-11 w-full rounded-none px-3"
                   aria-disabled={Boolean(mutingRuleKey)}
                   onclick={(event) =>
                     runGuardedButtonClick(event, Boolean(mutingRuleKey), () => {
@@ -12099,9 +12106,9 @@
 
           <button
             type="button"
-            class="action-btn min-h-11 w-full rounded-full px-3 !inline-flex {canRestore
-              ? '!text-success-400 hover:!text-success-300'
-              : 'hover:!text-error-400'}"
+            class="action-btn min-h-11 w-full rounded-none px-3 !inline-flex {canRestore
+              ? '!text-[var(--fmm-success-fg)] hover:!text-[var(--fmm-success-fg)]'
+              : 'hover:!text-[var(--fmm-error-fg)]'}"
             aria-disabled={Boolean(pendingAction)}
             aria-busy={pendingAction === 'hide'}
             onclick={(event) =>

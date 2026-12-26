@@ -38,7 +38,9 @@ describe('StreamHeader', () => {
     expect(body).toContain('lg:items-start');
     expect(body).toContain('lg:justify-between');
     expect(body).not.toContain('md:flex-row');
-    expect(body).toContain('<p class="eyebrow text-primary-300">Unread</p>');
+    expect(body).toContain(
+      '<p class="eyebrow text-[var(--fmm-accent)]">Unread</p>',
+    );
     expect(body).toContain(
       '<h1 class="section-title break-words">Distributed Systems Weekly Digest</h1>',
     );

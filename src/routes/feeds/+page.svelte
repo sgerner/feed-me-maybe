@@ -2331,28 +2331,28 @@
   function statusClass(feed: Feed): string {
     const displayStatus = resolveFeedDisplayStatus(feed);
     if (displayStatus === 'paused') {
-      return 'text-surface-300 bg-surface-200/10';
+      return 'text-[var(--fmm-ink-muted)] bg-[var(--fmm-surface-hover)]';
     }
     if (displayStatus === 'fetching' || displayStatus === 'queued') {
-      return 'text-primary-300 bg-primary-500/10';
+      return 'text-[var(--fmm-accent-fg)] bg-[var(--fmm-surface-active)]';
     }
     if (feed.poll_suspended_reason === 'gone_410') {
-      return 'text-error-300 bg-error-500/10';
+      return 'text-[var(--fmm-error-fg)] bg-[var(--fmm-error-bg)]';
     }
     if (feed.poll_suspended_reason?.trim()) {
-      return 'text-warning-300 bg-warning-500/10';
+      return 'text-[var(--fmm-warning-fg)] bg-[var(--fmm-warning-bg)]';
     }
     switch (displayStatus) {
       case 'error':
-        return 'text-error-300 bg-error-500/10';
+        return 'text-[var(--fmm-error-fg)] bg-[var(--fmm-error-bg)]';
       case 'dormant':
-        return 'text-warning-300 bg-warning-500/10';
+        return 'text-[var(--fmm-warning-fg)] bg-[var(--fmm-warning-bg)]';
       case 'healthy':
-        return 'text-success-300 bg-success-500/10';
+        return 'text-[var(--fmm-success-fg)] bg-[var(--fmm-success-bg)]';
       case 'stale':
-        return 'text-warning-300 bg-warning-500/10';
+        return 'text-[var(--fmm-warning-fg)] bg-[var(--fmm-warning-bg)]';
       case 'never':
-        return 'text-surface-300 bg-white/10';
+        return 'text-[var(--fmm-ink-muted)] bg-[var(--fmm-surface-hover)]';
     }
   }
 
@@ -2433,7 +2433,7 @@
     <div
       data-feed-signin-notice
       role="alert"
-      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-4 py-3 text-sm text-[var(--fmm-warning-fg)]"
     >
       <span>Session expired — sign in to manage your feeds.</span>
       <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
@@ -2446,7 +2446,7 @@
       data-feed-offline-handoff-notice
       role="status"
       aria-live="polite"
-      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-4 py-3 text-sm text-[var(--fmm-warning-fg)]"
     >
       <div class="min-w-0 flex-1 space-y-1">
         <p class="font-medium">
@@ -2614,51 +2614,55 @@
             id="feeds-export-opml-menu"
             role="group"
             aria-label="Export OPML options"
-            class="absolute right-0 top-full z-30 mt-2 w-72 rounded-lg border border-white/15 p-3 shadow-2xl backdrop-blur-xl"
+            class="absolute right-0 top-full z-30 mt-2 w-72 rounded-none border border-[var(--fmm-rule)] p-3 shadow-2xl"
             style="background: color-mix(in oklch, var(--color-surface-950) 96%, black);"
           >
             <p
-              class="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-surface-300"
+              class="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
             >
               Subscriptions
             </p>
             <div class="space-y-1">
               <a
                 href={buildOpmlExportHref({ status: 'active' })}
-                class="flex min-h-9 items-center justify-between rounded px-2.5 py-1.5 text-xs text-surface-100 no-underline hover:bg-white/10"
+                class="flex min-h-9 items-center justify-between rounded-none px-2.5 py-1.5 text-xs text-[var(--fmm-ink)] no-underline hover:bg-[var(--fmm-surface-hover)]"
                 onclick={() => void closeExportMenuAndRestoreFocus()}
               >
                 <span>Active only</span>
-                <span class="text-surface-300">{statusCounts.active}</span>
+                <span class="text-[var(--fmm-ink-muted)]">
+                  {statusCounts.active}
+                </span>
               </a>
               <a
                 href={buildOpmlExportHref({ status: 'all' })}
-                class="flex min-h-9 items-center justify-between rounded px-2.5 py-1.5 text-xs text-surface-100 no-underline hover:bg-white/10"
+                class="flex min-h-9 items-center justify-between rounded-none px-2.5 py-1.5 text-xs text-[var(--fmm-ink)] no-underline hover:bg-[var(--fmm-surface-hover)]"
                 onclick={() => void closeExportMenuAndRestoreFocus()}
               >
                 <span>All subscriptions</span>
-                <span class="text-surface-300">{statusCounts.all}</span>
+                <span class="text-[var(--fmm-ink-muted)]">
+                  {statusCounts.all}
+                </span>
               </a>
             </div>
             {#if existingCategories.length > 0}
-              <div class="mt-3 border-t border-white/10 pt-2.5">
+              <div class="mt-3 border-t border-[var(--fmm-rule)] pt-2.5">
                 <div class="mb-2 flex items-center justify-between gap-2 px-2">
                   <span
-                    class="whitespace-nowrap text-[11px] font-semibold uppercase tracking-wider text-surface-300"
+                    class="whitespace-nowrap text-[11px] font-semibold uppercase tracking-wider text-[var(--fmm-ink-muted)]"
                   >
                     Category folder
                   </span>
                   <div
-                    class="inline-flex shrink-0 rounded border border-white/10 bg-black/30 p-0.5"
+                    class="inline-flex shrink-0 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] p-0.5"
                     role="group"
                     aria-label="Category export status"
                   >
                     <button
                       type="button"
-                      class="whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] {exportMenuStatus ===
+                      class="whitespace-nowrap rounded-none px-1.5 py-0.5 text-[11px] {exportMenuStatus ===
                       'active'
-                        ? 'bg-primary-500/25 font-semibold text-primary-200'
-                        : 'text-surface-300 hover:text-surface-100'}"
+                        ? 'bg-primary-500/25 font-semibold text-[var(--fmm-accent-fg)]'
+                        : 'text-[var(--fmm-ink-muted)] hover:text-[var(--fmm-ink)]'}"
                       aria-pressed={exportMenuStatus === 'active'}
                       onclick={() => (exportMenuStatus = 'active')}
                     >
@@ -2666,10 +2670,10 @@
                     </button>
                     <button
                       type="button"
-                      class="whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] {exportMenuStatus ===
+                      class="whitespace-nowrap rounded-none px-1.5 py-0.5 text-[11px] {exportMenuStatus ===
                       'all'
-                        ? 'bg-primary-500/25 font-semibold text-primary-200'
-                        : 'text-surface-300 hover:text-surface-100'}"
+                        ? 'bg-primary-500/25 font-semibold text-[var(--fmm-accent-fg)]'
+                        : 'text-[var(--fmm-ink-muted)] hover:text-[var(--fmm-ink)]'}"
                       aria-pressed={exportMenuStatus === 'all'}
                       onclick={() => (exportMenuStatus = 'all')}
                     >
@@ -2684,11 +2688,11 @@
                         status: exportMenuStatus,
                         category: cat,
                       })}
-                      class="flex min-h-8 items-center justify-between rounded px-2.5 py-1 text-xs text-surface-100 no-underline hover:bg-white/10"
+                      class="flex min-h-8 items-center justify-between rounded-none px-2.5 py-1 text-xs text-[var(--fmm-ink)] no-underline hover:bg-[var(--fmm-surface-hover)]"
                       onclick={() => void closeExportMenuAndRestoreFocus()}
                     >
                       <span class="truncate">{cat}</span>
-                      <span class="ml-2 shrink-0 text-surface-300">
+                      <span class="ml-2 shrink-0 text-[var(--fmm-ink-muted)]">
                         {getExportCategoryCount(cat, exportMenuStatus)}
                       </span>
                     </a>
@@ -2699,11 +2703,11 @@
                         status: exportMenuStatus,
                         uncategorized: true,
                       })}
-                      class="flex min-h-8 items-center justify-between rounded px-2.5 py-1 text-xs text-surface-100 no-underline hover:bg-white/10"
+                      class="flex min-h-8 items-center justify-between rounded-none px-2.5 py-1 text-xs text-[var(--fmm-ink)] no-underline hover:bg-[var(--fmm-surface-hover)]"
                       onclick={() => void closeExportMenuAndRestoreFocus()}
                     >
                       <span class="truncate">Unsorted</span>
-                      <span class="ml-2 shrink-0 text-surface-300">
+                      <span class="ml-2 shrink-0 text-[var(--fmm-ink-muted)]">
                         {getExportCategoryCount('Unsorted', exportMenuStatus)}
                       </span>
                     </a>
@@ -2716,7 +2720,7 @@
       </div>
       {#if subscribeBookmarkletHref}
         <div
-          class="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-1"
+          class="inline-flex max-w-full flex-wrap items-center gap-1 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-1"
           role="group"
           aria-label="Browser subscribe bookmarklet"
           data-subscribe-bookmarklet
@@ -2754,7 +2758,7 @@
       <label class="relative block w-full md:w-72">
         <span class="sr-only">Search feeds</span>
         <svg
-          class="glass-input-icon pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-surface-300"
+          class="glass-input-icon pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-[var(--fmm-ink-muted)]"
           xmlns="http://www.w3.org/2000/svg"
           width="17"
           height="17"
@@ -2812,7 +2816,7 @@
           role="group"
           aria-label="Sort feeds"
         >
-          <span class="mr-1 text-xs text-surface-300">Sort:</span>
+          <span class="mr-1 text-xs text-[var(--fmm-ink-muted)]">Sort:</span>
           {#each SORT_OPTIONS as option (option.value)}
             <button
               type="button"
@@ -2844,19 +2848,19 @@
   {#if selectedIds.length > 0}
     <div
       bind:this={bulkActionsEl}
-      class="glass-card sticky top-3 z-20 mb-6 flex flex-col gap-3 p-4 shadow-lg backdrop-blur-xl lg:flex-row lg:items-center lg:justify-between"
+      class="glass-card sticky top-3 z-20 mb-6 flex flex-col gap-3 p-4 shadow-lg lg:flex-row lg:items-center lg:justify-between"
       role="region"
       aria-label="Bulk feed actions"
       in:fly={{ y: -8, duration: 180 }}
     >
       <div class="flex flex-wrap items-center gap-3">
-        <span class="text-sm font-semibold text-surface-100">
+        <span class="text-sm font-semibold text-[var(--fmm-ink)]">
           {selectedIds.length}
           {selectedIds.length === 1 ? 'feed' : 'feeds'} selected
         </span>
         <button
           type="button"
-          class="text-xs text-surface-300 underline underline-offset-2 hover:text-surface-100"
+          class="text-xs text-[var(--fmm-ink-muted)] underline underline-offset-2 hover:text-[var(--fmm-ink)]"
           aria-disabled={batchPending}
           onclick={(event) => {
             if (guardAriaDisabledClick(event, batchPending)) return;
@@ -2868,7 +2872,7 @@
         </button>
         {#if selectedInactiveCount > 0}
           <span
-            class="inline-flex items-center gap-1.5 rounded-md border border-warning-400/30 bg-warning-500/10 px-2.5 py-1 text-xs text-warning-300"
+            class="inline-flex items-center gap-1.5 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-2.5 py-1 text-xs text-[var(--fmm-warning-fg)]"
           >
             <svg
               class="h-3.5 w-3.5 shrink-0"
@@ -2886,7 +2890,7 @@
           </span>
         {/if}
         {#if selectedConfigSuspendedCount > 0}
-          <span class="text-xs text-warning-300">
+          <span class="text-xs text-[var(--fmm-warning-fg)]">
             {#if selectedConfigSuspendedFeeds.length === 1}
               1 feed needs settings recovery ·
               <a
@@ -2980,7 +2984,7 @@
         <a
           href={bulkExportHref}
           aria-disabled={batchPending ? 'true' : undefined}
-          class="btn preset-tonal border border-primary-400/40 px-3 py-1.5 text-xs font-semibold no-underline {batchPending
+          class="btn preset-tonal border border-[var(--fmm-accent-border)] px-3 py-1.5 text-xs font-semibold no-underline {batchPending
             ? 'cursor-not-allowed opacity-60'
             : ''}"
           onclick={(event) => {
@@ -2992,7 +2996,7 @@
         </a>
         <span
           aria-hidden="true"
-          class="mx-0.5 hidden h-4 w-px bg-white/15 sm:inline-block"
+          class="mx-0.5 hidden h-4 w-px bg-[var(--fmm-surface-hover)] sm:inline-block"
         ></span>
         <form
           class="flex items-center gap-2"
@@ -3162,7 +3166,7 @@
     <span
       class="{extraClass
         ? `${extraClass} `
-        : ''}text-xs uppercase tracking-[0.18em] text-surface-300"
+        : ''}text-xs uppercase tracking-[0.18em] text-[var(--fmm-ink-muted)]"
     >
       {#if totalCount > visibleCount}
         {visibleCount} of {totalCount} feeds
@@ -3200,7 +3204,7 @@
       <span
         aria-hidden="true"
         data-category-action-divider
-        class="mx-0.5 h-4 w-px bg-white/15"
+        class="mx-0.5 h-4 w-px bg-[var(--fmm-surface-hover)]"
       ></span>
       <button
         id="feed-group-rename-btn-{groupDomKey(category)}"
@@ -3219,7 +3223,7 @@
       <button
         id="feed-group-ungroup-btn-{groupDomKey(category)}"
         type="button"
-        class="btn preset-tonal-warning border border-warning-500/40 px-2.5 py-1 text-xs"
+        class="btn preset-tonal-warning border border-[var(--fmm-warning-border)] px-2.5 py-1 text-xs"
         aria-disabled={pending}
         aria-busy={pending}
         onclick={(event) => {
@@ -3279,18 +3283,18 @@
             <FeedIcon src={feed.icon_url} variant="card" />
             <div class="min-w-0">
               <h3
-                class="truncate font-semibold text-surface-100 transition-colors group-hover:text-primary-300"
+                class="truncate font-semibold text-[var(--fmm-ink)] transition-colors group-hover:text-primary-300"
               >
                 {feedLabel(feed)}
               </h3>
               {#if feedHostname(feed)}
-                <p class="truncate text-xs text-surface-300">
+                <p class="truncate text-xs text-[var(--fmm-ink-muted)]">
                   {feedHostname(feed)}
                 </p>
               {/if}
               {#if feed.redirected_from_url}
                 <p
-                  class="truncate text-[11px] text-surface-400"
+                  class="truncate text-[11px] text-[var(--fmm-ink-muted)]"
                   title="Migrated from {feed.redirected_from_url}"
                 >
                   Migrated from {safeHostname(feed.redirected_from_url)}
@@ -3300,7 +3304,7 @@
           </a>
         </div>
         <span
-          class="shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold uppercase tracking-wider {statusClass(
+          class="shrink-0 rounded-none px-2 py-1 text-[10px] font-semibold uppercase tracking-wider {statusClass(
             feed,
           )}"
         >
@@ -3314,7 +3318,7 @@
             <span
               data-snooze-badge
               class="inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Snoozed until {formatSnoozedUntil(snoozedUntil)}
             </span>
@@ -3322,7 +3326,7 @@
           {#if feed.auth_password_unreadable}
             <span
               class="inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Password unreadable
             </span>
@@ -3330,7 +3334,7 @@
           {#if feed.cookie_header_unreadable}
             <span
               class="inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Cookie unreadable
             </span>
@@ -3388,7 +3392,7 @@
           </form>
         {:else}
           <div class="flex items-center justify-between gap-2 text-xs">
-            <span class="min-w-0 truncate text-surface-300">
+            <span class="min-w-0 truncate text-[var(--fmm-ink-muted)]">
               Category: {normalizeCategory(feed.category) ||
                 'Unsorted'}{#if Number(feed.saved_count || 0) > 0}
                 · {feed.saved_count} saved{/if}
@@ -3403,11 +3407,11 @@
             </button>
           </div>
           <p
-            class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-surface-300"
+            class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--fmm-ink-muted)]"
           >
             <span>Last post: {formatLastPostLabel(feed)}</span>
             {#if feed.posts_per_week !== undefined || feed.read_count_30d !== undefined || feed.read_rate_30d != null || feed.hidden_rate_30d !== undefined}
-              <span class="text-surface-400">
+              <span class="text-[var(--fmm-ink-muted)]">
                 · 30d: {formatWeeklyCadence(feed.posts_per_week)} · {formatRead30dLabel(
                   feed,
                 )} · {Number(feed.hidden_rate_30d ?? 0)}% hidden
@@ -3415,7 +3419,7 @@
             {/if}
             {#if Boolean(feed.enabled) && !isSuspendedFeed(feed) && Number(feed.quiet_backoff_multiplier ?? 1) > 1}
               <span
-                class="inline-flex items-center rounded-sm bg-surface-200/10 px-1.5 py-0.5 text-[10px] font-medium text-surface-300"
+                class="inline-flex items-center rounded-none bg-surface-200/10 px-1.5 py-0.5 text-[10px] font-medium text-[var(--fmm-ink-muted)]"
                 title={feed.effective_poll_interval_mins
                   ? `Quiet-poll backoff: every ${feed.effective_poll_interval_mins}m`
                   : `Quiet-poll backoff: ${feed.quiet_backoff_multiplier}x interval`}
@@ -3429,10 +3433,10 @@
 
       <a
         href="/feeds/{feed.id}"
-        class="mt-auto grid grid-cols-3 gap-2 border-t border-white/10 pt-4 text-center no-underline"
+        class="mt-auto grid grid-cols-3 gap-2 border-t border-[var(--fmm-rule)] pt-4 text-center no-underline"
       >
         <div>
-          <p class="text-lg font-semibold text-primary-300">
+          <p class="text-lg font-semibold text-[var(--fmm-accent-fg)]">
             {feed.unread_count}
           </p>
           <p class="text-[10px] uppercase tracking-wider text-surface-500">
@@ -3440,7 +3444,7 @@
           </p>
         </div>
         <div>
-          <p class="text-lg font-semibold text-surface-200">
+          <p class="text-lg font-semibold text-[var(--fmm-ink-secondary)]">
             {feed.visible_count}
           </p>
           <p class="text-[10px] uppercase tracking-wider text-surface-500">
@@ -3448,7 +3452,7 @@
           </p>
         </div>
         <div>
-          <p class="text-sm font-semibold text-surface-300">
+          <p class="text-sm font-semibold text-[var(--fmm-ink-muted)]">
             {relativeTime(lastSuccessTime(feed))}
           </p>
           <p class="text-[10px] uppercase tracking-wider text-surface-500">
@@ -3458,7 +3462,7 @@
       </a>
 
       {#if Boolean(feed.enabled) && feed.last_error}
-        <p class="mt-3 line-clamp-2 text-xs text-error-300">
+        <p class="mt-3 line-clamp-2 text-xs text-[var(--fmm-error-fg)]">
           {#if Number(feed.error_count || 0) > 0}
             {feed.error_count}
             {feed.error_count === 1 ? 'error' : 'errors'} ·
@@ -3468,7 +3472,7 @@
 
       {#if Number(feed.crawl_failure_count || 0) > 0}
         <div class="mt-3 flex items-center justify-between gap-2 text-xs">
-          <p class="min-w-0 line-clamp-2 text-warning-300">
+          <p class="min-w-0 line-clamp-2 text-[var(--fmm-warning-fg)]">
             {feed.crawl_failure_count} failed {feed.crawl_failure_count === 1
               ? 'crawl'
               : 'crawls'}{feed.last_crawl_error
@@ -3500,13 +3504,13 @@
       {/if}
 
       <div
-        class="mt-3 flex flex-wrap items-center justify-end gap-1.5 border-t border-white/10 pt-3"
+        class="mt-3 flex flex-wrap items-center justify-end gap-1.5 border-t border-[var(--fmm-rule)] pt-3"
       >
         <button
           id="feed-refresh-{feed.id}"
           type="button"
           class="btn preset-tonal inline-flex min-h-6 min-w-6 items-center justify-center gap-1.5 px-2.5 py-1 text-xs {isRefreshing
-            ? 'text-primary-300'
+            ? 'text-[var(--fmm-accent-fg)]'
             : ''}"
           aria-label={isRefreshing
             ? `Refreshing ${feedLabel(feed)}`
@@ -3542,7 +3546,7 @@
           type="button"
           class="btn inline-flex min-h-6 min-w-6 items-center justify-center px-2.5 py-1 text-xs {isEnabled
             ? 'preset-tonal'
-            : 'border border-primary-400/40 bg-primary-500/20 text-primary-200 hover:bg-primary-500/30'}"
+            : 'border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)] hover:bg-primary-500/30'}"
           aria-label={isEnabled
             ? isToggling
               ? `Pausing ${feedLabel(feed)}`
@@ -3568,7 +3572,7 @@
           <button
             id="feed-unsnooze-{feed.id}"
             type="button"
-            class="btn preset-tonal-warning border border-warning-500/40 inline-flex min-h-6 min-w-6 items-center justify-center px-2.5 py-1 text-xs"
+            class="btn preset-tonal-warning border border-[var(--fmm-warning-border)] inline-flex min-h-6 min-w-6 items-center justify-center px-2.5 py-1 text-xs"
             aria-label={isSnoozing
               ? `Unsnoozing ${feedLabel(feed)}`
               : `Unsnooze ${feedLabel(feed)}`}
@@ -3647,12 +3651,12 @@
 
   {#if effectiveFeeds.length === 0}
     <div class="glass-card p-10 text-center" in:fade={{ duration: 260 }}>
-      <p class="text-lg font-semibold text-surface-100">No feeds yet</p>
+      <p class="text-lg font-semibold text-[var(--fmm-ink)]">No feeds yet</p>
       <p class="section-subtitle mt-2">Add a feed to start reading.</p>
     </div>
   {:else if sortedFeeds.length === 0}
     <div class="glass-card p-10 text-center" in:fade={{ duration: 260 }}>
-      <p class="text-lg font-semibold text-surface-100" role="status">
+      <p class="text-lg font-semibold text-[var(--fmm-ink)]" role="status">
         No feeds match your current filter.
       </p>
       <button
@@ -3683,14 +3687,14 @@
             class="mb-3 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between"
           >
             <div class="min-w-0 flex-1">
-              <p class="eyebrow text-surface-300">Category</p>
+              <p class="eyebrow text-[var(--fmm-ink-muted)]">Category</p>
               {#if isNamedCategory && renamingGroupCategory === category}
                 {@render categoryRenameForm(
                   category,
                   'mt-1 flex flex-wrap items-center gap-2',
                 )}
               {:else}
-                <h2 class="text-xl font-semibold text-surface-100">
+                <h2 class="text-xl font-semibold text-[var(--fmm-ink)]">
                   {#if isNamedCategory}
                     <a href="/?category={encodeURIComponent(category)}">
                       {category}
@@ -3724,7 +3728,7 @@
   {:else}
     {#if visibleNamedCategories.length > 0}
       <section aria-label="Categories" class="glass-card mb-6 p-4">
-        <p class="eyebrow mb-3 text-surface-300">Categories</p>
+        <p class="eyebrow mb-3 text-[var(--fmm-ink-muted)]">Categories</p>
         <div class="flex flex-col gap-3">
           {#each visibleNamedCategories as [category, feeds] (category)}
             {@const allInGroupSelected = areAllGroupFeedsSelected(feeds)}
@@ -3732,7 +3736,7 @@
               totalCategoryCounts[category] ?? feeds.length}
             <div
               data-feed-category-section={category}
-              class="flex flex-col gap-2 border-b border-white/5 pb-3 last:border-b-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+              class="flex flex-col gap-2 border-b border-[var(--fmm-rule)] pb-3 last:border-b-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
             >
               <div class="min-w-0 flex-1">
                 {#if renamingGroupCategory === category}
@@ -3741,7 +3745,7 @@
                   <div class="flex flex-wrap items-baseline gap-2">
                     <a
                       href="/?category={encodeURIComponent(category)}"
-                      class="text-sm font-semibold text-surface-100 hover:text-primary-300"
+                      class="text-sm font-semibold text-[var(--fmm-ink)] hover:text-primary-300"
                     >
                       {category}
                     </a>

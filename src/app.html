@@ -26,7 +26,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#121212" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -38,14 +38,33 @@
     <script>
       (function () {
         const themeColors = {
-          cerberus: '#121212',
-          modern: '#292e6e',
-          catppuccin: '#1e1e2e',
-          rose: '#252228',
-          pine: '#1d2218',
-          seafoam: '#1f4052',
+          cerberus: ['#f8f8fa', '#121212'],
+          catppuccin: ['#eff1f5', '#1e1e2e'],
+          concord: ['#f5f6fa', '#12131a'],
+          crimson: ['#faf7f7', '#1a1113'],
+          dracula: ['#f8f8f2', '#191a21'],
+          fennec: ['#faf8f5', '#171412'],
+          hamlindigo: ['#f4f5fa', '#141726'],
+          legacy: ['#f4f6f9', '#131720'],
+          mint: ['#f2faf7', '#101d19'],
+          modern: ['#f4f5fc', '#1a1d3b'],
+          mona: ['#faf7f5', '#1a1514'],
+          nosh: ['#faf7f2', '#1a1612'],
+          nouveau: ['#f7f5fa', '#17141f'],
+          pine: ['#f4f7f2', '#151a13'],
+          reign: ['#f8f6f2', '#191612'],
+          rocket: ['#f4f6f9', '#12171f'],
+          rose: ['#faf5f7', '#1f191d'],
+          rosepine: ['#faf4ed', '#191724'],
+          sahara: ['#faf6ee', '#1c1710'],
+          seafoam: ['#f2f9f8', '#13262e'],
+          terminus: ['#f5f5f5', '#0f0f10'],
+          vintage: ['#f8f4ec', '#1b1713'],
+          vox: ['#f6f5fa', '#16141f'],
+          wintry: ['#f3f7fb', '#101926'],
         };
         let theme = 'cerberus';
+        let modePref = 'system';
         try {
           const saved = localStorage.getItem('theme');
           if (
@@ -54,17 +73,33 @@
           ) {
             theme = saved;
           }
+          const savedMode = localStorage.getItem('color-mode');
+          if (
+            savedMode === 'light' ||
+            savedMode === 'dark' ||
+            savedMode === 'system'
+          ) {
+            modePref = savedMode;
+          }
         } catch {
           // Storage can be unavailable in private or restricted webviews.
         }
+        const prefersDark =
+          typeof window.matchMedia === 'function'
+            ? window.matchMedia('(prefers-color-scheme: dark)').matches
+            : true;
+        const resolvedMode =
+          modePref === 'system' ? (prefersDark ? 'dark' : 'light') : modePref;
         document.documentElement.setAttribute('data-theme', theme);
+        document.documentElement.setAttribute('data-mode', resolvedMode);
+        const palette = themeColors[theme] || themeColors.cerberus;
         const metaThemeColor = document.querySelector(
           'meta[name="theme-color"]',
         );
         if (metaThemeColor) {
           metaThemeColor.setAttribute(
             'content',
-            themeColors[theme] || themeColors.cerberus,
+            resolvedMode === 'light' ? palette[0] : palette[1],
           );
         }
       })();
