@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { parseHTML } from 'linkedom';
 import { validateCssSelector } from '#lib/server/archive.ts';
+import { applyCustomHeadersToRecord } from '#lib/server/feed-auth.ts';
 import {
   buildCaughtFetchErrorResult,
   buildHttpErrorFetchResult,
@@ -385,6 +386,7 @@ export async function fetchWebScrapeSource(
     authorization?: string;
     cookie?: string;
     userAgent?: string;
+    customHeaders?: Record<string, string>;
   } = {},
 ): Promise<WebScrapeFetchResult> {
   const validation = validateWebScrapeSelectors(selectors);
@@ -409,6 +411,12 @@ export async function fetchWebScrapeSource(
     ...(options.authorization ? { Authorization: options.authorization } : {}),
     ...(options.cookie ? { Cookie: options.cookie } : {}),
   };
+  applyCustomHeadersToRecord(headers, options.customHeaders, {
+    hasAuthorization: Boolean(options.authorization),
+  });
+  const sensitiveHeaders = options.customHeaders
+    ? Object.keys(options.customHeaders)
+    : undefined;
 
   try {
     const { response, finalUrl, permanentRedirect, permanentRedirectUrl } =
@@ -422,6 +430,9 @@ export async function fetchWebScrapeSource(
           proxyBaseUrl: options.proxyBaseUrl,
           maxBytes: MAX_HTML_RESPONSE_BYTES,
           allowedContentTypes: ['text/html', 'application/xhtml+xml'],
+          ...(sensitiveHeaders && sensitiveHeaders.length > 0
+            ? { sensitiveHeaders }
+            : {}),
         },
       );
     const subscriptionUrl = permanentRedirect ? finalUrl : pageUrl;

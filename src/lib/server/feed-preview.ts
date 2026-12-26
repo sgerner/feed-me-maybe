@@ -14,6 +14,7 @@ import {
   resolvePlainFeedOutboundHeaders,
   validateFeedAuthPassword,
   validateFeedAuthUsername,
+  validateNoConflictingAuthorization,
   type FeedAuthField,
   type ResolvedFeedOutboundHeaders,
   type ValidatedFeedAuthRequestFields,
@@ -87,6 +88,7 @@ export type CandidateAuthContext = {
   authPassword: string;
   cookieHeader: string;
   userAgent: string;
+  customHeaders: Record<string, string>;
   outboundHeaders: ResolvedFeedOutboundHeaders;
   authFingerprint: string;
   hadEmbeddedCredentials: boolean;
@@ -192,13 +194,28 @@ export function resolveCandidateAuthContext(
       ? authFields.authPassword
       : urlPasswordValidation.value || authFields.authPassword;
   const cookieHeader = allowOriginSensitive ? authFields.cookieHeader : '';
+  const customHeaders = allowOriginSensitive ? authFields.customHeaders : {};
   const userAgent = authFields.userAgent;
+
+  const conflictCheck = validateNoConflictingAuthorization({
+    authUsername,
+    authPassword,
+    customHeaders,
+  });
+  if (!conflictCheck.valid) {
+    return {
+      valid: false,
+      error: conflictCheck.error,
+      field: conflictCheck.field,
+    };
+  }
 
   const outboundHeaders = resolvePlainFeedOutboundHeaders({
     authUsername,
     authPassword,
     cookieHeader,
     userAgent,
+    customHeaders,
   });
 
   return {
@@ -209,6 +226,7 @@ export function resolveCandidateAuthContext(
       authPassword,
       cookieHeader,
       userAgent,
+      customHeaders,
       outboundHeaders,
       authFingerprint: buildFeedAuthCacheFingerprint(outboundHeaders),
       hadEmbeddedCredentials: extracted.hadEmbeddedCredentials,
@@ -228,6 +246,7 @@ export function scopePersistedStreamCredentials(
   authPassword: string;
   cookieHeader: string;
   userAgent: string;
+  customHeaders: Record<string, string>;
 } {
   const sameOrigin =
     isSameFeedAuthScope(resolvedNormalizedUrl, context.cleanUrl) &&
@@ -238,6 +257,7 @@ export function scopePersistedStreamCredentials(
     authPassword: sameOrigin ? context.authPassword : '',
     cookieHeader: sameOrigin ? context.cookieHeader : '',
     userAgent: context.userAgent,
+    customHeaders: sameOrigin ? context.customHeaders : {},
   };
 }
 
@@ -390,6 +410,7 @@ export function cacheDiscoveredFeedPreview(input: {
     authorization?: string;
     cookie?: string;
     userAgent?: string;
+    customHeaders?: Record<string, string>;
   };
   authFingerprint?: string;
   nowMs?: number;

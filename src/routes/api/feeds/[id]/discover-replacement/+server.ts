@@ -31,6 +31,7 @@ type StoredFeedDiscoveryRow = {
   auth_username: string | null;
   auth_password: string | null;
   cookie_header: string | null;
+  custom_headers: string | null;
   user_agent: string | null;
 };
 
@@ -70,7 +71,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
   const existing = db
     .prepare(
       `SELECT id, url, site_url, source_type, use_proxy,
-              auth_username, auth_password, cookie_header, user_agent
+              auth_username, auth_password, cookie_header, custom_headers, user_agent
        FROM feeds
        WHERE id = ?
          AND ${excludeSavedPagesFeedSql(undefined, db)}`,
@@ -121,6 +122,9 @@ export const POST: RequestHandler = async ({ params, locals }) => {
       ? { authorization: outboundHeaders.authorization }
       : {}),
     ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
+    ...(outboundHeaders.customHeaders
+      ? { customHeaders: outboundHeaders.customHeaders }
+      : {}),
     ...(outboundHeaders.userAgent
       ? { userAgent: outboundHeaders.userAgent }
       : {}),

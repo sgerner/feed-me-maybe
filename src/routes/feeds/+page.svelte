@@ -112,6 +112,9 @@
     auth_password_unreadable?: boolean;
     has_cookie_header?: boolean;
     cookie_header_unreadable?: boolean;
+    has_custom_headers?: boolean;
+    custom_headers_unreadable?: boolean;
+    custom_header_names?: string[];
     user_agent?: string | null;
     total_items?: number;
     last_published_at?: number | null;
@@ -1084,7 +1087,8 @@
       Boolean(feed.enabled) &&
       (isConfigSuspendedReason(feed.poll_suspended_reason) ||
         Boolean(feed.auth_password_unreadable) ||
-        Boolean(feed.cookie_header_unreadable))
+        Boolean(feed.cookie_header_unreadable) ||
+        Boolean(feed.custom_headers_unreadable))
     );
   }
 
@@ -3705,7 +3709,7 @@
         </span>
       </div>
 
-      {#if isSnoozed || feed.auth_password_unreadable || feed.cookie_header_unreadable}
+      {#if isSnoozed || feed.auth_password_unreadable || feed.cookie_header_unreadable || feed.custom_headers_unreadable}
         <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
           {#if isSnoozed && snoozedUntil !== null}
             <span
@@ -3730,6 +3734,14 @@
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
             >
               Cookie unreadable
+            </span>
+          {/if}
+          {#if feed.custom_headers_unreadable}
+            <span
+              class="inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
+            >
+              Headers unreadable
             </span>
           {/if}
         </div>

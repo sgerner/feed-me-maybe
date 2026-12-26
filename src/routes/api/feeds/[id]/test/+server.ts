@@ -6,12 +6,15 @@ import {
   inspectStoredFeedSecrets,
   redactUrlCredentials,
   resolvePlainFeedOutboundHeaders,
+  revealFeedCustomHeaders,
   revealFeedSecret,
   UNREADABLE_FEED_COOKIE_ERROR,
+  UNREADABLE_FEED_CUSTOM_HEADERS_ERROR,
   UNREADABLE_FEED_PASSWORD_ERROR,
   validateFeedAuthPassword,
   validateFeedAuthRequestFields,
   validateFeedAuthUsername,
+  validateNoConflictingAuthorization,
 } from '#lib/server/feed-auth.ts';
 import {
   discoverAndValidateFeedSource,
@@ -41,6 +44,7 @@ type StoredFeedRow = {
   auth_username: string | null;
   auth_password: string | null;
   cookie_header: string | null;
+  custom_headers: string | null;
   user_agent: string | null;
   poll_suspended_reason: string | null;
 };
@@ -59,7 +63,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   const existing = db
     .prepare(
       `SELECT id, url, source_type, source_metadata, use_proxy,
-              auth_username, auth_password, cookie_header, user_agent,
+              auth_username, auth_password, cookie_header, custom_headers, user_agent,
               poll_suspended_reason
        FROM feeds
        WHERE id = ?
@@ -106,6 +110,18 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
       {
         error: 'clear_cookie_header must be a boolean',
         field: 'cookie_header',
+      },
+      { status: 400 },
+    );
+  }
+  if (
+    body.clear_custom_headers !== undefined &&
+    typeof body.clear_custom_headers !== 'boolean'
+  ) {
+    return Response.json(
+      {
+        error: 'clear_custom_headers must be a boolean',
+        field: 'custom_headers',
       },
       { status: 400 },
     );
@@ -193,6 +209,8 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     body.auth_password === null || body.clear_auth_password === true;
   const clearCookieRequested =
     body.cookie_header === null || body.clear_cookie_header === true;
+  const clearCustomHeadersRequested =
+    body.custom_headers === null || body.clear_custom_headers === true;
 
   let effectiveUsername = existing.auth_username ?? '';
   if (body.auth_username === null) {
@@ -238,6 +256,21 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     usesStoredCookie = false;
   }
 
+  let effectiveCustomHeaders: Record<string, string> = crossOriginUrlChange
+    ? {}
+    : (revealFeedCustomHeaders(existing.custom_headers) ?? {});
+  let usesStoredCustomHeaders = !crossOriginUrlChange;
+  if (
+    typeof body.custom_headers === 'string' &&
+    Object.keys(authFields.customHeaders).length > 0
+  ) {
+    effectiveCustomHeaders = authFields.customHeaders;
+    usesStoredCustomHeaders = false;
+  } else if (clearCustomHeadersRequested) {
+    effectiveCustomHeaders = {};
+    usesStoredCustomHeaders = false;
+  }
+
   const existingSecrets = inspectStoredFeedSecrets(existing);
   if (usesStoredPassword && existingSecrets.authPasswordUnreadable) {
     return Response.json(
@@ -251,6 +284,30 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
       { status: 422 },
     );
   }
+  if (usesStoredCustomHeaders && existingSecrets.customHeadersUnreadable) {
+    return Response.json(
+      {
+        error: UNREADABLE_FEED_CUSTOM_HEADERS_ERROR,
+        field: 'custom_headers',
+      },
+      { status: 422 },
+    );
+  }
+
+  const authConflictValidation = validateNoConflictingAuthorization({
+    authUsername: effectiveUsername,
+    authPassword: effectivePassword,
+    customHeaders: effectiveCustomHeaders,
+  });
+  if (!authConflictValidation.valid) {
+    return Response.json(
+      {
+        error: authConflictValidation.error,
+        field: authConflictValidation.field,
+      },
+      { status: 400 },
+    );
+  }
 
   const effectiveUserAgent =
     body.user_agent !== undefined
@@ -261,6 +318,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     authUsername: effectiveUsername,
     authPassword: effectivePassword,
     cookieHeader: effectiveCookie,
+    customHeaders: effectiveCustomHeaders,
     userAgent: effectiveUserAgent,
   });
 
@@ -272,7 +330,8 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   const hasTargetStoredCiphertext =
     !crossOriginUrlChange &&
     ((Boolean(existing.auth_password) && !clearPasswordRequested) ||
-      (Boolean(existing.cookie_header) && !clearCookieRequested));
+      (Boolean(existing.cookie_header) && !clearCookieRequested) ||
+      (Boolean(existing.custom_headers) && !clearCustomHeadersRequested));
   const blockProxyForStoredCredentials =
     outboundHeaders.hasSensitiveAuthHeaders || hasTargetStoredCiphertext;
   const proxyBaseUrl = blockProxyForStoredCredentials
@@ -320,14 +379,19 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
       ? { authorization: outboundHeaders.authorization }
       : {}),
     ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
+    ...(outboundHeaders.customHeaders
+      ? { customHeaders: outboundHeaders.customHeaders }
+      : {}),
     ...(outboundHeaders.userAgent
       ? { userAgent: outboundHeaders.userAgent }
       : {}),
   });
 
-  const secretValues = [effectivePassword, effectiveCookie.trim()].filter(
-    Boolean,
-  );
+  const secretValues = [
+    effectivePassword,
+    effectiveCookie.trim(),
+    ...Object.values(effectiveCustomHeaders).map((value) => value.trim()),
+  ].filter(Boolean);
 
   if (!discovered.ok) {
     const safeError = redactSecrets(

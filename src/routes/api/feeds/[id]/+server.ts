@@ -45,14 +45,18 @@ import {
   buildFeedAuthCacheFingerprint,
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
   inspectStoredFeedSecrets,
+  protectFeedCustomHeaders,
   protectFeedSecret,
   redactFeedSecrets,
   redactUrlCredentials,
   resolvePlainFeedOutboundHeaders,
+  revealFeedCustomHeaders,
   revealFeedSecret,
   UNREADABLE_FEED_COOKIE_ERROR,
+  UNREADABLE_FEED_CUSTOM_HEADERS_ERROR,
   UNREADABLE_FEED_PASSWORD_ERROR,
   validateFeedAuthRequestFields,
+  validateNoConflictingAuthorization,
 } from '#lib/server/feed-auth.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
@@ -123,7 +127,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, hide_globally, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, mark_read_rules, auto_save_rules, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, hide_globally, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, mark_read_rules, auto_save_rules, auth_username, auth_password, cookie_header, custom_headers, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -141,6 +145,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         auth_username: string | null;
         auth_password: string | null;
         cookie_header: string | null;
+        custom_headers: string | null;
         user_agent: string | null;
         remove_selector: string | null;
         block_rules: string | null;
@@ -456,6 +461,19 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     );
   }
 
+  if (
+    body.clear_custom_headers !== undefined &&
+    typeof body.clear_custom_headers !== 'boolean'
+  ) {
+    return Response.json(
+      {
+        error: 'clear_custom_headers must be a boolean',
+        field: 'custom_headers',
+      },
+      { status: 400 },
+    );
+  }
+
   const authFieldsValidation = validateFeedAuthRequestFields(body);
   if (!authFieldsValidation.valid) {
     return Response.json(
@@ -530,16 +548,23 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     !rawLeftOriginScope &&
     typeof body.cookie_header === 'string' &&
     authFields.cookieHeader.length > 0;
+  const newCustomHeadersExplicitlyProvided =
+    !rawLeftOriginScope &&
+    typeof body.custom_headers === 'string' &&
+    Object.keys(authFields.customHeaders).length > 0;
   const clearPasswordRequested =
     body.auth_password === null || body.clear_auth_password === true;
   const clearCookieRequested =
     body.cookie_header === null || body.clear_cookie_header === true;
+  const clearCustomHeadersRequested =
+    body.custom_headers === null || body.clear_custom_headers === true;
   const submittingCredentialsForAuthRedirect =
     !rawLeftOriginScope &&
     existing.poll_suspended_reason === 'auth_redirect' &&
     nextEnabled &&
     (newPasswordExplicitlyProvided ||
       newCookieExplicitlyProvided ||
+      newCustomHeadersExplicitlyProvided ||
       hadEmbeddedUrlCredentials) &&
     (parsedBodyUrl === undefined ||
       parsedBodyUrl === existing.url ||
@@ -664,6 +689,35 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     cookieUpdateMode = 'noop';
   }
 
+  let effectiveCustomHeaders: Record<string, string> =
+    stripStoredSecretsForUrlScope
+      ? {}
+      : (revealFeedCustomHeaders(existing.custom_headers) ?? {});
+  let customHeadersUpdateMode: 'set' | 'clear' | 'noop' | 'none' = 'none';
+  if (leftOriginScope) {
+    effectiveCustomHeaders = {};
+    customHeadersUpdateMode =
+      existing.custom_headers ||
+      body.custom_headers !== undefined ||
+      body.clear_custom_headers !== undefined
+        ? 'clear'
+        : 'none';
+  } else if (newCustomHeadersExplicitlyProvided) {
+    effectiveCustomHeaders = authFields.customHeaders;
+    customHeadersUpdateMode = 'set';
+  } else if (clearCustomHeadersRequested) {
+    effectiveCustomHeaders = {};
+    customHeadersUpdateMode = 'clear';
+  } else if (crossOriginUrlChange && existing.custom_headers) {
+    effectiveCustomHeaders = {};
+    customHeadersUpdateMode = 'clear';
+  } else if (
+    body.custom_headers !== undefined ||
+    body.clear_custom_headers !== undefined
+  ) {
+    customHeadersUpdateMode = 'noop';
+  }
+
   const existingSecrets = inspectStoredFeedSecrets(existing);
   const passwordRemainsUnreadable =
     !stripStoredSecretsForUrlScope &&
@@ -675,16 +729,40 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     existingSecrets.cookieHeaderUnreadable &&
     cookieUpdateMode !== 'set' &&
     cookieUpdateMode !== 'clear';
+  const customHeadersRemainsUnreadable =
+    !stripStoredSecretsForUrlScope &&
+    existingSecrets.customHeadersUnreadable &&
+    customHeadersUpdateMode !== 'set' &&
+    customHeadersUpdateMode !== 'clear';
   const unreadableAfterPatchError = passwordRemainsUnreadable
     ? UNREADABLE_FEED_PASSWORD_ERROR
     : cookieRemainsUnreadable
       ? UNREADABLE_FEED_COOKIE_ERROR
-      : null;
+      : customHeadersRemainsUnreadable
+        ? UNREADABLE_FEED_CUSTOM_HEADERS_ERROR
+        : null;
   const unreadableAfterPatchField = passwordRemainsUnreadable
     ? 'auth_password'
     : cookieRemainsUnreadable
       ? 'cookie_header'
-      : null;
+      : customHeadersRemainsUnreadable
+        ? 'custom_headers'
+        : null;
+
+  const authConflictValidation = validateNoConflictingAuthorization({
+    authUsername: nextAuthUsername,
+    authPassword: effectivePlainPassword,
+    customHeaders: effectiveCustomHeaders,
+  });
+  if (!authConflictValidation.valid) {
+    return Response.json(
+      {
+        error: authConflictValidation.error,
+        field: authConflictValidation.field,
+      },
+      { status: 400 },
+    );
+  }
 
   if (
     unreadableAfterPatchError &&
@@ -793,7 +871,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       const hasTargetStoredCiphertext =
         !stripStoredSecretsForUrlScope &&
         ((Boolean(existing.auth_password) && passwordUpdateMode !== 'clear') ||
-          (Boolean(existing.cookie_header) && cookieUpdateMode !== 'clear'));
+          (Boolean(existing.cookie_header) && cookieUpdateMode !== 'clear') ||
+          (Boolean(existing.custom_headers) &&
+            customHeadersUpdateMode !== 'clear'));
       const isReddit = isRedditUrl(url);
       if (
         (existing.source_type === 'reddit' || isReddit) &&
@@ -809,6 +889,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         authUsername: nextAuthUsername,
         authPassword: effectivePlainPassword,
         cookieHeader: effectivePlainCookie,
+        customHeaders: effectiveCustomHeaders,
         userAgent: nextUserAgent,
       });
       const blockProxyForStoredCredentials =
@@ -944,6 +1025,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             ? { authorization: outboundHeaders.authorization }
             : {}),
           ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
+          ...(outboundHeaders.customHeaders
+            ? { customHeaders: outboundHeaders.customHeaders }
+            : {}),
           ...(outboundHeaders.userAgent
             ? { userAgent: outboundHeaders.userAgent }
             : {}),
@@ -1150,6 +1234,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             effectivePlainCookie = '';
             cookieUpdateMode = 'clear';
           }
+          if (
+            feedCols.has('custom_headers') &&
+            customHeadersUpdateMode === 'none' &&
+            existing.custom_headers
+          ) {
+            effectiveCustomHeaders = {};
+            customHeadersUpdateMode = 'clear';
+          }
         }
         const existingOriginUrl = existing.redirected_from_url
           ? normalizeFeedUrl(existing.redirected_from_url)
@@ -1214,6 +1306,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       body.clear_cookie_header !== undefined
         ? 'clear'
         : 'none';
+    effectiveCustomHeaders = {};
+    customHeadersUpdateMode =
+      existing.custom_headers ||
+      body.custom_headers !== undefined ||
+      body.clear_custom_headers !== undefined
+        ? 'clear'
+        : 'none';
   }
 
   if (shouldWriteAuthUsername) {
@@ -1245,6 +1344,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push('');
   } else if (cookieUpdateMode === 'noop') {
     updates.push('cookie_header = cookie_header');
+  }
+
+  if (customHeadersUpdateMode === 'set') {
+    authOrHeadersChanged = true;
+    updates.push('custom_headers = ?');
+    values.push(protectFeedCustomHeaders(effectiveCustomHeaders));
+  } else if (customHeadersUpdateMode === 'clear') {
+    authOrHeadersChanged ||= Boolean(existing.custom_headers);
+    updates.push('custom_headers = ?');
+    values.push('');
+  } else if (customHeadersUpdateMode === 'noop') {
+    updates.push('custom_headers = custom_headers');
   }
 
   if (nextUseProxy !== undefined) {
@@ -1283,11 +1394,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     const hasTargetStoredCiphertext =
       !stripStoredSecretsForUrlScope &&
       ((Boolean(existing.auth_password) && passwordUpdateMode !== 'clear') ||
-        (Boolean(existing.cookie_header) && cookieUpdateMode !== 'clear'));
+        (Boolean(existing.cookie_header) && cookieUpdateMode !== 'clear') ||
+        (Boolean(existing.custom_headers) &&
+          customHeadersUpdateMode !== 'clear'));
     const outboundHeaders = resolvePlainFeedOutboundHeaders({
       authUsername: nextAuthUsername,
       authPassword: effectivePlainPassword,
       cookieHeader: effectivePlainCookie,
+      customHeaders: effectiveCustomHeaders,
       userAgent: nextUserAgent,
     });
     const blockProxyForStoredCredentials =
@@ -1316,6 +1430,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         ? { authorization: outboundHeaders.authorization }
         : {}),
       ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
+      ...(outboundHeaders.customHeaders
+        ? { customHeaders: outboundHeaders.customHeaders }
+        : {}),
       ...(outboundHeaders.userAgent
         ? { userAgent: outboundHeaders.userAgent }
         : {}),
@@ -1324,6 +1441,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       const secretValues = [
         effectivePlainPassword,
         effectivePlainCookie.trim(),
+        ...Object.values(effectiveCustomHeaders).map((value) => value.trim()),
       ].filter(Boolean);
       return Response.json(
         {
@@ -1504,6 +1622,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               authUsername: existing.auth_username,
               authPassword: existing.auth_password,
               cookieHeader: existing.cookie_header,
+              customHeaders: existing.custom_headers,
               pollSuspendedReason: existing.poll_suspended_reason,
             },
             db,

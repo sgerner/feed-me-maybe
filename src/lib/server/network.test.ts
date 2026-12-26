@@ -1317,4 +1317,92 @@ describe('safe server-side networking', () => {
     expect(directRes.response.status).toBe(403);
     await directRes.response.body?.cancel();
   });
+
+  it('strips caller-supplied sensitiveHeaders on cross-origin redirects and proxy hops while keeping them on same-origin redirects', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    const seenHeaders: Array<Record<string, string>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const record: Record<string, string> = {};
+      headers.forEach((value, key) => {
+        record[key.toLowerCase()] = value;
+      });
+      seenHeaders.push(record);
+      if (seenHeaders.length === 1) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://origin.example/same-origin-feed.xml' },
+        });
+      }
+      if (seenHeaders.length === 2) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://other.example/cross-origin-feed.xml' },
+        });
+      }
+      return new Response('<rss/>', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { response } = await fetchSafe(
+      'https://origin.example/start.xml',
+      {
+        headers: {
+          'X-API-Key': 'demo-key-alpha',
+          'X-Custom-Token': 'demo-tok-beta',
+          Accept: 'application/rss+xml',
+        },
+      },
+      {
+        sensitiveHeaders: ['X-API-Key', 'X-Custom-Token'],
+      },
+    );
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+
+    expect(seenHeaders).toHaveLength(3);
+    // Initial request and same-origin redirect preserve custom sensitive headers
+    expect(seenHeaders[0]['x-api-key']).toBe('demo-key-alpha');
+    expect(seenHeaders[0]['x-custom-token']).toBe('demo-tok-beta');
+    expect(seenHeaders[1]['x-api-key']).toBe('demo-key-alpha');
+    expect(seenHeaders[1]['x-custom-token']).toBe('demo-tok-beta');
+    // Cross-origin redirect strips custom sensitive headers while preserving Accept
+    expect(seenHeaders[2]['x-api-key']).toBeUndefined();
+    expect(seenHeaders[2]['x-custom-token']).toBeUndefined();
+    expect(seenHeaders[2]['accept']).toBe('application/rss+xml');
+
+    // Proxy hop strips custom sensitive headers immediately
+    seenHeaders.length = 0;
+    const proxyFetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const record: Record<string, string> = {};
+      headers.forEach((value, key) => {
+        record[key.toLowerCase()] = value;
+      });
+      seenHeaders.push(record);
+      return new Response('<rss/>', { status: 200 });
+    });
+    vi.stubGlobal('fetch', proxyFetchMock);
+
+    const proxied = await fetchSafe(
+      'https://origin.example/feed.xml',
+      {
+        headers: {
+          'X-API-Key': 'demo-key-alpha',
+          Accept: 'application/rss+xml',
+        },
+      },
+      {
+        proxyBaseUrl: 'https://proxy.example',
+        sensitiveHeaders: ['X-API-Key'],
+      },
+    );
+    expect(proxied.response.status).toBe(200);
+    await proxied.response.body?.cancel();
+    expect(seenHeaders[0]['x-api-key']).toBeUndefined();
+    expect(seenHeaders[0]['accept']).toBe('application/rss+xml');
+  });
 });

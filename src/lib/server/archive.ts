@@ -22,7 +22,10 @@ import {
   toAsciiLowerCase,
 } from '#lib/utils/format.ts';
 import * as fetcherModule from './feed/fetcher.ts';
-import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
+import {
+  applyCustomHeadersToRecord,
+  isSameHttpOrigin,
+} from '#lib/server/feed-auth.ts';
 import {
   BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
@@ -74,12 +77,14 @@ export type PublisherArticleRequestOptions = {
   authorization?: string;
   cookie?: string;
   userAgent?: string;
+  customHeaders?: Record<string, string>;
 };
 
 type OutboundHeaderOptions = {
   userAgent?: string;
   authorization?: string;
   cookie?: string;
+  customHeaders?: Record<string, string>;
 };
 
 export { isSameHttpOrigin as isSamePublisherOrigin };
@@ -106,22 +111,29 @@ function resolvePublisherRequestAuth(
   const cookie = allowCredentials
     ? options.cookie?.trim() || undefined
     : undefined;
+  const customHeaders =
+    allowCredentials &&
+    options.customHeaders &&
+    Object.keys(options.customHeaders).length > 0
+      ? { ...options.customHeaders }
+      : undefined;
   const userAgent = options.userAgent?.trim() || undefined;
   const effectiveProxyBaseUrl =
-    authorization || cookie ? undefined : proxyBaseUrl;
+    authorization || cookie || customHeaders ? undefined : proxyBaseUrl;
   const headerOptions =
-    authorization || cookie || userAgent
+    authorization || cookie || customHeaders || userAgent
       ? {
           ...(userAgent ? { userAgent } : {}),
           ...(authorization ? { authorization } : {}),
           ...(cookie ? { cookie } : {}),
+          ...(customHeaders ? { customHeaders } : {}),
         }
       : undefined;
   return { effectiveProxyBaseUrl, headerOptions };
 }
 
 function buildHeaders(options?: OutboundHeaderOptions): HeadersInit {
-  return {
+  const headers: Record<string, string> = {
     'User-Agent': options?.userAgent?.trim() || BROWSER_USER_AGENT,
     Accept:
       'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
@@ -140,6 +152,10 @@ function buildHeaders(options?: OutboundHeaderOptions): HeadersInit {
     ...(options?.authorization ? { Authorization: options.authorization } : {}),
     ...(options?.cookie ? { Cookie: options.cookie } : {}),
   };
+  applyCustomHeadersToRecord(headers, options?.customHeaders, {
+    hasAuthorization: Boolean(options?.authorization),
+  });
+  return headers;
 }
 
 export {
@@ -376,6 +392,9 @@ async function fetchPage(
     };
   }
   try {
+    const sensitiveHeaders = headerOptions?.customHeaders
+      ? Object.keys(headerOptions.customHeaders)
+      : undefined;
     const { response, finalUrl } = await fetchSafe(
       url,
       {
@@ -388,6 +407,9 @@ async function fetchPage(
         proxyBaseUrl,
         maxBytes: MAX_HTML_RESPONSE_BYTES,
         allowedContentTypes: ['text/html', 'application/xhtml+xml'],
+        ...(sensitiveHeaders && sensitiveHeaders.length > 0
+          ? { sensitiveHeaders }
+          : {}),
       },
     );
     const challengeDetected = hasChallengeResponseHeader(response.headers);
@@ -2580,6 +2602,7 @@ export async function previewPublisherArticle(
     authorization?: string;
     cookie?: string;
     userAgent?: string;
+    customHeaders?: Record<string, string>;
   } = {},
 ): Promise<SelectorPreviewResult | null> {
   const { effectiveProxyBaseUrl, headerOptions } = resolvePublisherRequestAuth(

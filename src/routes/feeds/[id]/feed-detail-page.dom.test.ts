@@ -4043,4 +4043,65 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       { unsnoozed: true },
     );
   });
+
+  it('renders Custom HTTP Headers status badges without raw values, supports clear-on-save, and displays unreadable state', async () => {
+    const feed = {
+      id: 'feed-1',
+      title: 'Alpha Feed',
+      url: 'https://alpha.example.com/rss.xml',
+      category: 'Engineering',
+      enabled: 1,
+      hide_globally: 0,
+      snoozed_until: null,
+      error_count: 0,
+      has_custom_headers: true,
+      custom_headers_unreadable: false,
+      custom_header_names: ['Authorization', 'X-API-Key'],
+    };
+    const target = mountFeedDetail({ feed });
+
+    // Header badge shows count without exposing any raw values
+    expect(target.textContent).toContain('Custom Headers (2)');
+
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    const textarea = target.querySelector(
+      '#feed-settings-custom-headers',
+    ) as HTMLTextAreaElement | null;
+    expect(textarea).not.toBeNull();
+    expect(textarea!.value).toBe('');
+    expect(target.textContent).toContain('Saved (2): Authorization, X-API-Key');
+
+    const clearBtn = findButtonByText(target, 'Clear headers');
+    clearBtn.click();
+    await flushUi();
+    expect(target.textContent).toContain('Will clear on save');
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          feed: {
+            ...feed,
+            has_custom_headers: false,
+            custom_headers_unreadable: false,
+            custom_header_names: [],
+          },
+          queuedCrawls: 0,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const saveBtn = findButtonByText(target, 'Save Changes');
+    saveBtn.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+    const [, init] = mocks.fetchWithCsrf.mock.calls[0];
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      custom_headers: null,
+    });
+  });
 });

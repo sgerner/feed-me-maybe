@@ -74,6 +74,7 @@ export const feeds = sqliteTable('feeds', {
   authPassword: text('auth_password').default(''),
   cookieHeader: text('cookie_header').default(''),
   userAgent: text('user_agent').default(''),
+  customHeaders: text('custom_headers').default(''),
   removeSelector: text('remove_selector').default(''),
   blockRules: text('block_rules').default(''),
   keepRules: text('keep_rules').default(''),
