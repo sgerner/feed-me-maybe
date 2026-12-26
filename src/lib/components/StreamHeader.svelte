@@ -34,7 +34,7 @@
   {/if}
 {:else}
   <header
-    class={`mb-4 flex flex-col gap-3 border-b border-[var(--fmm-rule-strong)] pb-4 md:mb-6 lg:flex-row lg:items-start lg:justify-between ${className}`.trim()}
+    class={`stream-header mb-4 flex flex-col gap-3 border-b border-[var(--fmm-rule-strong)] pb-4 md:mb-6 lg:flex-row lg:items-start lg:justify-between ${className}`.trim()}
   >
     <div class="min-w-0 flex-1">
       {#if eyebrow}

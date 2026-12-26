@@ -2948,7 +2948,7 @@
   />
 </svelte:head>
 
-<div class="mx-auto max-w-7xl">
+<div class="mx-auto max-w-4xl">
   <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">
     {statusAnnouncement}
   </p>

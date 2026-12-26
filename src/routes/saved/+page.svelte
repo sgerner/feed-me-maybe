@@ -985,7 +985,7 @@
   <title>Saved Articles · Feed Me Maybe</title>
 </svelte:head>
 
-<div class="mx-auto max-w-7xl">
+<div class="mx-auto max-w-4xl">
   <StreamHeader title="Saved">
     {#snippet actions()}
       <a

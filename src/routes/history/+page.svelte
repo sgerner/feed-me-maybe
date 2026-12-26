@@ -986,7 +986,7 @@
   />
 </svelte:head>
 
-<div class="mx-auto max-w-7xl" bind:this={historyRootEl}>
+<div class="mx-auto max-w-4xl" bind:this={historyRootEl}>
   <StreamHeader
     eyebrow="Reading history"
     title="History"
