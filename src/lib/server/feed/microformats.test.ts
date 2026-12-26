@@ -248,6 +248,29 @@ describe('parseMicroformatsFeed', () => {
     );
   });
 
+  it('preserves multiple title-only entries that fall back to the same page URL', () => {
+    const pageUrl = 'https://title-only.example/journal';
+    const doc = parseHtml(`<!doctype html>
+      <html>
+        <head><title>Title-only Journal</title></head>
+        <body>
+          <div class="h-feed">
+            <article class="h-entry"><h2 class="p-name">First note</h2></article>
+            <article class="h-entry"><h2 class="p-name">Second note</h2></article>
+          </div>
+        </body>
+      </html>`);
+
+    const feed = parseMicroformatsFeed(doc, pageUrl);
+    expect(feed?.items).toHaveLength(2);
+    expect(
+      feed?.items.map(({ guid, url, title }) => ({ guid, url, title })),
+    ).toEqual([
+      { guid: undefined, url: pageUrl, title: 'First note' },
+      { guid: undefined, url: pageUrl, title: 'Second note' },
+    ]);
+  });
+
   it('rejects empty pages, empty h-feed containers, and h-entries without usable URL or title', () => {
     expect(
       parseMicroformatsFeed(

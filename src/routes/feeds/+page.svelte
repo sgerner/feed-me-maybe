@@ -118,8 +118,10 @@
     last_activity_at?: number | null;
     last_activity_undated?: boolean;
     posts_30d?: number;
+    tracked_30d?: number;
     posts_per_week?: number;
     read_count_30d?: number;
+    read_rate_30d?: number | null;
     hidden_count_30d?: number;
     hidden_rate_30d?: number;
     is_dormant?: boolean;
@@ -130,10 +132,21 @@
   type StatusFilter =
     'all' | 'active' | 'dormant' | 'suspended' | 'paused' | 'errored';
   type FeedSort =
-    'category' | 'errors' | 'oldest_post' | 'volume' | 'noise' | 'last_sync';
+    | 'category'
+    | 'unread'
+    | 'read_rate'
+    | 'errors'
+    | 'oldest_post'
+    | 'volume'
+    | 'noise'
+    | 'last_sync';
+
+  const MIN_READ_RATE_SAMPLE = 3;
 
   const SORT_OPTIONS: Array<{ value: FeedSort; label: string }> = [
     { value: 'category', label: 'Category' },
+    { value: 'unread', label: 'Unread' },
+    { value: 'read_rate', label: 'Lowest read rate' },
     { value: 'errors', label: 'Errors' },
     { value: 'oldest_post', label: 'Oldest post' },
     { value: 'volume', label: 'Volume' },
@@ -149,6 +162,20 @@
     pinned?: boolean;
   };
 
+  type OpmlSubscriptionItem = {
+    id: string;
+    url: string;
+    title: string;
+    category: string;
+    last_synced_at: number | null;
+    etag: string | null;
+    last_modified: string | null;
+    last_error: string;
+    enabled: boolean;
+    created_at: number;
+    updated_at: number;
+  };
+
   type UngroupCategoryConfirmation = {
     category: string;
     totalCount: number;
@@ -162,6 +189,7 @@
   }: {
     data: {
       feeds: Feed[];
+      opmlSubscriptions?: OpmlSubscriptionItem[];
       userId?: string | null;
       offlineFallback?: boolean;
       savedSearches?: SavedSearchSummary[];
@@ -190,6 +218,15 @@
   let batchConfirmDialogEl = $state<HTMLDivElement | null>(null);
   let batchDeleteButtonEl = $state<HTMLButtonElement | null>(null);
   let importingOpml = $state(false);
+  let followingOpmlUrl = $state(false);
+  let opmlSubOverrides = $state<OpmlSubscriptionItem[] | null>(null);
+  let syncingOpmlSubId = $state<string | null>(null);
+  let togglingOpmlSubId = $state<string | null>(null);
+  let deletingOpmlSubId = $state<string | null>(null);
+  let opmlSubStatusMessages = $state<Record<string, string>>({});
+  const effectiveOpmlSubscriptions = $derived(
+    opmlSubOverrides ?? data.opmlSubscriptions ?? [],
+  );
   let opmlImportResult = $state<OpmlImportResult | null>(null);
   let opmlImportError = $state('');
   let opmlErrorsOpen = $state(false);
@@ -1137,8 +1174,68 @@
     });
   }
 
+  function resolveTracked30d(feed: Feed): number {
+    const raw = feed.tracked_30d;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(0, raw);
+    }
+    return 0;
+  }
+
+  function resolveReadRate30d(feed: Feed): number | null {
+    const raw = feed.read_rate_30d;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return raw;
+    }
+    return null;
+  }
+
+  function resolveReadRateTier(
+    tracked30d: number,
+    readRate30d: number | null,
+  ): number {
+    if (readRate30d === null || tracked30d <= 0) return 2;
+    if (tracked30d >= MIN_READ_RATE_SAMPLE) return 0;
+    return 1;
+  }
+
+  function formatRead30dLabel(feed: Feed): string {
+    const count = Number(feed.read_count_30d ?? 0);
+    const rate = resolveReadRate30d(feed);
+    return rate !== null ? `${count} read (${rate}%)` : `${count} read`;
+  }
+
   const sortedFeeds = $derived.by(() => {
     const list = [...filteredFeeds];
+    if (sortBy === 'unread') {
+      return list.sort((a, b) => {
+        const unreadDiff =
+          Number(b.unread_count || 0) - Number(a.unread_count || 0);
+        if (unreadDiff !== 0) return unreadDiff;
+        const recentDiff = Number(b.posts_30d ?? 0) - Number(a.posts_30d ?? 0);
+        if (recentDiff !== 0) return recentDiff;
+        return compareFeedTitle(a, b);
+      });
+    }
+    if (sortBy === 'read_rate') {
+      return list.sort((a, b) => {
+        const aTracked = resolveTracked30d(a);
+        const bTracked = resolveTracked30d(b);
+        const aRate = resolveReadRate30d(a);
+        const bRate = resolveReadRate30d(b);
+        const aTier = resolveReadRateTier(aTracked, aRate);
+        const bTier = resolveReadRateTier(bTracked, bRate);
+        if (aTier !== bTier) return aTier - bTier;
+        if (aTier < 2 && aRate !== null && bRate !== null && aRate !== bRate) {
+          return aRate - bRate;
+        }
+        const unreadDiff =
+          Number(b.unread_count || 0) - Number(a.unread_count || 0);
+        if (unreadDiff !== 0) return unreadDiff;
+        if (bTracked !== aTracked) return bTracked - aTracked;
+        return compareFeedTitle(a, b);
+      });
+    }
     if (sortBy === 'errors') {
       return list.sort((a, b) => {
         const errDiff = Number(b.error_count || 0) - Number(a.error_count || 0);
@@ -2213,6 +2310,212 @@
     fallbackFocus: [() => searchInputEl, () => feedsHeadingEl],
   });
 
+  function formatOpmlSyncTime(timestamp: number | null): string {
+    if (!timestamp) return 'Never synced';
+    const diffMs = Math.max(0, Date.now() - timestamp);
+    const diffMins = Math.floor(diffMs / 60_000);
+    if (diffMins < 1) return 'Synced just now';
+    if (diffMins < 60) return `Synced ${diffMins}m ago`;
+    const diffHours = Math.floor(diffMins / 60);
+    if (diffHours < 24) return `Synced ${diffHours}h ago`;
+    const diffDays = Math.floor(diffHours / 24);
+    return `Synced ${diffDays}d ago`;
+  }
+
+  function upsertOpmlSubLocal(subscription: OpmlSubscriptionItem) {
+    const current = effectiveOpmlSubscriptions;
+    const exists = current.some((item) => item.id === subscription.id);
+    opmlSubOverrides = exists
+      ? current.map((item) =>
+          item.id === subscription.id ? subscription : item,
+        )
+      : [subscription, ...current];
+  }
+
+  async function handleFollowRemoteOpmlUrl() {
+    const trimmed = remoteOpmlUrl.trim();
+    if (!trimmed || followingOpmlUrl || importingOpml) return;
+    followingOpmlUrl = true;
+    opmlImportError = '';
+    try {
+      const res = await fetchWithCsrf('/api/opml/subscriptions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: trimmed, syncNow: true }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        subscription?: OpmlSubscriptionItem;
+        created?: boolean;
+        error?: string;
+        sync?: {
+          status?: string;
+          added?: number;
+          skippedOverflow?: number;
+          warnings?: string[];
+          error?: string;
+        };
+      };
+      if (!res.ok || !payload.subscription) {
+        const message = payload.error || 'Could not follow remote OPML URL.';
+        opmlImportError = message;
+        addToast(message, 'error');
+        return;
+      }
+      upsertOpmlSubLocal(payload.subscription);
+      remoteOpmlUrl = '';
+      const sync = payload.sync;
+      if (sync?.status === 'error') {
+        const message =
+          sync.error || 'Followed OPML list, but initial sync failed.';
+        opmlSubStatusMessages = {
+          ...opmlSubStatusMessages,
+          [payload.subscription.id]: message,
+        };
+        addToast(message, 'warning');
+      } else {
+        const added = Number(sync?.added ?? 0);
+        const overflow = Number(sync?.skippedOverflow ?? 0);
+        const message =
+          added > 0
+            ? `Added ${added} new ${added === 1 ? 'feed' : 'feeds'}${overflow > 0 ? ` (${overflow} deferred)` : ''}`
+            : payload.created === false
+              ? 'Already following · up to date'
+              : 'Following · all listed feeds already subscribed';
+        opmlSubStatusMessages = {
+          ...opmlSubStatusMessages,
+          [payload.subscription.id]: message,
+        };
+        addToast(message, 'success');
+      }
+      await refreshAll();
+      opmlSubOverrides = null;
+    } catch {
+      opmlImportError = 'Could not follow remote OPML URL.';
+      addToast(opmlImportError, 'error');
+    } finally {
+      followingOpmlUrl = false;
+    }
+  }
+
+  async function handleSyncOpmlSubscription(sub: OpmlSubscriptionItem) {
+    if (syncingOpmlSubId || deletingOpmlSubId === sub.id) return;
+    syncingOpmlSubId = sub.id;
+    try {
+      const res = await fetchWithCsrf(
+        `/api/opml/subscriptions/${sub.id}/sync`,
+        {
+          method: 'POST',
+        },
+      );
+      const payload = (await res.json().catch(() => ({}))) as {
+        subscription?: OpmlSubscriptionItem;
+        status?: 'synced' | 'not_modified' | 'error';
+        added?: number;
+        skippedOverflow?: number;
+        error?: string;
+      };
+      if (!res.ok || !payload.subscription) {
+        const message = payload.error || 'Failed to sync OPML list.';
+        addToast(message, 'error');
+        return;
+      }
+      upsertOpmlSubLocal(payload.subscription);
+      if (payload.status === 'error') {
+        const message = payload.error || 'Sync failed.';
+        opmlSubStatusMessages = {
+          ...opmlSubStatusMessages,
+          [sub.id]: message,
+        };
+        addToast(message, 'warning');
+      } else if (payload.status === 'not_modified') {
+        const message = 'Up to date (not modified)';
+        opmlSubStatusMessages = {
+          ...opmlSubStatusMessages,
+          [sub.id]: message,
+        };
+        addToast(message, 'info');
+      } else {
+        const added = Number(payload.added ?? 0);
+        const overflow = Number(payload.skippedOverflow ?? 0);
+        const message =
+          added > 0
+            ? `Added ${added} new ${added === 1 ? 'feed' : 'feeds'}${overflow > 0 ? ` (${overflow} deferred)` : ''}`
+            : 'Synced · no new feeds';
+        opmlSubStatusMessages = {
+          ...opmlSubStatusMessages,
+          [sub.id]: message,
+        };
+        addToast(message, 'success');
+      }
+      await refreshAll();
+      opmlSubOverrides = null;
+    } catch {
+      addToast('Failed to sync OPML list.', 'error');
+    } finally {
+      syncingOpmlSubId = null;
+    }
+  }
+
+  async function handleToggleOpmlSubscription(sub: OpmlSubscriptionItem) {
+    if (togglingOpmlSubId || deletingOpmlSubId === sub.id) return;
+    togglingOpmlSubId = sub.id;
+    const nextEnabled = !sub.enabled;
+    try {
+      const res = await fetchWithCsrf(`/api/opml/subscriptions/${sub.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        subscription?: OpmlSubscriptionItem;
+        error?: string;
+      };
+      if (!res.ok || !payload.subscription) {
+        addToast(payload.error || 'Failed to update OPML list.', 'error');
+        return;
+      }
+      upsertOpmlSubLocal(payload.subscription);
+      addToast(
+        nextEnabled ? 'Resumed OPML list sync' : 'Paused OPML list sync',
+        'info',
+      );
+      await refreshAll();
+      opmlSubOverrides = null;
+    } catch {
+      addToast('Failed to update OPML list.', 'error');
+    } finally {
+      togglingOpmlSubId = null;
+    }
+  }
+
+  async function handleDeleteOpmlSubscription(sub: OpmlSubscriptionItem) {
+    if (deletingOpmlSubId || syncingOpmlSubId === sub.id) return;
+    deletingOpmlSubId = sub.id;
+    try {
+      const res = await fetchWithCsrf(`/api/opml/subscriptions/${sub.id}`, {
+        method: 'DELETE',
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        deleted?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        addToast(payload.error || 'Failed to unfollow OPML list.', 'error');
+        return;
+      }
+      opmlSubOverrides = effectiveOpmlSubscriptions.filter(
+        (item) => item.id !== sub.id,
+      );
+      addToast('Unfollowed OPML list (existing feeds were kept).', 'info');
+      await refreshAll();
+      opmlSubOverrides = null;
+    } catch {
+      addToast('Failed to unfollow OPML list.', 'error');
+    } finally {
+      deletingOpmlSubId = null;
+    }
+  }
+
   function feedHostname(feed: Feed): string {
     if (!feed.url) return '';
     try {
@@ -2488,23 +2791,56 @@
           bind:this={remoteOpmlSubmitEl}
           type="submit"
           class="btn preset-tonal shrink-0 text-xs {importingOpml ||
+          followingOpmlUrl ||
           !remoteOpmlUrl.trim()
             ? 'cursor-not-allowed opacity-65'
             : ''}"
-          aria-disabled={importingOpml || !remoteOpmlUrl.trim()}
+          aria-disabled={importingOpml ||
+            followingOpmlUrl ||
+            !remoteOpmlUrl.trim()}
           aria-busy={importingOpml}
           onclick={(event) =>
             guardAriaDisabledClick(
               event,
-              importingOpml || !remoteOpmlUrl.trim(),
+              importingOpml || followingOpmlUrl || !remoteOpmlUrl.trim(),
             )}
           onkeydown={(event) =>
             guardAriaDisabledKeydown(
               event,
-              importingOpml || !remoteOpmlUrl.trim(),
+              importingOpml || followingOpmlUrl || !remoteOpmlUrl.trim(),
             )}
         >
           Import URL
+        </button>
+        <button
+          type="button"
+          class="btn preset-tonal shrink-0 text-xs {importingOpml ||
+          followingOpmlUrl ||
+          !remoteOpmlUrl.trim()
+            ? 'cursor-not-allowed opacity-65'
+            : ''}"
+          aria-disabled={importingOpml ||
+            followingOpmlUrl ||
+            !remoteOpmlUrl.trim()}
+          aria-busy={followingOpmlUrl}
+          onclick={(event) => {
+            if (
+              guardAriaDisabledClick(
+                event,
+                importingOpml || followingOpmlUrl || !remoteOpmlUrl.trim(),
+              )
+            ) {
+              return;
+            }
+            void handleFollowRemoteOpmlUrl();
+          }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(
+              event,
+              importingOpml || followingOpmlUrl || !remoteOpmlUrl.trim(),
+            )}
+        >
+          {followingOpmlUrl ? 'Following…' : 'Follow URL'}
         </button>
       </form>
       <div
@@ -2711,6 +3047,125 @@
     onDismiss={(trigger) => void opmlImport.dismissSummary(trigger)}
     class="glass-card mb-6"
   />
+
+  {#if effectiveOpmlSubscriptions.length > 0}
+    <section
+      class="glass-card mb-6 p-4"
+      aria-labelledby="followed-opml-lists-heading"
+    >
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2
+            id="followed-opml-lists-heading"
+            class="text-sm font-semibold text-surface-100"
+          >
+            Followed OPML lists ({effectiveOpmlSubscriptions.length})
+          </h2>
+          <p class="text-xs text-surface-300">
+            Follow-only daily sync adds newly listed feeds without removing or
+            overwriting your existing subscriptions.
+          </p>
+        </div>
+      </div>
+      <div class="divide-y divide-surface-100/10">
+        {#each effectiveOpmlSubscriptions as sub (sub.id)}
+          {@const isSyncing = syncingOpmlSubId === sub.id}
+          {@const isToggling = togglingOpmlSubId === sub.id}
+          {@const isDeleting = deletingOpmlSubId === sub.id}
+          {@const rowBusy = isSyncing || isToggling || isDeleting}
+          {@const statusNote = opmlSubStatusMessages[sub.id]}
+          <div
+            class="flex flex-col gap-2 py-2.5 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="truncate text-sm font-medium text-surface-100">
+                  {sub.title || sub.url}
+                </span>
+                {#if !sub.enabled}
+                  <span
+                    class="rounded-sm bg-surface-700/80 px-1.5 py-0.5 text-[11px] font-medium text-surface-300"
+                  >
+                    Paused
+                  </span>
+                {:else if sub.last_error}
+                  <span
+                    class="rounded-sm bg-error-500/15 px-1.5 py-0.5 text-[11px] font-medium text-error-300"
+                  >
+                    Sync error
+                  </span>
+                {:else}
+                  <span
+                    class="rounded-sm bg-success-500/15 px-1.5 py-0.5 text-[11px] font-medium text-success-300"
+                  >
+                    Active
+                  </span>
+                {/if}
+                <span class="text-xs text-surface-400">
+                  {formatOpmlSyncTime(sub.last_synced_at)}
+                </span>
+              </div>
+              {#if sub.title}
+                <p class="truncate text-xs text-surface-400" title={sub.url}>
+                  {sub.url}
+                </p>
+              {/if}
+              {#if sub.last_error}
+                <p class="mt-0.5 text-xs text-error-300" role="alert">
+                  {sub.last_error}
+                </p>
+              {:else if statusNote}
+                <p class="mt-0.5 text-xs text-primary-300" role="status">
+                  {statusNote}
+                </p>
+              {/if}
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="btn preset-tonal min-h-8 px-2.5 py-1 text-xs"
+                aria-disabled={rowBusy}
+                aria-busy={isSyncing}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, rowBusy)) return;
+                  void handleSyncOpmlSubscription(sub);
+                }}
+                onkeydown={(event) => guardAriaDisabledKeydown(event, rowBusy)}
+              >
+                {isSyncing ? 'Syncing…' : 'Sync now'}
+              </button>
+              <button
+                type="button"
+                class="btn preset-tonal min-h-8 px-2.5 py-1 text-xs"
+                aria-disabled={rowBusy}
+                aria-busy={isToggling}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, rowBusy)) return;
+                  void handleToggleOpmlSubscription(sub);
+                }}
+                onkeydown={(event) => guardAriaDisabledKeydown(event, rowBusy)}
+              >
+                {isToggling ? 'Saving…' : sub.enabled ? 'Pause' : 'Resume'}
+              </button>
+              <button
+                type="button"
+                class="btn preset-tonal min-h-8 px-2.5 py-1 text-xs text-error-300 hover:text-error-200"
+                aria-disabled={rowBusy}
+                aria-busy={isDeleting}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, rowBusy)) return;
+                  void handleDeleteOpmlSubscription(sub);
+                }}
+                onkeydown={(event) => guardAriaDisabledKeydown(event, rowBusy)}
+              >
+                {isDeleting ? 'Unfollowing…' : 'Unfollow'}
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    </section>
+  {/if}
 
   {#if effectiveFeeds.length > 0}
     <div class="mb-6 flex flex-wrap items-center justify-between gap-3">
@@ -3333,11 +3788,11 @@
             class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-surface-300"
           >
             <span>Last post: {formatLastPostLabel(feed)}</span>
-            {#if feed.posts_per_week !== undefined || feed.read_count_30d !== undefined || feed.hidden_rate_30d !== undefined}
+            {#if feed.posts_per_week !== undefined || feed.read_count_30d !== undefined || feed.read_rate_30d != null || feed.hidden_rate_30d !== undefined}
               <span class="text-surface-400">
-                · 30d: {formatWeeklyCadence(feed.posts_per_week)} · {Number(
-                  feed.read_count_30d ?? 0,
-                )} read · {Number(feed.hidden_rate_30d ?? 0)}% hidden
+                · 30d: {formatWeeklyCadence(feed.posts_per_week)} · {formatRead30dLabel(
+                  feed,
+                )} · {Number(feed.hidden_rate_30d ?? 0)}% hidden
               </span>
             {/if}
             {#if Boolean(feed.enabled) && !isSuspendedFeed(feed) && Number(feed.quiet_backoff_multiplier ?? 1) > 1}

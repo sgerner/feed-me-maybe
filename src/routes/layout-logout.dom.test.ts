@@ -1208,6 +1208,15 @@ describe('+layout.svelte logout resilience in DOM', () => {
       expect(authEvents).toEqual([true, false]);
       expect(isSessionExpired()).toBe(false);
       expect(domEnv.container.querySelector('#app-sidebar')).not.toBeNull();
+      await vi.waitFor(() => {
+        expect(MockEventSource.instances.length).toBeGreaterThan(
+          eventSourceCountAfterExpiry,
+        );
+      });
+      const recoveredEventSource =
+        MockEventSource.instances[MockEventSource.instances.length - 1]!;
+      expect(recoveredEventSource.url).toBe('/api/events');
+      expect(recoveredEventSource.closed).toBe(false);
     } finally {
       unsubscribeAuth();
       clearSessionExpired();

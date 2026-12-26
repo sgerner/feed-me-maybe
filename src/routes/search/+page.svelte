@@ -134,6 +134,7 @@
     feed_url?: string | null;
     feed_enabled?: boolean | number | null;
     saved?: boolean | null;
+    snoozed_until?: number | null;
     read?: boolean | null;
     read_at?: number | null;
     hidden?: boolean | null;
@@ -781,6 +782,10 @@
         (article.reading_time_minutes as number | null) ??
         null,
       saved: Boolean(article.saved),
+      snoozed_until:
+        (article.snoozedUntil as number | null) ??
+        (article.snoozed_until as number | null) ??
+        null,
       hidden: Boolean(article.hidden),
       hide_reason: parseReaderHideReason(
         article.hideReason ?? article.hide_reason,

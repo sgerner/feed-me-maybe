@@ -144,6 +144,40 @@ describe('ranking freshness after explicit feedback', () => {
     expect(rows.some((row) => row.article_id === 'visible-30')).toBe(false);
   });
 
+  it.each([
+    ['open', 'open'],
+    ['hide', 'hide'],
+    ['save', 'save'],
+    ['reject', 'thumbs_down'],
+  ] as const)(
+    'logs the scores that ranked an article before %s changes them',
+    async (action, interactionType) => {
+      await article('scored');
+      await article('unscored', { score: null });
+      const { applyArticleState } = await import('./article-state');
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const db = getDb();
+
+      applyArticleState({ articleIds: ['scored', 'unscored'], action });
+
+      const logged = db
+        .prepare(
+          `SELECT article_id, metadata ->> '$.ranking_scores' AS scores
+           FROM user_interactions
+           WHERE interaction_type = ?
+             AND COALESCE(metadata ->> '$.auto', 0) = 0
+           ORDER BY article_id`,
+        )
+        .all(interactionType) as Array<{ article_id: string; scores: string }>;
+      expect(
+        logged.map((row) => [row.article_id, JSON.parse(row.scores)]),
+      ).toEqual([
+        ['scored', { jev: 0.8, heuristic: 50, combined: 71 }],
+        ['unscored', { jev: null, heuristic: 50, combined: 71 }],
+      ]);
+    },
+  );
+
   it('learns offline rejection once across idempotent replay', async () => {
     await article('offline');
     const { applyArticleState } = await import('./article-state');

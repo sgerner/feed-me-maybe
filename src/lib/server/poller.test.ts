@@ -2006,4 +2006,54 @@ describe('poller scheduling and startup reclaim', () => {
       expireSpy.mockRestore();
     }
   });
+
+  it('syncs due enabled OPML subscriptions on the 24-hour cadence inside pollFeeds', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds, stopPolling } = await import('./poller');
+    const opmlSubs = await import('#lib/server/opml-subscriptions.ts');
+    const db = getDb();
+    const baseNow = 1_760_100_000_000;
+    const hourMs = 60 * 60 * 1000;
+    const dayMs = 24 * hourMs;
+
+    const syncDueSpy = vi
+      .spyOn(opmlSubs, 'syncDueOpmlSubscriptions')
+      .mockResolvedValue({
+        checked: 1,
+        synced: 1,
+        notModified: 0,
+        failed: 0,
+        added: 2,
+      });
+
+    try {
+      stopPolling();
+      await pollFeeds(baseNow);
+      expect(syncDueSpy).toHaveBeenCalledTimes(1);
+      expect(syncDueSpy).toHaveBeenLastCalledWith(baseNow, {
+        intervalMs: dayMs,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'last_opml_sync_at'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(String(baseNow));
+
+      // Within 24 hours: skipped
+      await pollFeeds(baseNow + 4 * hourMs);
+      expect(syncDueSpy).toHaveBeenCalledTimes(1);
+
+      // After 24 hours: runs again
+      await pollFeeds(baseNow + dayMs);
+      expect(syncDueSpy).toHaveBeenCalledTimes(2);
+      expect(syncDueSpy).toHaveBeenLastCalledWith(baseNow + dayMs, {
+        intervalMs: dayMs,
+      });
+    } finally {
+      syncDueSpy.mockRestore();
+    }
+  });
 });

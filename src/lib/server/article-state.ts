@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { normalizeCategory } from '#lib/category.ts';
+import { isValidArticleSnoozeTimestamp } from '#lib/article-snooze.ts';
 import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
@@ -66,6 +67,8 @@ export const ARTICLE_STATE_ACTIONS = [
   'unthumbs_up',
   'boost',
   'open',
+  'snooze',
+  'unsnooze',
 ] as const;
 
 export type ArticleStateAction = (typeof ARTICLE_STATE_ACTIONS)[number];
@@ -87,6 +90,7 @@ export type ArticleState = {
   rejected: boolean;
   rejectedAt: number | null;
   clearedAt?: number | null;
+  snoozedUntil?: number | null;
   stateVersion: number;
 };
 
@@ -153,6 +157,7 @@ type RawArticleState = {
   rejected: number;
   rejected_at: number | null;
   cleared_at?: number | null;
+  snoozed_until?: number | null;
   state_version: number;
 };
 
@@ -543,6 +548,7 @@ function toState(row: RawArticleState): ArticleState {
     rejected: Boolean(row.rejected) || Boolean(row.thumbs_down),
     rejectedAt: row.rejected_at === null ? null : Number(row.rejected_at),
     clearedAt: row.cleared_at == null ? null : Number(row.cleared_at),
+    snoozedUntil: row.snoozed_until == null ? null : Number(row.snoozed_until),
     stateVersion: Number(row.state_version || 0),
   };
 }
@@ -565,7 +571,7 @@ function getStatesMap(
         `
         SELECT id, read, read_at, saved, saved_at, hidden, hidden_at,
                thumbs_up, boosted, thumbs_down, rejected, rejected_at,
-               cleared_at, state_version
+               cleared_at, snoozed_until, state_version
         FROM articles WHERE id IN (${chunk.map(() => '?').join(', ')})
       `,
       )
@@ -584,7 +590,7 @@ function getState(articleId: string): ArticleState {
       `
       SELECT id, read, read_at, saved, saved_at, hidden, hidden_at,
              thumbs_up, boosted, thumbs_down, rejected, rejected_at,
-             cleared_at, state_version
+             cleared_at, snoozed_until, state_version
       FROM articles WHERE id = ?
     `,
     )
@@ -615,7 +621,8 @@ function sameState(a: ArticleState, b: ArticleState): boolean {
     a.thumbsDown === b.thumbsDown &&
     a.rejected === b.rejected &&
     a.rejectedAt === b.rejectedAt &&
-    (a.clearedAt ?? null) === (b.clearedAt ?? null)
+    (a.clearedAt ?? null) === (b.clearedAt ?? null) &&
+    (a.snoozedUntil ?? null) === (b.snoozedUntil ?? null)
   );
 }
 
@@ -629,7 +636,8 @@ function sameNonHiddenState(a: ArticleState, b: ArticleState): boolean {
     a.boosted === b.boosted &&
     a.thumbsDown === b.thumbsDown &&
     a.rejected === b.rejected &&
-    a.rejectedAt === b.rejectedAt
+    a.rejectedAt === b.rejectedAt &&
+    (a.snoozedUntil ?? null) === (b.snoozedUntil ?? null)
   );
 }
 
@@ -638,7 +646,11 @@ function stateAfterAction(
   action: HistoryAction,
   now: number,
   patch: ArticleStatePatch = {},
-  options: { hideOnOpen?: boolean; keepHiddenOnThumbsUp?: boolean } = {},
+  options: {
+    hideOnOpen?: boolean;
+    keepHiddenOnThumbsUp?: boolean;
+    snoozedUntil?: number | null;
+  } = {},
 ): ArticleState {
   const after = { ...before };
   switch (action) {
@@ -762,6 +774,12 @@ function stateAfterAction(
       after.hidden = false;
       after.hiddenAt = null;
       break;
+    case 'snooze':
+      after.snoozedUntil = options.snoozedUntil ?? null;
+      break;
+    case 'unsnooze':
+      after.snoozedUntil = null;
+      break;
     case 'state_change':
       if (patch.read !== undefined) {
         after.read = patch.read;
@@ -817,6 +835,8 @@ function parseState(value: string): ArticleState {
       rejected: parsed.rejected,
       rejectedAt: parsed.rejectedAt ?? null,
       clearedAt: parsed.clearedAt == null ? null : Number(parsed.clearedAt),
+      snoozedUntil:
+        parsed.snoozedUntil == null ? null : Number(parsed.snoozedUntil),
       stateVersion: parsed.stateVersion,
     };
   } catch {
@@ -969,9 +989,11 @@ type ArticleStateMutationInput = {
   expectedStateVersion?: number;
   hideOnOpen?: boolean;
   skipFeedback?: boolean;
+  snoozedUntil?: number | null;
 };
 
-type ArticleStateDomain = 'read' | 'save' | 'hide' | 'thumbs_up' | 'reject';
+type ArticleStateDomain =
+  'read' | 'save' | 'hide' | 'thumbs_up' | 'reject' | 'snooze';
 
 const DOMAIN_INTERACTION_TYPES: Record<ArticleStateDomain, readonly string[]> =
   {
@@ -980,6 +1002,7 @@ const DOMAIN_INTERACTION_TYPES: Record<ArticleStateDomain, readonly string[]> =
     hide: ['hide', 'unhide', 'unreject', 'restore', 'thumbs_down', 'boost'],
     thumbs_up: ['thumbs_up', 'unthumbs_up', 'boost', 'thumbs_down'],
     reject: ['thumbs_down', 'unreject', 'unhide', 'restore', 'boost'],
+    snooze: ['snooze', 'unsnooze'],
   };
 
 function domainsForAction(
@@ -1011,6 +1034,9 @@ function domainsForAction(
     case 'reject':
     case 'boost':
       return new Set(['hide', 'thumbs_up', 'reject']);
+    case 'snooze':
+    case 'unsnooze':
+      return new Set(['snooze']);
     case 'state_change': {
       const domains = new Set<ArticleStateDomain>();
       if (patch.read !== undefined) domains.add('read');
@@ -1291,7 +1317,7 @@ function batchUpdateArticles(
   ) {
     const chunk = updates.slice(offset, offset + ARTICLE_UPDATE_CHUNK_SIZE);
     const valuesSql = chunk
-      .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .join(', ');
     const params: Array<string | number | null> = [];
     for (const item of chunk) {
@@ -1309,13 +1335,14 @@ function batchUpdateArticles(
         item.state.rejected ? 1 : 0,
         item.state.rejectedAt,
         item.clearedAt,
+        item.state.snoozedUntil ?? null,
       );
     }
     params.push(now);
     db.prepare(
       `WITH state_updates(
          id, read, read_at, saved, saved_at, hidden, hidden_at,
-         thumbs_up, boosted, thumbs_down, rejected, rejected_at, cleared_at
+         thumbs_up, boosted, thumbs_down, rejected, rejected_at, cleared_at, snoozed_until
        ) AS (
          VALUES ${valuesSql}
        )
@@ -1338,6 +1365,7 @@ function batchUpdateArticles(
          rejected = state_updates.rejected,
          rejected_at = state_updates.rejected_at,
          cleared_at = state_updates.cleared_at,
+         snoozed_until = state_updates.snoozed_until,
          state_version = articles.state_version + 1,
          updated_at = ?
        FROM state_updates
@@ -1494,6 +1522,7 @@ export function applyArticleState(
     expectedStateVersion?: number;
     hideOnOpen?: boolean;
     skipFeedback?: boolean;
+    snoozedUntil?: number | null;
     patch?: ArticleStatePatch;
   } = Array.isArray(inputOrArticleIds)
     ? {
@@ -1546,6 +1575,15 @@ export function applyArticleState(
   ) {
     throw new ArticleStateError('skipFeedback must be a boolean', 400);
   }
+  const now = Date.now();
+  if (input.action === 'snooze') {
+    if (!isValidArticleSnoozeTimestamp(input.snoozedUntil, now)) {
+      throw new ArticleStateError(
+        'snoozed_until must be a future timestamp in milliseconds',
+        400,
+      );
+    }
+  }
   const articleIds = normalizeArticleIds(input.articleIds);
   const hasExplicitIdempotencyKey = Boolean(input.idempotencyKey?.trim());
   const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey);
@@ -1554,7 +1592,6 @@ export function applyArticleState(
 
   const db = getDb();
   const operationId = crypto.randomUUID();
-  const now = Date.now();
   const stateTimestamp =
     input.queuedAt !== undefined && Number.isFinite(input.queuedAt)
       ? Math.min(now, input.queuedAt)
@@ -1626,7 +1663,11 @@ export function applyArticleState(
           input.action,
           stateTimestamp,
           input.patch,
-          { hideOnOpen, keepHiddenOnThumbsUp },
+          {
+            hideOnOpen,
+            keepHiddenOnThumbsUp,
+            snoozedUntil: input.snoozedUntil,
+          },
         );
         const clearingOpenHide =
           checkOpenHide &&
@@ -2735,6 +2776,8 @@ export function undoArticleState(
         if (
           row.action !== 'read' &&
           row.action !== 'unread' &&
+          row.action !== 'snooze' &&
+          row.action !== 'unsnooze' &&
           row.action !== 'state_change'
         ) {
           hasExplicitUndoChange = true;
@@ -3389,10 +3432,6 @@ export function listRecoveryArticles(
     ];
     const queryParams: Array<string | number> = [...searchClauses.params];
 
-    const classifiedOrderClause = searchClauses.hasPositiveFts
-      ? ''
-      : 'ORDER BY COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) DESC, a.id DESC';
-
     const classifiedFacetCte = `
       WITH classified_query AS MATERIALIZED (
         SELECT a.id, a.feed_id,
@@ -3404,7 +3443,6 @@ export function listRecoveryArticles(
         JOIN feeds f ON f.id = a.feed_id
         ${searchClauses.searchJoin}
         WHERE ${queryWhereParts.join(' AND ')}
-        ${classifiedOrderClause}
       )
     `;
 

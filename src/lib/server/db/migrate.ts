@@ -2521,6 +2521,53 @@ const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 249,
+    name: 'server_query_covering_indexes',
+    apply: (db) => {
+      // Article rows are wide (inline bodies), so counts and predicates that must read
+      // trailing columns are expensive unless an index covers them.
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_feed_stats
+          ON articles(feed_id, published_at, fetched_at, read, hidden, rejected,
+                      thumbs_down, cleared_at, id);
+        DROP INDEX IF EXISTS idx_articles_feed_id;
+        CREATE INDEX IF NOT EXISTS idx_articles_jev_errors
+          ON articles(jev_processed_at DESC, id DESC)
+          WHERE jev_error != '';
+      `);
+    },
+  },
+  {
+    version: 250,
+    name: 'opml_subscriptions',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS opml_subscriptions (
+          id TEXT PRIMARY KEY,
+          url TEXT NOT NULL UNIQUE,
+          title TEXT DEFAULT '',
+          category TEXT DEFAULT '',
+          last_synced_at INTEGER,
+          etag TEXT,
+          last_modified TEXT,
+          last_error TEXT DEFAULT '',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_opml_subscriptions_enabled_synced
+          ON opml_subscriptions(enabled, last_synced_at);
+      `);
+    },
+  },
+  {
+    version: 251,
+    name: 'article_snoozed_until',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2623,6 +2670,7 @@ export function initializeDatabase(): void {
   // Feed clearing is a non-destructive hide operation. Keep a marker so these
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
+  ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
@@ -2720,9 +2768,6 @@ export function initializeDatabase(): void {
   runVersionedMigrations();
   repairPostV18MetadataAndSearchTitles(db);
 
-  db.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_articles_feed_id ON articles(feed_id)',
-  ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_published_at ON articles(published_at DESC)',
   ).run();

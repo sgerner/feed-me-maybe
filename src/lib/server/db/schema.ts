@@ -139,6 +139,7 @@ export const articles = sqliteTable(
     hidden: integer('hidden', { mode: 'boolean' }).notNull().default(false),
     hiddenAt: integer('hidden_at', { mode: 'timestamp' }),
     clearedAt: integer('cleared_at', { mode: 'timestamp' }),
+    snoozedUntil: integer('snoozed_until'),
     thumbsUp: integer('thumbs_up', { mode: 'boolean' })
       .notNull()
       .default(false),
@@ -186,7 +187,20 @@ export const articles = sqliteTable(
     const maxReadRejectWatermarkPair = sql`(CASE WHEN ${rejectedWatermarkTs} >= ${unclearedReadWatermarkTs} THEN ${rejectedWatermarkTs} ELSE ${unclearedReadWatermarkTs} END)`;
     const stateWatermarkExpr = sql`CASE WHEN ${maxSavedWatermarkPair} >= ${maxReadRejectWatermarkPair} THEN ${maxSavedWatermarkPair} ELSE ${maxReadRejectWatermarkPair} END DESC`;
     return [
-      index('idx_articles_feed_id').on(table.feedId),
+      index('idx_articles_feed_stats').on(
+        table.feedId,
+        table.publishedAt,
+        table.fetchedAt,
+        table.read,
+        table.hidden,
+        table.rejected,
+        table.thumbsDown,
+        table.clearedAt,
+        table.id,
+      ),
+      index('idx_articles_jev_errors')
+        .on(sql`${table.jevProcessedAt} DESC`, sql`${table.id} DESC`)
+        .where(sql`${table.jevError} != ''`),
       index('idx_articles_published_at').on(sql`${table.publishedAt} DESC`),
       index('idx_articles_visible_rank')
         .on(visibleRankExpr, sql`${table.publishedAt} DESC`)
@@ -769,6 +783,30 @@ export const articleRevisions = sqliteTable(
     index('idx_article_revisions_article_captured').on(
       table.articleId,
       table.capturedAt,
+    ),
+  ],
+);
+
+// ── OPML Subscriptions ──
+export const opmlSubscriptions = sqliteTable(
+  'opml_subscriptions',
+  {
+    id: text('id').primaryKey(),
+    url: text('url').notNull().unique(),
+    title: text('title').default(''),
+    category: text('category').default(''),
+    lastSyncedAt: integer('last_synced_at', { mode: 'timestamp' }),
+    etag: text('etag'),
+    lastModified: text('last_modified'),
+    lastError: text('last_error').default(''),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    index('idx_opml_subscriptions_enabled_synced').on(
+      table.enabled,
+      table.lastSyncedAt,
     ),
   ],
 );

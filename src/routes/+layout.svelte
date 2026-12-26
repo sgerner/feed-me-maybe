@@ -3709,6 +3709,7 @@
     { href: '/inbox', label: 'Unread' },
     { href: '/search', label: 'Search' },
     { href: '/saved', label: 'Saved' },
+    { href: '/snoozed', label: 'Snoozed' },
     { href: '/highlights', label: 'Highlights' },
     { href: '/history', label: 'History' },
     { href: '/digest', label: 'Briefing' },
@@ -3885,9 +3886,21 @@
     }
   });
 
+  // Derived so that reloading layout data does not reconnect the event stream.
+  const setupReady = $derived(data.setupComplete !== false);
+  const sessionAuthAttention = $derived(
+    syncNeedsSignIn || coordinatorNeedsSignIn || liveStreamNeedsSignIn,
+  );
+  let reconnectLiveStreamAfterAuthRecovery: (() => void) | null = null;
+
+  $effect(() => {
+    if (!sessionAuthAttention) {
+      reconnectLiveStreamAfterAuthRecovery?.();
+    }
+  });
+
   // Real-time updates via SSE (with lightweight auth probe on Data Saver resume)
   $effect(() => {
-    const setupReady = data.setupComplete !== false;
     if (!showAppShell || !setupReady) return;
 
     type NetworkInformation = { saveData?: boolean };
@@ -4206,6 +4219,7 @@
 
     function connect() {
       if (disposed || eventSource || !canUseLiveUpdates()) return;
+      clearReconnect();
 
       eventSource = new EventSource('/api/events');
 
@@ -4355,7 +4369,7 @@
     };
     const handleFocus = () => {
       if (document.visibilityState !== 'visible') return;
-      if (isSaveDataEnabled() || isSessionBlockedByAuth()) {
+      if (isSaveDataEnabled() || isSessionBlockedByAuth() || !eventSource) {
         handleShellResume();
       }
     };
@@ -4366,12 +4380,23 @@
       closeConnection();
     };
 
+    reconnectLiveStreamAfterAuthRecovery = () => {
+      if (disposed || eventSource) return;
+      if (!isSessionExpired()) {
+        authBlocked = false;
+      }
+      reconnectAttempt = 0;
+      connect();
+    };
+
     const unsubscribeAuth = subscribeSessionAuth((expired) => {
       if (expired) {
         authBlocked = true;
         closeConnection();
       } else {
         authBlocked = false;
+        reconnectAttempt = 0;
+        connect();
       }
     });
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -4396,6 +4421,7 @@
 
     return () => {
       disposed = true;
+      reconnectLiveStreamAfterAuthRecovery = null;
       unsubscribeAuth();
       cancelScheduledOfflineArticleBodyRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -4467,6 +4493,23 @@
       stroke-linejoin="round"
     >
       <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+    </svg>
+  {:else if href === '/snoozed'}
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    >
+      <circle cx="12" cy="13" r="8" />
+      <path d="M12 9v4l2 2" />
+      <path d="M5 3 2 6" />
+      <path d="m22 6-3-3" />
     </svg>
   {:else if href === '/highlights'}
     <svg

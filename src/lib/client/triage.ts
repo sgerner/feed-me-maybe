@@ -81,12 +81,15 @@ export type TriageAction =
   | 'thumbs_up'
   | 'unthumbs_up'
   | 'thumbs_down'
-  | 'boost';
+  | 'boost'
+  | 'snooze'
+  | 'unsnooze';
 
 export type ArticleStatePayload = {
   read: boolean;
   saved: boolean;
   hidden: boolean;
+  snoozedUntil?: number | null;
   thumbsUp: boolean;
   boosted?: boolean;
   thumbsDown: boolean;
@@ -246,6 +249,7 @@ export type TriageArticleFlags = {
   read_at?: number | null;
   saved?: boolean | number | null;
   hidden?: boolean | number | null;
+  snoozed_until?: number | null;
   hide_on_open?: boolean | number | null;
   hide_reason?: ReaderHideReason | null;
   thumbs_up?: boolean | number | null;
@@ -342,6 +346,7 @@ export function getCardTriageActions(
 export function applyTriageActionToArticle<T extends TriageArticleFlags>(
   article: T,
   action: TriageAction,
+  options: { snoozedUntil?: number | null } = {},
 ): T {
   const hasRejectedField = 'rejected' in article;
   const hasBoostedField = 'boosted' in article;
@@ -443,6 +448,16 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
         ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
         ...(hasHideReasonField ? { hide_reason: null } : {}),
       };
+    case 'snooze':
+      return {
+        ...article,
+        snoozed_until: options.snoozedUntil ?? null,
+      };
+    case 'unsnooze':
+      return {
+        ...article,
+        snoozed_until: null,
+      };
   }
 }
 
@@ -495,6 +510,8 @@ const ACTION_LABELS: Record<TriageAction, string> = {
   unthumbs_up: 'Like removed',
   thumbs_down: 'Disliked and hidden',
   boost: 'Boosted and restored',
+  snooze: 'Snoozed',
+  unsnooze: 'Unsnoozed',
 };
 
 export function toStateAction(action: TriageAction): string {
@@ -503,7 +520,10 @@ export function toStateAction(action: TriageAction): string {
 
 export function toOfflineMutationType(
   action: TriageAction,
-): OfflineMutationType {
+): OfflineMutationType | null {
+  if (action === 'snooze' || action === 'unsnooze') {
+    return null;
+  }
   return action;
 }
 
@@ -580,6 +600,9 @@ function resolveCompensatingTriageUndoMutations(
         return wasHidden ? ['thumbs_up', 'hide'] : ['thumbs_up'];
       }
       return ['restore'];
+    case 'snooze':
+    case 'unsnooze':
+      return [];
   }
 }
 
@@ -826,6 +849,7 @@ export async function submitArticleStateMutation(
     action: TriageAction;
     idempotencyKey: string;
     queuedAt: number;
+    snoozedUntil?: number | null;
     visibleArticleIds?: string[];
     feedbackArticleIds?: string[];
     skipFeedback?: boolean;
@@ -841,6 +865,7 @@ export async function submitArticleStateMutation(
     action,
     idempotencyKey,
     queuedAt,
+    snoozedUntil,
     visibleArticleIds,
     feedbackArticleIds,
     skipFeedback,
@@ -862,6 +887,9 @@ export async function submitArticleStateMutation(
       action: toStateAction(action),
       idempotencyKey,
       queuedAt,
+      ...(action === 'snooze' && snoozedUntil !== undefined
+        ? { snoozed_until: snoozedUntil }
+        : {}),
       ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
       ...(feedbackArticleIds !== undefined ? { feedbackArticleIds } : {}),
       ...(skipFeedback === true ? { skipFeedback: true } : {}),
@@ -885,6 +913,8 @@ export async function executeArticleTriage(options: {
   articleId: string;
   articleIds?: string[];
   action: TriageAction;
+  snoozedUntil?: number | null;
+  toastMessage?: string;
   scope: string;
   visibleArticleIds?: string[];
   cacheSnapshot?: OfflineArticle;
@@ -901,6 +931,8 @@ export async function executeArticleTriage(options: {
     articleId,
     articleIds,
     action,
+    snoozedUntil,
+    toastMessage,
     scope,
     visibleArticleIds,
     cacheSnapshot,
@@ -944,6 +976,9 @@ export async function executeArticleTriage(options: {
   const enqueueOfflineAction = async (
     blockedStatus?: number,
   ): Promise<void> => {
+    if (!offlineType) {
+      throw new Error('This action requires a connection');
+    }
     if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
       await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
     }
@@ -1015,6 +1050,9 @@ export async function executeArticleTriage(options: {
           }
         : { articleId }),
       action,
+      ...(action === 'snooze' && snoozedUntil !== undefined
+        ? { snoozedUntil }
+        : {}),
       idempotencyKey: intent.idempotencyKey,
       queuedAt: intent.queuedAt,
       anchorResolution: 'peek',
@@ -1041,7 +1079,7 @@ export async function executeArticleTriage(options: {
 
   if (transport.kind === 'http_error') {
     rollbackOptimisticFailedSave();
-    if (transport.status === 404 && action === 'unsave') {
+    if (transport.status === 404 && action === 'unsave' && offlineType) {
       await settleSupersededOfflineMutations(scope, [
         { articleId, type: offlineType },
       ]);
@@ -1067,51 +1105,53 @@ export async function executeArticleTriage(options: {
   const after = change?.after;
   const changed = changes.some((item) => item.changed);
 
-  void settleSupersededOfflineMutations(
-    scope,
-    targetArticleIds.map((targetId) => ({
-      articleId: targetId,
-      type: offlineType,
-    })),
-  ).catch(() => undefined);
-  if (
-    cacheSnapshot &&
-    (action === 'save' ||
-      action === 'thumbs_up' ||
-      action === 'boost' ||
-      action === 'restore' ||
-      action === 'unhide')
-  ) {
-    const enrichedSnapshot = {
-      ...cacheSnapshot,
-      ...(action === 'save' ? { saved: after?.saved ?? true } : {}),
-      ...(action === 'save' && typeof change?.createdAt === 'number'
-        ? { saved_at: change.createdAt }
-        : {}),
-      ...(action === 'save' && effectiveWatermark !== undefined
-        ? { syncedServerStateAt: effectiveWatermark }
-        : {}),
-    } as OfflineArticle;
-    const writePromise = cacheArticles(scope, [enrichedSnapshot], undefined, {
-      supersededBy: [{ articleId, type: offlineType }],
-    }).catch(() => undefined);
-    if (action === 'save') {
-      await writePromise;
-    } else {
-      void writePromise;
-    }
-  } else {
-    const updatePromise = applyTriageCacheMutations(
+  if (offlineType) {
+    void settleSupersededOfflineMutations(
       scope,
       targetArticleIds.map((targetId) => ({
         articleId: targetId,
         type: offlineType,
       })),
     ).catch(() => undefined);
-    if (action === 'save') {
-      await updatePromise;
+    if (
+      cacheSnapshot &&
+      (action === 'save' ||
+        action === 'thumbs_up' ||
+        action === 'boost' ||
+        action === 'restore' ||
+        action === 'unhide')
+    ) {
+      const enrichedSnapshot = {
+        ...cacheSnapshot,
+        ...(action === 'save' ? { saved: after?.saved ?? true } : {}),
+        ...(action === 'save' && typeof change?.createdAt === 'number'
+          ? { saved_at: change.createdAt }
+          : {}),
+        ...(action === 'save' && effectiveWatermark !== undefined
+          ? { syncedServerStateAt: effectiveWatermark }
+          : {}),
+      } as OfflineArticle;
+      const writePromise = cacheArticles(scope, [enrichedSnapshot], undefined, {
+        supersededBy: [{ articleId, type: offlineType }],
+      }).catch(() => undefined);
+      if (action === 'save') {
+        await writePromise;
+      } else {
+        void writePromise;
+      }
     } else {
-      void updatePromise;
+      const updatePromise = applyTriageCacheMutations(
+        scope,
+        targetArticleIds.map((targetId) => ({
+          articleId: targetId,
+          type: offlineType,
+        })),
+      ).catch(() => undefined);
+      if (action === 'save') {
+        await updatePromise;
+      } else {
+        void updatePromise;
+      }
     }
   }
   await syncMutationWatermark(scope, result, effectiveWatermark);
@@ -1123,7 +1163,7 @@ export async function executeArticleTriage(options: {
 
   invalidateReaderCounts();
 
-  const label = triageActionLabel(action);
+  const label = toastMessage ?? triageActionLabel(action);
   if (silent) {
     // Caller owns user feedback.
   } else if (changed && onUndo) {

@@ -479,6 +479,24 @@ export function refreshRankingAfterFeedback(input: {
 
   const learnedFeatures = new Set<string>(input.extraFeatureKeys || []);
   const runMemoryUpdate = () => {
+    // Feedback changes these scores, so log what ranked the article beforehand.
+    const scoresById = new Map(
+      (
+        db
+          .prepare(
+            `SELECT id, jev_score AS jev, heuristic_score AS heuristic,
+                    combined_score AS combined
+             FROM articles
+             WHERE id IN (SELECT value FROM json_each(?))`,
+          )
+          .all(JSON.stringify(articleIds)) as Array<{
+          id: string;
+          jev: number | null;
+          heuristic: number | null;
+          combined: number | null;
+        }>
+      ).map(({ id, ...scores }) => [id, scores]),
+    );
     const { changedFeatureKeys, deltasByItem } =
       updatePreferenceMemoryFromInteractions(
         articleIds.map((articleId) => ({ articleId, type: input.type })),
@@ -506,6 +524,7 @@ export function refreshRankingAfterFeedback(input: {
               ...(input.queuedAt !== undefined
                 ? { queued_at: input.queuedAt }
                 : {}),
+              ranking_scores: scoresById.get(articleId),
               preference_deltas: preferenceDeltas,
             }),
           );

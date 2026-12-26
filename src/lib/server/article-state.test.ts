@@ -2683,7 +2683,7 @@ describe('article state foundation', () => {
       'MATERIALIZE classified_query',
     );
     expect(facetPlan?.details.join('\n')).toContain(
-      'idx_articles_recovery_uncleared_order',
+      'USING COVERING INDEX idx_articles_',
     );
     expect(facetPlan?.details.join('\n')).toContain(
       'idx_user_interactions_visibility_manual',
@@ -4694,7 +4694,7 @@ describe('article state foundation', () => {
     expect(getServerStateWatermark()).toBe(t0 + 6_200);
     expect(getServerStateWatermark()).toBe(readLegacyWatermark());
 
-    // 8. Verify EXPLAIN QUERY PLAN after ANALYZE still uses all three watermark indexes and preserves idx_articles_feed_id for feed queries
+    // 8. Verify EXPLAIN QUERY PLAN after ANALYZE still uses all three watermark indexes and preserves a feed_id index for feed queries
     db.exec('ANALYZE');
     assertIndexedWatermarkPlan();
 
@@ -4706,7 +4706,7 @@ describe('article state foundation', () => {
         .all('feed-state') as Array<{ detail: string }>
     ).map((row) => row.detail);
     expect(
-      feedLookupPlan.some((detail) => detail.includes('idx_articles_feed_id')),
+      feedLookupPlan.some((detail) => detail.includes('idx_articles_feed_')),
     ).toBe(true);
     expect(
       feedLookupPlan.some((detail) =>

@@ -140,6 +140,8 @@
                     : 'Fetch full or archived text',
             },
             { key: '[', description: 'Toggle table of contents' },
+            { key: 'n', description: 'Next search match' },
+            { key: 'Shift+N', description: 'Previous search match' },
             {
               key: 'Shift+G',
               description: 'Summarize or regenerate AI summary',

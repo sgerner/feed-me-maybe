@@ -51,6 +51,16 @@ export function safeFeedSiteUrl(value: unknown): string {
   return typeof value === 'string' ? safeHttpHref(value) : '';
 }
 
+/**
+ * Returns the validated, tracking-stripped HTTP(S) permalink for the feed item
+ * itself (`article.url`), or `''` when absent or unsafe.
+ */
+export function resolveArticleFeedPermalink(
+  article: Pick<ArticleLinkRecord, 'url'>,
+): string {
+  return safeHttpHref(article.url);
+}
+
 function normalizeComparableUrl(value: string): string {
   const safe = safeHttpHref(value);
   if (!safe) return '';
@@ -64,6 +74,20 @@ function normalizeComparableUrl(value: string): string {
   } catch {
     return safe;
   }
+}
+
+/**
+ * Returns `true` only when `article.url` and `article.external_url` are both
+ * valid HTTP(S) URLs that differ after normalization (such as link-blog posts
+ * or link-aggregator items).
+ */
+export function isLinkBlogArticle(article: ArticleLinkRecord): boolean {
+  const entryUrl = safeHttpHref(article.url);
+  const externalUrl = safeHttpHref(article.external_url);
+  if (!entryUrl || !externalUrl) return false;
+  return (
+    normalizeComparableUrl(entryUrl) !== normalizeComparableUrl(externalUrl)
+  );
 }
 
 export function isRedditCommentsPermalink(

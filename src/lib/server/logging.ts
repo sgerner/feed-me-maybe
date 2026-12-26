@@ -182,6 +182,7 @@ export function recordAppError(input: {
 }
 
 const SCORE_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const ARCHIVED_PHRASE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
 /** Trim operational history without touching reader history or active crawl, AI, or ranking tombstones. */
 export function pruneOperationalHistory(now: number): void {
@@ -259,6 +260,14 @@ export function pruneOperationalHistory(now: number): void {
     db.prepare('DELETE FROM article_score_history WHERE created_at < ?').run(
       scoreHistoryCutoff,
     );
+    // Phrases the user deleted or reset stay: they are restorable, and they stop
+    // older interactions from teaching the same phrase again.
+    db.prepare(
+      `DELETE FROM user_preference_memory_archive
+       WHERE type = 'phrase'
+         AND archive_reason NOT IN ('user_deleted', 'reset_training')
+         AND archived_at < ?`,
+    ).run(now - ARCHIVED_PHRASE_RETENTION_MS);
     db.prepare(
       `DELETE FROM jobs
        WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process')
