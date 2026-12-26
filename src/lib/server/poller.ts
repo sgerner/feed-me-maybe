@@ -23,17 +23,13 @@ import {
   recordAppError,
 } from '#lib/server/logging.ts';
 import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
-import {
-  OPML_SUBSCRIPTION_SYNC_INTERVAL_MS,
-  syncDueOpmlSubscriptions,
-} from '#lib/server/opml-subscriptions.ts';
 import * as webhooksModule from '#lib/server/webhooks.ts';
 
 const INITIAL_POLL_DELAY_MS = 1_000;
 const DEFAULT_JOB_BATCH_SIZE = 24;
 const HISTORY_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const LAST_HISTORY_PRUNE_SETTING_KEY = 'last_history_prune_at';
-const OPML_SYNC_INTERVAL_MS = OPML_SUBSCRIPTION_SYNC_INTERVAL_MS;
+const OPML_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const LAST_OPML_SYNC_SETTING_KEY = 'last_opml_sync_at';
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -209,6 +205,19 @@ function readLastOpmlSyncAt(): number | null {
   }
 }
 
+function hasDueOpmlSubscriptions(now: number): boolean {
+  const row = getDb()
+    .prepare(
+      `SELECT 1
+       FROM opml_subscriptions
+       WHERE enabled = 1
+         AND (last_synced_at IS NULL OR last_synced_at <= ?)
+       LIMIT 1`,
+    )
+    .get(now - OPML_SYNC_INTERVAL_MS);
+  return Boolean(row);
+}
+
 function writeLastOpmlSyncAt(now: number): void {
   getDb()
     .prepare(
@@ -268,9 +277,13 @@ async function runPollCycle(
   if (now >= nextOpmlSyncAt) {
     nextOpmlSyncAt = now + OPML_SYNC_INTERVAL_MS;
     try {
-      await syncDueOpmlSubscriptions(now, {
-        intervalMs: OPML_SYNC_INTERVAL_MS,
-      });
+      if (hasDueOpmlSubscriptions(now)) {
+        const { syncDueOpmlSubscriptions } =
+          await import('#lib/server/opml-subscriptions.ts');
+        await syncDueOpmlSubscriptions(now, {
+          intervalMs: OPML_SYNC_INTERVAL_MS,
+        });
+      }
       writeLastOpmlSyncAt(now);
     } catch (error) {
       recordAppError({ source: 'poller.opml-sync', error });

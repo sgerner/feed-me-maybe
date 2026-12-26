@@ -2016,6 +2016,11 @@ describe('poller scheduling and startup reclaim', () => {
     const hourMs = 60 * 60 * 1000;
     const dayMs = 24 * hourMs;
 
+    db.prepare(
+      `INSERT INTO opml_subscriptions (id, url, title, category, enabled, created_at, updated_at)
+       VALUES ('opml-sub-poller-1', 'https://blogroll.example/feeds.opml', 'Example Blogroll', 'Tech', 1, ?, ?)`,
+    ).run(baseNow - dayMs, baseNow - dayMs);
+
     const syncDueSpy = vi
       .spyOn(opmlSubs, 'syncDueOpmlSubscriptions')
       .mockResolvedValue({
