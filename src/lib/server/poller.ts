@@ -41,7 +41,7 @@ let wakeRequested = false;
 let startupReclaimed = false;
 let nextHistoryPruneAt: number | null = null;
 let opmlSyncGeneration = 0;
-let activeOpmlSyncPromise: Promise<void> | null = null;
+let activeOpmlSync: Promise<void> | null = null;
 let activePollCycles = 0;
 
 export type PollCycleResult = {
@@ -83,7 +83,7 @@ export function stopPolling(): void {
   startupReclaimed = false;
   nextHistoryPruneAt = null;
   opmlSyncGeneration += 1;
-  activeOpmlSyncPromise = null;
+  activeOpmlSync = null;
   setFeedFetchSettledHandler(null);
   if (pollTimer) {
     clearTimeout(pollTimer);
@@ -195,33 +195,23 @@ function writeLastHistoryPruneAt(now: number): void {
 }
 
 function triggerBackgroundOpmlSync(now: number): void {
-  if (activeOpmlSyncPromise !== null) return;
+  if (activeOpmlSync) return;
   const generation = opmlSyncGeneration;
-  let settled = false;
-  let run: Promise<void> | null = null;
-  run = (async () => {
-    try {
-      const result = await syncDueOpmlSubscriptions(now, {
-        intervalMs: OPML_SYNC_INTERVAL_MS,
-      });
-      if (generation !== opmlSyncGeneration) return;
-      if (result.added > 0) {
-        wakePoller();
-      }
-    } catch (error) {
-      if (generation === opmlSyncGeneration) {
-        recordAppError({ source: 'poller.opml-sync', error });
-      }
-    } finally {
-      settled = true;
-      if (run !== null && activeOpmlSyncPromise === run) {
-        activeOpmlSyncPromise = null;
-      }
-    }
-  })();
-  if (!settled && generation === opmlSyncGeneration) {
-    activeOpmlSyncPromise = run;
-  }
+  const isCurrent = () => generation === opmlSyncGeneration;
+  const run: Promise<void> = syncDueOpmlSubscriptions(now, {
+    intervalMs: OPML_SYNC_INTERVAL_MS,
+    shouldContinue: isCurrent,
+  })
+    .then((result) => {
+      if (isCurrent() && result.added > 0) wakePoller();
+    })
+    .catch((error: unknown) => {
+      if (isCurrent()) recordAppError({ source: 'poller.opml-sync', error });
+    })
+    .finally(() => {
+      if (activeOpmlSync === run) activeOpmlSync = null;
+    });
+  activeOpmlSync = run;
 }
 
 async function runPollCycle(

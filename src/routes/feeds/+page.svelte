@@ -2475,6 +2475,8 @@
         return;
       }
       upsertOpmlSubLocal(payload.subscription);
+      // Drop the last sync note so a resumed list does not show a stale error.
+      delete opmlSubStatusMessages[sub.id];
       addToast(
         nextEnabled ? 'Resumed OPML list sync' : 'Paused OPML list sync',
         'info',

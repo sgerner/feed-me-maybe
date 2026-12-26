@@ -466,6 +466,8 @@ export async function syncDueOpmlSubscriptions(
     maxAdditions?: number;
     failureCooldownMs?: number;
     concurrency?: number;
+    /** Checked before each subscription so a stopped poller starts no new syncs. */
+    shouldContinue?: () => boolean;
   } = {},
 ): Promise<SyncDueOpmlSubscriptionsResult> {
   const intervalMs = options.intervalMs ?? OPML_SUBSCRIPTION_SYNC_INTERVAL_MS;
@@ -510,7 +512,7 @@ export async function syncDueOpmlSubscriptions(
   let nextIndex = 0;
   const workerCount = Math.min(concurrency, dueRows.length);
   const runWorker = async (): Promise<void> => {
-    while (nextIndex < dueRows.length) {
+    while (nextIndex < dueRows.length && (options.shouldContinue?.() ?? true)) {
       const row = dueRows[nextIndex]!;
       nextIndex += 1;
       const result = await syncOpmlSubscriptionInternal(row.id, {

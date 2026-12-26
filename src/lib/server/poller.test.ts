@@ -2046,6 +2046,7 @@ describe('poller scheduling and startup reclaim', () => {
       expect(syncDueSpy).toHaveBeenCalledTimes(1);
       expect(syncDueSpy).toHaveBeenLastCalledWith(baseNow, {
         intervalMs: dayMs,
+        shouldContinue: expect.any(Function),
       });
       expect(wakeWorkerSpy).toHaveBeenCalledWith({ maxJobs: 24 });
       expect(
@@ -2064,6 +2065,7 @@ describe('poller scheduling and startup reclaim', () => {
       expect(syncDueSpy).toHaveBeenCalledTimes(2);
       expect(syncDueSpy).toHaveBeenLastCalledWith(baseNow + 4 * hourMs, {
         intervalMs: dayMs,
+        shouldContinue: expect.any(Function),
       });
 
       const errorRow = db

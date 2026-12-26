@@ -1963,6 +1963,7 @@
     if (format === 'atom') return 'Atom feed';
     if (format === 'json') return 'JSON feed';
     if (format === 'reddit') return 'Reddit feed';
+    if (format === 'hfeed') return 'h-feed';
     return 'RSS feed';
   }
 

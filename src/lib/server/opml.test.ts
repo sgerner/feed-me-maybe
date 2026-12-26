@@ -9505,6 +9505,48 @@ describe('previewOpml and selective importOpml', () => {
       }
     });
 
+    it('starts no further OPML syncs once shouldContinue turns false', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const { createOpmlSubscription, syncDueOpmlSubscriptions } =
+        await import('./opml-subscriptions');
+      const now = 1_780_150_000_000;
+      const ids: string[] = [];
+      for (const host of ['stop-first', 'stop-second']) {
+        const { subscription } = await createOpmlSubscription({
+          url: `https://${host}.example/blogroll.opml`,
+          syncNow: false,
+          now,
+        });
+        ids.push(subscription.id);
+      }
+
+      let stopped = false;
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async (url) => {
+          stopped = true;
+          return {
+            response: new Response('Bad Gateway', { status: 502 }),
+            finalUrl: String(url),
+            permanentRedirect: false,
+          };
+        });
+
+      try {
+        await syncDueOpmlSubscriptions(now + 1, {
+          concurrency: 1,
+          shouldContinue: () => !stopped,
+        });
+        expect(fetchSafeSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        fetchSafeSpy.mockRestore();
+        for (const id of ids) {
+          db.prepare('DELETE FROM opml_subscriptions WHERE id = ?').run(id);
+        }
+      }
+    });
+
     it('syncs due OPML subscriptions with bounded concurrency so one slow URL does not starve others', async () => {
       const db = getDb();
       const networkMod = await import('#lib/server/network.ts');
