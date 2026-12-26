@@ -2539,7 +2539,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 250,
+    version: 251,
     name: 'article_snoozed_until',
     apply: (db) => {
       ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');

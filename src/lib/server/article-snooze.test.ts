@@ -66,47 +66,6 @@ describe('per-article preset snooze (articles.snoozed_until)', () => {
     expect(isValidArticleSnoozeTimestamp('123456', now)).toBe(false);
   });
 
-  it('adds nullable articles.snoozed_until via migration 250 on fresh and upgraded databases', async () => {
-    const { initializeDatabase, runVersionedMigrations } =
-      await import('#lib/server/db/migrate.ts');
-    const db = testDb.db;
-    const now = Date.now();
-
-    db.prepare('DELETE FROM schema_migrations WHERE version = 250').run();
-    initializeDatabase();
-    runVersionedMigrations();
-    initializeDatabase();
-
-    const cols = db.prepare('PRAGMA table_info(articles)').all() as Array<{
-      name: string;
-      type: string;
-      dflt_value: string | null;
-      notnull: number;
-    }>;
-    const snoozedCol = cols.find((c) => c.name === 'snoozed_until');
-    expect(snoozedCol).toBeDefined();
-    expect(snoozedCol?.notnull).toBe(0);
-    expect(snoozedCol?.dflt_value).toBeNull();
-
-    const feedId = insertTestFeed(db, {
-      id: 'feed-mig-250',
-      title: 'Migration Feed',
-      url: 'https://mig250.example/rss',
-      now,
-    });
-    const articleId = insertTestArticle(db, {
-      id: 'art-mig-250',
-      feedId,
-      title: 'Default Snooze Null',
-      url: 'https://mig250.example/1',
-      now,
-    });
-    const row = db
-      .prepare('SELECT snoozed_until FROM articles WHERE id = ?')
-      .get(articleId) as { snoozed_until: number | null };
-    expect(row.snoozed_until).toBeNull();
-  });
-
   it('validates snoozed_until in POST /api/article-state, persists snooze/unsnooze, and supports Undo independently of other flags', async () => {
     const { POST: postArticleState } =
       await import('../../routes/api/article-state/+server.ts');
@@ -385,5 +344,190 @@ describe('per-article preset snooze (articles.snoozed_until)', () => {
     expect(resurfacedPage.articles.map((a) => a.id)).not.toContain(
       snoozedLaterId,
     );
+  });
+});
+
+describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => {
+  it('upgrades a populated v249 database without articles.snoozed_until across two separate startup connections', async () => {
+    const { closeDb, getDb } = await import('#lib/server/db/index.ts');
+    const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
+    const { applyArticleState } = await import('./article-state.ts');
+    const upgradeHandle = createTestDb('feed-me-maybe-v249-snooze-upgrade-');
+
+    try {
+      const legacyDb = upgradeHandle.db;
+      const now = Date.now();
+
+      // Reconstruct a v249 database without articles.snoozed_until before inserting data.
+      legacyDb.exec(`
+        ALTER TABLE articles DROP COLUMN snoozed_until;
+        DELETE FROM schema_migrations WHERE version > 249;
+      `);
+
+      const preUpgradeCols = legacyDb
+        .prepare('PRAGMA table_info(articles)')
+        .all() as Array<{ name: string }>;
+      expect(preUpgradeCols.some((c) => c.name === 'snoozed_until')).toBe(
+        false,
+      );
+      expect(
+        legacyDb
+          .prepare('SELECT MAX(version) FROM schema_migrations')
+          .pluck()
+          .get(),
+      ).toBe(249);
+      expect(
+        legacyDb
+          .prepare('SELECT name FROM schema_migrations WHERE version = 249')
+          .get(),
+      ).toEqual({ name: 'server_query_covering_indexes' });
+
+      // Populate v249 database with articles carrying distinct saved/read state.
+      const feedId = insertTestFeed(legacyDb, {
+        id: 'feed-v249-upgrade',
+        title: 'Legacy v249 Feed',
+        url: 'https://v249-upgrade.example/rss',
+        now,
+      });
+      const savedUnreadId = insertTestArticle(legacyDb, {
+        id: 'art-v249-saved-unread',
+        feedId,
+        title: 'Saved Unread Legacy Article',
+        url: 'https://v249-upgrade.example/1',
+        read: false,
+        saved: true,
+        now,
+      });
+      const readUnsavedId = insertTestArticle(legacyDb, {
+        id: 'art-v249-read-unsaved',
+        feedId,
+        title: 'Read Unsaved Legacy Article',
+        url: 'https://v249-upgrade.example/2',
+        read: true,
+        saved: false,
+        now,
+      });
+
+      const readCoveringIndexState = (db: ReturnType<typeof getDb>) => {
+        const indexNames = db
+          .prepare(
+            `SELECT name FROM sqlite_master
+             WHERE type = 'index'
+               AND name IN ('idx_articles_feed_stats', 'idx_articles_jev_errors', 'idx_articles_feed_id')
+             ORDER BY name`,
+          )
+          .pluck()
+          .all() as string[];
+        return indexNames;
+      };
+
+      // 1. First normal startup on a fresh connection: upgrades v249 -> v251.
+      closeDb();
+      initializeDatabase();
+      const firstConn = getDb();
+      expect(firstConn).not.toBe(legacyDb);
+
+      expect(
+        firstConn
+          .prepare(
+            'SELECT version, name FROM schema_migrations WHERE version >= 249 ORDER BY version',
+          )
+          .all(),
+      ).toEqual([
+        { version: 249, name: 'server_query_covering_indexes' },
+        { version: 251, name: 'article_snoozed_until' },
+      ]);
+      expect(readCoveringIndexState(firstConn)).toEqual([
+        'idx_articles_feed_stats',
+        'idx_articles_jev_errors',
+      ]);
+
+      const upgradedCols = firstConn
+        .prepare('PRAGMA table_info(articles)')
+        .all() as Array<{
+        name: string;
+        type: string;
+        dflt_value: string | null;
+        notnull: number;
+      }>;
+      const snoozedCol = upgradedCols.find((c) => c.name === 'snoozed_until');
+      expect(snoozedCol).toMatchObject({
+        name: 'snoozed_until',
+        type: 'INTEGER',
+        notnull: 0,
+        dflt_value: null,
+      });
+
+      expect(
+        firstConn
+          .prepare(
+            'SELECT read, saved, snoozed_until FROM articles WHERE id = ?',
+          )
+          .get(savedUnreadId),
+      ).toEqual({ read: 0, saved: 1, snoozed_until: null });
+      expect(
+        firstConn
+          .prepare(
+            'SELECT read, saved, snoozed_until FROM articles WHERE id = ?',
+          )
+          .get(readUnsavedId),
+      ).toEqual({ read: 1, saved: 0, snoozed_until: null });
+      expect(firstConn.pragma('integrity_check', { simple: true })).toBe('ok');
+      expect(firstConn.pragma('foreign_key_check')).toEqual([]);
+
+      // Persist a snooze on the upgraded database before closing.
+      const futureSnoozeTs = now + 24 * 60 * 60 * 1000;
+      applyArticleState({
+        articleIds: [savedUnreadId],
+        action: 'snooze',
+        snoozedUntil: futureSnoozeTs,
+      });
+      expect(
+        firstConn
+          .prepare(
+            'SELECT read, saved, snoozed_until FROM articles WHERE id = ?',
+          )
+          .get(savedUnreadId),
+      ).toEqual({ read: 0, saved: 1, snoozed_until: futureSnoozeTs });
+
+      // 2. Second normal startup on a separate connection: replay preserves everything.
+      closeDb();
+      initializeDatabase();
+      const secondConn = getDb();
+      expect(secondConn).not.toBe(firstConn);
+
+      expect(
+        secondConn
+          .prepare(
+            'SELECT version, name FROM schema_migrations WHERE version >= 249 ORDER BY version',
+          )
+          .all(),
+      ).toEqual([
+        { version: 249, name: 'server_query_covering_indexes' },
+        { version: 251, name: 'article_snoozed_until' },
+      ]);
+      expect(readCoveringIndexState(secondConn)).toEqual([
+        'idx_articles_feed_stats',
+        'idx_articles_jev_errors',
+      ]);
+      expect(
+        secondConn
+          .prepare(
+            'SELECT read, saved, snoozed_until FROM articles WHERE id = ?',
+          )
+          .get(savedUnreadId),
+      ).toEqual({ read: 0, saved: 1, snoozed_until: futureSnoozeTs });
+      expect(
+        secondConn
+          .prepare(
+            'SELECT read, saved, snoozed_until FROM articles WHERE id = ?',
+          )
+          .get(readUnsavedId),
+      ).toEqual({ read: 1, saved: 0, snoozed_until: null });
+      expect(secondConn.pragma('integrity_check', { simple: true })).toBe('ok');
+      expect(secondConn.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      upgradeHandle.cleanup();
+    }
   });
 });

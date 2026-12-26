@@ -984,20 +984,23 @@ body:has(.reader-action-bar-tts) {
   color: var(--color-surface-50);
 }
 
-.reader-bar-more {
+.reader-bar-more,
+.reader-bar-snooze {
   position: static;
   flex: 1 1 0%;
   min-width: 0;
   max-width: 4.5rem;
 }
 
-.reader-bar-more > summary {
+.reader-bar-more > summary,
+.reader-bar-snooze > summary {
   width: 100%;
   max-width: none;
   list-style: none;
 }
 
-.reader-bar-more > summary::-webkit-details-marker {
+.reader-bar-more > summary::-webkit-details-marker,
+.reader-bar-snooze > summary::-webkit-details-marker {
   display: none;
 }
 
@@ -1540,7 +1543,8 @@ body:has([data-reader-return-pill]) .app-toasts-reader {
   }
 }
 
-.reader-bar-more:not([open]) > #reader-more-actions {
+.reader-bar-more:not([open]) > #reader-more-actions,
+.reader-bar-snooze:not([open]) > #reader-snooze-menu {
   display: none;
 }
 
@@ -1671,12 +1675,14 @@ body:has([data-reader-return-pill]) .app-toasts-reader {
     border-radius: 9999px;
   }
 
-  .reader-bar-more {
+  .reader-bar-more,
+  .reader-bar-snooze {
     flex: 0 0 auto;
     max-width: none;
   }
 
-  .reader-bar-more > summary {
+  .reader-bar-more > summary,
+  .reader-bar-snooze > summary {
     width: 2.5rem;
   }
 
@@ -1693,7 +1699,8 @@ body:has([data-reader-return-pill]) .app-toasts-reader {
     min-height: 2.75rem;
   }
 
-  .reader-bar-more > summary {
+  .reader-bar-more > summary,
+  .reader-bar-snooze > summary {
     width: 2.75rem;
   }
 }

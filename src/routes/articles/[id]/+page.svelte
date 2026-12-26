@@ -10559,7 +10559,7 @@
     </div>
   {/if}
 
-  {#if isReaderMode && selectionPopover && !lightboxOpen && !readerMoreOpen && !footnotePopover}
+  {#if isReaderMode && selectionPopover && !lightboxOpen && !readerMoreOpen && !readerSnoozeOpen && !footnotePopover}
     <div
       bind:this={selectionPopoverEl}
       class="reader-selection-popover"
@@ -11307,7 +11307,7 @@
 
       <details
         bind:this={readerSnoozeDetailsEl}
-        class="reader-bar-more"
+        class="reader-bar-snooze"
         data-reader-snooze
         bind:open={readerSnoozeOpen}
         use:disclosureMenu={{
