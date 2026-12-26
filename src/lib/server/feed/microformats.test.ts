@@ -299,4 +299,126 @@ describe('parseMicroformatsFeed', () => {
       ),
     ).toBeNull();
   });
+
+  it('parses feed, entry, e-content, and h-card properties inside CSS h-* utility wrappers', () => {
+    const doc = parseHtml(`<!doctype html>
+      <html>
+        <head><title>Fallback Title</title></head>
+        <body>
+          <section class="h-feed">
+            <div class="h-screen">
+              <h1 class="p-name">Utility Styled Feed</h1>
+              <p class="p-summary">Feed wrapped in Tailwind classes</p>
+              <a class="u-url" href="/feed/">Feed Home</a>
+              <div class="p-author h-card">
+                <span class="h-auto"><span class="p-name">Feed Author</span></span>
+              </div>
+            </div>
+
+            <article class="h-entry">
+              <div class="h-full">
+                <h2 class="p-name">
+                  <a class="u-url" href="/posts/wrapped">Wrapped Entry</a>
+                </h2>
+                <div class="h-12">
+                  <div class="p-author h-card">
+                    <span class="h-auto"><span class="p-name">Ada Lovelace</span></span>
+                  </div>
+                </div>
+                <span class="dt-published">
+                  <span class="h-auto"><span class="value">2026-06-01</span></span>
+                  <span class="h-12"><span class="value-title" title="09:15:00Z"></span></span>
+                </span>
+              </div>
+              <div class="h-100">
+                <div class="e-content"><p>Wrapped body content</p></div>
+              </div>
+            </article>
+
+            <article class="h-entry">
+              <div class="h-12">
+                <h2 class="p-name">
+                  <a class="u-url" href="/posts/body-wrapper">Body Wrapper Entry</a>
+                </h2>
+              </div>
+              <div class="h-full">
+                <div class="e-content"><p>Body inside h-full wrapper</p></div>
+              </div>
+            </article>
+          </section>
+        </body>
+      </html>`);
+
+    const feed = parseMicroformatsFeed(doc, 'https://utility.example/');
+    expect(feed).not.toBeNull();
+    expect(feed).toMatchObject({
+      title: 'Utility Styled Feed',
+      description: 'Feed wrapped in Tailwind classes',
+      link: 'https://utility.example/feed/',
+      isImplied: false,
+    });
+    expect(feed!.items).toHaveLength(2);
+    expect(feed!.items[0]).toMatchObject({
+      title: 'Wrapped Entry',
+      url: 'https://utility.example/posts/wrapped',
+      author: 'Ada Lovelace',
+    });
+    expect(feed!.items[0].publishedAt?.toISOString()).toBe(
+      '2026-06-01T09:15:00.000Z',
+    );
+    expect(feed!.items[0].content).toContain('Wrapped body content');
+
+    expect(feed!.items[1]).toMatchObject({
+      title: 'Body Wrapper Entry',
+      url: 'https://utility.example/posts/body-wrapper',
+      author: 'Feed Author',
+    });
+    expect(feed!.items[1].content).toContain('Body inside h-full wrapper');
+  });
+
+  it('keeps nested h-card, h-entry, and h-cite roots isolated even with CSS h-* utility classes', () => {
+    const doc = parseHtml(`<!doctype html>
+      <html>
+        <head><title>Isolation Stream</title></head>
+        <body>
+          <div class="h-feed">
+            <article class="h-entry">
+              <div class="p-author h-full h-card">
+                <a class="p-name u-url" href="https://author.example">Author Name</a>
+                <img class="u-photo" src="/author-avatar.png" alt="Author Avatar" />
+              </div>
+              <blockquote class="u-in-reply-to h-cite">
+                <span class="p-name">Cited Title</span>
+                <a class="u-url" href="https://cited.example/original">Cited Link</a>
+                <div class="e-content"><p>Cited body</p></div>
+              </blockquote>
+              <article class="p-comment h-100 h-entry">
+                <span class="p-name">Nested Reply Title</span>
+                <a class="u-url" href="/posts/parent#reply-1">Reply Link</a>
+                <div class="e-content"><p>Nested reply body</p></div>
+              </article>
+              <div class="h-full">
+                <h2 class="p-name">
+                  <a class="u-url" href="/posts/parent">Parent Entry</a>
+                </h2>
+                <div class="e-content"><p>Parent entry body</p></div>
+              </div>
+            </article>
+          </div>
+        </body>
+      </html>`);
+
+    const feed = parseMicroformatsFeed(doc, 'https://isolation.example/');
+    expect(feed).not.toBeNull();
+    expect(feed!.items).toHaveLength(1);
+    expect(feed!.items[0]).toMatchObject({
+      title: 'Parent Entry',
+      url: 'https://isolation.example/posts/parent',
+      author: 'Author Name',
+    });
+    expect(feed!.items[0].imageUrl).toBeUndefined();
+    expect(feed!.items[0].content).toContain('Parent entry body');
+    expect(feed!.items[0].content).not.toContain('Cited body');
+    expect(feed!.items[0].content).not.toContain('Nested reply body');
+  });
 });

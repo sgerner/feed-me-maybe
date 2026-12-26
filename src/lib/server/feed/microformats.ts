@@ -25,7 +25,23 @@ export interface ParsedMicroformatsFeed {
   items: ParsedMicroformatsItem[];
 }
 
-const MF2_ROOT_CLASS_RE = /^h-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const KNOWN_MF2_ROOT_CLASSES = new Set([
+  'h-adr',
+  'h-card',
+  'h-cite',
+  'h-entry',
+  'h-event',
+  'h-feed',
+  'h-geo',
+  'h-item',
+  'h-listing',
+  'h-measure',
+  'h-product',
+  'h-recipe',
+  'h-resume',
+  'h-review',
+  'h-review-aggregate',
+]);
 const MAX_AUTHOR_LENGTH = 512;
 const MAX_CATEGORIES = 20;
 
@@ -40,7 +56,9 @@ function hasClass(element: Element, className: string): boolean {
 }
 
 function isMicroformatRoot(element: Element): boolean {
-  return getClassTokens(element).some((token) => MF2_ROOT_CLASS_RE.test(token));
+  return getClassTokens(element).some((token) =>
+    KNOWN_MF2_ROOT_CLASSES.has(token),
+  );
 }
 
 function collapseWhitespace(value: string): string {
