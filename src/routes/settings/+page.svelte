@@ -44,6 +44,7 @@
     writeStreamDensity,
     type StreamDensity,
   } from '#lib/stream-density.ts';
+  import SpeechEngineSettings from '#lib/components/SpeechEngineSettings.svelte';
   import {
     DEFAULT_SPEECH_AUTO_ADVANCE,
     getAvailableSpeechVoices,
@@ -1028,18 +1029,21 @@
 
     <div class="mt-5 border-t border-[var(--fmm-rule)] pt-4">
       <h3
+        id="read-aloud"
         class="text-xs font-semibold tracking-wide text-[var(--fmm-ink-secondary)] uppercase"
       >
         Read aloud
       </h3>
       <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
-        Choose a device voice and queue handoff preference for built-in speech
-        playback. Saved on this device and available offline.
+        Choose the voice this device uses to read articles.
       </p>
+      {#if data.speechConfig}
+        <SpeechEngineSettings config={data.speechConfig} />
+      {/if}
       <div class="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">
         <label class="label">
           <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
-            Speech voice
+            Device voice
           </span>
           <select
             id="speech-voice-select"

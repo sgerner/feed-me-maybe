@@ -392,6 +392,10 @@ export function minifyOfflineScriptPlugin(): Plugin {
 }
 
 export default defineConfig({
+  worker: {
+    format: 'es',
+    plugins: () => [bundledPackages.webWorkerPlugin()],
+  },
   server: {
     port: 5373,
     strictPort: false,
@@ -535,7 +539,8 @@ export default defineConfig({
           // Project screenshots are documentation, not runtime assets. Excluding
           // them keeps install/update downloads small and prevents oversized
           // screenshots from breaking service-worker generation.
-          globIgnores: ['**/projects/**'],
+          // The optional voice worker is large and only cached once it is used.
+          globIgnores: ['**/projects/**', '**/immutable/workers/**'],
           manifestTransforms: [
             async (entries) => {
               const rootDir = process.cwd();

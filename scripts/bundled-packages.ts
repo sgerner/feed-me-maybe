@@ -245,6 +245,20 @@ export function createBundledPackagesPlugins(rootDir = process.cwd()) {
     };
   }
 
+  function webWorkerPlugin(): Plugin {
+    return {
+      name: 'feed-me-maybe:record-bundled-worker-packages',
+      apply: 'build',
+      generateBundle(_options, bundle) {
+        recordBundleContext(
+          this,
+          bundle as Record<string, { type?: string; moduleIds?: string[] }>,
+          'client',
+        );
+      },
+    };
+  }
+
   function svelteKitBuildPlugin(): Plugin {
     return {
       name: 'feed-me-maybe:record-bundled-packages',
@@ -277,6 +291,7 @@ export function createBundledPackagesPlugins(rootDir = process.cwd()) {
   return {
     wrapTailwindPlugins,
     serviceWorkerPlugin,
+    webWorkerPlugin,
     svelteKitBuildPlugin,
   };
 }

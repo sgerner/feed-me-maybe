@@ -67,7 +67,6 @@
     registerPlaybackSource,
   } from '#lib/utils/media-session.ts';
   import {
-    cancelSpeechSynthesisSafely,
     clampSpeechRate,
     clearActiveSpeechBlockState,
     clearReaderMediaSession,
@@ -106,6 +105,16 @@
     type ReaderSpeechBlock,
     type SpeechPlaybackState,
   } from '#lib/utils/reader-tts.ts';
+  import {
+    cancelReaderSpeech,
+    getActiveSpeechEngine,
+    getReaderSpeech,
+    getSpeechChunkLength,
+    isReaderSpeechSupported,
+    prepareReaderSpeech,
+    type ReaderUtterance,
+  } from '#lib/client/reader-speech.ts';
+  import type { SpeechEngine } from '#lib/speech-engine.ts';
   import {
     DEFAULT_READER_TYPOGRAPHY,
     FONT_SCALE_STEP,
@@ -1124,6 +1133,9 @@
   let preferredVoiceURI = $state('');
   let speechAutoAdvance = $state(DEFAULT_SPEECH_AUTO_ADVANCE);
   let pausedSpeechStatus = $state('');
+  let speechLoading = $state(false);
+  let speechFallbackShown = false;
+  let speechEngine = $state<SpeechEngine>('device');
   let speechSessionToken = 0;
   let speechResumeCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let activeSpeechElement: HTMLElement | null = null;
@@ -3526,7 +3538,7 @@
       } else if (speechState === 'paused') {
         clearSpeechResumeTimer();
         speechSessionToken += 1;
-        cancelSpeechSynthesisSafely();
+        cancelReaderSpeech();
       }
     };
 
@@ -3768,6 +3780,7 @@
     const menuOpen = readerMoreOpen;
     if (menuOpen) {
       availableVoices = getAvailableSpeechVoices();
+      speechEngine = getActiveSpeechEngine();
     }
     const menuEl = readerMoreActionsEl;
     if (!menuOpen || !menuEl) {
@@ -4095,7 +4108,9 @@
 
     speechSessionToken += 1;
     clearSpeechResumeTimer();
-    cancelSpeechSynthesisSafely();
+    speechLoading = false;
+    speechFallbackShown = false;
+    cancelReaderSpeech();
     speechState = 'idle';
     speechBlocks = [];
     currentSpeechBlockIndex = 0;
@@ -4144,11 +4159,7 @@
     index: number,
     options: { forceScroll?: boolean } = {},
   ): void {
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      typeof SpeechSynthesisUtterance === 'undefined'
-    ) {
+    if (!isReaderSpeechSupported()) {
       stopSpeech();
       return;
     }
@@ -4163,6 +4174,7 @@
     const block = speechBlocks[index];
     currentSpeechBlockIndex = index;
     speechState = 'speaking';
+    speechLoading = false;
     pausedSpeechStatus = '';
 
     const shouldScroll =
@@ -4187,8 +4199,20 @@
       availableVoices = voices;
     }
 
+    const readerUtterance: ReaderUtterance = utterance;
+    readerUtterance.onloading = () => {
+      if (token === speechSessionToken) speechLoading = true;
+    };
+    readerUtterance.onfallback = () => {
+      if (token !== speechSessionToken) return;
+      speechLoading = false;
+      if (speechFallbackShown) return;
+      speechFallbackShown = true;
+      addToast('Enhanced voice unavailable. Using the device voice.', 'info');
+    };
     utterance.onstart = () => {
       if (token !== speechSessionToken) return;
+      speechLoading = false;
       speechState = 'speaking';
       pausedSpeechStatus = '';
     };
@@ -4235,8 +4259,9 @@
       addToast('Text-to-speech playback stopped unexpectedly', 'info');
     };
 
-    cancelSpeechSynthesisSafely();
-    window.speechSynthesis.speak(utterance);
+    cancelReaderSpeech();
+    getReaderSpeech()?.speak(readerUtterance);
+    prepareReaderSpeech(speechBlocks[index + 1]?.text);
   }
 
   function currentSpeechSignature(): string {
@@ -4246,11 +4271,7 @@
   }
 
   function startSpeech(): void {
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      typeof SpeechSynthesisUtterance === 'undefined'
-    ) {
+    if (!isReaderSpeechSupported()) {
       addToast('Text-to-speech is not available in this browser', 'info');
       return;
     }
@@ -4259,6 +4280,7 @@
     const blocks = extractReaderSpeechBlocks(articleContentEl, {
       title: article.title,
       titleElement: articleTitleEl,
+      maxChunkLength: getSpeechChunkLength(),
     });
     const hasReadableProse = blocks.some((block) => !block.isTitle);
     if (!hasReadableProse || blocks.length === 0) {
@@ -4334,28 +4356,23 @@
       speechBlocks.length,
       speechBlocks[currentSpeechBlockIndex],
     );
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.pause();
-      } catch {
-        // Keep paused state so resumeSpeech restarts from currentSpeechBlockIndex.
-      }
+    try {
+      getReaderSpeech()?.pause();
+    } catch {
+      // Keep paused state so resumeSpeech restarts from currentSpeechBlockIndex.
     }
   }
 
   function resumeSpeech(): void {
     if (speechState !== 'paused') return;
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      speechBlocks.length === 0
-    ) {
+    if (!isReaderSpeechSupported() || speechBlocks.length === 0) {
       stopSpeech();
       return;
     }
 
     notifyPlaybackStarted('tts');
-    const synth = window.speechSynthesis;
+    const synth = getReaderSpeech();
+    if (!synth) return;
     if (!synth.paused && !synth.speaking && !synth.pending) {
       speakBlockAt(currentSpeechBlockIndex);
       return;
@@ -4404,7 +4421,7 @@
     } else {
       clearSpeechResumeTimer();
       speechSessionToken += 1;
-      cancelSpeechSynthesisSafely();
+      cancelReaderSpeech();
       currentSpeechBlockIndex = targetIndex;
       highlightSpeechBlock(targetIndex, { scroll: true });
       pausedSpeechStatus = formatPausedSpeechStatus(
@@ -4434,18 +4451,14 @@
   }
 
   function startSpeechFromStart(): void {
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      typeof SpeechSynthesisUtterance === 'undefined' ||
-      !isReaderMode
-    ) {
+    if (!isReaderSpeechSupported() || !isReaderMode) {
       return;
     }
 
     const blocks = extractReaderSpeechBlocks(articleContentEl, {
       title: article.title,
       titleElement: articleTitleEl,
+      maxChunkLength: getSpeechChunkLength(),
     });
     const hasReadableProse = blocks.some((block) => !block.isTitle);
     if (!hasReadableProse || blocks.length === 0) {
@@ -4504,7 +4517,7 @@
     } else if (speechState === 'paused') {
       clearSpeechResumeTimer();
       speechSessionToken += 1;
-      cancelSpeechSynthesisSafely();
+      cancelReaderSpeech();
     }
   }
 
@@ -4532,7 +4545,7 @@
     } else if (speechState === 'paused') {
       clearSpeechResumeTimer();
       speechSessionToken += 1;
-      cancelSpeechSynthesisSafely();
+      cancelReaderSpeech();
     }
   }
 
@@ -6326,6 +6339,7 @@
     const blocks = extractReaderSpeechBlocks(articleContentEl, {
       title: article.title,
       titleElement: articleTitleEl,
+      maxChunkLength: getSpeechChunkLength(),
     });
     const blockIndex = current.startNode
       ? findSpeechBlockIndexForNode(blocks, current.startNode, {
@@ -6411,6 +6425,7 @@
         const blocks = extractReaderSpeechBlocks(panel, {
           title: article.title,
           titleElement: articleTitleEl,
+          maxChunkLength: getSpeechChunkLength(),
         });
         canListen =
           findSpeechBlockIndexForNode(blocks, resolved.startNode, {
@@ -11309,7 +11324,11 @@
         aria-live="polite"
         title={showTitle ? `Speech speed: ${formattedSpeechRate}` : undefined}
       >
-        <span class="sr-only">Speech speed </span>{formattedSpeechRate}
+        {#if speechLoading}
+          Loading…
+        {:else}
+          <span class="sr-only">Speech speed </span>{formattedSpeechRate}
+        {/if}
       </span>
     {/snippet}
 
@@ -12250,48 +12269,59 @@
                 })}
               </div>
 
-              <label class="flex w-full flex-col gap-1 px-1 pt-0.5">
-                <span
-                  class="text-[0.6875rem] font-medium text-[var(--fmm-ink-muted)]"
-                >
-                  Voice
-                </span>
-                <select
-                  data-reader-speech-voice
-                  class="select glass-input min-h-11 w-full rounded-none px-3 text-xs"
-                  use:syncSelectElementValue={{
-                    value: selectedSpeechVoiceValue,
-                    count: groupedSpeechVoices.length,
-                  }}
-                  onchange={handleSpeechVoiceSelectChange}
-                >
-                  <option value="" selected={selectedSpeechVoiceValue === ''}>
-                    Automatic (article language)
-                  </option>
-                  {#if hasPendingPreferredVoiceOption}
-                    <option
-                      value={preferredVoiceURI}
-                      selected={selectedSpeechVoiceValue === preferredVoiceURI}
-                    >
-                      Saved voice ({preferredVoiceURI})
+              {#if speechEngine === 'device'}
+                <label class="flex w-full flex-col gap-1 px-1 pt-0.5">
+                  <span
+                    class="text-[0.6875rem] font-medium text-[var(--fmm-ink-muted)]"
+                  >
+                    Voice
+                  </span>
+                  <select
+                    data-reader-speech-voice
+                    class="select glass-input min-h-11 w-full rounded-none px-3 text-xs"
+                    use:syncSelectElementValue={{
+                      value: selectedSpeechVoiceValue,
+                      count: groupedSpeechVoices.length,
+                    }}
+                    onchange={handleSpeechVoiceSelectChange}
+                  >
+                    <option value="" selected={selectedSpeechVoiceValue === ''}>
+                      Automatic (article language)
                     </option>
-                  {/if}
-                  {#each groupedSpeechVoices as group (group.lang)}
-                    <optgroup label={group.label}>
-                      {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
-                        {@const voiceOptionValue = voice.voiceURI || voice.name}
-                        <option
-                          value={voiceOptionValue}
-                          selected={selectedSpeechVoiceValue ===
-                            voiceOptionValue}
-                        >
-                          {voice.name}{voice.default ? ' · Default' : ''}
-                        </option>
-                      {/each}
-                    </optgroup>
-                  {/each}
-                </select>
-              </label>
+                    {#if hasPendingPreferredVoiceOption}
+                      <option
+                        value={preferredVoiceURI}
+                        selected={selectedSpeechVoiceValue ===
+                          preferredVoiceURI}
+                      >
+                        Saved voice ({preferredVoiceURI})
+                      </option>
+                    {/if}
+                    {#each groupedSpeechVoices as group (group.lang)}
+                      <optgroup label={group.label}>
+                        {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
+                          {@const voiceOptionValue =
+                            voice.voiceURI || voice.name}
+                          <option
+                            value={voiceOptionValue}
+                            selected={selectedSpeechVoiceValue ===
+                              voiceOptionValue}
+                          >
+                            {voice.name}{voice.default ? ' · Default' : ''}
+                          </option>
+                        {/each}
+                      </optgroup>
+                    {/each}
+                  </select>
+                </label>
+              {:else}
+                <p class="px-1 text-xs text-[var(--fmm-ink-muted)]">
+                  {speechEngine === 'server'
+                    ? 'Server voice'
+                    : 'Downloaded voice'}
+                  · <a class="underline" href="/settings#read-aloud">Change</a>
+                </p>
+              {/if}
 
               <ToggleButton
                 data-reader-speech-auto-advance

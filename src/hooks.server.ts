@@ -88,6 +88,8 @@ function isOnboardingBypassPath(pathname: string): boolean {
     pathname.startsWith('/api/feeds/') ||
     pathname === '/api/opml' ||
     pathname.startsWith('/api/opml/') ||
+    pathname === '/api/speech' ||
+    pathname.startsWith('/api/speech/') ||
     pathname === '/api/ai' ||
     pathname.startsWith('/api/ai/')
   );

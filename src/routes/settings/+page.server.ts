@@ -13,6 +13,7 @@ import {
   MAX_AUTO_MARK_READ_DAYS,
   MIN_AUTO_MARK_READ_DAYS,
 } from '#lib/server/settings.ts';
+import { getPublicSpeechConfig } from '#lib/server/speech.ts';
 
 export const load: PageServerLoad = async ({ locals }) => {
   if (!locals.sessionId) return {};
@@ -46,6 +47,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     globalKeepRules: globalFilterRules.keepRules,
     globalMarkReadRules: globalFilterRules.markReadRules,
     globalAutoSaveRules: globalFilterRules.autoSaveRules,
+    speechConfig: getPublicSpeechConfig(),
     rankingProvider: getRankingProvider(),
     rankingProviderConfigured: {
       jev: isJevConfigured(),

@@ -8,6 +8,7 @@ import {
   type SavedSearch,
 } from '#lib/server/saved-searches.ts';
 import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
+import { getSpeechServerInfo } from '#lib/server/speech.ts';
 import type { LayoutServerLoad } from './$types';
 
 export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
@@ -161,6 +162,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     // This app currently has one local account by default; honour session-bound
     // user IDs on user switches while keeping the offline scope stable on expiry.
     userId: locals.userId || 'admin',
+    speech: getSpeechServerInfo(),
     globalSettings: {
       articleOpenMode: openMode?.value || 'app',
       hideOnOpen: hideOnOpen?.value === 'true',

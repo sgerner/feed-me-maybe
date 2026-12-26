@@ -44,7 +44,6 @@
     type CachedHeadingEntry,
   } from '#lib/client/reader-scroll.ts';
   import {
-    cancelSpeechSynthesisSafely,
     clampSpeechRate,
     clearActiveSpeechBlockState,
     clearReaderMediaSession,
@@ -77,6 +76,14 @@
     type ReaderSpeechBlock,
     type SpeechPlaybackState,
   } from '#lib/utils/reader-tts.ts';
+  import {
+    cancelReaderSpeech,
+    configureReaderSpeech,
+    getReaderSpeech,
+    getSpeechChunkLength,
+    isReaderSpeechSupported,
+    prepareReaderSpeech,
+  } from '#lib/client/reader-speech.ts';
   import {
     notifyPlaybackStarted,
     registerPlaybackSource,
@@ -985,7 +992,7 @@
 
     cachedSpeechSessionToken += 1;
     clearCachedSpeechResumeTimer();
-    cancelSpeechSynthesisSafely();
+    cancelReaderSpeech();
     const wasActive = cachedSpeechState !== 'idle';
     cachedSpeechState = 'idle';
     cachedSpeechBlocks = [];
@@ -1050,9 +1057,7 @@
     options: { scroll?: boolean } = {},
   ): void {
     if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      typeof SpeechSynthesisUtterance === 'undefined' ||
+      !isReaderSpeechSupported() ||
       !cachedArticle ||
       index < 0 ||
       index >= cachedSpeechBlocks.length
@@ -1124,16 +1129,13 @@
       addToast('Text-to-speech playback stopped unexpectedly', 'info');
     };
 
-    cancelSpeechSynthesisSafely();
-    window.speechSynthesis.speak(utterance);
+    cancelReaderSpeech();
+    getReaderSpeech()?.speak(utterance);
+    prepareReaderSpeech(cachedSpeechBlocks[index + 1]?.text);
   }
 
   function startCachedSpeech(options: { fromTop?: boolean } = {}): void {
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      typeof SpeechSynthesisUtterance === 'undefined'
-    ) {
+    if (!isReaderSpeechSupported()) {
       addToast('Text-to-speech is not available in this browser', 'info');
       return;
     }
@@ -1143,6 +1145,7 @@
     const blocks = extractReaderSpeechBlocks(cachedArticleBodyEl, {
       title: cachedArticle.title,
       titleElement: cachedArticleTitleEl,
+      maxChunkLength: getSpeechChunkLength(),
     });
     const hasProse = blocks.some((block) => !block.isTitle);
     if (!hasProse || blocks.length === 0) {
@@ -1165,27 +1168,22 @@
     if (cachedSpeechState !== 'speaking') return;
     clearCachedSpeechResumeTimer();
     cachedSpeechState = 'paused';
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.pause();
-      } catch {
-        // Keep paused state so resume restarts current block.
-      }
+    try {
+      getReaderSpeech()?.pause();
+    } catch {
+      // Keep paused state so resume restarts current block.
     }
   }
 
   function resumeCachedSpeech(): void {
     if (cachedSpeechState !== 'paused') return;
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      cachedSpeechBlocks.length === 0
-    ) {
+    if (!isReaderSpeechSupported() || cachedSpeechBlocks.length === 0) {
       stopCachedSpeech();
       return;
     }
     notifyPlaybackStarted('tts');
-    const synth = window.speechSynthesis;
+    const synth = getReaderSpeech();
+    if (!synth) return;
     if (!synth.paused && !synth.speaking && !synth.pending) {
       speakCachedBlockAt(cachedSpeechBlockIndex);
       return;
@@ -1234,7 +1232,7 @@
     } else {
       clearCachedSpeechResumeTimer();
       cachedSpeechSessionToken += 1;
-      cancelSpeechSynthesisSafely();
+      cancelReaderSpeech();
       cachedSpeechBlockIndex = targetIndex;
       highlightCachedSpeechBlock(targetIndex, true);
     }
@@ -1256,7 +1254,7 @@
     } else {
       clearCachedSpeechResumeTimer();
       cachedSpeechSessionToken += 1;
-      cancelSpeechSynthesisSafely();
+      cancelReaderSpeech();
     }
   }
 
@@ -1278,7 +1276,7 @@
     } else {
       clearCachedSpeechResumeTimer();
       cachedSpeechSessionToken += 1;
-      cancelSpeechSynthesisSafely();
+      cancelReaderSpeech();
     }
   }
 
@@ -1551,7 +1549,7 @@
       } else if (cachedSpeechState === 'paused') {
         clearCachedSpeechResumeTimer();
         cachedSpeechSessionToken += 1;
-        cancelSpeechSynthesisSafely();
+        cancelReaderSpeech();
       }
     };
     const synthTarget =
@@ -3195,6 +3193,10 @@
         clearUpdateToast();
       },
     });
+  });
+
+  $effect.pre(() => {
+    configureReaderSpeech(data.speech);
   });
 
   // Activate the account-scoped offline store in $effect.pre so user switches
