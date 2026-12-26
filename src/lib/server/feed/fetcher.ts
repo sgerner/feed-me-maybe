@@ -2557,6 +2557,7 @@ export async function fetchFeed(
     fallbackProxyBaseUrl?: string;
     discover?: boolean;
     adoptSelfLink?: boolean;
+    allowMicroformats?: boolean;
     deadline?: AbortSignal;
     authorization?: string;
     cookie?: string;
@@ -2682,11 +2683,13 @@ export async function fetchFeed(
       sawAdvertisedLink,
       discoveredPageIconUrl,
       discoveredPageBlogrollUrl,
+      allowMicroformats = false,
     }: {
       candidates: readonly DiscoveryCandidate[];
       sawAdvertisedLink: boolean;
       discoveredPageIconUrl?: string;
       discoveredPageBlogrollUrl?: string;
+      allowMicroformats?: boolean;
     }): Promise<FetchResult> => {
       if (candidates.length === 0) {
         return {
@@ -2741,6 +2744,7 @@ export async function fetchFeed(
           let candidateAutoEnabledProxy = false;
           let candidateResult = await fetchFeed(candidate.url, {
             adoptSelfLink: false,
+            allowMicroformats,
             deadline: candidateDeadline,
             proxyBaseUrl: options.proxyBaseUrl,
             ...(options.userAgent ? { userAgent: options.userAgent } : {}),
@@ -2766,6 +2770,7 @@ export async function fetchFeed(
             ]);
             const proxiedResult = await fetchFeed(candidate.url, {
               adoptSelfLink: false,
+              allowMicroformats,
               deadline: proxyDeadline,
               proxyBaseUrl: options.fallbackProxyBaseUrl,
               ...(options.userAgent ? { userAgent: options.userAgent } : {}),
@@ -3099,6 +3104,7 @@ export async function fetchFeed(
           sawAdvertisedLink: true,
           discoveredPageIconUrl,
           discoveredPageBlogrollUrl,
+          allowMicroformats: true,
         });
         if (mf2DiscoveryResult.success) {
           return mf2DiscoveryResult;
@@ -3129,6 +3135,7 @@ export async function fetchFeed(
             let hfeedDirectResult:
               ReturnType<typeof toMicroformatsFeedResult> | undefined;
             if (
+              options.allowMicroformats !== false &&
               isHtmlFeedResponse(responseContentType, xml) &&
               !/^\s*(?:<\?xml\b|<rss\b|<rdf:RDF\b)/i.test(xml)
             ) {
