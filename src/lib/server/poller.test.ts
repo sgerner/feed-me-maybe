@@ -2007,32 +2007,47 @@ describe('poller scheduling and startup reclaim', () => {
     }
   });
 
-  it('syncs due enabled OPML subscriptions on the 24-hour cadence inside pollFeeds', async () => {
+  it('triggers background OPML sync without global last_opml_sync_at gating, wakes poller on additions, and logs errors', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { pollFeeds, stopPolling } = await import('./poller');
+    const pollerMod = await import('./poller');
+    const { pollFeeds, startPolling, stopPolling } = pollerMod;
+    const jobQueue = await import('#lib/server/feed/job-queue.ts');
     const opmlSubs = await import('#lib/server/opml-subscriptions.ts');
     const db = getDb();
     const baseNow = 1_760_100_000_000;
     const hourMs = 60 * 60 * 1000;
     const dayMs = 24 * hourMs;
 
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    const wakeWorkerSpy = vi.spyOn(jobQueue, 'wakeActiveWorker');
     const syncDueSpy = vi
       .spyOn(opmlSubs, 'syncDueOpmlSubscriptions')
-      .mockResolvedValue({
+      .mockResolvedValueOnce({
         checked: 1,
         synced: 1,
         notModified: 0,
         failed: 0,
         added: 2,
-      });
+      })
+      .mockRejectedValueOnce(new Error('simulated opml runner crash'));
 
     try {
       stopPolling();
+      startPolling();
+      wakeWorkerSpy.mockClear();
       await pollFeeds(baseNow);
+      await flushMicrotasks();
+
       expect(syncDueSpy).toHaveBeenCalledTimes(1);
       expect(syncDueSpy).toHaveBeenLastCalledWith(baseNow, {
         intervalMs: dayMs,
       });
+      expect(wakeWorkerSpy).toHaveBeenCalledWith({ maxJobs: 24 });
       expect(
         db
           .prepare(
@@ -2040,20 +2055,349 @@ describe('poller scheduling and startup reclaim', () => {
           )
           .pluck()
           .get(),
-      ).toBe(String(baseNow));
+      ).toBeUndefined();
 
-      // Within 24 hours: skipped
+      // Next poll cycle within 24 hours still triggers per-row due check (no global 24h gate)
       await pollFeeds(baseNow + 4 * hourMs);
-      expect(syncDueSpy).toHaveBeenCalledTimes(1);
+      await flushMicrotasks();
 
-      // After 24 hours: runs again
-      await pollFeeds(baseNow + dayMs);
       expect(syncDueSpy).toHaveBeenCalledTimes(2);
-      expect(syncDueSpy).toHaveBeenLastCalledWith(baseNow + dayMs, {
+      expect(syncDueSpy).toHaveBeenLastCalledWith(baseNow + 4 * hourMs, {
         intervalMs: dayMs,
       });
+
+      const errorRow = db
+        .prepare(
+          "SELECT source, message FROM app_error_logs WHERE source = 'poller.opml-sync' ORDER BY created_at DESC LIMIT 1",
+        )
+        .get() as { source: string; message: string } | undefined;
+      expect(errorRow?.source).toBe('poller.opml-sync');
+      expect(errorRow?.message).toContain('simulated opml runner crash');
     } finally {
+      wakeWorkerSpy.mockRestore();
       syncDueSpy.mockRestore();
+    }
+  });
+
+  it('enqueues and ingests healthy due feeds without waiting on a hanging OPML fetch and enforces single-flight OPML sync', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds, stopPolling } = await import('./poller');
+    const ingester = await import('#lib/server/feed/ingester.ts');
+    const networkMod = await import('#lib/server/network.ts');
+    const { createOpmlSubscription } =
+      await import('#lib/server/opml-subscriptions.ts');
+    const db = getDb();
+    const baseNow = 1_760_200_000_000;
+
+    const opmlUrl = 'https://slow-opml.example/blogroll.opml';
+    const importedFeedUrl = 'https://from-slow-opml.example/rss.xml';
+    await createOpmlSubscription({
+      url: opmlUrl,
+      syncNow: false,
+      now: baseNow,
+    });
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run(
+      'feed-healthy',
+      'https://healthy-feed.example/rss.xml',
+      baseNow,
+      baseNow,
+    );
+
+    let opmlFetchEnteredResolve!: () => void;
+    const opmlFetchEntered = new Promise<void>((resolve) => {
+      opmlFetchEnteredResolve = resolve;
+    });
+    let releaseOpmlFetch!: () => void;
+    const opmlFetchGate = new Promise<void>((resolve) => {
+      releaseOpmlFetch = resolve;
+    });
+
+    const ingestedFeeds: string[] = [];
+    const ingestSpy = vi
+      .spyOn(ingester, 'ingestFeed')
+      .mockImplementation(async ({ feedId }) => {
+        ingestedFeeds.push(feedId);
+        db.prepare(
+          `UPDATE feeds
+           SET last_fetch_at = ?, last_fetch_status = 'ok', updated_at = ?
+           WHERE id = ?`,
+        ).run(baseNow, baseNow, feedId);
+        return {
+          success: true,
+          articlesFound: 0,
+          articlesNew: 0,
+        };
+      });
+
+    const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>Slow Blogroll</title></head><body>
+  <outline text="Imported Feed" type="rss" xmlUrl="${importedFeedUrl}" />
+</body></opml>`;
+
+    const fetchSafeSpy = vi
+      .spyOn(networkMod, 'fetchSafe')
+      .mockImplementation(async (url) => {
+        if (String(url) === opmlUrl) {
+          opmlFetchEnteredResolve();
+          await opmlFetchGate;
+          return {
+            response: new Response(opmlXml, {
+              status: 200,
+              headers: { 'Content-Type': 'text/x-opml' },
+            }),
+            finalUrl: opmlUrl,
+            permanentRedirect: false,
+          };
+        }
+        throw new Error(`Unexpected fetchSafe URL: ${String(url)}`);
+      });
+
+    try {
+      stopPolling();
+
+      // pollFeeds enqueues due feed_fetch synchronously and completes healthy feed ingestion
+      // while the remote OPML fetch is still hanging.
+      const pollPromise = pollFeeds(baseNow);
+      const queuedImmediately = db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status IN ('queued', 'processing')",
+        )
+        .pluck()
+        .get() as number;
+      expect(queuedImmediately).toBeGreaterThanOrEqual(1);
+
+      const firstCycle = await pollPromise;
+      await opmlFetchEntered;
+
+      expect(firstCycle.due).toBe(1);
+      expect(ingestedFeeds).toEqual(['feed-healthy']);
+      expect(fetchSafeSpy).toHaveBeenCalledTimes(1);
+
+      // A second pollFeeds while the OPML sync is in flight must not launch a duplicate pass.
+      await pollFeeds(baseNow + 60_000);
+      expect(fetchSafeSpy).toHaveBeenCalledTimes(1);
+
+      // Release the hanging OPML fetch and confirm the background sync completes and imports its feed.
+      releaseOpmlFetch();
+      for (let i = 0; i < 10; i += 1) {
+        await Promise.resolve();
+      }
+      expect(
+        db.prepare('SELECT id FROM feeds WHERE url = ?').get(importedFeedUrl),
+      ).toBeDefined();
+    } finally {
+      releaseOpmlFetch();
+      ingestSpy.mockRestore();
+      fetchSafeSpy.mockRestore();
+    }
+  });
+
+  it('syncs syncNow:false subscriptions on the next poll cycle and syncs post-startup subscriptions at 24h instead of 48h', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds, stopPolling } = await import('./poller');
+    const networkMod = await import('#lib/server/network.ts');
+    const { createOpmlSubscription } =
+      await import('#lib/server/opml-subscriptions.ts');
+    const db = getDb();
+    const baseNow = 1_760_300_000_000;
+    const minMs = 60 * 1000;
+    const dayMs = 24 * 60 * minMs;
+
+    const postStartupUrl = 'https://post-startup-opml.example/blogroll.opml';
+    const deferredUrl = 'https://sync-now-false-opml.example/blogroll.opml';
+    const xmlFor = (feedUrl: string, title: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>${title}</title></head><body>
+  <outline text="${title}" type="rss" xmlUrl="${feedUrl}" />
+</body></opml>`;
+
+    const fetchedUrls: string[] = [];
+    const fetchSafeSpy = vi
+      .spyOn(networkMod, 'fetchSafe')
+      .mockImplementation(async (url) => {
+        const href = String(url);
+        fetchedUrls.push(href);
+        if (href === postStartupUrl) {
+          return {
+            response: new Response(
+              xmlFor(
+                'https://post-startup-feed.example/rss.xml',
+                'Post Startup',
+              ),
+              { status: 200, headers: { 'Content-Type': 'text/x-opml' } },
+            ),
+            finalUrl: postStartupUrl,
+            permanentRedirect: false,
+          };
+        }
+        return {
+          response: new Response(
+            xmlFor('https://deferred-feed.example/rss.xml', 'Deferred'),
+            { status: 200, headers: { 'Content-Type': 'text/x-opml' } },
+          ),
+          finalUrl: deferredUrl,
+          permanentRedirect: false,
+        };
+      });
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 10; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    try {
+      stopPolling();
+
+      // Startup poll with no OPML subscriptions yet
+      await pollFeeds(baseNow);
+      await flushMicrotasks();
+      expect(fetchedUrls).toEqual([]);
+
+      // 5 minutes after startup, add one synced subscription and one syncNow: false subscription
+      const addedAt = baseNow + 5 * minMs;
+      await createOpmlSubscription({
+        url: postStartupUrl,
+        syncNow: true,
+        now: addedAt,
+      });
+      await createOpmlSubscription({
+        url: deferredUrl,
+        syncNow: false,
+        now: addedAt,
+      });
+      expect(fetchedUrls).toEqual([postStartupUrl]);
+
+      // Next poll cycle 5 minutes later: syncNow:false syncs immediately, postStartup is not yet due
+      await pollFeeds(baseNow + 10 * minMs);
+      await flushMicrotasks();
+      expect(fetchedUrls).toEqual([postStartupUrl, deferredUrl]);
+
+      // At 24h after startup (only 23h55m after addedAt): neither is due yet
+      await pollFeeds(baseNow + dayMs);
+      await flushMicrotasks();
+      expect(fetchedUrls).toEqual([postStartupUrl, deferredUrl]);
+
+      // At 24h after postStartup was created/synced: postStartup syncs on time (not delayed to 48h)
+      await pollFeeds(addedAt + dayMs);
+      await flushMicrotasks();
+      expect(fetchedUrls).toEqual([
+        postStartupUrl,
+        deferredUrl,
+        postStartupUrl,
+      ]);
+
+      const postStartupRow = db
+        .prepare('SELECT last_synced_at FROM opml_subscriptions WHERE url = ?')
+        .get(postStartupUrl) as { last_synced_at: number | null } | undefined;
+      expect(postStartupRow?.last_synced_at).toBe(addedAt + dayMs);
+    } finally {
+      fetchSafeSpy.mockRestore();
+    }
+  });
+
+  it('applies per-row cooldown on failing OPML subscriptions and detaches in-flight OPML sync cleanly on stopPolling', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds, stopPolling } = await import('./poller');
+    const networkMod = await import('#lib/server/network.ts');
+    const opmlSubs = await import('#lib/server/opml-subscriptions.ts');
+    const db = getDb();
+    const baseNow = 1_760_400_000_000;
+    const minMs = 60 * 1000;
+    const hourMs = 60 * minMs;
+
+    const flakyUrl = 'https://flaky-opml.example/blogroll.opml';
+    const { subscription } = await opmlSubs.createOpmlSubscription({
+      url: flakyUrl,
+      syncNow: false,
+      now: baseNow,
+    });
+
+    let shouldFail = true;
+    const fetchSafeSpy = vi
+      .spyOn(networkMod, 'fetchSafe')
+      .mockImplementation(async () => {
+        if (shouldFail) {
+          return {
+            response: new Response('Service Unavailable', { status: 503 }),
+            finalUrl: flakyUrl,
+            permanentRedirect: false,
+          };
+        }
+        return {
+          response: new Response(
+            `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>Recovered</title></head><body>
+  <outline text="Recovered Feed" type="rss" xmlUrl="https://recovered-feed.example/rss.xml" />
+</body></opml>`,
+            { status: 200, headers: { 'Content-Type': 'text/x-opml' } },
+          ),
+          finalUrl: flakyUrl,
+          permanentRedirect: false,
+        };
+      });
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 10; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    try {
+      stopPolling();
+
+      // First poll fails and records last_error + updated_at
+      await pollFeeds(baseNow);
+      await flushMicrotasks();
+      expect(fetchSafeSpy).toHaveBeenCalledTimes(1);
+      const afterFail = opmlSubs.getOpmlSubscriptionById(subscription.id);
+      expect(afterFail?.last_error).toContain('HTTP 503');
+      expect(afterFail?.last_synced_at).toBeNull();
+
+      // Within the 1-hour cooldown: skipped on subsequent poll cycles
+      await pollFeeds(baseNow + 30 * minMs);
+      await flushMicrotasks();
+      expect(fetchSafeSpy).toHaveBeenCalledTimes(1);
+
+      // Once cooldown elapses: retried and succeeds
+      shouldFail = false;
+      await pollFeeds(baseNow + hourMs);
+      await flushMicrotasks();
+      expect(fetchSafeSpy).toHaveBeenCalledTimes(2);
+      const afterRecover = opmlSubs.getOpmlSubscriptionById(subscription.id);
+      expect(afterRecover?.last_error).toBe('');
+      expect(afterRecover?.last_synced_at).toBe(baseNow + hourMs);
+
+      // Verify stopPolling detaches an in-flight background OPML sync without unhandled rejections
+      let rejectDeferred!: (err: Error) => void;
+      const deferred = new Promise<
+        Awaited<ReturnType<typeof opmlSubs.syncDueOpmlSubscriptions>>
+      >((_resolve, reject) => {
+        rejectDeferred = reject;
+      });
+      const syncSpy = vi
+        .spyOn(opmlSubs, 'syncDueOpmlSubscriptions')
+        .mockReturnValueOnce(deferred);
+      try {
+        await pollFeeds(baseNow + 2 * hourMs);
+        stopPolling();
+        rejectDeferred(new Error('late rejection after stopPolling'));
+        await flushMicrotasks();
+        const lateErrors = db
+          .prepare(
+            "SELECT COUNT(*) FROM app_error_logs WHERE source = 'poller.opml-sync'",
+          )
+          .pluck()
+          .get() as number;
+        expect(lateErrors).toBe(0);
+      } finally {
+        syncSpy.mockRestore();
+      }
+    } finally {
+      fetchSafeSpy.mockRestore();
     }
   });
 });

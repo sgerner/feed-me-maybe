@@ -33,7 +33,6 @@ const INITIAL_POLL_DELAY_MS = 1_000;
 const DEFAULT_JOB_BATCH_SIZE = 24;
 const HISTORY_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const LAST_HISTORY_PRUNE_SETTING_KEY = 'last_history_prune_at';
-const LAST_OPML_SYNC_SETTING_KEY = 'last_opml_sync_at';
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollTimerDueAt: number | null = null;
@@ -41,7 +40,8 @@ let pollStarted = false;
 let wakeRequested = false;
 let startupReclaimed = false;
 let nextHistoryPruneAt: number | null = null;
-let nextOpmlSyncAt: number | null = null;
+let opmlSyncGeneration = 0;
+let activeOpmlSyncPromise: Promise<void> | null = null;
 let activePollCycles = 0;
 
 export type PollCycleResult = {
@@ -82,7 +82,8 @@ export function stopPolling(): void {
   wakeRequested = false;
   startupReclaimed = false;
   nextHistoryPruneAt = null;
-  nextOpmlSyncAt = null;
+  opmlSyncGeneration += 1;
+  activeOpmlSyncPromise = null;
   setFeedFetchSettledHandler(null);
   if (pollTimer) {
     clearTimeout(pollTimer);
@@ -193,29 +194,34 @@ function writeLastHistoryPruneAt(now: number): void {
     .run(LAST_HISTORY_PRUNE_SETTING_KEY, String(now), now);
 }
 
-function readLastOpmlSyncAt(): number | null {
-  try {
-    const row = getDb()
-      .prepare('SELECT value FROM app_settings WHERE key = ?')
-      .get(LAST_OPML_SYNC_SETTING_KEY) as { value: string } | undefined;
-    if (!row) return null;
-    const trimmed = row.value.trim();
-    if (!/^\d+$/.test(trimmed)) return null;
-    const parsed = Number(trimmed);
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
-  } catch {
-    return null;
+function triggerBackgroundOpmlSync(now: number): void {
+  if (activeOpmlSyncPromise !== null) return;
+  const generation = opmlSyncGeneration;
+  let settled = false;
+  let run: Promise<void> | null = null;
+  run = (async () => {
+    try {
+      const result = await syncDueOpmlSubscriptions(now, {
+        intervalMs: OPML_SYNC_INTERVAL_MS,
+      });
+      if (generation !== opmlSyncGeneration) return;
+      if (result.added > 0) {
+        wakePoller();
+      }
+    } catch (error) {
+      if (generation === opmlSyncGeneration) {
+        recordAppError({ source: 'poller.opml-sync', error });
+      }
+    } finally {
+      settled = true;
+      if (run !== null && activeOpmlSyncPromise === run) {
+        activeOpmlSyncPromise = null;
+      }
+    }
+  })();
+  if (!settled && generation === opmlSyncGeneration) {
+    activeOpmlSyncPromise = run;
   }
-}
-
-function writeLastOpmlSyncAt(now: number): void {
-  getDb()
-    .prepare(
-      `INSERT INTO app_settings (key, value, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-    )
-    .run(LAST_OPML_SYNC_SETTING_KEY, String(now), now);
 }
 
 async function runPollCycle(
@@ -252,29 +258,6 @@ async function runPollCycle(
       recordAppError({ source: 'poller.unread-retention', error });
     }
   }
-  if (nextOpmlSyncAt === null || nextOpmlSyncAt - now > OPML_SYNC_INTERVAL_MS) {
-    const lastOpmlSyncAt = readLastOpmlSyncAt();
-    if (
-      lastOpmlSyncAt !== null &&
-      lastOpmlSyncAt <= now &&
-      now - lastOpmlSyncAt < OPML_SYNC_INTERVAL_MS
-    ) {
-      nextOpmlSyncAt = lastOpmlSyncAt + OPML_SYNC_INTERVAL_MS;
-    } else {
-      nextOpmlSyncAt = 0;
-    }
-  }
-  if (now >= nextOpmlSyncAt) {
-    nextOpmlSyncAt = now + OPML_SYNC_INTERVAL_MS;
-    try {
-      await syncDueOpmlSubscriptions(now, {
-        intervalMs: OPML_SYNC_INTERVAL_MS,
-      });
-      writeLastOpmlSyncAt(now);
-    } catch (error) {
-      recordAppError({ source: 'poller.opml-sync', error });
-    }
-  }
   const globalIntervalMins = getGlobalPollIntervalMins();
   const feeds = getPollableFeeds();
   const dueJobs: JobRecord[] = [];
@@ -300,6 +283,8 @@ async function runPollCycle(
       });
     }
   }
+
+  triggerBackgroundOpmlSync(now);
 
   const dueWebhookCount = Number(
     (getDb()

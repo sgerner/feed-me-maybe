@@ -8815,12 +8815,12 @@ describe('previewOpml and selective importOpml', () => {
           now,
         }),
         createOpmlSubscription({
-          url: pausedBeforeUrl,
+          url: pausedDuringUrl,
           syncNow: false,
           now: now + 1,
         }),
         createOpmlSubscription({
-          url: pausedDuringUrl,
+          url: pausedBeforeUrl,
           syncNow: false,
           now: now + 2,
         }),
@@ -8830,7 +8830,7 @@ describe('previewOpml and selective importOpml', () => {
           now: now + 3,
         }),
       ]);
-      const [trigger, pausedBefore, pausedDuring, deletedDuring] =
+      const [trigger, pausedDuring, pausedBefore, deletedDuring] =
         subscriptions.map(({ subscription }) => subscription);
       const xmlFor = (
         feedUrl: string,
@@ -8866,53 +8866,57 @@ describe('previewOpml and selective importOpml', () => {
       });
       const fetchSafeSpy = vi
         .spyOn(networkMod, 'fetchSafe')
-        .mockImplementationOnce(async () => {
-          triggerEnteredResolve();
-          await triggerGate;
-          return {
-            response: new Response(xmlFor(triggerFeedUrl, 'Trigger Feed'), {
-              status: 200,
-              headers: { 'Content-Type': 'text/x-opml', ETag: '"trigger"' },
-            }),
-            finalUrl: triggerUrl,
-            permanentRedirect: false,
-          };
-        })
-        .mockImplementationOnce(async () => {
-          pausedDuringEnteredResolve();
-          await pausedDuringGate;
-          return {
-            response: new Response(
-              xmlFor(pausedDuringFeedUrl, 'Paused During Feed'),
-              {
+        .mockImplementation(async (url) => {
+          const href = String(url);
+          if (href === triggerUrl) {
+            triggerEnteredResolve();
+            await triggerGate;
+            return {
+              response: new Response(xmlFor(triggerFeedUrl, 'Trigger Feed'), {
                 status: 200,
-                headers: {
-                  'Content-Type': 'text/x-opml',
-                  ETag: '"paused-during"',
+                headers: { 'Content-Type': 'text/x-opml', ETag: '"trigger"' },
+              }),
+              finalUrl: triggerUrl,
+              permanentRedirect: false,
+            };
+          }
+          if (href === pausedDuringUrl) {
+            pausedDuringEnteredResolve();
+            await pausedDuringGate;
+            return {
+              response: new Response(
+                xmlFor(pausedDuringFeedUrl, 'Paused During Feed'),
+                {
+                  status: 200,
+                  headers: {
+                    'Content-Type': 'text/x-opml',
+                    ETag: '"paused-during"',
+                  },
                 },
-              },
-            ),
-            finalUrl: pausedDuringUrl,
-            permanentRedirect: false,
-          };
-        })
-        .mockImplementationOnce(async () => {
-          deletedDuringEnteredResolve();
-          await deletedDuringGate;
-          return {
-            response: new Response(
-              xmlFor(deletedDuringFeedUrl, 'Deleted During Feed'),
-              {
-                status: 200,
-                headers: {
-                  'Content-Type': 'text/x-opml',
-                  ETag: '"deleted-during"',
+              ),
+              finalUrl: pausedDuringUrl,
+              permanentRedirect: false,
+            };
+          }
+          if (href === deletedDuringUrl) {
+            deletedDuringEnteredResolve();
+            await deletedDuringGate;
+            return {
+              response: new Response(
+                xmlFor(deletedDuringFeedUrl, 'Deleted During Feed'),
+                {
+                  status: 200,
+                  headers: {
+                    'Content-Type': 'text/x-opml',
+                    ETag: '"deleted-during"',
+                  },
                 },
-              },
-            ),
-            finalUrl: deletedDuringUrl,
-            permanentRedirect: false,
-          };
+              ),
+              finalUrl: deletedDuringUrl,
+              permanentRedirect: false,
+            };
+          }
+          throw new Error(`Unexpected fetchSafe URL: ${href}`);
         });
 
       let scheduledSync: ReturnType<typeof syncDueOpmlSubscriptions> | null =
@@ -8922,16 +8926,14 @@ describe('previewOpml and selective importOpml', () => {
           intervalMs: 1_000,
           maxAdditions: 10,
         });
-        await triggerEntered;
+        await Promise.all([triggerEntered, pausedDuringEntered]);
         expect(
           updateOpmlSubscription(pausedBefore.id, { enabled: false })?.enabled,
         ).toBe(false);
-        releaseTrigger();
-
-        await pausedDuringEntered;
         expect(
           updateOpmlSubscription(pausedDuring.id, { enabled: false })?.enabled,
         ).toBe(false);
+        releaseTrigger();
         releasePausedDuring();
 
         await deletedDuringEntered;
@@ -8993,6 +8995,224 @@ describe('previewOpml and selective importOpml', () => {
           pausedBeforeFeedUrl,
           pausedDuringFeedUrl,
           deletedDuringFeedUrl,
+        );
+      }
+    });
+
+    it('enforces per-row failure cooldown and clears last_error when re-enabled via updateOpmlSubscription', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const {
+        createOpmlSubscription,
+        getOpmlSubscriptionById,
+        OPML_SUBSCRIPTION_FAILURE_COOLDOWN_MS,
+        syncDueOpmlSubscriptions,
+        updateOpmlSubscription,
+      } = await import('./opml-subscriptions');
+      const now = 1_780_100_000_000;
+      const opmlUrl = 'https://cooldown-follow.example/blogroll.opml';
+      const feedUrl = 'https://cooldown-feed.example/rss.xml';
+      const { subscription } = await createOpmlSubscription({
+        url: opmlUrl,
+        syncNow: false,
+        now,
+      });
+
+      let shouldFail = true;
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async () => {
+          if (shouldFail) {
+            return {
+              response: new Response('Bad Gateway', { status: 502 }),
+              finalUrl: opmlUrl,
+              permanentRedirect: false,
+            };
+          }
+          return {
+            response: new Response(
+              `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>Cooldown Feed</title></head><body>
+  <outline text="Cooldown Feed" type="rss" xmlUrl="${feedUrl}" />
+</body></opml>`,
+              { status: 200, headers: { 'Content-Type': 'text/x-opml' } },
+            ),
+            finalUrl: opmlUrl,
+            permanentRedirect: false,
+          };
+        });
+
+      try {
+        const firstPass = await syncDueOpmlSubscriptions(now + 10_000);
+        expect(firstPass).toEqual({
+          checked: 1,
+          synced: 0,
+          notModified: 0,
+          failed: 1,
+          added: 0,
+        });
+        expect(getOpmlSubscriptionById(subscription.id)?.last_error).toContain(
+          'HTTP 502',
+        );
+
+        // Within cooldown window: skipped
+        const skippedPass = await syncDueOpmlSubscriptions(
+          now + 10_000 + OPML_SUBSCRIPTION_FAILURE_COOLDOWN_MS - 1_000,
+        );
+        expect(skippedPass.checked).toBe(0);
+        expect(fetchSafeSpy).toHaveBeenCalledTimes(1);
+
+        // Pausing preserves last_error; re-enabling clears last_error so it retries immediately
+        const paused = updateOpmlSubscription(subscription.id, {
+          enabled: false,
+        });
+        expect(paused?.last_error).toContain('HTTP 502');
+        const reEnabled = updateOpmlSubscription(subscription.id, {
+          enabled: true,
+        });
+        expect(reEnabled?.enabled).toBe(true);
+        expect(reEnabled?.last_error).toBe('');
+
+        shouldFail = false;
+        const recoveredPass = await syncDueOpmlSubscriptions(now + 20_000);
+        expect(recoveredPass).toEqual({
+          checked: 1,
+          synced: 1,
+          notModified: 0,
+          failed: 0,
+          added: 1,
+        });
+        expect(fetchSafeSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        fetchSafeSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE id = ?').run(
+          subscription.id,
+        );
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+      }
+    });
+
+    it('syncs due OPML subscriptions with bounded concurrency so one slow URL does not starve others', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const { createOpmlSubscription, syncDueOpmlSubscriptions } =
+        await import('./opml-subscriptions');
+      const now = 1_780_200_000_000;
+      const slowUrl = 'https://slow-concurrent.example/blogroll.opml';
+      const fast1Url = 'https://fast-concurrent-1.example/blogroll.opml';
+      const fast2Url = 'https://fast-concurrent-2.example/blogroll.opml';
+      const slowFeedUrl = 'https://slow-concurrent-feed.example/rss.xml';
+      const fast1FeedUrl = 'https://fast-concurrent-feed-1.example/rss.xml';
+      const fast2FeedUrl = 'https://fast-concurrent-feed-2.example/rss.xml';
+
+      const created = await Promise.all([
+        createOpmlSubscription({ url: slowUrl, syncNow: false, now }),
+        createOpmlSubscription({ url: fast1Url, syncNow: false, now: now + 1 }),
+        createOpmlSubscription({ url: fast2Url, syncNow: false, now: now + 2 }),
+      ]);
+      const ids = created.map(({ subscription }) => subscription.id);
+
+      let slowEnteredResolve!: () => void;
+      const slowEntered = new Promise<void>((resolve) => {
+        slowEnteredResolve = resolve;
+      });
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      let fast2DoneResolve!: () => void;
+      const fast2Done = new Promise<void>((resolve) => {
+        fast2DoneResolve = resolve;
+      });
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const completedUrls: string[] = [];
+
+      const xmlFor = (feedUrl: string, title: string) =>
+        `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>${title}</title></head><body>
+  <outline text="${title}" type="rss" xmlUrl="${feedUrl}" />
+</body></opml>`;
+
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async (url) => {
+          const href = String(url);
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          try {
+            if (href === slowUrl) {
+              slowEnteredResolve();
+              await slowGate;
+              completedUrls.push(href);
+              return {
+                response: new Response(xmlFor(slowFeedUrl, 'Slow Feed'), {
+                  status: 200,
+                  headers: { 'Content-Type': 'text/x-opml' },
+                }),
+                finalUrl: slowUrl,
+                permanentRedirect: false,
+              };
+            }
+            if (href === fast1Url) {
+              completedUrls.push(href);
+              return {
+                response: new Response(xmlFor(fast1FeedUrl, 'Fast 1'), {
+                  status: 200,
+                  headers: { 'Content-Type': 'text/x-opml' },
+                }),
+                finalUrl: fast1Url,
+                permanentRedirect: false,
+              };
+            }
+            completedUrls.push(href);
+            fast2DoneResolve();
+            return {
+              response: new Response(xmlFor(fast2FeedUrl, 'Fast 2'), {
+                status: 200,
+                headers: { 'Content-Type': 'text/x-opml' },
+              }),
+              finalUrl: fast2Url,
+              permanentRedirect: false,
+            };
+          } finally {
+            inFlight -= 1;
+          }
+        });
+
+      let passPromise: ReturnType<typeof syncDueOpmlSubscriptions> | null =
+        null;
+      try {
+        passPromise = syncDueOpmlSubscriptions(now + 10_000, {
+          intervalMs: 1_000,
+        });
+        await Promise.all([slowEntered, fast2Done]);
+
+        // Both fast subscriptions completed while the slow subscription is still hanging
+        expect(completedUrls).toEqual([fast1Url, fast2Url]);
+        expect(maxInFlight).toBe(2);
+
+        releaseSlow();
+        const result = await passPromise;
+        expect(result).toEqual({
+          checked: 3,
+          synced: 3,
+          notModified: 0,
+          failed: 0,
+          added: 3,
+        });
+      } finally {
+        releaseSlow();
+        if (passPromise) await passPromise.catch(() => undefined);
+        fetchSafeSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE id IN (?, ?, ?)').run(
+          ...ids,
+        );
+        db.prepare('DELETE FROM feeds WHERE url IN (?, ?, ?)').run(
+          slowFeedUrl,
+          fast1FeedUrl,
+          fast2FeedUrl,
         );
       }
     });
