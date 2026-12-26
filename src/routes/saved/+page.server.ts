@@ -107,7 +107,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
            a.image_url, a.enclosure_kind, a.enclosure_duration_seconds,
            a.published_at, a.fetched_at, a.updated_at, a.saved, a.read, a.read_at,
            a.hidden, a.rejected, a.thumbs_up, a.boosted, a.thumbs_down,
-           a.cleared_at, a.heuristic_score, a.combined_score,
+           a.cleared_at, a.snoozed_until, a.heuristic_score, a.combined_score,
            ${readingTimeExpr},
            a.reading_progress_ratio, a.reading_checkpoint_heading_id,
            a.reading_checkpoint_heading_text, a.reading_checkpoint_updated_at,

@@ -21,9 +21,10 @@ export const SINGLE_KEY_SHORTCUTS_CHANGE_EVENT =
   'feed-me-maybe:single-key-shortcuts-change';
 export const G_CHORD_TIMEOUT_MS = 1000;
 
-const MENU_SELECTOR = '[data-article-overflow], [data-reader-more]';
+const MENU_SELECTOR =
+  '[data-article-overflow], [data-reader-more], [data-reader-snooze]';
 const OPEN_MENU_DOCUMENT_SELECTOR =
-  '[data-article-overflow][open], [data-reader-more][open]';
+  '[data-article-overflow][open], [data-reader-more][open], [data-reader-snooze][open]';
 const MODIFIER_ONLY_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta']);
 
 export type ShortcutKeyEvent = {

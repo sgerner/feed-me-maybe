@@ -1,5 +1,5 @@
 export type FeedPreviewFormat =
-  'rss' | 'atom' | 'json' | 'reddit' | 'web_scrape';
+  'rss' | 'atom' | 'json' | 'hfeed' | 'reddit' | 'web_scrape';
 
 export type FeedPreviewSampleItem = {
   title: string;

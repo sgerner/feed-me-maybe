@@ -1,3 +1,4 @@
+import { normalizeArticleTagLabel } from '../article-tags';
 import { normalizeCategory } from '../category';
 import {
   parseHistoryDateRange,
@@ -40,6 +41,7 @@ const ALLOWED_RETURN_STREAM_PATHS = new Set([
   '/recovery',
   '/today',
   '/feeds',
+  '/highlights',
 ]);
 
 export function validateOfflineReturnPath(rawFrom: string | null): string {
@@ -228,6 +230,7 @@ const OFFLINE_CAPABLE_STATIC_PATHS = new Set([
   '/feeds',
   '/digest',
   '/recovery',
+  '/highlights',
 ]);
 
 export function isOfflineCapableRoutePath(pathname: string): boolean {
@@ -257,6 +260,7 @@ export function buildOfflineDataEnvelope(
   const isFeedsListRoute = routePath === '/feeds';
   const isDigestRoute = routePath === '/digest';
   const isRecoveryRoute = routePath === '/recovery';
+  const isHighlightsRoute = routePath === '/highlights';
 
   let decodedFeedId = '';
   if (feedDetailMatch) {
@@ -526,6 +530,24 @@ export function buildOfflineDataEnvelope(
     };
   } else if (isRecoveryRoute) {
     pageNode = null;
+  } else if (isHighlightsRoute) {
+    const q = (url.searchParams.get('q') ?? '').trim();
+    const feedId = (url.searchParams.get('feedId') ?? '').trim();
+    const tag = normalizeArticleTagLabel(url.searchParams.get('tag') ?? '');
+    pageNode = {
+      type: 'data',
+      data: flattenDevalueData({
+        highlights: [],
+        total: 0,
+        hasMore: false,
+        nextCursor: null,
+        filters: { q, feedId, tag },
+        feeds: [],
+        tags: [],
+        offlineFallback: true,
+      }),
+      uses: { url: 1 },
+    };
   } else if (feedDetailMatch) {
     const showHiddenContent = url.searchParams.get('showHidden') === '1';
     const rawUnread = url.searchParams.get('unread');

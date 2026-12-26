@@ -228,6 +228,11 @@ function buildClientArticlePayload(
     feed_open_mode: article.feed_open_mode,
     published_at: article.published_at,
     fetched_at: article.fetched_at,
+    snoozed_until:
+      typeof article.snoozed_until === 'number' &&
+      Number.isFinite(article.snoozed_until)
+        ? article.snoozed_until
+        : null,
     content_updated_at:
       typeof article.content_updated_at === 'number' &&
       Number.isFinite(article.content_updated_at)
@@ -675,7 +680,7 @@ export const load: PageServerLoad = async ({
            a.enclosure_length, a.enclosure_duration_seconds,
            a.external_url, a.comments_url, a.language, a.categories,
            a.published_at, a.fetched_at, a.read, a.read_at, a.saved,
-           a.hidden, a.cleared_at, a.thumbs_up, a.boosted, a.thumbs_down,
+           a.hidden, a.cleared_at, a.snoozed_until, a.thumbs_up, a.boosted, a.thumbs_down,
            a.rejected, a.state_version, a.created_at,
            f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
            f.category as feed_category, f.language as feed_language,
@@ -802,7 +807,7 @@ export const load: PageServerLoad = async ({
   // any `hide_on_open` state are already committed before extraction runs.
   const readerState = db
     .prepare(
-      'SELECT read, read_at, saved, hidden, thumbs_up, thumbs_down, rejected, cleared_at, state_version, boosted FROM articles WHERE id = ?',
+      'SELECT read, read_at, saved, hidden, snoozed_until, thumbs_up, thumbs_down, rejected, cleared_at, state_version, boosted FROM articles WHERE id = ?',
     )
     .get(params.id);
   if (readerState) Object.assign(article, readerState);

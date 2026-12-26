@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import {
@@ -7,7 +7,14 @@
     normalizeArticleTagLabel,
     type UserTagSummary,
   } from '#lib/article-tags.ts';
-  import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    DEFAULT_CSRF_FETCH_TIMEOUT_MS,
+    fetchWithCsrf,
+  } from '#lib/client/csrf.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+  } from '#lib/client/session-auth.ts';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
@@ -17,6 +24,7 @@
     type HighlightListResult,
     type HighlightWithArticle,
   } from '#lib/utils/article-highlights.ts';
+  import { focusElement, focusFirstAvailable } from '#lib/utils/focus.ts';
   import { syncSelectElementValue } from '#lib/utils/reader-tts.ts';
 
   let {
@@ -34,9 +42,11 @@
       };
       feeds: HighlightFeedOption[];
       tags: UserTagSummary[];
+      offlineFallback?: boolean;
     };
   } = $props();
 
+  let pageEl = $state<HTMLDivElement | null>(null);
   let highlights = $state<HighlightWithArticle[]>(
     untrack(() => [...data.highlights]),
   );
@@ -51,6 +61,31 @@
   let noteDraft = $state('');
   let savingId = $state<string | null>(null);
   let deletingId = $state<string | null>(null);
+  let browserOffline = $state(
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
+
+  onMount(() => {
+    const syncOnlineState = () => {
+      browserOffline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+    };
+    const handleOffline = () => {
+      browserOffline = true;
+    };
+    const handleOnline = () => {
+      browserOffline = false;
+    };
+    syncOnlineState();
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  });
+
+  const isOffline = $derived(Boolean(data.offlineFallback) || browserOffline);
 
   $effect(() => {
     highlights = [...data.highlights];
@@ -83,6 +118,36 @@
     return `/api/highlights?${params.toString()}`;
   });
 
+  const returnPath = $derived.by(() => {
+    const params = new SvelteURLSearchParams();
+    if (activeFilters.q) params.set('q', activeFilters.q);
+    if (activeFilters.feedId) params.set('feedId', activeFilters.feedId);
+    if (activeFilters.tag) params.set('tag', activeFilters.tag);
+    const queryString = params.toString();
+    return queryString ? `/highlights?${queryString}` : '/highlights';
+  });
+
+  function isTimeoutError(err: unknown): boolean {
+    return (
+      typeof err === 'object' &&
+      err !== null &&
+      'name' in err &&
+      (err.name === 'TimeoutError' || err.name === 'AbortError')
+    );
+  }
+
+  function findHighlightCard(id: string): HTMLLIElement | null {
+    if (!pageEl) return null;
+    for (const card of pageEl.querySelectorAll<HTMLLIElement>(
+      '[data-highlight-card]',
+    )) {
+      if (card.getAttribute('data-highlight-card') === id) {
+        return card;
+      }
+    }
+    return null;
+  }
+
   const subtitleText = $derived.by(() => {
     if (total === 0) {
       return hasActiveFilters
@@ -112,6 +177,7 @@
     feedId?: string;
     tag?: string;
   }): void {
+    if (isOffline) return;
     const params = new SvelteURLSearchParams();
     const q = (next.q ?? keywordInput).trim();
     const feedId = (next.feedId ?? selectedFeedId).trim();
@@ -128,6 +194,7 @@
 
   function handleFilterSubmit(event: SubmitEvent): void {
     event.preventDefault();
+    if (isOffline) return;
     navigateWithFilters({
       q: keywordInput,
       feedId: selectedFeedId,
@@ -136,36 +203,63 @@
   }
 
   function handleFeedChange(event: Event): void {
+    if (isOffline) return;
     const target = event.currentTarget as HTMLSelectElement;
     selectedFeedId = target.value;
     navigateWithFilters({ feedId: selectedFeedId });
   }
 
   function handleTagChange(event: Event): void {
+    if (isOffline) return;
     const target = event.currentTarget as HTMLSelectElement;
     selectedTag = target.value;
     navigateWithFilters({ tag: selectedTag });
   }
 
   function clearFilters(): void {
+    if (isOffline) return;
     keywordInput = '';
     selectedFeedId = '';
     selectedTag = '';
     void goto('/highlights', { replace: true, reset: false });
   }
 
-  function startEditing(item: HighlightWithArticle): void {
+  async function startEditing(item: HighlightWithArticle): Promise<void> {
+    if (isOffline) {
+      addToast('Cannot edit highlights while offline.', 'error');
+      return;
+    }
     editingId = item.id;
     noteDraft = item.note;
+    await tick();
+    focusElement(
+      () =>
+        findHighlightCard(item.id)?.querySelector<HTMLTextAreaElement>(
+          '[data-highlight-note-input]',
+        ) ?? null,
+    );
   }
 
-  function cancelEditing(): void {
+  async function cancelEditing(): Promise<void> {
+    const previousEditingId = editingId;
     editingId = null;
     noteDraft = '';
+    if (!previousEditingId) return;
+    await tick();
+    focusElement(
+      () =>
+        findHighlightCard(previousEditingId)?.querySelector<HTMLButtonElement>(
+          '[data-edit-note]',
+        ) ?? null,
+    );
   }
 
   async function saveNote(item: HighlightWithArticle): Promise<void> {
     if (savingId) return;
+    if (isOffline) {
+      addToast('Cannot save note while offline.', 'error');
+      return;
+    }
     savingId = item.id;
     try {
       const response = await fetchWithCsrf(
@@ -174,9 +268,13 @@
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ note: noteDraft }),
-          timeoutMs: null,
         },
       );
+      if (response.status === 401) {
+        markSessionExpired();
+        addToast('Session expired — please sign in again.', 'error');
+        return;
+      }
       const body = (await response.json().catch(() => null)) as {
         highlight?: ArticleHighlight;
         error?: string;
@@ -185,6 +283,7 @@
         addToast(body?.error || 'Unable to save note', 'error');
         return;
       }
+      clearSessionExpired();
       const updated = body.highlight;
       highlights = highlights.map((entry) =>
         entry.id === updated.id
@@ -194,8 +293,20 @@
       editingId = null;
       noteDraft = '';
       addToast(updated.note ? 'Note saved' : 'Note cleared', 'success');
-    } catch {
-      addToast('Unable to save note', 'error');
+      await tick();
+      focusElement(
+        () =>
+          findHighlightCard(item.id)?.querySelector<HTMLButtonElement>(
+            '[data-edit-note]',
+          ) ?? null,
+      );
+    } catch (err) {
+      addToast(
+        isTimeoutError(err)
+          ? 'Request timed out while saving note. Please try again.'
+          : 'Unable to save note',
+        'error',
+      );
     } finally {
       savingId = null;
     }
@@ -203,15 +314,23 @@
 
   async function deleteHighlight(item: HighlightWithArticle): Promise<void> {
     if (deletingId) return;
+    if (isOffline) {
+      addToast('Cannot delete highlight while offline.', 'error');
+      return;
+    }
     deletingId = item.id;
     try {
       const response = await fetchWithCsrf(
         `/api/articles/${encodeURIComponent(item.articleId)}/highlights/${encodeURIComponent(item.id)}`,
         {
           method: 'DELETE',
-          timeoutMs: null,
         },
       );
+      if (response.status === 401) {
+        markSessionExpired();
+        addToast('Session expired — please sign in again.', 'error');
+        return;
+      }
       const body = (await response.json().catch(() => null)) as {
         deleted?: boolean;
         error?: string;
@@ -220,6 +339,16 @@
         addToast(body?.error || 'Unable to delete highlight', 'error');
         return;
       }
+      clearSessionExpired();
+      const deletedIndex = highlights.findIndex(
+        (entry) => entry.id === item.id,
+      );
+      const nextHighlightId =
+        deletedIndex >= 0
+          ? (highlights[deletedIndex + 1]?.id ??
+            highlights[deletedIndex - 1]?.id ??
+            null)
+          : null;
       highlights = highlights.filter((entry) => entry.id !== item.id);
       total = Math.max(0, total - 1);
       if (editingId === item.id) {
@@ -227,8 +356,27 @@
         noteDraft = '';
       }
       addToast('Highlight deleted', 'success');
-    } catch {
-      addToast('Unable to delete highlight', 'error');
+      await tick();
+      focusFirstAvailable([
+        () =>
+          nextHighlightId
+            ? (findHighlightCard(nextHighlightId)?.querySelector<HTMLElement>(
+                '[data-highlight-article-link], [data-edit-note], [data-delete-highlight]',
+              ) ?? null)
+            : null,
+        () =>
+          pageEl?.querySelector<HTMLButtonElement>('[data-reset-filters]') ??
+          null,
+        () =>
+          pageEl?.querySelector<HTMLElement>('[data-highlights-empty]') ?? null,
+      ]);
+    } catch (err) {
+      addToast(
+        isTimeoutError(err)
+          ? 'Request timed out while deleting highlight. Please try again.'
+          : 'Unable to delete highlight',
+        'error',
+      );
     } finally {
       deletingId = null;
     }
@@ -236,6 +384,10 @@
 
   async function loadMore(): Promise<void> {
     if (loadingMore || !hasMore || !nextCursor) return;
+    if (isOffline) {
+      addToast('Cannot load more highlights while offline.', 'error');
+      return;
+    }
     loadingMore = true;
     try {
       const params = new SvelteURLSearchParams();
@@ -243,11 +395,19 @@
       if (activeFilters.q) params.set('q', activeFilters.q);
       if (activeFilters.feedId) params.set('feedId', activeFilters.feedId);
       if (activeFilters.tag) params.set('tag', activeFilters.tag);
-      const response = await fetch(`/api/highlights?${params.toString()}`);
+      const response = await fetch(`/api/highlights?${params.toString()}`, {
+        signal: AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS),
+      });
+      if (response.status === 401) {
+        markSessionExpired();
+        addToast('Session expired — please sign in again.', 'error');
+        return;
+      }
       if (!response.ok) {
         addToast('Unable to load more highlights', 'error');
         return;
       }
+      clearSessionExpired();
       const payload = (await response.json()) as HighlightListResult;
       const existingIds = new Set(highlights.map((item) => item.id));
       const appended = payload.highlights.filter(
@@ -257,8 +417,13 @@
       total = payload.total;
       hasMore = payload.hasMore;
       nextCursor = payload.nextCursor;
-    } catch {
-      addToast('Unable to load more highlights', 'error');
+    } catch (err) {
+      addToast(
+        isTimeoutError(err)
+          ? 'Request timed out while loading more highlights. Please try again.'
+          : 'Unable to load more highlights',
+        'error',
+      );
     } finally {
       loadingMore = false;
     }
@@ -269,10 +434,10 @@
   <title>Highlights - Feed Me Maybe</title>
 </svelte:head>
 
-<div class="mx-auto max-w-4xl">
+<div class="mx-auto max-w-4xl" bind:this={pageEl}>
   <StreamHeader eyebrow="Notebook" title="Highlights" subtitle={subtitleText}>
     {#snippet actions()}
-      {#if total > 0}
+      {#if total > 0 && !isOffline}
         <a
           href={exportHref}
           download="highlights.md"
@@ -325,6 +490,20 @@
     {/snippet}
   </StreamHeader>
 
+  {#if isOffline}
+    <div
+      role="status"
+      data-highlights-offline-notice
+      class="glass-card mb-6 rounded-xl border border-warning-500/30 bg-warning-500/10 px-4 py-3 text-sm text-surface-100"
+    >
+      <p class="font-semibold text-warning-200">You are offline</p>
+      <p class="mt-0.5 text-xs text-surface-300">
+        Highlights require a connection. Filtering, editing, deleting, loading
+        more, and Markdown export are disabled until you reconnect.
+      </p>
+    </div>
+  {/if}
+
   <form
     class="glass-card mb-6 flex flex-col gap-3 rounded-xl p-4 sm:flex-row sm:flex-wrap sm:items-end"
     onsubmit={handleFilterSubmit}
@@ -341,6 +520,7 @@
         id="highlights-keyword-filter"
         type="search"
         bind:value={keywordInput}
+        disabled={isOffline}
         placeholder="Search quotes, notes, or titles..."
         class="input w-full rounded-lg border border-white/10 bg-surface-950/60 px-3 py-2 text-sm text-surface-50 placeholder:text-surface-400"
       />
@@ -355,6 +535,7 @@
       </label>
       <select
         id="highlights-feed-filter"
+        disabled={isOffline}
         use:syncSelectElementValue={{
           value: selectedFeedId,
           count: data.feeds.length,
@@ -380,6 +561,7 @@
       </label>
       <select
         id="highlights-tag-filter"
+        disabled={isOffline}
         use:syncSelectElementValue={{
           value: selectedTag,
           count: data.tags.length,
@@ -403,6 +585,8 @@
     <div class="flex items-center gap-2">
       <button
         type="submit"
+        data-highlights-filter-submit
+        disabled={isOffline}
         class="btn preset-filled-primary-500 h-9 rounded-lg px-4 text-xs font-semibold"
       >
         Filter
@@ -410,6 +594,8 @@
       {#if hasActiveFilters}
         <button
           type="button"
+          data-highlights-clear-filters
+          disabled={isOffline}
           onclick={clearFilters}
           class="btn preset-tonal h-9 rounded-lg px-3 text-xs font-medium"
         >
@@ -422,6 +608,7 @@
   {#if highlights.length === 0}
     <section
       data-highlights-empty
+      tabindex="-1"
       class="glass-card rounded-xl px-6 py-12 text-center"
     >
       <h2 class="text-base font-semibold text-surface-100">
@@ -440,6 +627,8 @@
       {#if hasActiveFilters}
         <button
           type="button"
+          data-reset-filters
+          disabled={isOffline}
           onclick={clearFilters}
           class="btn preset-tonal mt-4 h-9 rounded-full px-4 text-xs font-semibold"
         >
@@ -476,7 +665,7 @@
                 <button
                   type="button"
                   data-save-note
-                  disabled={savingId === item.id}
+                  disabled={isOffline || savingId === item.id}
                   onclick={() => void saveNote(item)}
                   class="btn preset-filled-primary-500 h-8 rounded-lg px-3 text-xs font-semibold"
                 >
@@ -486,7 +675,7 @@
                   type="button"
                   data-cancel-note
                   disabled={savingId === item.id}
-                  onclick={cancelEditing}
+                  onclick={() => void cancelEditing()}
                   class="btn preset-tonal h-8 rounded-lg px-3 text-xs font-medium"
                 >
                   Cancel
@@ -508,7 +697,7 @@
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                 <a
-                  href={`/articles/${encodeURIComponent(item.articleId)}`}
+                  href={`/articles/${encodeURIComponent(item.articleId)}?from=${encodeURIComponent(returnPath)}`}
                   data-highlight-article-link
                   class="font-semibold text-primary-300 hover:underline"
                 >
@@ -532,11 +721,14 @@
                   {#each item.articleTags as articleTag (articleTag)}
                     <button
                       type="button"
+                      data-highlight-tag-chip
+                      disabled={isOffline}
                       onclick={() => {
+                        if (isOffline) return;
                         selectedTag = articleTag;
                         navigateWithFilters({ tag: articleTag });
                       }}
-                      class="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] font-medium text-surface-200 transition hover:border-primary-400/50 hover:text-primary-200"
+                      class="inline-flex items-center justify-center rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] font-medium text-surface-200 transition hover:border-primary-400/50 hover:text-primary-200"
                     >
                       #{articleTag}
                     </button>
@@ -550,7 +742,8 @@
                 <button
                   type="button"
                   data-edit-note
-                  onclick={() => startEditing(item)}
+                  disabled={isOffline}
+                  onclick={() => void startEditing(item)}
                   class="btn preset-tonal h-8 rounded-lg px-3 text-xs font-medium"
                 >
                   {item.note ? 'Edit note' : 'Add note'}
@@ -559,7 +752,7 @@
               <button
                 type="button"
                 data-delete-highlight
-                disabled={deletingId === item.id}
+                disabled={isOffline || deletingId === item.id}
                 onclick={() => void deleteHighlight(item)}
                 class="btn preset-tonal h-8 rounded-lg px-3 text-xs font-medium text-error-300 hover:bg-error-500/15"
               >
@@ -576,7 +769,7 @@
         <button
           type="button"
           data-load-more-highlights
-          disabled={loadingMore}
+          disabled={isOffline || loadingMore}
           onclick={() => void loadMore()}
           class="btn preset-tonal h-10 rounded-full px-5 text-xs font-semibold"
         >

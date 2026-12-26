@@ -61,6 +61,7 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
       DELETE FROM article_revisions;
       DELETE FROM articles;
       DELETE FROM feeds;
+      DELETE FROM opml_subscriptions;
       DELETE FROM saved_searches;
       DELETE FROM user_preference_memory;
       DELETE FROM user_preference_memory_archive;
@@ -69,7 +70,8 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
         WHERE key IN (
           'ai_secret_key_fingerprint',
           'provider_cooldown_ai_process_secret_fingerprint',
-          'last_history_prune_at'
+          'last_history_prune_at',
+          'last_opml_sync_at'
         );
       UPDATE app_settings SET value = '0' WHERE key = 'auto_mark_read_days';
       DELETE FROM webhook_deliveries;

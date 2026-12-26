@@ -653,6 +653,7 @@ export type OpmlImportSummary = {
   added: number;
   updated: number;
   unchanged: number;
+  skippedOverflow?: number;
   errors: string[];
   warnings?: string[];
   updatedFeeds: UpdatedOpmlFeedSummary[];
@@ -660,6 +661,9 @@ export type OpmlImportSummary = {
 
 export type OpmlImportOptions = {
   selectedFeedUrls?: ReadonlyArray<string>;
+  addOnly?: boolean;
+  maxAdditions?: number;
+  defaultCategory?: string;
 };
 
 export type OpmlPreviewFeedEntry = {
@@ -1878,7 +1882,20 @@ export function importOpml(
   const db = getDb();
   const outlines = parseOpml(xml);
   const selectedUrlSet = buildSelectedFeedUrlSet(options.selectedFeedUrls);
+  const addOnly = Boolean(options.addOnly);
+  const maxAdditions =
+    typeof options.maxAdditions === 'number' &&
+    Number.isFinite(options.maxAdditions) &&
+    options.maxAdditions >= 0
+      ? Math.floor(options.maxAdditions)
+      : null;
+  const defaultCategory =
+    typeof options.defaultCategory === 'string' &&
+    options.defaultCategory.trim()
+      ? normalizeCategory(options.defaultCategory)
+      : '';
   const addedFeedIds = new Set<string>();
+  const overflowFeedUrls = new Set<string>();
   const updatedFeedIds = new Set<string>();
   const unchangedFeedIds = new Set<string>();
   const initialExistingFeeds = new Map<string, ExistingOpmlFeedRow>();
@@ -2010,6 +2027,14 @@ export function importOpml(
             const existing = feedsById.get(existingId);
             if (!existing) {
               return { status: 'skipped' };
+            }
+
+            if (addOnly) {
+              return {
+                status: 'unchanged',
+                feedId: existing.id,
+                initialRow: existing,
+              };
             }
 
             const isFullFmmOutline =
@@ -2780,6 +2805,11 @@ export function importOpml(
             };
           }
 
+          if (maxAdditions !== null && addedFeedIds.size >= maxAdditions) {
+            overflowFeedUrls.add(storedUrl);
+            return { status: 'skipped' };
+          }
+
           const id = crypto.randomUUID();
           const enabled = parseOpmlBoolean(outline.fmmEnabled, true);
           const useProxy = parseOpmlBoolean(outline.fmmUseProxy, false);
@@ -2918,7 +2948,9 @@ export function importOpml(
           const initialDescription = outline.description || '';
           const initialSiteUrl = safeHttpUrl(outline.htmlUrl) || '';
           const initialIconUrl = safeHttpUrl(outline.fmmIconUrl) || '';
-          const initialCategory = normalizeCategory(outline.category);
+          const initialCategory = normalizeCategory(
+            outline.category || defaultCategory,
+          );
           let sourceType: string;
           let sourceMetadata: string;
           if (isWebScrapeOpmlOutline(outline)) {
@@ -3114,6 +3146,7 @@ export function importOpml(
     const stubCrawlEntries: UnreadStubCrawlFeedEntry[] = [];
     const recoveredUnreadableCrawlFeedIds: string[] = [];
     const forcedFetchFeedIds: string[] = [];
+    const webScrapeConfigFetchFeedIds: string[] = [];
 
     for (const [feedId, initial] of initialExistingFeeds) {
       const final = feedsById.get(feedId);
@@ -3256,7 +3289,10 @@ export function importOpml(
           netAuthOrHeadersChanged ||
           netRecoveredUnreadableSuspension);
 
-      if (isEnabled && netFullTextEnabledNow && !netUrlChanged) {
+      if (
+        !netUrlChanged &&
+        (netWebScrapeConfigChanged || (isEnabled && netFullTextEnabledNow))
+      ) {
         etagResetFeedIds.push(feedId);
       }
 
@@ -3359,7 +3395,11 @@ export function importOpml(
             netResumedSuspended) &&
           isEnabled
         ) {
-          forcedFetchFeedIds.push(feedId);
+          if (netWebScrapeConfigChanged) {
+            webScrapeConfigFetchFeedIds.push(feedId);
+          } else {
+            forcedFetchFeedIds.push(feedId);
+          }
           shouldWakePoller = true;
         }
       }
@@ -3474,6 +3514,7 @@ export function importOpml(
       ...addedDisabledFeedIds,
       ...disabledCancelFeedIds,
       ...netDisabledFeedIds,
+      ...webScrapeConfigFetchFeedIds,
     ];
     if (allActiveLogCancelIds.length > 0) {
       cancelActiveFetchLogsForFeeds(allActiveLogCancelIds, reconcileNow, db);
@@ -3553,6 +3594,14 @@ export function importOpml(
         db,
       });
     }
+    if (webScrapeConfigFetchFeedIds.length > 0) {
+      enqueueFeedFetchBatch(webScrapeConfigFetchFeedIds, {
+        force: true,
+        supersedeProcessing: true,
+        now: reconcileNow,
+        db,
+      });
+    }
 
     if (needsResumeReconcile.size > 0) {
       reconcileResumedFeeds([...needsResumeReconcile], {
@@ -3572,22 +3621,66 @@ export function importOpml(
   const added = addedFeedIds.size;
   const updated = updatedFeedIds.size;
   const unchanged = unchangedFeedIds.size;
+  const skippedOverflow = overflowFeedUrls.size;
+  if (skippedOverflow > 0 && maxAdditions !== null) {
+    warnings.push(
+      `Skipped ${skippedOverflow} additional ${skippedOverflow === 1 ? 'feed' : 'feeds'} because this sync reached the limit of ${maxAdditions} new feeds per sync.`,
+    );
+  }
 
   return {
     imported: added + updated,
     added,
     updated,
     unchanged,
+    ...(skippedOverflow > 0 ? { skippedOverflow } : {}),
     errors,
     ...(warnings.length > 0 ? { warnings } : {}),
     updatedFeeds: [...updatedFeedMap.values()],
   };
 }
 
+export function extractOpmlDocumentTitle(xml: string): string {
+  const trimmed = xml.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return '';
+  try {
+    const normalizedXml = normalizeOpmlXml(trimmed);
+    const document = new DOMParser().parseFromString(
+      normalizedXml,
+      'text/xml',
+    ) as unknown as Element;
+    const rootElement = Array.from(document.children ?? []).find(
+      (el) => el.localName.toLowerCase() === 'opml',
+    );
+    if (!rootElement) return '';
+    const headElement = Array.from(rootElement.children).find(
+      (el) => el.localName.toLowerCase() === 'head',
+    );
+    if (!headElement) return '';
+    const titleElement = Array.from(headElement.children).find(
+      (el) => el.localName.toLowerCase() === 'title',
+    );
+    const rawTitle = titleElement?.textContent?.trim() ?? '';
+    return rawTitle
+      ? sanitizeOpmlTitle(decodeHtmlEntities(rawTitle)).trim()
+      : '';
+  } catch {
+    return '';
+  }
+}
+
+export type RemoteOpmlFetchOptions = {
+  etag?: string | null;
+  lastModified?: string | null;
+};
+
 export type RemoteOpmlFetchResult = {
   xml: string;
   resolvedUrl: string;
   discoveredFromUrl?: string;
+  notModified?: boolean;
+  etag?: string | null;
+  lastModified?: string | null;
 };
 
 const MAX_REMOTE_BLOGROLL_CANDIDATES = 5;
@@ -3654,6 +3747,7 @@ function classifyLeadingDocumentKind(
 
 export async function fetchRemoteOpmlWithSource(
   rawUrl: string,
+  options?: RemoteOpmlFetchOptions,
 ): Promise<RemoteOpmlFetchResult> {
   const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
   if (!trimmed) {
@@ -3662,16 +3756,29 @@ export async function fetchRemoteOpmlWithSource(
 
   const normalizedUrl = normalizeExplicitFeedUriOrHandle(trimmed);
   const safeLabel = redactSecrets(redactUrlCredentials(trimmed));
+  const requestHeaders: Record<string, string> = {
+    Accept:
+      'text/x-opml, application/xml, text/xml, application/rss+xml, application/atom+xml, text/html;q=0.9, text/plain;q=0.8, */*;q=0.7',
+    'User-Agent': BROWSER_USER_AGENT,
+  };
+  const ifNoneMatch =
+    typeof options?.etag === 'string' ? options.etag.trim() : '';
+  if (ifNoneMatch) {
+    requestHeaders['If-None-Match'] = ifNoneMatch;
+  }
+  const ifModifiedSince =
+    typeof options?.lastModified === 'string'
+      ? options.lastModified.trim()
+      : '';
+  if (ifModifiedSince) {
+    requestHeaders['If-Modified-Since'] = ifModifiedSince;
+  }
 
   try {
     const { response } = await fetchSafe(
       normalizedUrl,
       {
-        headers: {
-          Accept:
-            'text/x-opml, application/xml, text/xml, application/rss+xml, application/atom+xml, text/html;q=0.9, text/plain;q=0.8, */*;q=0.7',
-          'User-Agent': BROWSER_USER_AGENT,
-        },
+        headers: requestHeaders,
         signal: AbortSignal.timeout(15_000),
       },
       {
@@ -3679,6 +3786,19 @@ export async function fetchRemoteOpmlWithSource(
         maxRedirects: DEFAULT_MAX_REDIRECTS,
       },
     );
+
+    if (response.status === 304) {
+      await response.body?.cancel();
+      const finalUrl = response.url || normalizedUrl;
+      return {
+        xml: '',
+        resolvedUrl: redactUrlCredentials(finalUrl),
+        notModified: true,
+        etag: response.headers.get('etag') ?? (ifNoneMatch || null),
+        lastModified:
+          response.headers.get('last-modified') ?? (ifModifiedSince || null),
+      };
+    }
 
     if (!response.ok) {
       await response.body?.cancel();
@@ -3689,6 +3809,8 @@ export async function fetchRemoteOpmlWithSource(
 
     const contentType = response.headers.get('content-type') || '';
     const finalUrl = response.url || normalizedUrl;
+    const responseEtag = response.headers.get('etag');
+    const responseLastModified = response.headers.get('last-modified');
     const text = await readResponseText(
       response,
       MAX_FEED_RESPONSE_BYTES,
@@ -3700,6 +3822,8 @@ export async function fetchRemoteOpmlWithSource(
       return {
         xml: text,
         resolvedUrl: redactUrlCredentials(finalUrl),
+        etag: responseEtag,
+        lastModified: responseLastModified,
       };
     }
 
@@ -3795,6 +3919,8 @@ export async function fetchRemoteOpmlWithSource(
                 candidateResponse.url || candidateUrl,
               ),
               discoveredFromUrl: redactUrlCredentials(finalUrl),
+              etag: candidateResponse.headers.get('etag'),
+              lastModified: candidateResponse.headers.get('last-modified'),
             };
           }
         } catch (candidateErr: unknown) {

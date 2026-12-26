@@ -50,6 +50,9 @@ describe('offline data-envelope synthesis', () => {
     expect(validateOfflineReturnPath('/feeds/feed%20alpha?unread=1')).toBe(
       '/feeds/feed%20alpha?unread=1',
     );
+    expect(validateOfflineReturnPath('/highlights?q=focus&tag=Reading')).toBe(
+      '/highlights?q=focus&tag=Reading',
+    );
     expect(validateOfflineReturnPath('https://evil.example/inbox')).toBe('/');
     expect(validateOfflineReturnPath('//evil.example/inbox')).toBe('/');
     expect(validateOfflineReturnPath('/settings')).toBe('/');
@@ -324,6 +327,26 @@ describe('offline data-envelope synthesis', () => {
       feeds: [],
       userId: 'reader-scope',
       initialSubscribeUrl: '',
+      offlineFallback: true,
+    });
+
+    const highlightsEnvelope = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/highlights/__data.json?q=%20focus%20&feedId=feed-1&tag=Deep%20%20Work',
+      ),
+      { scope: 'reader-scope' },
+    );
+    expect(highlightsEnvelope).not.toBeNull();
+    expect(
+      devalue.unflatten(highlightsEnvelope!.nodes[1]!.data as unknown[]),
+    ).toEqual({
+      highlights: [],
+      total: 0,
+      hasMore: false,
+      nextCursor: null,
+      filters: { q: 'focus', feedId: 'feed-1', tag: 'Deep Work' },
+      feeds: [],
+      tags: [],
       offlineFallback: true,
     });
 

@@ -888,6 +888,8 @@ export type ReaderQueueMutationAction =
   | 'unthumbs_up'
   | 'thumbs_down'
   | 'boost'
+  | 'snooze'
+  | 'unsnooze'
   | 'reading_checkpoint';
 
 /**

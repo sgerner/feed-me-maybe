@@ -13,10 +13,13 @@ import {
 } from './toggle-button';
 import {
   applyDomSearchHighlights,
+  applyDomSearchHighlightsWithMatches,
   clearDomSearchHighlights,
   extractQueryFromStreamOrigin,
   getReaderHighlightTermsFromOrigin,
+  READER_HIGHLIGHT_ACTIVE_ATTR,
   READER_HIGHLIGHT_ATTR,
+  setActiveDomSearchHighlight,
 } from './search-highlights';
 
 describe('reader DOM search highlights', () => {
@@ -223,5 +226,73 @@ describe('reader DOM search highlights', () => {
       expect(contract.ariaLabel).toBe('Exclude Systems Daily from search');
       expect(contract.visibleText).toBeNull();
     }
+  });
+
+  it('returns ordered match elements and counts across title, author, and body and toggles active match attribute', () => {
+    const { document } = parseHTML(
+      `<!doctype html><html><body>
+        <h1 id="title-el">Quantum Computing Roadmap</h1>
+        <span id="author-el">Dr. Quantum Lovelace</span>
+        <div id="body-el">
+          <p>First mention of quantum hardware.</p>
+          <p>Second mention of <em>Quantum</em> algorithms and quantum error correction.</p>
+        </div>
+      </body></html>`,
+    );
+
+    const titleEl = document.getElementById('title-el')!;
+    const authorEl = document.getElementById('author-el')!;
+    const bodyEl = document.getElementById('body-el')!;
+
+    const titleResult = applyDomSearchHighlightsWithMatches(titleEl, [
+      'quantum',
+    ]);
+    const authorResult = applyDomSearchHighlightsWithMatches(authorEl, [
+      'quantum',
+    ]);
+    const bodyResult = applyDomSearchHighlightsWithMatches(bodyEl, ['quantum']);
+
+    expect(titleResult.count).toBe(1);
+    expect(authorResult.count).toBe(1);
+    expect(bodyResult.count).toBe(3);
+
+    const allMatches = [
+      ...titleResult.matches,
+      ...authorResult.matches,
+      ...bodyResult.matches,
+    ];
+    expect(allMatches.map((el) => el.textContent)).toEqual([
+      'Quantum',
+      'Quantum',
+      'quantum',
+      'Quantum',
+      'quantum',
+    ]);
+
+    const firstActive = setActiveDomSearchHighlight(allMatches, 0);
+    expect(firstActive).toBe(allMatches[0]);
+    expect(allMatches[0].getAttribute(READER_HIGHLIGHT_ACTIVE_ATTR)).toBe(
+      'true',
+    );
+    expect(allMatches[1].getAttribute(READER_HIGHLIGHT_ACTIVE_ATTR)).toBeNull();
+
+    const thirdActive = setActiveDomSearchHighlight(allMatches, 2);
+    expect(thirdActive).toBe(allMatches[2]);
+    expect(allMatches[0].getAttribute(READER_HIGHLIGHT_ACTIVE_ATTR)).toBeNull();
+    expect(allMatches[2].getAttribute(READER_HIGHLIGHT_ACTIVE_ATTR)).toBe(
+      'true',
+    );
+
+    titleResult.cleanup();
+    authorResult.cleanup();
+    bodyResult.cleanup();
+    expect(
+      document.querySelectorAll(`mark[${READER_HIGHLIGHT_ATTR}]`),
+    ).toHaveLength(0);
+
+    // Empty terms or null root return empty results cleanly
+    const emptyResult = applyDomSearchHighlightsWithMatches(null, ['quantum']);
+    expect(emptyResult.count).toBe(0);
+    expect(emptyResult.matches).toEqual([]);
   });
 });
