@@ -16912,6 +16912,8 @@ describe('feed job queue', () => {
         cause: new ProviderHttpError(
           'AI provider catalog (models.dev) is temporarily unreachable.',
           503,
+          undefined,
+          { activateCooldown: true },
         ),
       }),
     );

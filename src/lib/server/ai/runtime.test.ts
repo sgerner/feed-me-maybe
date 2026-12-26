@@ -255,6 +255,9 @@ describe('AI runtime configuration', () => {
     expect(
       (outageError as InstanceType<typeof ProviderHttpError>).permanent,
     ).toBe(false);
+    expect(
+      (outageError as InstanceType<typeof ProviderHttpError>).activateCooldown,
+    ).toBe(true);
 
     db.prepare(
       'UPDATE provider_configs SET custom_base_url = ?, model_id = ? WHERE id = ?',

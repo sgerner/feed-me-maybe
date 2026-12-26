@@ -107,7 +107,8 @@ async function runSummarizeFlight(
 
     if (
       providerError &&
-      [400, 401, 402, 403, 404, 429, 503].includes(providerError.status) &&
+      ([400, 401, 402, 403, 404, 429].includes(providerError.status) ||
+        providerError.activateCooldown) &&
       getAiConfigRevision(db) === requestStartedRevision
     ) {
       retryAt = Math.min(
@@ -121,7 +122,7 @@ async function runSummarizeFlight(
     const status =
       providerError?.status === 429
         ? 429
-        : providerError?.status === 503
+        : providerError?.status === 503 && providerError.activateCooldown
           ? 503
           : providerError && [401, 402, 403].includes(providerError.status)
             ? 502
