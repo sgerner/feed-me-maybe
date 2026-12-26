@@ -544,6 +544,7 @@
     autoSaveRules: string;
   } | null>(null);
   let filterPreviewTriggerEl = $state<HTMLButtonElement | null>(null);
+  let filterPreviewRequest = 0;
   const filterPreviewStale = $derived(
     filterPreviewResult !== null &&
       filterPreviewSnapshot !== null &&
@@ -1451,6 +1452,8 @@
       filterPreviewResult = null;
       filterPreviewError = '';
       filterPreviewSnapshot = null;
+      filterPreviewLoading = false;
+      filterPreviewRequest += 1;
       showSettings = pageStore.url?.searchParams?.get('settings') === '1';
     } else {
       untrack(() => {
@@ -2945,6 +2948,7 @@
       markReadRules,
       autoSaveRules,
     };
+    const request = ++filterPreviewRequest;
     filterPreviewOpen = true;
     filterPreviewLoading = true;
     filterPreviewError = '';
@@ -2964,6 +2968,8 @@
       );
       const data = (await res.json().catch(() => null)) as
         (FilterRulePreviewResponse & { error?: string; field?: string }) | null;
+      // The reader moved to another feed while this was in flight.
+      if (request !== filterPreviewRequest) return;
       if (res.status === 401) {
         markSessionExpired();
         sessionExpired = true;
@@ -2996,13 +3002,16 @@
       filterPreviewResult = data;
       filterPreviewSnapshot = snapshot;
     } catch {
+      if (request !== filterPreviewRequest) return;
       filterPreviewResult = null;
       filterPreviewError = 'Could not preview filter rules.';
     } finally {
-      filterPreviewLoading = false;
-      await tick();
-      if (!unmounted) {
-        focusGuard.retain();
+      if (request === filterPreviewRequest) {
+        filterPreviewLoading = false;
+        await tick();
+        if (!unmounted) {
+          focusGuard.retain();
+        }
       }
     }
   }
@@ -5481,6 +5490,7 @@
             emptyMessage="This feed has no recent stored articles yet. Refresh this feed to test rules against stored items."
             onClose={() => {
               filterPreviewOpen = false;
+              filterPreviewTriggerEl?.focus();
             }}
           />
         </div>

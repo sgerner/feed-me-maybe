@@ -49,10 +49,21 @@
       case 'auto_saved':
         return 'border-[var(--fmm-success-border)] bg-[var(--fmm-success-bg)] text-[var(--fmm-success-fg)]';
       case 'marked_read':
-        return 'border-[var(--fmm-rule)] bg-[var(--fmm-surface-muted)] text-[var(--fmm-ink-muted)]';
+        return 'border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] text-[var(--fmm-ink-muted)]';
     }
   }
+
+  const announcement = $derived.by(() => {
+    if (!open || error) return '';
+    if (loading) return 'Testing rules against recent stored articles…';
+    if (!result) return '';
+    if (stale) return 'Preview is outdated.';
+    if (result.evaluatedCount === 0) return emptyMessage;
+    return `Preview ready: ${result.totalMatched} of ${result.evaluatedCount} recent articles matched.`;
+  });
 </script>
+
+<p class="sr-only" role="status">{announcement}</p>
 
 {#if open}
   <div
@@ -80,9 +91,7 @@
 
     {#if stale && result}
       <p
-        class="rounded-none border border-[var(--fmm-warning-border,var(--fmm-rule))] bg-[var(--fmm-warning-bg,var(--fmm-surface-muted))] px-3 py-2 text-xs text-[var(--fmm-warning-fg,var(--fmm-ink))]"
-        role="status"
-        aria-live="polite"
+        class="rounded-none border border-[var(--fmm-warning-border,var(--fmm-rule))] bg-[var(--fmm-warning-bg,var(--fmm-canvas))] px-3 py-2 text-xs text-[var(--fmm-warning-fg,var(--fmm-ink))]"
       >
         Preview is outdated — rules have changed since the last test. Select
         Test rules to refresh.
@@ -94,28 +103,16 @@
         {error}
       </p>
     {:else if loading && !result}
-      <p
-        class="text-xs text-[var(--fmm-ink-muted)]"
-        role="status"
-        aria-live="polite"
-      >
+      <p class="text-xs text-[var(--fmm-ink-muted)]">
         Testing rules against recent stored articles…
       </p>
     {:else if result}
       {#if result.evaluatedCount === 0}
-        <p
-          class="text-xs text-[var(--fmm-ink-muted)]"
-          role="status"
-          aria-live="polite"
-        >
+        <p class="text-xs text-[var(--fmm-ink-muted)]">
           {emptyMessage}
         </p>
       {:else}
-        <p
-          class="text-xs text-[var(--fmm-ink-muted)]"
-          role="status"
-          aria-live="polite"
-        >
+        <p class="text-xs text-[var(--fmm-ink-muted)]">
           Evaluated <strong>{result.evaluatedCount}</strong> recent stored
           {result.evaluatedCount === 1 ? 'article' : 'articles'} (window cap:
           {result.articleLimit}).
@@ -124,7 +121,7 @@
         <dl class="grid grid-cols-2 gap-2 sm:grid-cols-5">
           <div
             class="rounded-none border p-2"
-            style="border-color: var(--fmm-rule); background: var(--fmm-surface-muted);"
+            style="border-color: var(--fmm-rule); background: var(--fmm-canvas);"
           >
             <dt class="text-[11px] text-[var(--fmm-ink-muted)]">
               Hidden (block)
@@ -135,7 +132,7 @@
           </div>
           <div
             class="rounded-none border p-2"
-            style="border-color: var(--fmm-rule); background: var(--fmm-surface-muted);"
+            style="border-color: var(--fmm-rule); background: var(--fmm-canvas);"
           >
             <dt class="text-[11px] text-[var(--fmm-ink-muted)]">
               Hidden (keep)
@@ -146,7 +143,7 @@
           </div>
           <div
             class="rounded-none border p-2"
-            style="border-color: var(--fmm-rule); background: var(--fmm-surface-muted);"
+            style="border-color: var(--fmm-rule); background: var(--fmm-canvas);"
           >
             <dt class="text-[11px] text-[var(--fmm-ink-muted)]">Auto-saved</dt>
             <dd class="mt-0.5 text-base font-semibold text-[var(--fmm-ink)]">
@@ -155,7 +152,7 @@
           </div>
           <div
             class="rounded-none border p-2"
-            style="border-color: var(--fmm-rule); background: var(--fmm-surface-muted);"
+            style="border-color: var(--fmm-rule); background: var(--fmm-canvas);"
           >
             <dt class="text-[11px] text-[var(--fmm-ink-muted)]">Marked read</dt>
             <dd class="mt-0.5 text-base font-semibold text-[var(--fmm-ink)]">
@@ -164,7 +161,7 @@
           </div>
           <div
             class="rounded-none border p-2"
-            style="border-color: var(--fmm-rule); background: var(--fmm-surface-muted);"
+            style="border-color: var(--fmm-rule); background: var(--fmm-canvas);"
           >
             <dt class="text-[11px] text-[var(--fmm-ink-muted)]">Unchanged</dt>
             <dd class="mt-0.5 text-base font-semibold text-[var(--fmm-ink)]">
@@ -220,7 +217,7 @@
                         : 'Global rule'}
                     </span>
                     <code
-                      class="max-w-56 truncate rounded-none bg-[var(--fmm-surface-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--fmm-ink)]"
+                      class="max-w-56 truncate rounded-none bg-[var(--fmm-canvas)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--fmm-ink)]"
                       title={sample.matchedRule}
                     >
                       {sample.matchedRule}

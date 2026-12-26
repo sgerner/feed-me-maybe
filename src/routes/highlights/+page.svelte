@@ -3,7 +3,7 @@
   import { cubicOut } from 'svelte/easing';
   import { fly } from 'svelte/transition';
   import { goto } from '$app/navigation';
-  import { SvelteURLSearchParams } from 'svelte/reactivity';
+  import { SvelteDate, SvelteURLSearchParams } from 'svelte/reactivity';
   import {
     normalizeArticleTagKey,
     normalizeArticleTagLabel,
@@ -488,7 +488,7 @@
     editingId = null;
     noteDraft = '';
     try {
-      const startOfToday = new Date().setHours(0, 0, 0, 0);
+      const startOfToday = new SvelteDate().setHours(0, 0, 0, 0);
       const response = await fetch(
         `/api/highlights/review?limit=5&since=${startOfToday}`,
         { signal: AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS) },

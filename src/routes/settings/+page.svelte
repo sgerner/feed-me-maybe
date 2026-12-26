@@ -1436,6 +1436,7 @@
         emptyMessage="No recent stored articles found across active feeds."
         onClose={() => {
           globalFilterPreviewOpen = false;
+          testGlobalFilterRulesButtonEl?.focus();
         }}
       />
     </div>
