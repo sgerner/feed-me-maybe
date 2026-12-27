@@ -22,9 +22,12 @@ import {
   computeTranslationContentHash,
   getCachedArticleTranslation,
   getPreferredReadingLanguage,
+  MAX_TRANSLATION_CHUNKS,
   MAX_TRANSLATION_SOURCE_CHARS,
   resolveArticleTranslationSource,
+  splitHtmlIntoTranslationChunks,
   translateArticleWithClient,
+  TranslationTooLongError,
   upsertArticleTranslation,
   type ArticleTranslationPayload,
 } from '#lib/server/ai/translation.ts';
@@ -35,6 +38,7 @@ import {
   setProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import { renderContent } from '#lib/utils/format.ts';
 import {
   normalizeBcp47Tag,
   resolveArticleLanguage,
@@ -70,6 +74,7 @@ async function runTranslateFlight(input: {
   articleId: string;
   title: string;
   bodyHtml: string;
+  baseUrl?: string;
   sourceLang: string | null;
   targetLang: string;
   contentHash: string;
@@ -97,6 +102,7 @@ async function runTranslateFlight(input: {
             input.targetLang,
             input.contentHash,
             db,
+            input.baseUrl,
           );
           if (cached) {
             return {
@@ -121,6 +127,7 @@ async function runTranslateFlight(input: {
         const translated = await translateArticleWithClient(client, {
           title: input.title,
           bodyHtml: input.bodyHtml,
+          baseUrl: input.baseUrl,
           sourceLang: input.sourceLang,
           targetLang: input.targetLang,
           signal: flightSignal,
@@ -153,6 +160,7 @@ async function runTranslateFlight(input: {
             translatedTitle: translated.translatedTitle,
             translatedHtml: translated.translatedHtml,
             model: translated.model,
+            baseUrl: input.baseUrl,
           },
           db,
         );
@@ -198,11 +206,13 @@ async function runTranslateFlight(input: {
 
     const message = sanitizeTranslateError(error);
     const status =
-      providerError?.status === 429
-        ? 429
-        : providerError?.activateCooldown
-          ? 503
-          : 502;
+      error instanceof TranslationTooLongError
+        ? error.status
+        : providerError?.status === 429
+          ? 429
+          : providerError?.activateCooldown
+            ? 503
+            : 502;
     const retryable = !isPermanentAiError(error);
 
     return {
@@ -241,6 +251,7 @@ async function runTranslateFlight(input: {
     input.targetLang,
     input.contentHash,
     db,
+    input.baseUrl,
   );
   if (stored) {
     const telemetry = observed.telemetry;
@@ -319,7 +330,7 @@ export const POST: RequestHandler = async ({
   const db = getDb();
   const article = db
     .prepare(
-      `SELECT a.id, a.title, a.summary, a.content, a.language,
+      `SELECT a.id, a.url, a.title, a.summary, a.content, a.language,
               f.language AS feed_language
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
@@ -328,6 +339,7 @@ export const POST: RequestHandler = async ({
     .get(params.id) as
     | {
         id: string;
+        url: string | null;
         title: string | null;
         summary: string | null;
         content: string | null;
@@ -340,6 +352,7 @@ export const POST: RequestHandler = async ({
     return Response.json({ error: 'Article not found' }, { status: 404 });
   }
 
+  const baseUrl = article.url?.trim() || undefined;
   const { title, bodyHtml } = resolveArticleTranslationSource(article);
   if (!hasArticleAnalysisText(article.summary, article.content) && !title) {
     return Response.json(
@@ -357,6 +370,7 @@ export const POST: RequestHandler = async ({
       targetLang,
       contentHash,
       db,
+      baseUrl,
     );
     if (cached) {
       return Response.json({
@@ -368,6 +382,17 @@ export const POST: RequestHandler = async ({
   }
 
   if (bodyHtml.length > MAX_TRANSLATION_SOURCE_CHARS) {
+    return Response.json(
+      { error: 'Article is too long to translate.', retryable: false },
+      { status: 422 },
+    );
+  }
+
+  const renderedBody = renderContent(bodyHtml, baseUrl);
+  if (
+    renderedBody.length > MAX_TRANSLATION_SOURCE_CHARS ||
+    splitHtmlIntoTranslationChunks(renderedBody).length > MAX_TRANSLATION_CHUNKS
+  ) {
     return Response.json(
       { error: 'Article is too long to translate.', retryable: false },
       { status: 422 },
@@ -412,6 +437,7 @@ export const POST: RequestHandler = async ({
     articleId: article.id,
     title,
     bodyHtml,
+    baseUrl,
     sourceLang,
     targetLang,
     contentHash,
