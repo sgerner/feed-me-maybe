@@ -2046,6 +2046,7 @@ describe('poller scheduling and startup reclaim', () => {
       expect(syncDueSpy).toHaveBeenCalledTimes(1);
       expect(syncDueSpy).toHaveBeenLastCalledWith(baseNow, {
         intervalMs: dayMs,
+        signal: expect.any(AbortSignal),
         shouldContinue: expect.any(Function),
       });
       expect(wakeWorkerSpy).toHaveBeenCalledWith({ maxJobs: 24 });
@@ -2065,6 +2066,7 @@ describe('poller scheduling and startup reclaim', () => {
       expect(syncDueSpy).toHaveBeenCalledTimes(2);
       expect(syncDueSpy).toHaveBeenLastCalledWith(baseNow + 4 * hourMs, {
         intervalMs: dayMs,
+        signal: expect.any(AbortSignal),
         shouldContinue: expect.any(Function),
       });
 
@@ -2400,6 +2402,169 @@ describe('poller scheduling and startup reclaim', () => {
       }
     } finally {
       fetchSafeSpy.mockRestore();
+    }
+  });
+
+  it('aborts in-flight background OPML fetches on stopPolling, skips post-fetch writes, and prevents overlapping syncs on restart', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds, stopPolling } = await import('./poller');
+    const networkMod = await import('#lib/server/network.ts');
+    const opmlMod = await import('#lib/server/opml.ts');
+    const opmlSubs = await import('#lib/server/opml-subscriptions.ts');
+    const db = getDb();
+    const baseNow = 1_760_500_000_000;
+
+    const opmlUrl = 'https://abort-test.example/blogroll.opml';
+    const importedFeedUrl = 'https://abort-imported.example/rss.xml';
+    const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>Abort Test</title></head><body>
+  <outline text="Abort Feed" type="rss" xmlUrl="${importedFeedUrl}" />
+</body></opml>`;
+
+    const { subscription } = await opmlSubs.createOpmlSubscription({
+      url: opmlUrl,
+      syncNow: false,
+      now: baseNow,
+    });
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 15; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    const importSpy = vi.spyOn(opmlMod, 'importOpml');
+
+    // Part 1: Abort rejects an in-flight fetch immediately without writing last_error or feeds
+    let firstSignal: AbortSignal | undefined;
+    let firstFetchEntered!: () => void;
+    const firstFetchEnteredPromise = new Promise<void>((resolve) => {
+      firstFetchEntered = resolve;
+    });
+    const abortRejectSpy = vi
+      .spyOn(networkMod, 'fetchSafe')
+      .mockImplementation((_url, init) => {
+        firstSignal = init?.signal ?? undefined;
+        firstFetchEntered();
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => {
+            reject(
+              firstSignal?.reason ??
+                new DOMException('The operation was aborted.', 'AbortError'),
+            );
+          };
+          if (firstSignal?.aborted) {
+            onAbort();
+            return;
+          }
+          firstSignal?.addEventListener('abort', onAbort, { once: true });
+        });
+      });
+
+    try {
+      stopPolling();
+      await pollFeeds(baseNow);
+      await firstFetchEnteredPromise;
+
+      expect(firstSignal).toBeDefined();
+      expect(firstSignal?.aborted).toBe(false);
+
+      stopPolling();
+      expect(firstSignal?.aborted).toBe(true);
+
+      await flushMicrotasks();
+
+      expect(importSpy).not.toHaveBeenCalled();
+      expect(
+        db.prepare('SELECT id FROM feeds WHERE url = ?').get(importedFeedUrl),
+      ).toBeUndefined();
+      const afterAbort = opmlSubs.getOpmlSubscriptionById(subscription.id);
+      expect(afterAbort?.last_synced_at).toBeNull();
+      expect(afterAbort?.last_error).toBe('');
+      const errorCount = db
+        .prepare(
+          "SELECT COUNT(*) FROM app_error_logs WHERE source = 'poller.opml-sync'",
+        )
+        .pluck()
+        .get() as number;
+      expect(errorCount).toBe(0);
+    } finally {
+      abortRejectSpy.mockRestore();
+    }
+
+    // Part 2: Post-fetch resolution race skips writes AND restart does not overlap until settled
+    let callCount = 0;
+    let secondSignal: AbortSignal | undefined;
+    let secondFetchEntered!: () => void;
+    const secondFetchEnteredPromise = new Promise<void>((resolve) => {
+      secondFetchEntered = resolve;
+    });
+    let releaseSecondFetch!: () => void;
+    const secondFetchGate = new Promise<void>((resolve) => {
+      releaseSecondFetch = resolve;
+    });
+
+    const raceSpy = vi
+      .spyOn(networkMod, 'fetchSafe')
+      .mockImplementation(async (_url, init) => {
+        callCount += 1;
+        if (callCount === 1) {
+          secondSignal = init?.signal ?? undefined;
+          secondFetchEntered();
+          await secondFetchGate;
+        }
+        return {
+          response: new Response(opmlXml, {
+            status: 200,
+            headers: { 'Content-Type': 'text/x-opml' },
+          }),
+          finalUrl: opmlUrl,
+          permanentRedirect: false,
+        };
+      });
+
+    try {
+      await pollFeeds(baseNow + 60_000);
+      await secondFetchEnteredPromise;
+      expect(callCount).toBe(1);
+      expect(secondSignal?.aborted).toBe(false);
+
+      // Stop polling while the fetch is still settling
+      stopPolling();
+      expect(secondSignal?.aborted).toBe(true);
+
+      // Restarting/polling before the aborted sync settles must not launch an overlapping pass
+      await pollFeeds(baseNow + 120_000);
+      expect(callCount).toBe(1);
+
+      // Even if the in-flight fetch resolves after stopPolling(), post-fetch writes must be skipped
+      releaseSecondFetch();
+      await flushMicrotasks();
+
+      expect(importSpy).not.toHaveBeenCalled();
+      expect(
+        db.prepare('SELECT id FROM feeds WHERE url = ?').get(importedFeedUrl),
+      ).toBeUndefined();
+      const afterRace = opmlSubs.getOpmlSubscriptionById(subscription.id);
+      expect(afterRace?.last_synced_at).toBeNull();
+      expect(afterRace?.last_error).toBe('');
+
+      // Once settled, a subsequent poll cycle runs normally and imports the feed
+      await pollFeeds(baseNow + 180_000);
+      await flushMicrotasks();
+
+      expect(callCount).toBe(2);
+      expect(importSpy).toHaveBeenCalledTimes(1);
+      expect(
+        db.prepare('SELECT id FROM feeds WHERE url = ?').get(importedFeedUrl),
+      ).toBeDefined();
+      const afterRestart = opmlSubs.getOpmlSubscriptionById(subscription.id);
+      expect(afterRestart?.last_synced_at).toBe(baseNow + 180_000);
+      expect(afterRestart?.last_error).toBe('');
+    } finally {
+      releaseSecondFetch();
+      raceSpy.mockRestore();
+      importSpy.mockRestore();
     }
   });
 });

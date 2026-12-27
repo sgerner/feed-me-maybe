@@ -42,6 +42,7 @@ let startupReclaimed = false;
 let nextHistoryPruneAt: number | null = null;
 let opmlSyncGeneration = 0;
 let activeOpmlSync: Promise<void> | null = null;
+let activeOpmlSyncController: AbortController | null = null;
 let activePollCycles = 0;
 
 export type PollCycleResult = {
@@ -83,7 +84,11 @@ export function stopPolling(): void {
   startupReclaimed = false;
   nextHistoryPruneAt = null;
   opmlSyncGeneration += 1;
-  activeOpmlSync = null;
+  if (activeOpmlSyncController) {
+    const controller = activeOpmlSyncController;
+    activeOpmlSyncController = null;
+    controller.abort();
+  }
   setFeedFetchSettledHandler(null);
   if (pollTimer) {
     clearTimeout(pollTimer);
@@ -198,8 +203,11 @@ function triggerBackgroundOpmlSync(now: number): void {
   if (activeOpmlSync) return;
   const generation = opmlSyncGeneration;
   const isCurrent = () => generation === opmlSyncGeneration;
+  const controller = new AbortController();
+  activeOpmlSyncController = controller;
   const run: Promise<void> = syncDueOpmlSubscriptions(now, {
     intervalMs: OPML_SYNC_INTERVAL_MS,
+    signal: controller.signal,
     shouldContinue: isCurrent,
   })
     .then((result) => {
@@ -209,6 +217,9 @@ function triggerBackgroundOpmlSync(now: number): void {
       if (isCurrent()) recordAppError({ source: 'poller.opml-sync', error });
     })
     .finally(() => {
+      if (activeOpmlSyncController === controller) {
+        activeOpmlSyncController = null;
+      }
       if (activeOpmlSync === run) activeOpmlSync = null;
     });
   activeOpmlSync = run;

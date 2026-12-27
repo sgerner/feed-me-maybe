@@ -9821,5 +9821,165 @@ describe('previewOpml and selective importOpml', () => {
         db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
       }
     });
+
+    it('aborts fetchRemoteOpmlWithSource on caller signal and stops blogroll candidate discovery', async () => {
+      const networkMod = await import('#lib/server/network.ts');
+      const { fetchRemoteOpmlWithSource, OpmlValidationError } =
+        await import('./opml');
+
+      // 1. Pre-aborted signal exits immediately without invoking fetchSafe
+      const preAborted = new AbortController();
+      preAborted.abort(new DOMException('Shutdown', 'AbortError'));
+      const preAbortSpy = vi.spyOn(networkMod, 'fetchSafe');
+      try {
+        await expect(
+          fetchRemoteOpmlWithSource(
+            'https://preaborted.example/blogroll.opml',
+            {
+              signal: preAborted.signal,
+            },
+          ),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+        expect(preAbortSpy).not.toHaveBeenCalled();
+      } finally {
+        preAbortSpy.mockRestore();
+      }
+
+      // 2. Abort during first blogroll candidate stops remaining candidates and rethrows abort error
+      const controller = new AbortController();
+      const requestedUrls: string[] = [];
+      const htmlPage = `<!doctype html><html><head>
+        <link rel="blogroll" type="text/x-opml" href="/cand-1.opml" />
+        <link rel="blogroll" type="text/x-opml" href="/cand-2.opml" />
+        <link rel="blogroll" type="text/x-opml" href="/cand-3.opml" />
+      </head><body>Blogroll directory</body></html>`;
+
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async (url, init) => {
+          const href = String(url);
+          requestedUrls.push(href);
+          if (href === 'https://candidates.example/') {
+            return {
+              response: new Response(htmlPage, {
+                status: 200,
+                headers: { 'Content-Type': 'text/html; charset=utf-8' },
+              }),
+              finalUrl: href,
+              permanentRedirect: false,
+            };
+          }
+          if (href === 'https://candidates.example/cand-1.opml') {
+            const sig = init?.signal ?? undefined;
+            expect(sig).toBeDefined();
+            controller.abort(new DOMException('Poller stopped', 'AbortError'));
+            expect(sig?.aborted).toBe(true);
+            throw (
+              sig?.reason ?? new DOMException('Poller stopped', 'AbortError')
+            );
+          }
+          throw new Error(`Unexpected candidate fetch after abort: ${href}`);
+        });
+
+      try {
+        let caught: unknown;
+        try {
+          await fetchRemoteOpmlWithSource('https://candidates.example/', {
+            signal: controller.signal,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeDefined();
+        expect(caught).not.toBeInstanceOf(OpmlValidationError);
+        expect((caught as Error).name).toBe('AbortError');
+        expect(requestedUrls).toEqual([
+          'https://candidates.example/',
+          'https://candidates.example/cand-1.opml',
+        ]);
+      } finally {
+        fetchSafeSpy.mockRestore();
+      }
+    });
+
+    it('skips post-fetch SQLite writes and remaining rows in syncDueOpmlSubscriptions when aborted mid-fetch', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const {
+        createOpmlSubscription,
+        getOpmlSubscriptionById,
+        syncDueOpmlSubscriptions,
+      } = await import('./opml-subscriptions');
+
+      const now = 1_760_600_000_000;
+      const url1 = 'https://cancel-mid-1.example/blogroll.opml';
+      const url2 = 'https://cancel-mid-2.example/blogroll.opml';
+      const feedUrl1 = 'https://cancel-mid-feed-1.example/rss.xml';
+      const feedUrl2 = 'https://cancel-mid-feed-2.example/rss.xml';
+
+      const { subscription: sub1 } = await createOpmlSubscription({
+        url: url1,
+        syncNow: false,
+        now,
+      });
+      const { subscription: sub2 } = await createOpmlSubscription({
+        url: url2,
+        syncNow: false,
+        now: now + 1,
+      });
+
+      const controller = new AbortController();
+      const fetchedUrls: string[] = [];
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async (url) => {
+          const href = String(url);
+          fetchedUrls.push(href);
+          // Simulate abort occurring right as the first fetch finishes
+          controller.abort();
+          return {
+            response: new Response(
+              `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>Cancelled</title></head><body>
+  <outline text="Should Not Import" type="rss" xmlUrl="${href === url1 ? feedUrl1 : feedUrl2}" />
+</body></opml>`,
+              { status: 200, headers: { 'Content-Type': 'text/x-opml' } },
+            ),
+            finalUrl: href,
+            permanentRedirect: false,
+          };
+        });
+
+      try {
+        const result = await syncDueOpmlSubscriptions(now + 10_000, {
+          concurrency: 1,
+          signal: controller.signal,
+        });
+
+        expect(result.synced).toBe(0);
+        expect(result.failed).toBe(0);
+        expect(result.added).toBe(0);
+        expect(fetchedUrls).toEqual([url1]);
+        expect(
+          db.prepare('SELECT id FROM feeds WHERE url = ?').get(feedUrl1),
+        ).toBeUndefined();
+        expect(
+          db.prepare('SELECT id FROM feeds WHERE url = ?').get(feedUrl2),
+        ).toBeUndefined();
+        expect(getOpmlSubscriptionById(sub1.id)?.last_synced_at).toBeNull();
+        expect(getOpmlSubscriptionById(sub1.id)?.last_error).toBe('');
+        expect(getOpmlSubscriptionById(sub2.id)?.last_synced_at).toBeNull();
+      } finally {
+        fetchSafeSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE id IN (?, ?)').run(
+          sub1.id,
+          sub2.id,
+        );
+        db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+          feedUrl1,
+          feedUrl2,
+        );
+      }
+    });
   });
 });

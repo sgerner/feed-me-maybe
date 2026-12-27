@@ -308,12 +308,20 @@ type SyncOpmlSubscriptionOptions = {
   now?: number;
   maxAdditions?: number;
   requireEnabled?: boolean;
+  signal?: AbortSignal;
+  shouldContinue?: () => boolean;
 };
 
 async function syncOpmlSubscriptionInternal(
   id: string,
   options: SyncOpmlSubscriptionOptions = {},
 ): Promise<OpmlSubscriptionSyncResult | null> {
+  const isCancelled = () =>
+    Boolean(options.signal?.aborted) || options.shouldContinue?.() === false;
+  if (isCancelled()) {
+    return null;
+  }
+
   const existing = getOpmlSubscriptionById(id);
   if (!existing || (options.requireEnabled && !existing.enabled)) {
     return null;
@@ -332,7 +340,12 @@ async function syncOpmlSubscriptionInternal(
     const remote = await fetchRemoteOpmlWithSource(existing.url, {
       etag: existing.etag,
       lastModified: existing.last_modified,
+      ...(options.signal ? { signal: options.signal } : {}),
     });
+
+    if (isCancelled()) {
+      return null;
+    }
 
     const active = getOpmlSubscriptionById(id);
     if (!active || (options.requireEnabled && !active.enabled)) {
@@ -423,6 +436,9 @@ async function syncOpmlSubscriptionInternal(
       errors: importResult.errors,
     };
   } catch (err: unknown) {
+    if (isCancelled()) {
+      return null;
+    }
     const active = getOpmlSubscriptionById(id);
     if (!active || (options.requireEnabled && !active.enabled)) {
       return null;
@@ -466,10 +482,23 @@ export async function syncDueOpmlSubscriptions(
     maxAdditions?: number;
     failureCooldownMs?: number;
     concurrency?: number;
-    /** Checked before each subscription so a stopped poller starts no new syncs. */
+    /** Aborts in-flight remote OPML fetches when cancelled. */
+    signal?: AbortSignal;
+    /** Checked before each subscription and post-fetch writes so a stopped poller does no further work. */
     shouldContinue?: () => boolean;
   } = {},
 ): Promise<SyncDueOpmlSubscriptionsResult> {
+  const canContinue = () =>
+    !options.signal?.aborted && (options.shouldContinue?.() ?? true);
+  if (!canContinue()) {
+    return {
+      checked: 0,
+      synced: 0,
+      notModified: 0,
+      failed: 0,
+      added: 0,
+    };
+  }
   const intervalMs = options.intervalMs ?? OPML_SUBSCRIPTION_SYNC_INTERVAL_MS;
   const failureCooldownMs =
     options.failureCooldownMs ?? OPML_SUBSCRIPTION_FAILURE_COOLDOWN_MS;
@@ -512,13 +541,17 @@ export async function syncDueOpmlSubscriptions(
   let nextIndex = 0;
   const workerCount = Math.min(concurrency, dueRows.length);
   const runWorker = async (): Promise<void> => {
-    while (nextIndex < dueRows.length && (options.shouldContinue?.() ?? true)) {
+    while (nextIndex < dueRows.length && canContinue()) {
       const row = dueRows[nextIndex]!;
       nextIndex += 1;
       const result = await syncOpmlSubscriptionInternal(row.id, {
         now,
         maxAdditions: options.maxAdditions,
         requireEnabled: true,
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.shouldContinue
+          ? { shouldContinue: options.shouldContinue }
+          : {}),
       });
       if (!result) continue;
       if (result.status === 'synced') {

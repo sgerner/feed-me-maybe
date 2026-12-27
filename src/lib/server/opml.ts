@@ -3721,6 +3721,7 @@ export function extractOpmlDocumentTitle(xml: string): string {
 export type RemoteOpmlFetchOptions = {
   etag?: string | null;
   lastModified?: string | null;
+  signal?: AbortSignal;
 };
 
 export type RemoteOpmlFetchResult = {
@@ -3823,12 +3824,21 @@ export async function fetchRemoteOpmlWithSource(
     requestHeaders['If-Modified-Since'] = ifModifiedSince;
   }
 
+  const callerSignal = options?.signal;
+  const createRequestSignal = (timeoutMs: number): AbortSignal => {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    return callerSignal
+      ? AbortSignal.any([callerSignal, timeoutSignal])
+      : timeoutSignal;
+  };
+
   try {
+    callerSignal?.throwIfAborted();
     const { response } = await fetchSafe(
       normalizedUrl,
       {
         headers: requestHeaders,
-        signal: AbortSignal.timeout(15_000),
+        signal: createRequestSignal(15_000),
       },
       {
         maxBytes: MAX_FEED_RESPONSE_BYTES,
@@ -3931,6 +3941,7 @@ export async function fetchRemoteOpmlWithSource(
         0,
         MAX_REMOTE_BLOGROLL_CANDIDATES,
       )) {
+        callerSignal?.throwIfAborted();
         try {
           const { response: candidateResponse } = await fetchSafe(
             candidateUrl,
@@ -3940,7 +3951,7 @@ export async function fetchRemoteOpmlWithSource(
                   'text/x-opml, application/xml, text/xml, text/plain;q=0.9, */*;q=0.8',
                 'User-Agent': BROWSER_USER_AGENT,
               },
-              signal: AbortSignal.timeout(10_000),
+              signal: createRequestSignal(10_000),
             },
             {
               maxBytes: MAX_FEED_RESPONSE_BYTES,
@@ -3973,6 +3984,9 @@ export async function fetchRemoteOpmlWithSource(
             };
           }
         } catch (candidateErr: unknown) {
+          if (callerSignal?.aborted) {
+            throw candidateErr;
+          }
           if (
             candidateErr instanceof SafeFetchError &&
             (candidateErr.code === 'private_network' ||
@@ -3996,6 +4010,9 @@ export async function fetchRemoteOpmlWithSource(
       resolvedUrl: redactUrlCredentials(finalUrl),
     };
   } catch (err: unknown) {
+    if (callerSignal?.aborted) {
+      throw err;
+    }
     if (err instanceof OpmlValidationError) {
       throw err;
     }
