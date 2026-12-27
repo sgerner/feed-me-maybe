@@ -3949,7 +3949,7 @@ export function markArticlesReadByScope(
         .prepare(
           `SELECT a.id, a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
                   a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.rejected_at,
-                  a.cleared_at, a.state_version
+                  a.cleared_at, a.snoozed_until, a.state_version
            FROM articles a
            INNER JOIN feeds f ON f.id = a.feed_id
            WHERE ${whereSql}`,
@@ -4124,6 +4124,7 @@ export function expireAgingUnreadArticles(
         for (const item of chunk) {
           params.push(item.feedId, item.cutoff);
         }
+        params.push(now);
         const chunkRows = db
           .prepare(
             `WITH feed_cutoffs(feed_id, cutoff) AS (
@@ -4131,7 +4132,7 @@ export function expireAgingUnreadArticles(
              )
              SELECT a.id, a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
                     a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.rejected_at,
-                    a.cleared_at, a.state_version
+                    a.cleared_at, a.snoozed_until, a.state_version
              FROM articles a
              INNER JOIN feed_cutoffs fc ON fc.feed_id = a.feed_id
              WHERE a.read = 0
@@ -4140,6 +4141,7 @@ export function expireAgingUnreadArticles(
                AND a.hidden = 0
                AND a.thumbs_down = 0
                AND COALESCE(a.rejected, 0) = 0
+               AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?)
                AND COALESCE(a.published_at, a.fetched_at) <= fc.cutoff`,
           )
           .all(...params) as RawArticleState[];
