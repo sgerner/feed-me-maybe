@@ -186,12 +186,14 @@
   } from '#lib/utils/article-images.ts';
   import {
     buildAuthorSearchHref,
+    extractArticleLinks,
     isLinkBlogArticle,
     resolveArticleDiscussionUrl,
     resolveArticleFeedPermalink,
     resolveArticlePrimaryExternalUrl,
     resolveDiscoverableLinkedSite,
     resolveRedditThreadPermalink,
+    type ExtractedArticleLink,
     type ReaderSiblingCoverage,
   } from '#lib/utils/article-links.ts';
   import {
@@ -307,6 +309,7 @@
     isTransientHttpStatus,
     OFFLINE_ARTICLES_CHANGED_EVENT,
     OFFLINE_OUTBOX_CHANGE_EVENT,
+    recordSettledOnlineSave,
     type OfflineArticle,
     type OfflineReadingCheckpoint,
   } from '#lib/offline/index.ts';
@@ -784,6 +787,19 @@
   let activeHeadingId = $state('');
   let readerOutlineButton = $state<HTMLButtonElement | null>(null);
   let readerOutlineList = $state<HTMLOListElement | null>(null);
+  type ReaderLinkSaveState =
+    | { kind: 'saving' }
+    | {
+        kind: 'saved' | 'duplicate';
+        articleId: string;
+        articleTitle?: string;
+      }
+    | { kind: 'error'; message: string };
+  let articleLinks = $state<ExtractedArticleLink[]>([]);
+  let linksPanelOpen = $state(false);
+  let linksNavEl = $state<HTMLElement | null>(null);
+  let readerLinksButton = $state<HTMLButtonElement | null>(null);
+  let linkSaveStates = $state<Record<string, ReaderLinkSaveState>>({});
   let returnPillEl = $state<HTMLDivElement | null>(null);
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
@@ -2961,6 +2977,9 @@
       outlineHeadings = [];
       outlineOpen = false;
       activeHeadingId = '';
+      articleLinks = [];
+      linksPanelOpen = false;
+      linkSaveStates = {};
       anchorReturn = null;
       footnotePopover = null;
       footnotePopoverStyle = '';
@@ -3011,6 +3030,7 @@
       searchMatchCount > 0,
   );
   const hasOutline = $derived(isReaderMode && outlineHeadings.length >= 2);
+  const hasArticleLinks = $derived(isReaderMode && articleLinks.length > 0);
   const minOutlineHeadingLevel = $derived(
     outlineHeadings.length > 0
       ? Math.min(...outlineHeadings.map((heading) => heading.level))
@@ -6949,6 +6969,154 @@
     focusReaderOutlineLink(originHeadingId);
   }
 
+  function toggleLinksPanel(): void {
+    if (!hasArticleLinks) return;
+    linksPanelOpen = !linksPanelOpen;
+  }
+
+  async function jumpToReaderLinks(): Promise<void> {
+    if (!hasArticleLinks) return;
+    closeReaderMore({ focusSummary: false });
+    if (!linksPanelOpen) {
+      linksPanelOpen = true;
+      await tick();
+    }
+    const targetEl = linksNavEl ?? document.getElementById('reader-links-list');
+    if (!targetEl) return;
+    scrollReaderElementIntoMain(targetEl, {
+      fallbackBlock: 'start',
+      clampToMax: 'when-positive',
+      getTopOffset: () => 16,
+      beforeContainerScroll: (scrollMain, nextTop, _max, behavior) => {
+        beginProgrammaticScroll(behavior, nextTop, scrollMain);
+      },
+      beforeFallbackScroll: (behavior) => {
+        beginProgrammaticScroll(behavior, null, null);
+      },
+    });
+    readerLinksButton?.focus({ preventScroll: true });
+  }
+
+  async function saveReaderLink(link: ExtractedArticleLink): Promise<void> {
+    const key = link.normalizedUrl;
+    const currentState = linkSaveStates[key];
+    if (
+      currentState?.kind === 'saving' ||
+      currentState?.kind === 'saved' ||
+      currentState?.kind === 'duplicate'
+    ) {
+      return;
+    }
+
+    const requestArticleId = article.id;
+    const browserOffline =
+      typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (isOfflineReader || browserOffline) {
+      linkSaveStates = {
+        ...linkSaveStates,
+        [key]: {
+          kind: 'error',
+          message: 'Saving a web page requires an internet connection.',
+        },
+      };
+      return;
+    }
+
+    linkSaveStates = {
+      ...linkSaveStates,
+      [key]: { kind: 'saving' },
+    };
+
+    try {
+      const response = await fetchWithCsrf('/api/articles/save-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: link.url }),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        article?: OfflineArticle;
+        alreadyExisted?: boolean;
+        serverRevision?: number;
+        error?: string;
+      } | null;
+
+      if (response.status === 401) {
+        markSessionExpired();
+        if (!isReaderDestroyed && article.id === requestArticleId) {
+          linkSaveStates = {
+            ...linkSaveStates,
+            [key]: {
+              kind: 'error',
+              message: 'Session expired — sign in again to save pages.',
+            },
+          };
+        }
+        return;
+      }
+
+      if (response.ok) {
+        clearSessionExpired();
+      }
+
+      if (!response.ok || !payload?.article) {
+        if (!isReaderDestroyed && article.id === requestArticleId) {
+          linkSaveStates = {
+            ...linkSaveStates,
+            [key]: {
+              kind: 'error',
+              message: payload?.error || 'Could not save this page.',
+            },
+          };
+        }
+        return;
+      }
+
+      const savedArticle = payload.article;
+      const scope = shellFeedState?.getUserId() || offlineScope();
+      recordSettledOnlineSave(
+        scope,
+        savedArticle.id,
+        typeof payload.serverRevision === 'number'
+          ? payload.serverRevision
+          : undefined,
+      );
+      await cacheArticles(scope, [
+        {
+          ...savedArticle,
+          saved: true,
+          saved_at:
+            typeof savedArticle.saved_at === 'number'
+              ? savedArticle.saved_at
+              : Date.now(),
+        },
+      ]).catch(() => undefined);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(OFFLINE_ARTICLES_CHANGED_EVENT));
+      }
+
+      if (!isReaderDestroyed && article.id === requestArticleId) {
+        linkSaveStates = {
+          ...linkSaveStates,
+          [key]: {
+            kind: payload.alreadyExisted ? 'duplicate' : 'saved',
+            articleId: savedArticle.id,
+            articleTitle: savedArticle.title,
+          },
+        };
+      }
+    } catch {
+      if (!isReaderDestroyed && article.id === requestArticleId) {
+        linkSaveStates = {
+          ...linkSaveStates,
+          [key]: {
+            kind: 'error',
+            message: 'Network error while saving this page.',
+          },
+        };
+      }
+    }
+  }
+
   function handleOutlineLinkClick(event: MouseEvent, headingId: string): void {
     if (
       event.defaultPrevented ||
@@ -6973,16 +7141,17 @@
     const rendered = renderedArticleContent;
     const summaryFallback = !activeBodyContent ? article.summary : null;
     const title = article.title;
-    const articleUrl = article.url;
+    const articleUrl = primaryExternalHref || article.url;
+    const archiveUrl = effectiveArchiveUrl;
     const readerActive = isReaderMode;
     void rendered;
     void summaryFallback;
-    void articleUrl;
 
     if (!readerActive || !content) {
       cachedHeadingElements = [];
       outlineHeadings = [];
       activeHeadingId = '';
+      articleLinks = [];
       return;
     }
 
@@ -6992,6 +7161,10 @@
     cachedHeadingElements = resolvedHeadings;
     outlineHeadings = headings;
     syncActiveHeading(null, resolvedHeadings);
+    articleLinks = extractArticleLinks(content, {
+      articleUrl,
+      alternateSameDocUrl: archiveUrl,
+    });
 
     return () => {
       cachedHeadingElements = [];
@@ -10658,6 +10831,183 @@
           </nav>
         {/if}
 
+        {#if hasArticleLinks}
+          <section
+            bind:this={linksNavEl}
+            aria-label="Links"
+            data-reader-links-panel
+            data-no-reader-swipe
+            data-tts-ignore
+            class="mb-6 border"
+            style="overflow-anchor: none; background: var(--fmm-surface); border-color: var(--fmm-rule); border-radius: 0;"
+          >
+            <button
+              bind:this={readerLinksButton}
+              type="button"
+              data-reader-links-toggle
+              class="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide transition-colors hover:bg-[var(--fmm-surface-hover)]"
+              style="color: var(--fmm-ink-secondary);"
+              aria-expanded={linksPanelOpen}
+              aria-controls="reader-links-list"
+              onclick={toggleLinksPanel}
+            >
+              <span class="flex items-center gap-2">
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  style="color: var(--color-primary-400);"
+                >
+                  <path
+                    d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"
+                  />
+                  <path
+                    d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
+                  />
+                </svg>
+                <span>Links</span>
+                <span
+                  data-reader-links-count
+                  class="rounded-none px-1.5 py-0.5 text-[11px] font-medium"
+                  style="background: color-mix(in oklch, var(--color-surface-100) 8%, transparent); color: var(--fmm-ink-muted);"
+                >
+                  {articleLinks.length}
+                </span>
+              </span>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                class="transition-transform duration-150 {linksPanelOpen
+                  ? 'rotate-180'
+                  : ''}"
+              >
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+
+            {#if linksPanelOpen}
+              <ul
+                id="reader-links-list"
+                class="max-h-72 scroll-mt-14 divide-y overflow-y-auto border-t text-sm"
+                style="border-color: var(--fmm-rule); --tw-divide-opacity: 1;"
+              >
+                {#each articleLinks as link (link.normalizedUrl)}
+                  {@const saveState = linkSaveStates[link.normalizedUrl]}
+                  <li
+                    data-reader-link-row
+                    class="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+                    style="border-color: var(--fmm-rule);"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <a
+                        href={link.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-reader-link-external
+                        class="inline-flex max-w-full items-center gap-1.5 text-[13px] font-medium leading-snug no-underline hover:underline"
+                        style="color: var(--fmm-ink);"
+                      >
+                        <span class="truncate">{link.label}</span>
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="12"
+                          height="12"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                          class="shrink-0 opacity-60"
+                        >
+                          <path d="M15 3h6v6" />
+                          <path d="M10 14 21 3" />
+                          <path
+                            d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                          />
+                        </svg>
+                      </a>
+                      <div
+                        data-reader-link-host
+                        class="truncate text-[11px]"
+                        style="color: var(--fmm-ink-muted);"
+                      >
+                        {link.host}
+                      </div>
+                      {#if saveState?.kind === 'error'}
+                        <p
+                          data-reader-link-error
+                          role="alert"
+                          class="mt-1 text-xs"
+                          style="color: var(--fmm-error-fg);"
+                        >
+                          {saveState.message}
+                        </p>
+                      {/if}
+                    </div>
+
+                    <div class="flex shrink-0 items-center gap-2">
+                      {#if saveState?.kind === 'saved' || saveState?.kind === 'duplicate'}
+                        <span
+                          data-reader-link-status={saveState.kind}
+                          role="status"
+                          aria-live="polite"
+                          class="text-xs font-medium"
+                          style="color: {saveState.kind === 'duplicate'
+                            ? 'var(--fmm-accent-fg)'
+                            : 'var(--fmm-success-fg)'};"
+                        >
+                          {saveState.kind === 'duplicate'
+                            ? 'Already saved'
+                            : 'Saved'}
+                        </span>
+                        <a
+                          href={`/articles/${saveState.articleId}`}
+                          data-reader-link-open-saved
+                          class="text-xs font-medium underline underline-offset-2 hover:opacity-80"
+                          style="color: var(--fmm-ink-secondary);"
+                        >
+                          Open
+                        </a>
+                      {:else}
+                        <button
+                          type="button"
+                          data-reader-link-save
+                          disabled={saveState?.kind === 'saving'}
+                          aria-busy={saveState?.kind === 'saving'}
+                          class="btn btn-sm border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] disabled:opacity-60"
+                          style="border-color: var(--fmm-rule); color: var(--fmm-ink-secondary); border-radius: 0;"
+                          onclick={() => void saveReaderLink(link)}
+                        >
+                          {saveState?.kind === 'saving'
+                            ? 'Saving...'
+                            : 'Save page'}
+                        </button>
+                      {/if}
+                    </div>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </section>
+        {/if}
+
         {#if resolvedEnclosure}
           <section
             id="reader-enclosure-player"
@@ -12966,6 +13316,39 @@
                   <line x1="3" y1="18" x2="3.01" y2="18" />
                 </svg>
                 <span class="ml-1.5">Outline ({outlineHeadings.length})</span>
+              </button>
+            {/if}
+
+            {#if hasArticleLinks}
+              <button
+                type="button"
+                data-reader-links-jump
+                class="action-btn min-h-11 w-full rounded-none px-3"
+                onclick={() => void jumpToReaderLinks()}
+                aria-controls={linksPanelOpen ? 'reader-links-list' : undefined}
+                aria-label={`Links (${articleLinks.length}) — jump to article links`}
+                title="Jump to article links"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"
+                  />
+                  <path
+                    d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
+                  />
+                </svg>
+                <span class="ml-1.5">Links ({articleLinks.length})</span>
               </button>
             {/if}
 

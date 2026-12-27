@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { MAX_SEARCH_LENGTH, parseSearchQuery } from '#lib/search-query.ts';
 import {
   buildAuthorSearchHref,
+  extractArticleLinks,
+  extractArticleLinksFromCandidates,
   isLinkBlogArticle,
   isRedditCommentsPermalink,
   resolveArticleDiscussionUrl,
@@ -409,5 +411,133 @@ describe('article-links', () => {
     expect(buildAuthorSearchHref('""')).toBeNull();
     expect(buildAuthorSearchHref('... ! @ #')).toBeNull();
     expect(buildAuthorSearchHref('a'.repeat(MAX_SEARCH_LENGTH))).toBeNull();
+  });
+
+  it('extracts unique HTTP(S) links, strips tracking params, excludes fragments and credentials, and computes fallback labels', () => {
+    const credentialedUrl = [
+      'https://',
+      'reader',
+      ':',
+      'example-token',
+      '@private.example/secret',
+    ].join('');
+    const links = extractArticleLinksFromCandidates(
+      [
+        { href: '#footnote-1', text: 'Footnote 1' },
+        {
+          href: 'https://newsletter.example/digest#section-2',
+          text: 'Jump to section 2',
+        },
+        { href: 'mailto:editor@example.com', text: 'Email us' },
+        { href: 'tel:+15551234567', text: 'Call us' },
+        { href: 'javascript:void(0)', text: 'Noop' },
+        { href: 'ftp://files.example/archive.zip', text: 'FTP archive' },
+        { href: credentialedUrl, text: 'Secret' },
+        {
+          href: 'https://www.Alpha.example/posts/deep-dive/?utm_source=rss&utm_medium=email&id=42',
+          text: '  Deep   Dive\n  Guide ',
+        },
+        {
+          href: 'https://www.alpha.example/posts/deep-dive?fbclid=abc123&id=42#comments',
+          text: 'Duplicate with tracking',
+        },
+        {
+          href: 'https://beta.example/docs/getting-started/',
+          text: '   ',
+        },
+        {
+          href: 'https://www.gamma.example/',
+          text: '',
+        },
+        {
+          href: 'https://delta.example/paper',
+          text: '',
+        },
+        {
+          href: 'https://delta.example/paper?utm_campaign=digest',
+          text: 'Read the full paper',
+        },
+        {
+          href: '/related/story?utm_source=newsletter',
+          text: 'Related story',
+        },
+      ],
+      {
+        articleUrl: 'https://newsletter.example/digest',
+      },
+    );
+
+    expect(links).toEqual([
+      {
+        url: 'https://www.alpha.example/posts/deep-dive/?id=42',
+        normalizedUrl: 'https://www.alpha.example/posts/deep-dive?id=42',
+        label: 'Deep Dive Guide',
+        host: 'alpha.example',
+      },
+      {
+        url: 'https://beta.example/docs/getting-started/',
+        normalizedUrl: 'https://beta.example/docs/getting-started',
+        label: 'beta.example/docs/getting-started',
+        host: 'beta.example',
+      },
+      {
+        url: 'https://www.gamma.example/',
+        normalizedUrl: 'https://www.gamma.example/',
+        label: 'gamma.example',
+        host: 'gamma.example',
+      },
+      {
+        url: 'https://delta.example/paper',
+        normalizedUrl: 'https://delta.example/paper',
+        label: 'Read the full paper',
+        host: 'delta.example',
+      },
+      {
+        url: 'https://newsletter.example/related/story',
+        normalizedUrl: 'https://newsletter.example/related/story',
+        label: 'Related story',
+        host: 'newsletter.example',
+      },
+    ]);
+  });
+
+  it('extracts links from a DOM container while skipping data-tts-ignore and data-timestamp anchors', () => {
+    const fakeAnchors = [
+      {
+        getAttribute: (name: string) =>
+          name === 'href' ? 'https://first.example/a?utm_source=feed' : null,
+        textContent: 'First link',
+        hasAttribute: () => false,
+        closest: () => null,
+      },
+      {
+        getAttribute: (name: string) =>
+          name === 'href' ? 'https://ignored.example/tts' : null,
+        textContent: 'Ignored UI link',
+        hasAttribute: () => false,
+        closest: (selector: string) =>
+          selector === '[data-tts-ignore]' ? ({} as Element) : null,
+      },
+      {
+        getAttribute: (name: string) =>
+          name === 'href' ? 'https://ignored.example/ts' : null,
+        textContent: '01:23',
+        hasAttribute: (name: string) => name === 'data-timestamp',
+        closest: () => null,
+      },
+    ];
+    const container = {
+      querySelectorAll: () => fakeAnchors,
+    } as unknown as ParentNode;
+
+    expect(extractArticleLinks(container)).toEqual([
+      {
+        url: 'https://first.example/a',
+        normalizedUrl: 'https://first.example/a',
+        label: 'First link',
+        host: 'first.example',
+      },
+    ]);
+    expect(extractArticleLinks(null)).toEqual([]);
   });
 });
