@@ -82,15 +82,7 @@
         description: 'Mark all unread articles in view as read',
       },
       { key: 'l', description: 'Like or boost focused article' },
-      {
-        key: 'x',
-        description:
-          'Dislike and hide focused article (or toggle selection in select mode)',
-      },
-      {
-        key: 'Esc',
-        description: 'Clear selection and exit select mode',
-      },
+      { key: 'x', description: 'Dislike and hide focused article' },
       { key: 'Enter', description: 'Open article (when focused)' },
       { key: 'Space', description: 'Open article (when focused)' },
     ],

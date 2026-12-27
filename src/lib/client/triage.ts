@@ -1,5 +1,4 @@
 import { invalidate } from '$app/navigation';
-import { formatArticleSnoozedUntil } from '#lib/article-snooze.ts';
 import {
   clearSessionExpired,
   markSessionExpired,
@@ -1471,10 +1470,7 @@ export function selectPositionalUnreadArticleIds<
   return targetIds;
 }
 
-export type BatchTriageAction =
-  'read' | 'unread' | 'save' | 'unsave' | 'snooze' | 'hide';
-
-export type BatchTriageErrorDetails = {
+export type BatchReadTriageErrorDetails = {
   committedArticleIds?: string[];
   operationIds?: string[];
   changedArticleIds?: string[];
@@ -1484,9 +1480,7 @@ export type BatchTriageErrorDetails = {
   cause?: unknown;
 };
 
-export type BatchReadTriageErrorDetails = BatchTriageErrorDetails;
-
-export class BatchTriageError extends Error {
+export class BatchReadTriageError extends Error {
   committedArticleIds: string[];
   operationIds: string[];
   changedArticleIds: string[];
@@ -1494,12 +1488,12 @@ export class BatchTriageError extends Error {
   failedCount: number;
   toastShown: boolean;
 
-  constructor(message: string, details: BatchTriageErrorDetails = {}) {
+  constructor(message: string, details: BatchReadTriageErrorDetails = {}) {
     super(
       message,
       details.cause !== undefined ? { cause: details.cause } : undefined,
     );
-    this.name = 'BatchTriageError';
+    this.name = 'BatchReadTriageError';
     this.committedArticleIds = [...(details.committedArticleIds ?? [])];
     this.operationIds = [...(details.operationIds ?? [])];
     this.changedArticleIds = [...(details.changedArticleIds ?? [])];
@@ -1509,56 +1503,14 @@ export class BatchTriageError extends Error {
   }
 }
 
-export type BatchReadTriageError = BatchTriageError;
-export const BatchReadTriageError = BatchTriageError;
-
-function formatBatchTriageToastLabel(
-  action: BatchTriageAction,
-  count: number,
-  snoozedUntil?: number | null,
-): string {
-  const noun = count === 1 ? 'article' : 'articles';
-  switch (action) {
-    case 'read':
-      return `Marked ${count} ${noun} as read`;
-    case 'unread':
-      return `Marked ${count} ${noun} as unread`;
-    case 'save':
-      return `Saved ${count} ${noun}`;
-    case 'unsave':
-      return `Removed ${count} ${noun} from Saved`;
-    case 'hide':
-      return `Hid ${count} ${noun}`;
-    case 'snooze':
-      return typeof snoozedUntil === 'number' && Number.isFinite(snoozedUntil)
-        ? `Snoozed ${count} ${noun} until ${formatArticleSnoozedUntil(snoozedUntil)}`
-        : `Snoozed ${count} ${noun}`;
-  }
+function formatBatchReadToastLabel(count: number): string {
+  return count === 1
+    ? 'Marked 1 article as read'
+    : `Marked ${count} articles as read`;
 }
 
-function getBatchUndoOfflineMutationType(
-  action: BatchTriageAction,
-): OfflineMutationType | null {
-  switch (action) {
-    case 'read':
-      return 'unread';
-    case 'unread':
-      return 'read';
-    case 'save':
-      return 'unsave';
-    case 'unsave':
-      return 'save';
-    case 'hide':
-      return 'unhide';
-    case 'snooze':
-      return null;
-  }
-}
-
-export async function executeBatchTriage(options: {
+export async function executeBatchReadTriage(options: {
   articleIds: ReadonlyArray<string>;
-  action: BatchTriageAction;
-  snoozedUntil?: number | null;
   scope: string;
   previousSnapshots?: ReadonlyMap<string, OfflineArticle>;
   onUndo?: (restoredArticleIds?: string[]) => void | Promise<void>;
@@ -1571,8 +1523,6 @@ export async function executeBatchTriage(options: {
 }> {
   const {
     articleIds,
-    action,
-    snoozedUntil,
     scope,
     previousSnapshots,
     onUndo,
@@ -1589,36 +1539,17 @@ export async function executeBatchTriage(options: {
     };
   }
 
-  const offlineType = toOfflineMutationType(action);
-  const undoOfflineType = getBatchUndoOfflineMutationType(action);
   const operationIds: string[] = [];
   const committedArticleIds: string[] = [];
   const changedArticleIds: string[] = [];
   const afterByArticleId: Record<string, ArticleStatePayload> = {};
   const operationArticleIds = new Map<string, string[]>();
 
-  const enqueueOfflineBatch = async (
+  const enqueueOfflineReadBatch = async (
     ids: ReadonlyArray<string>,
     blockedStatus?: number,
   ): Promise<void> => {
     if (ids.length === 0) return;
-    if (!offlineType) {
-      throw createTriageToastError(
-        ONLINE_ONLY_CONNECTION_REQUIRED_TOAST_MESSAGE,
-      );
-    }
-    if (action === 'save' && previousSnapshots) {
-      const snapshotsToCache: OfflineArticle[] = [];
-      for (const id of ids) {
-        const snapshot = previousSnapshots.get(id);
-        if (snapshot) {
-          snapshotsToCache.push({ ...snapshot, saved: true });
-        }
-      }
-      if (snapshotsToCache.length > 0) {
-        await cacheArticles(scope, snapshotsToCache).catch(() => undefined);
-      }
-    }
     await enqueueTriageMutations(
       scope,
       ids.map((articleId) => {
@@ -1626,8 +1557,8 @@ export async function executeBatchTriage(options: {
         const snapshot = previousSnapshots?.get(articleId);
         return {
           articleId,
-          type: offlineType,
-          ...(action === 'read' ? { feedbackArticleIds: [] } : {}),
+          type: 'read' as const,
+          feedbackArticleIds: [],
           idempotencyKey: intent.idempotencyKey,
           queuedAt: intent.queuedAt,
           ...(blockedStatus !== undefined ? { blockedStatus } : {}),
@@ -1638,48 +1569,24 @@ export async function executeBatchTriage(options: {
   };
 
   const enqueueCompensatingUndo = async (
-    idsToRestore: ReadonlyArray<string>,
+    idsToUnread: ReadonlyArray<string>,
     undoOptions?: { blockedStatus?: number },
   ): Promise<void> => {
-    if (idsToRestore.length === 0 || !undoOfflineType) return;
-    if (action === 'save') {
-      for (const id of idsToRestore) {
-        clearSettledOnlineSave(scope, id);
-      }
-    }
-    if (action === 'unsave' && previousSnapshots) {
-      const snapshotsToCache: OfflineArticle[] = [];
-      for (const id of idsToRestore) {
-        const snapshot = previousSnapshots.get(id);
-        if (snapshot) {
-          snapshotsToCache.push({ ...snapshot, saved: true });
-        }
-      }
-      if (snapshotsToCache.length > 0) {
-        await cacheArticles(scope, snapshotsToCache).catch(() => undefined);
-      }
-    }
+    if (idsToUnread.length === 0) return;
     await enqueueTriageMutations(
       scope,
-      idsToRestore.map((articleId) => {
+      idsToUnread.map((articleId) => {
         const intent = createMutationIntentMetadata(articleId);
         const snapshot = previousSnapshots?.get(articleId);
         return {
           articleId,
-          type: undoOfflineType,
+          type: 'unread' as const,
           idempotencyKey: intent.idempotencyKey,
           queuedAt: intent.queuedAt,
           ...(undoOptions?.blockedStatus !== undefined
             ? { blockedStatus: undoOptions.blockedStatus }
             : {}),
-          ...(snapshot
-            ? {
-                articleSnapshot:
-                  undoOfflineType === 'save'
-                    ? { ...snapshot, saved: true }
-                    : snapshot,
-              }
-            : {}),
+          ...(snapshot ? { articleSnapshot: snapshot } : {}),
         };
       }),
     );
@@ -1722,19 +1629,13 @@ export async function executeBatchTriage(options: {
               operationId,
             });
             if (undoTransport.kind === 'unauthorized') {
-              if (undoOfflineType) {
-                await enqueueCompensatingUndo(remainingUndoIds, {
-                  blockedStatus: 401,
-                }).catch(() => undefined);
-              }
+              await enqueueCompensatingUndo(remainingUndoIds, {
+                blockedStatus: 401,
+              }).catch(() => undefined);
               await redirectToLoginOnUnauthorized();
               return;
             }
             if (undoTransport.kind === 'transient') {
-              if (!undoOfflineType) {
-                addToast('Undoing this action requires a connection', 'error');
-                return;
-              }
               await enqueueCompensatingUndo(remainingUndoIds);
               const allToRestore = [...restoredIds, ...remainingUndoIds];
               if (allToRestore.length > 0) {
@@ -1762,72 +1663,17 @@ export async function executeBatchTriage(options: {
             return;
           }
 
-          if (undoOfflineType) {
-            await settleSupersededOfflineMutations(
-              scope,
-              restoredIds.map((articleId) => ({
-                articleId,
-                type: undoOfflineType,
-              })),
+          await settleSupersededOfflineMutations(
+            scope,
+            restoredIds.map((articleId) => ({
+              articleId,
+              type: 'unread' as const,
+            })),
+          );
+          for (const articleId of restoredIds) {
+            void applyMutationToCachedArticle(scope, articleId, 'unread').catch(
+              () => undefined,
             );
-            if (action === 'save') {
-              for (const articleId of restoredIds) {
-                clearSettledOnlineSave(scope, articleId);
-              }
-            }
-            if (action === 'unsave' && previousSnapshots) {
-              const snapshotsToRestore: OfflineArticle[] = [];
-              const fallbackIds: string[] = [];
-              for (const articleId of restoredIds) {
-                const snapshot = previousSnapshots.get(articleId);
-                if (snapshot) {
-                  snapshotsToRestore.push({ ...snapshot, saved: true });
-                } else {
-                  fallbackIds.push(articleId);
-                }
-              }
-              if (snapshotsToRestore.length > 0) {
-                void cacheArticles(scope, snapshotsToRestore).catch(
-                  () => undefined,
-                );
-              }
-              if (fallbackIds.length > 0) {
-                void applyTriageCacheMutations(
-                  scope,
-                  fallbackIds.map((articleId) => ({
-                    articleId,
-                    type: 'save' as const,
-                  })),
-                ).catch(() => undefined);
-              }
-            } else {
-              for (const articleId of restoredIds) {
-                void applyMutationToCachedArticle(
-                  scope,
-                  articleId,
-                  undoOfflineType,
-                ).catch(() => undefined);
-              }
-            }
-          } else if (action === 'snooze') {
-            if (
-              'updateCachedArticleSnoozedUntil' in offline &&
-              typeof offline.updateCachedArticleSnoozedUntil === 'function'
-            ) {
-              const groupedBySnoozedUntil = new Map<number | null, string[]>();
-              for (const articleId of restoredIds) {
-                const previousSnoozed =
-                  previousSnapshots?.get(articleId)?.snoozed_until ?? null;
-                const bucket = groupedBySnoozedUntil.get(previousSnoozed) ?? [];
-                bucket.push(articleId);
-                groupedBySnoozedUntil.set(previousSnoozed, bucket);
-              }
-              for (const [restoredUntil, ids] of groupedBySnoozedUntil) {
-                void offline
-                  .updateCachedArticleSnoozedUntil(scope, ids, restoredUntil)
-                  .catch(() => undefined);
-              }
-            }
           }
 
           await onUndo(restoredIds);
@@ -1867,7 +1713,7 @@ export async function executeBatchTriage(options: {
           failureOptions?.reason === 'enqueue_failed'
             ? `${remainingCount} could not be queued`
             : `${remainingCount} failed`;
-        const partialLabel = `${formatBatchTriageToastLabel(action, committedCount, snoozedUntil)}; ${suffix}`;
+        const partialLabel = `${formatBatchReadToastLabel(committedCount)}; ${suffix}`;
         const undoAction = createUndoAction();
         if (undoAction) {
           addToast(partialLabel, 'warning', 3000, undoAction);
@@ -1877,7 +1723,7 @@ export async function executeBatchTriage(options: {
         toastShown = true;
       }
     }
-    throw new BatchTriageError(message, {
+    throw new BatchReadTriageError(message, {
       committedArticleIds,
       operationIds,
       changedArticleIds,
@@ -1888,12 +1734,12 @@ export async function executeBatchTriage(options: {
     });
   }
 
-  const enqueueOfflineBatchWithBoundary = async (
+  const enqueueOfflineReadBatchWithBoundary = async (
     ids: ReadonlyArray<string>,
     blockedStatus?: number,
   ): Promise<void> => {
     try {
-      await enqueueOfflineBatch(ids, blockedStatus);
+      await enqueueOfflineReadBatch(ids, blockedStatus);
     } catch (enqueueError) {
       if (committedArticleIds.length > 0) {
         throwPartialOrFailure(
@@ -1917,7 +1763,7 @@ export async function executeBatchTriage(options: {
     changedArticleIds: string[];
     afterByArticleId: Record<string, ArticleStatePayload>;
   }> => {
-    await enqueueOfflineBatchWithBoundary(remainingIds);
+    await enqueueOfflineReadBatchWithBoundary(remainingIds);
     if (committedArticleIds.length > 0) {
       invalidateReaderCounts();
     }
@@ -1949,11 +1795,8 @@ export async function executeBatchTriage(options: {
     const transport = await submitArticleStateMutation({
       scope,
       articleIds: chunk,
-      action,
-      ...(action === 'read' ? { skipFeedback: true } : {}),
-      ...(action === 'snooze' && snoozedUntil !== undefined
-        ? { snoozedUntil }
-        : {}),
+      action: 'read',
+      skipFeedback: true,
       idempotencyKey: intent.idempotencyKey,
       queuedAt: intent.queuedAt,
       anchorResolution: 'peek',
@@ -1962,19 +1805,7 @@ export async function executeBatchTriage(options: {
 
     if (transport.kind === 'unauthorized') {
       markSessionExpired();
-      if (!offlineType) {
-        if (committedArticleIds.length > 0) {
-          throwPartialOrFailure(
-            SESSION_EXPIRED_RETRY_TOAST_MESSAGE,
-            remainingIds.length,
-          );
-        }
-        if (!silent) {
-          addToast(SESSION_EXPIRED_RETRY_TOAST_MESSAGE, 'warning');
-        }
-        throw createTriageToastError(SESSION_EXPIRED_RETRY_TOAST_MESSAGE);
-      }
-      await enqueueOfflineBatchWithBoundary(remainingIds, 401);
+      await enqueueOfflineReadBatchWithBoundary(remainingIds, 401);
       if (committedArticleIds.length > 0) {
         invalidateReaderCounts();
       }
@@ -2022,68 +1853,14 @@ export async function executeBatchTriage(options: {
     }
     committedArticleIds.push(...chunk);
 
-    if (offlineType) {
-      void settleSupersededOfflineMutations(
-        scope,
-        chunk.map((articleId) => ({ articleId, type: offlineType })),
-      ).catch(() => undefined);
-      if (action === 'unsave') {
-        for (const articleId of chunk) {
-          clearSettledOnlineSave(scope, articleId);
-        }
-      }
-      if (action === 'save' && previousSnapshots) {
-        const snapshotsToCache: OfflineArticle[] = [];
-        const fallbackIds: string[] = [];
-        for (const articleId of chunk) {
-          recordSettledOnlineSave(scope, articleId, result.serverRevision);
-          const snapshot = previousSnapshots.get(articleId);
-          if (snapshot) {
-            snapshotsToCache.push({
-              ...snapshot,
-              saved: afterByArticleId[articleId]?.saved ?? true,
-              ...(effectiveWatermark !== undefined
-                ? { syncedServerStateAt: effectiveWatermark }
-                : {}),
-            });
-          } else {
-            fallbackIds.push(articleId);
-          }
-        }
-        if (snapshotsToCache.length > 0) {
-          void cacheArticles(scope, snapshotsToCache).catch(() => undefined);
-        }
-        if (fallbackIds.length > 0) {
-          void applyTriageCacheMutations(
-            scope,
-            fallbackIds.map((articleId) => ({
-              articleId,
-              type: 'save' as const,
-            })),
-          ).catch(() => undefined);
-        }
-      } else {
-        for (const articleId of chunk) {
-          void applyMutationToCachedArticle(
-            scope,
-            articleId,
-            offlineType,
-          ).catch(() => undefined);
-        }
-      }
-    } else if (action === 'snooze') {
-      if (
-        'updateCachedArticleSnoozedUntil' in offline &&
-        typeof offline.updateCachedArticleSnoozedUntil === 'function'
-      ) {
-        const effectiveSnoozedUntil =
-          typeof snoozedUntil === 'number' && Number.isFinite(snoozedUntil)
-            ? snoozedUntil
-            : null;
-        void offline
-          .updateCachedArticleSnoozedUntil(scope, chunk, effectiveSnoozedUntil)
-          .catch(() => undefined);
-      }
+    void settleSupersededOfflineMutations(
+      scope,
+      chunk.map((articleId) => ({ articleId, type: 'read' as const })),
+    ).catch(() => undefined);
+    for (const articleId of chunk) {
+      void applyMutationToCachedArticle(scope, articleId, 'read').catch(
+        () => undefined,
+      );
     }
     await syncMutationWatermark(scope, result, effectiveWatermark);
   }
@@ -2092,7 +1869,7 @@ export async function executeBatchTriage(options: {
 
   const updatedCount =
     changedArticleIds.length > 0 ? changedArticleIds.length : uniqueIds.length;
-  const label = formatBatchTriageToastLabel(action, updatedCount, snoozedUntil);
+  const label = formatBatchReadToastLabel(updatedCount);
 
   if (!silent) {
     const undoAction = createUndoAction();
@@ -2109,21 +1886,6 @@ export async function executeBatchTriage(options: {
     changedArticleIds,
     afterByArticleId,
   };
-}
-
-export async function executeBatchReadTriage(options: {
-  articleIds: ReadonlyArray<string>;
-  scope: string;
-  previousSnapshots?: ReadonlyMap<string, OfflineArticle>;
-  onUndo?: (restoredArticleIds?: string[]) => void | Promise<void>;
-  silent?: boolean;
-}): Promise<{
-  mode: 'offline' | 'online';
-  operationIds: string[];
-  changedArticleIds: string[];
-  afterByArticleId: Record<string, ArticleStatePayload>;
-}> {
-  return executeBatchTriage({ ...options, action: 'read' });
 }
 
 export async function shareArticleLink(

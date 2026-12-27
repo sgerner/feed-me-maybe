@@ -55,8 +55,6 @@
     type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
-  let selectMode = $state(false);
-
   type HistoryArticle = OfflineArticle & {
     read_at?: number | null;
     hide_on_open?: boolean | null;
@@ -1080,7 +1078,7 @@
     />
   {/if}
 
-  <FeedToolbar bind:selectMode>
+  <FeedToolbar>
     <select
       bind:this={feedFilterSelectEl}
       aria-label="Filter by feed"
@@ -1214,7 +1212,6 @@
   {#key filterSignature}
     <ArticleList
       bind:articles
-      bind:selectMode
       feedId={currentFeedId || undefined}
       initialPage={activePage}
       initialHasMore={activeInitialHasMore}

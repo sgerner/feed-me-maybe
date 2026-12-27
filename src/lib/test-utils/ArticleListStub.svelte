@@ -1,9 +1,5 @@
 <script lang="ts">
-  let {
-    articles = $bindable([]),
-    selectMode = $bindable(false),
-    liveUpdates = false,
-  } = $props();
+  let { articles = $bindable([]), liveUpdates = false } = $props();
 </script>
 
 <div data-testid="article-list-stub" data-live-updates={String(liveUpdates)}>

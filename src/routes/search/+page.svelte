@@ -108,7 +108,6 @@
   } from '#lib/syndication.ts';
 
   let { data: pageData }: Partial<PageProps> = $props();
-  let selectMode = $state(false);
 
   type Article = {
     id: string;
@@ -3205,7 +3204,7 @@
     </div>
   </form>
 
-  <FeedToolbar bind:selectMode>
+  <FeedToolbar>
     <div class="feed-sort-tabs" role="group" aria-label="Sort search results">
       {#each SORT_OPTIONS as option (option.value)}
         {@const isRelevanceDisabled =
@@ -4088,7 +4087,6 @@
     {/if}
     <ArticleList
       bind:articles
-      bind:selectMode
       totalPages={1}
       showInfiniteScroll={false}
       allowOfflineFallback={false}

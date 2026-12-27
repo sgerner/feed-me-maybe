@@ -65,8 +65,6 @@
     type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
-  let selectMode = $state(false);
-
   let {
     data,
   }: {
@@ -1090,7 +1088,7 @@
       </div>
     {/if}
   </form>
-  <FeedToolbar bind:selectMode>
+  <FeedToolbar>
     <div class="feed-sort-tabs" role="group" aria-label="Filter saved articles">
       <button
         type="button"
@@ -1246,7 +1244,6 @@
   {#key `${currentUnreadOnly}:${currentInProgressOnly}:${currentSort}:${currentTagKey}`}
     <ArticleList
       bind:articles
-      bind:selectMode
       initialPage={hasLiveSavedSnapshot ? activePage : data.page}
       initialHasMore={hasLiveSavedSnapshot
         ? activeInitialHasMore

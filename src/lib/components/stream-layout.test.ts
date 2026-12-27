@@ -103,31 +103,30 @@ describe('FeedToolbar', () => {
     expect(body).toContain('aria-pressed="false"');
     expect(body).toContain('Cards');
     expect(body).toContain('Compact');
-    expect(body).toContain('data-select-mode-toggle');
-    expect(body).toContain('>Select<');
   });
 
-  it('renders an accessible Select toggle reflecting pressed state and allows hiding it', () => {
-    const children = createRawSnippet(() => ({
-      render: () => '<div>Filters</div>',
-    }));
+  it('keeps sort tabs and mark all read together in one non-wrapping row', () => {
+    const snippet = (html: string) =>
+      createRawSnippet(() => ({ render: () => html }));
+    const { body } = render(FeedToolbar, {
+      props: {
+        children: snippet('<div data-filter></div>'),
+        sort: snippet('<div data-sort></div>'),
+        actions: snippet('<a href="/search">Search feed</a>'),
+        markAllRead: { scopeLabel: 'all feeds' },
+      },
+    });
 
-    const inactive = render(FeedToolbar, {
-      props: { children, selectMode: false },
-    }).body;
-    expect(inactive).toContain('data-select-mode-toggle');
-    expect(inactive).toMatch(
-      /data-select-mode-toggle[^>]*aria-pressed="false"/,
+    const rowStart = body.indexOf('data-stream-sort-row');
+    expect(rowStart).toBeGreaterThan(-1);
+    expect(body.indexOf('data-filter')).toBeLessThan(rowStart);
+    expect(body.indexOf('Search feed')).toBeLessThan(rowStart);
+    expect(body.indexOf('data-sort>')).toBeGreaterThan(rowStart);
+    expect(body.indexOf('data-mark-all-read-control')).toBeGreaterThan(
+      rowStart,
     );
-
-    const active = render(FeedToolbar, {
-      props: { children, selectMode: true },
-    }).body;
-    expect(active).toMatch(/data-select-mode-toggle[^>]*aria-pressed="true"/);
-
-    const hidden = render(FeedToolbar, {
-      props: { children, showSelectToggle: false },
-    }).body;
-    expect(hidden).not.toContain('data-select-mode-toggle');
+    const rowClass = body.slice(0, rowStart).match(/class="([^"]*)"\s*$/)?.[1];
+    expect(rowClass).not.toContain('flex-wrap');
+    expect(body).not.toContain('data-select-mode-toggle');
   });
 });
