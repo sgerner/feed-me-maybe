@@ -201,7 +201,10 @@
   import {
     formatEnclosureDuration,
     normalizeEnclosureKind,
+    parseEnclosureDuration,
+    safeEnclosureHttpUrl,
   } from '#lib/utils/enclosure.ts';
+  import { enqueueAudioTrack } from '#lib/stores/audio-player.svelte.ts';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
@@ -228,6 +231,28 @@
 
   type InteractionType = TriageAction;
   const MAX_VISIBLE_ARTICLE_IDS = 30;
+
+  function queueAudioFromCard(
+    event: MouseEvent,
+    article: Article,
+    enclosureUrl: string,
+    position: 'next' | 'last',
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    enqueueAudioTrack(
+      {
+        articleId: article.id,
+        articleTitle: article.title,
+        feedTitle: article.feed_title ?? null,
+        enclosureUrl,
+        durationSeconds: parseEnclosureDuration(
+          article.enclosure_duration_seconds,
+        ),
+      },
+      position,
+    );
+  }
   const VISIBLE_ARTICLE_RECENCY_MS = 10 * 60 * 1000;
 
   type ClusterMember = {
@@ -259,6 +284,7 @@
     summary_highlight?: string | null;
     content_highlight?: string | null;
     image_url?: string | null;
+    enclosure_url?: string | null;
     enclosure_kind?: string | null;
     enclosure_duration_seconds?: number | null;
     published_at?: number | null;
@@ -5793,6 +5819,10 @@
       {@const enclosureDurationLabel = enclosureKind
         ? formatEnclosureDuration(article.enclosure_duration_seconds)
         : ''}
+      {@const audioEnclosureUrl =
+        enclosureKind === 'audio'
+          ? safeEnclosureHttpUrl(article.enclosure_url)
+          : null}
       {@const readingTimeLabel = formatReadingTimeMinutes(
         article.reading_time_minutes,
       )}
@@ -6189,6 +6219,53 @@
                           · {enclosureDurationLabel}
                         {/if}
                       </span>
+                      {#if audioEnclosureUrl}
+                        <span
+                          data-audio-queue-actions
+                          class="inline-flex items-center gap-1"
+                        >
+                          <button
+                            type="button"
+                            data-audio-queue-next
+                            data-card-action
+                            class="article-enclosure-badge inline-flex items-center gap-1 rounded-none px-1.5 py-0.5 text-[11px] font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                            aria-label={`Play next: ${article.title}`}
+                            onmousedown={(e) => e.stopPropagation()}
+                            onpointerdown={(e) => e.stopPropagation()}
+                            onpointerup={(e) => e.stopPropagation()}
+                            onauxclick={(e) => e.stopPropagation()}
+                            onclick={(e) =>
+                              queueAudioFromCard(
+                                e,
+                                article,
+                                audioEnclosureUrl,
+                                'next',
+                              )}
+                          >
+                            Play next
+                          </button>
+                          <button
+                            type="button"
+                            data-audio-queue-last
+                            data-card-action
+                            class="article-enclosure-badge inline-flex items-center gap-1 rounded-none px-1.5 py-0.5 text-[11px] font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                            aria-label={`Add to Up Next: ${article.title}`}
+                            onmousedown={(e) => e.stopPropagation()}
+                            onpointerdown={(e) => e.stopPropagation()}
+                            onpointerup={(e) => e.stopPropagation()}
+                            onauxclick={(e) => e.stopPropagation()}
+                            onclick={(e) =>
+                              queueAudioFromCard(
+                                e,
+                                article,
+                                audioEnclosureUrl,
+                                'last',
+                              )}
+                          >
+                            Add to Up Next
+                          </button>
+                        </span>
+                      {/if}
                     {/if}
                     {#if readingTimeLabel}
                       <span
@@ -6324,6 +6401,53 @@
                         · {enclosureDurationLabel}
                       {/if}
                     </span>
+                    {#if audioEnclosureUrl}
+                      <span
+                        data-audio-queue-actions
+                        class="inline-flex items-center gap-1"
+                      >
+                        <button
+                          type="button"
+                          data-audio-queue-next
+                          data-card-action
+                          class="article-enclosure-badge inline-flex items-center gap-1 rounded-none px-1.5 py-0.5 text-[11px] font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                          aria-label={`Play next: ${article.title}`}
+                          onmousedown={(e) => e.stopPropagation()}
+                          onpointerdown={(e) => e.stopPropagation()}
+                          onpointerup={(e) => e.stopPropagation()}
+                          onauxclick={(e) => e.stopPropagation()}
+                          onclick={(e) =>
+                            queueAudioFromCard(
+                              e,
+                              article,
+                              audioEnclosureUrl,
+                              'next',
+                            )}
+                        >
+                          Play next
+                        </button>
+                        <button
+                          type="button"
+                          data-audio-queue-last
+                          data-card-action
+                          class="article-enclosure-badge inline-flex items-center gap-1 rounded-none px-1.5 py-0.5 text-[11px] font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                          aria-label={`Add to Up Next: ${article.title}`}
+                          onmousedown={(e) => e.stopPropagation()}
+                          onpointerdown={(e) => e.stopPropagation()}
+                          onpointerup={(e) => e.stopPropagation()}
+                          onauxclick={(e) => e.stopPropagation()}
+                          onclick={(e) =>
+                            queueAudioFromCard(
+                              e,
+                              article,
+                              audioEnclosureUrl,
+                              'last',
+                            )}
+                        >
+                          Add to Up Next
+                        </button>
+                      </span>
+                    {/if}
                   {/if}
                   {#if readingTimeLabel}
                     <span

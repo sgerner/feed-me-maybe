@@ -7844,4 +7844,82 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       await failedMount.unmountPage();
     }
   });
+
+  it('queues audio enclosure from #reader-enclosure-audio-bar without interrupting active playback', async () => {
+    const audioStore = await import('#lib/stores/audio-player.svelte.ts');
+    audioStore.resetAudioPlayerForTests();
+    audioStore.configureAudioPlayerForTests({
+      storage: null,
+      mediaSession: null,
+      offline: false,
+    });
+
+    await audioStore.loadAndPlayAudio({
+      articleId: 'currently-playing',
+      articleTitle: 'Currently Playing Episode',
+      feedTitle: 'Active Podcast',
+      enclosureUrl: 'https://cdn.example.com/active.mp3',
+      durationSeconds: 1800,
+    });
+    expect(audioStore.getAudioPlayerState().isPlaying).toBe(true);
+
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'reader-pod-queue-1',
+        title: 'Reader Podcast Episode',
+        feed_title: 'Reader Show',
+        enclosure_url: 'https://cdn.example.com/episodes/queue-1.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_duration_seconds: 1500,
+      },
+      content: '<p>Show notes for queued episode.</p>',
+    });
+
+    try {
+      await mounted.flushUi();
+      const playNextBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-play-next',
+      )!;
+      const addLastBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-add-up-next',
+      )!;
+      expect(playNextBtn).not.toBeNull();
+      expect(addLastBtn).not.toBeNull();
+
+      addLastBtn.click();
+      flushSync();
+      expect(audioStore.getAudioPlayerState().track?.articleId).toBe(
+        'currently-playing',
+      );
+      expect(audioStore.getAudioPlayerState().isPlaying).toBe(true);
+      expect(
+        audioStore.getAudioPlayerState().queue.map((t) => t.articleId),
+      ).toEqual(['reader-pod-queue-1']);
+
+      // Enqueue another episode and verify Play next moves reader episode to front.
+      audioStore.enqueueAudioTrack(
+        {
+          articleId: 'other-queued',
+          articleTitle: 'Other Episode',
+          feedTitle: 'Other Show',
+          enclosureUrl: 'https://cdn.example.com/other.mp3',
+          durationSeconds: 600,
+        },
+        'next',
+      );
+      expect(
+        audioStore.getAudioPlayerState().queue.map((t) => t.articleId),
+      ).toEqual(['other-queued', 'reader-pod-queue-1']);
+
+      playNextBtn.click();
+      flushSync();
+      expect(
+        audioStore.getAudioPlayerState().queue.map((t) => t.articleId),
+      ).toEqual(['reader-pod-queue-1', 'other-queued']);
+    } finally {
+      audioStore.resetAudioPlayerForTests();
+      await mounted.unmountPage();
+    }
+  });
 });

@@ -1,9 +1,12 @@
 import {
   clearEnclosureResumePosition,
   ENCLOSURE_PLAYBACK_RATES,
+  ENCLOSURE_QUEUE_MAX_ENTRIES,
   ENCLOSURE_RESUME_SAVE_INTERVAL_MS,
   isNearEnclosureCompletion,
+  readEnclosureAudioQueue,
   readEnclosureResumePosition,
+  writeEnclosureAudioQueue,
   writeEnclosureResumePosition,
   type EnclosurePlaybackRate,
 } from '#lib/client/enclosure-playback.ts';
@@ -27,6 +30,7 @@ export interface AudioTrack {
 
 export interface AudioPlayerState {
   track: AudioTrack | null;
+  queue: AudioTrack[];
   isPlaying: boolean;
   currentTime: number;
   duration: number | null;
@@ -41,6 +45,7 @@ const DEFAULT_SKIP_FORWARD_SECONDS = 30;
 
 const state = $state<AudioPlayerState>({
   track: null,
+  queue: readEnclosureAudioQueue(),
   isPlaying: false,
   currentTime: 0,
   duration: null,
@@ -175,6 +180,15 @@ function syncAudioMediaSession(options: { force?: boolean } = {}): void {
       seekAudioTo(details.seekTime);
     }
   });
+  setMediaSessionActionSafely(
+    session,
+    'nexttrack',
+    state.queue.length > 0
+      ? () => {
+          void playNextQueuedAudio();
+        }
+      : null,
+  );
 
   updateMediaSessionPositionState();
 }
@@ -554,6 +568,93 @@ export function setAudioPlaybackRate(rate: EnclosurePlaybackRate): void {
   updateMediaSessionPositionState();
 }
 
+function normalizeQueuedTrack(track: AudioTrack): AudioTrack | null {
+  if (!getTrackKey(track)) return null;
+  return {
+    articleId: track.articleId,
+    articleTitle: track.articleTitle,
+    feedTitle: track.feedTitle ?? null,
+    enclosureUrl: track.enclosureUrl,
+    durationSeconds: parseEnclosureDuration(track.durationSeconds),
+  };
+}
+
+function persistAudioQueue(): void {
+  writeEnclosureAudioQueue(state.queue, storageOverride);
+}
+
+export function enqueueAudioTrack(
+  track: AudioTrack,
+  position: 'next' | 'last' = 'last',
+): void {
+  const normalized = normalizeQueuedTrack(track);
+  if (!normalized) return;
+  const targetKey = getTrackKey(normalized);
+  const filtered = state.queue.filter(
+    (item) => getTrackKey(item) !== targetKey,
+  );
+  const updated =
+    position === 'next' ? [normalized, ...filtered] : [...filtered, normalized];
+  state.queue = updated.slice(0, ENCLOSURE_QUEUE_MAX_ENTRIES);
+  persistAudioQueue();
+  if (state.track) {
+    syncAudioMediaSession();
+  }
+}
+
+export async function playNextQueuedAudio(): Promise<void> {
+  if (state.queue.length === 0) return;
+  const [nextTrack, ...rest] = state.queue;
+  state.queue = rest;
+  persistAudioQueue();
+  await loadAndPlayAudio(nextTrack);
+}
+
+export function removeQueuedAudioTrack(
+  articleId: string,
+  enclosureUrl: string,
+): void {
+  if (!articleId || !enclosureUrl) return;
+  const targetKey = `${articleId}:${enclosureUrl}`;
+  const nextQueue = state.queue.filter(
+    (item) => getTrackKey(item) !== targetKey,
+  );
+  if (nextQueue.length === state.queue.length) return;
+  state.queue = nextQueue;
+  persistAudioQueue();
+  if (state.track) {
+    syncAudioMediaSession();
+  }
+}
+
+export function reorderAudioQueue(fromIndex: number, toIndex: number): void {
+  if (
+    !Number.isInteger(fromIndex) ||
+    !Number.isInteger(toIndex) ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= state.queue.length ||
+    toIndex >= state.queue.length ||
+    fromIndex === toIndex
+  ) {
+    return;
+  }
+  const nextQueue = [...state.queue];
+  const [moved] = nextQueue.splice(fromIndex, 1);
+  nextQueue.splice(toIndex, 0, moved);
+  state.queue = nextQueue;
+  persistAudioQueue();
+}
+
+export function clearAudioQueue(): void {
+  if (state.queue.length === 0) return;
+  state.queue = [];
+  persistAudioQueue();
+  if (state.track) {
+    syncAudioMediaSession();
+  }
+}
+
 export function stopAndDismissAudio(): void {
   if (state.track) {
     persistResumePosition(true);
@@ -687,6 +788,11 @@ export function handleAudioEndedEvent(): void {
   clearEnclosureResumePosition(track.articleId, storageOverride);
   state.resumeVersion += 1;
   lastResumeSavedAt = Date.now();
+  resumeRestoredTrackKey = null;
+  if (state.queue.length > 0) {
+    void playNextQueuedAudio();
+    return;
+  }
   syncAudioMediaSession();
 }
 
@@ -714,10 +820,14 @@ export function configureAudioPlayerForTests(options: {
   storageOverride = options.storage;
   mediaSessionOverride = options.mediaSession;
   offlineOverride = options.offline;
+  if (options.storage !== undefined) {
+    state.queue = readEnclosureAudioQueue(storageOverride);
+  }
 }
 
 export function resetAudioPlayerForTests(): void {
   stopAndDismissAudio();
+  state.queue = [];
   state.playbackRate = 1;
   audioEl = null;
   storageOverride = undefined;

@@ -6,6 +6,7 @@
   } from '#lib/client/enclosure-playback.ts';
   import {
     attachAudioElement,
+    clearAudioQueue,
     detachAudioElement,
     flushAudioResume,
     formatAudioTime,
@@ -18,12 +19,17 @@
     handleAudioPlayEvent,
     handleAudioSeekedEvent,
     handleAudioTimeUpdateEvent,
+    loadAndPlayAudio,
     pauseAudio,
+    playNextQueuedAudio,
+    removeQueuedAudioTrack,
+    reorderAudioQueue,
     seekAudioBy,
     seekAudioTo,
     setAudioPlaybackRate,
     stopAndDismissAudio,
     toggleAudioPlayPause,
+    type AudioTrack,
   } from '#lib/stores/audio-player.svelte.ts';
   import { syncSelectElementValue } from '#lib/utils/reader-tts.ts';
 
@@ -37,6 +43,9 @@
 
   const audioState = getAudioPlayerState();
   let audioEl = $state<HTMLAudioElement | null>(null);
+  let queueOpen = $state(false);
+  let queueWrapEl = $state<HTMLDivElement | null>(null);
+  let queueToggleBtn = $state<HTMLButtonElement | null>(null);
 
   const effectiveDuration = $derived(
     audioState.duration !== null &&
@@ -51,6 +60,35 @@
       : Math.max(0, audioState.currentTime),
   );
   const canSeek = $derived(!offline && audioState.metadataReady);
+  const queueCount = $derived(audioState.queue.length);
+
+  $effect(() => {
+    if (!audioState.track && queueOpen) {
+      queueOpen = false;
+    }
+  });
+
+  $effect(() => {
+    if (!queueOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      queueOpen = false;
+      queueToggleBtn?.focus();
+    };
+    const handlePointerDown = (event: Event) => {
+      const target = event.target as Node | null;
+      if (queueWrapEl && target && !queueWrapEl.contains(target)) {
+        queueOpen = false;
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
+    };
+  });
 
   $effect(() => {
     const el = audioEl;
@@ -102,6 +140,11 @@
     if (Number.isFinite(nextTime)) {
       seekAudioTo(nextTime);
     }
+  }
+
+  function handlePlayQueuedNow(item: AudioTrack) {
+    removeQueuedAudioTrack(item.articleId, item.enclosureUrl);
+    void loadAndPlayAudio(item);
   }
 </script>
 
@@ -202,6 +245,27 @@
           +30s
         </button>
 
+        <button
+          id="audio-mini-player-next"
+          type="button"
+          disabled={queueCount === 0}
+          class="audio-mini-player-btn audio-mini-player-next"
+          aria-label="Play next queued episode"
+          onclick={() => void playNextQueuedAudio()}
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="currentColor"
+            aria-hidden="true"
+          >
+            <polygon points="5 4 15 12 5 20 5 4" />
+            <rect x="17" y="4" width="2.5" height="16" rx="0.5" />
+          </svg>
+        </button>
+
         <div class="audio-mini-player-progress">
           <span class="audio-mini-player-time">
             {formatAudioTime(clampedCurrentTime)}
@@ -244,6 +308,181 @@
             </option>
           {/each}
         </select>
+
+        <div class="audio-mini-player-queue-wrap" bind:this={queueWrapEl}>
+          <button
+            id="audio-mini-player-queue-toggle"
+            bind:this={queueToggleBtn}
+            type="button"
+            class="audio-mini-player-btn audio-mini-player-queue-toggle"
+            aria-expanded={queueOpen}
+            aria-controls="audio-mini-player-queue-popover"
+            aria-label={queueCount > 0 ? `Up Next (${queueCount})` : 'Up Next'}
+            onclick={() => {
+              queueOpen = !queueOpen;
+            }}
+          >
+            <span>Up Next</span>
+            <span
+              id="audio-mini-player-queue-count"
+              class="audio-mini-player-queue-count"
+            >
+              {queueCount}
+            </span>
+          </button>
+
+          {#if queueOpen}
+            <div
+              id="audio-mini-player-queue-popover"
+              role="region"
+              aria-label="Up Next queue"
+              class="audio-mini-player-queue-popover"
+            >
+              <div class="audio-mini-player-queue-header">
+                <span class="audio-mini-player-queue-title">
+                  Up Next ({queueCount})
+                </span>
+                <button
+                  id="audio-mini-player-queue-clear"
+                  type="button"
+                  disabled={queueCount === 0}
+                  class="audio-mini-player-queue-clear"
+                  aria-label="Clear all queued episodes"
+                  onclick={() => clearAudioQueue()}
+                >
+                  Clear all
+                </button>
+              </div>
+
+              {#if queueCount === 0}
+                <p class="audio-mini-player-queue-empty">No episodes queued.</p>
+              {:else}
+                <ol class="audio-mini-player-queue-list">
+                  {#each audioState.queue as item, index (`${item.articleId}:${item.enclosureUrl}`)}
+                    <li
+                      class="audio-mini-player-queue-item"
+                      data-queue-item-id={item.articleId}
+                    >
+                      <div class="audio-mini-player-queue-item-meta">
+                        <span
+                          class="audio-mini-player-queue-item-title"
+                          title={item.articleTitle}
+                        >
+                          {item.articleTitle}
+                        </span>
+                        {#if item.feedTitle || item.durationSeconds}
+                          <span class="audio-mini-player-queue-item-sub">
+                            {#if item.feedTitle}{item.feedTitle}{/if}
+                            {#if item.feedTitle && item.durationSeconds}
+                              ·
+                            {/if}
+                            {#if item.durationSeconds}
+                              {formatAudioTime(item.durationSeconds)}
+                            {/if}
+                          </span>
+                        {/if}
+                      </div>
+
+                      <div class="audio-mini-player-queue-item-actions">
+                        <button
+                          type="button"
+                          data-queue-play
+                          class="audio-mini-player-queue-action-btn"
+                          aria-label={`Play now: ${item.articleTitle}`}
+                          onclick={() => handlePlayQueuedNow(item)}
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            width="12"
+                            height="12"
+                            viewBox="0 0 24 24"
+                            fill="currentColor"
+                            aria-hidden="true"
+                          >
+                            <polygon points="6 4 20 12 6 20 6 4" />
+                          </svg>
+                        </button>
+                        <button
+                          type="button"
+                          data-queue-move-up
+                          disabled={index === 0}
+                          class="audio-mini-player-queue-action-btn"
+                          aria-label={`Move up: ${item.articleTitle}`}
+                          onclick={() => reorderAudioQueue(index, index - 1)}
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            width="12"
+                            height="12"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="m18 15-6-6-6 6" />
+                          </svg>
+                        </button>
+                        <button
+                          type="button"
+                          data-queue-move-down
+                          disabled={index === queueCount - 1}
+                          class="audio-mini-player-queue-action-btn"
+                          aria-label={`Move down: ${item.articleTitle}`}
+                          onclick={() => reorderAudioQueue(index, index + 1)}
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            width="12"
+                            height="12"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="m6 9 6 6 6-6" />
+                          </svg>
+                        </button>
+                        <button
+                          type="button"
+                          data-queue-remove
+                          class="audio-mini-player-queue-action-btn"
+                          aria-label={`Remove from Up Next: ${item.articleTitle}`}
+                          onclick={() =>
+                            removeQueuedAudioTrack(
+                              item.articleId,
+                              item.enclosureUrl,
+                            )}
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            width="12"
+                            height="12"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M18 6 6 18" />
+                            <path d="m6 6 12 12" />
+                          </svg>
+                        </button>
+                      </div>
+                    </li>
+                  {/each}
+                </ol>
+              {/if}
+            </div>
+          {/if}
+        </div>
 
         <button
           id="audio-mini-player-close"
