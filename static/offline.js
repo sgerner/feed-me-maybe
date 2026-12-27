@@ -4568,10 +4568,11 @@
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
+    const now = Date.now();
     if (
       typeof article.snoozed_until === 'number' &&
       Number.isFinite(article.snoozed_until) &&
-      article.snoozed_until > Date.now()
+      article.snoozed_until > now
     )
       return false;
     if (
@@ -4579,7 +4580,7 @@
       (article.feed_hide_globally ||
         (typeof article.feed_snoozed_until === 'number' &&
           Number.isFinite(article.feed_snoozed_until) &&
-          article.feed_snoozed_until > Date.now()))
+          article.feed_snoozed_until > now))
     )
       return false;
     return !article.hidden && !article.thumbs_down && !article.rejected;
@@ -8860,48 +8861,8 @@
           break;
         }
         case 'title':
-        case 'intitle': {
-          const words = extractPhraseWords(value);
-          const phrase = words.length
-            ? `"${words.join(' ').replace(/"/g, '""')}"`
-            : '';
-          if (!phrase) {
-            throw new OfflineSearchQueryError(
-              `${name} requires a searchable word`,
-            );
-          }
-          if (negated) pushSearchFilterValue(filters, 'excludeTitle', value);
-          else pushSearchFilterValue(filters, 'title', value);
-          ftsEntries.push({
-            kind: 'term',
-            target: 'title',
-            phrase,
-            words,
-            negated,
-          });
-          break;
-        }
-        case 'author': {
-          const words = extractPhraseWords(value);
-          const phrase = words.length
-            ? `"${words.join(' ').replace(/"/g, '""')}"`
-            : '';
-          if (!phrase) {
-            throw new OfflineSearchQueryError(
-              'author requires a searchable word',
-            );
-          }
-          if (negated) pushSearchFilterValue(filters, 'excludeAuthor', value);
-          else pushSearchFilterValue(filters, 'author', value);
-          ftsEntries.push({
-            kind: 'term',
-            target: 'author',
-            phrase,
-            words,
-            negated,
-          });
-          break;
-        }
+        case 'intitle':
+        case 'author':
         case 'content':
         case 'intext': {
           const words = extractPhraseWords(value);
@@ -8913,11 +8874,29 @@
               `${name} requires a searchable word`,
             );
           }
-          if (negated) pushSearchFilterValue(filters, 'excludeContent', value);
-          else pushSearchFilterValue(filters, 'content', value);
+          /** @type {'title' | 'author' | 'content'} */
+          const target =
+            name === 'author'
+              ? 'author'
+              : name === 'content' || name === 'intext'
+                ? 'content'
+                : 'title';
+          const filterKey =
+            target === 'author'
+              ? negated
+                ? 'excludeAuthor'
+                : 'author'
+              : target === 'content'
+                ? negated
+                  ? 'excludeContent'
+                  : 'content'
+                : negated
+                  ? 'excludeTitle'
+                  : 'title';
+          pushSearchFilterValue(filters, filterKey, value);
           ftsEntries.push({
             kind: 'term',
-            target: 'content',
+            target,
             phrase,
             words,
             negated,
@@ -11500,6 +11479,19 @@
           cancelPendingSearchRender();
           const liveParams = new URLSearchParams(location.search);
           const liveSort = resolveEffectiveSort(liveParams.get('sort'));
+          const defaultPaginationKey = `${path}\0${location.search}`;
+          /**
+           * @param {CachedArticle[]} items
+           * @param {string} [paginationKey]
+           */
+          const renderRouteArticles = (items, paginationKey) =>
+            renderArticles(
+              items,
+              database,
+              scope,
+              renderCurrentRoute,
+              paginationKey ?? defaultPaginationKey,
+            );
           if (!path.startsWith('/articles/')) {
             cleanupOfflineReaderController();
           }
@@ -11547,13 +11539,7 @@
               if (status) {
                 status.textContent = `${searchResult.total} cached ${searchResult.total === 1 ? 'match' : 'matches'}`;
               }
-              renderArticles(
-                searchResult.articles,
-                database,
-                scope,
-                renderCurrentRoute,
-                searchPaginationKey,
-              );
+              renderRouteArticles(searchResult.articles, searchPaginationKey);
             } catch (error) {
               if (status) {
                 status.textContent =
@@ -11561,18 +11547,12 @@
                     ? error.message
                     : 'Offline search is unavailable right now.';
               }
-              renderArticles(
-                [],
-                database,
-                scope,
-                renderCurrentRoute,
-                searchPaginationKey,
-              );
+              renderRouteArticles([], searchPaginationKey);
             }
           } else if (path === '/saved') {
             const unreadOnly = liveParams.get('unread') === '1';
             const inProgressOnly = liveParams.get('inProgress') === '1';
-            renderArticles(
+            renderRouteArticles(
               sortSavedArticles(
                 ownArticles.filter(
                   (article) =>
@@ -11582,10 +11562,6 @@
                 ),
                 liveSort,
               ),
-              database,
-              scope,
-              renderCurrentRoute,
-              `${path}\0${location.search}`,
             );
           } else if (path === '/history') {
             const historyFeedId = (liveParams.get('feedId') || '').trim();
@@ -11678,13 +11654,7 @@
                     historyDir
                 );
               });
-            renderArticles(
-              historyItems,
-              database,
-              scope,
-              renderCurrentRoute,
-              `${path}\0${location.search}`,
-            );
+            renderRouteArticles(historyItems);
           } else if (path === '/recovery') {
             renderRecoveryView();
           } else if (path.startsWith('/feeds/')) {
@@ -11701,7 +11671,7 @@
                   ? false
                   : defaultFeedFilter === 'unread';
             const showHidden = liveParams.get('showHidden') === '1';
-            renderArticles(
+            renderRouteArticles(
               orderedStream.filter((article) => {
                 if (article.cleared_at != null && !article.saved) return false;
                 if (
@@ -11730,24 +11700,18 @@
                   : !isHidden && !isRejected;
                 return matchesVisibility && (!unreadOnly || !article.read);
               }),
-              database,
-              scope,
-              renderCurrentRoute,
-              `${path}\0${location.search}`,
             );
           } else if (path === '/feeds') {
             renderOfflineFeedsNotice();
-          } else if (path === '/highlights') {
+          } else if (path === '/highlights' || path === '/snoozed') {
+            const isSnoozed = path === '/snoozed';
             renderOfflineNoticeCard(
-              'data-offline-highlights-notice',
-              'Reconnect to view highlights.',
-              titles[path] || '',
-              'Reconnect or browse cached views.',
-            );
-          } else if (path === '/snoozed') {
-            renderOfflineNoticeCard(
-              'data-offline-snoozed-notice',
-              'Reconnect to view snoozed articles.',
+              isSnoozed
+                ? 'data-offline-snoozed-notice'
+                : 'data-offline-highlights-notice',
+              isSnoozed
+                ? 'Reconnect to view snoozed articles.'
+                : 'Reconnect to view highlights.',
               titles[path] || '',
               'Reconnect or browse cached views.',
             );
@@ -11777,14 +11741,10 @@
                       .toLowerCase() === categoryFilter,
                 )
               : visible;
-            renderArticles(
+            renderRouteArticles(
               path === '/inbox'
                 ? categoryVisible.filter((article) => !article.read)
                 : categoryVisible,
-              database,
-              scope,
-              renderCurrentRoute,
-              `${path}\0${location.search}`,
             );
           }
         };
