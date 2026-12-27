@@ -198,6 +198,11 @@ function buildClientArticlePayload(
     author: article.author,
     categories: article.categories,
     user_tags: Array.isArray(article.user_tags) ? article.user_tags : [],
+    note: typeof article.note === 'string' ? article.note : '',
+    note_updated_at:
+      typeof article.note_updated_at === 'string' && article.note_updated_at
+        ? article.note_updated_at
+        : null,
     summary: article.summary,
     ...(includeContent ? { content: article.content } : {}),
     ...(includeFeedContent ? { feed_content: article.feed_content } : {}),
@@ -783,6 +788,8 @@ export const load: PageServerLoad = async ({
     db,
     'enclosure_chapters_type',
   );
+  const hasNote = hasArticleColumn(db, 'note');
+  const hasNoteUpdatedAt = hasArticleColumn(db, 'note_updated_at');
   const hasRevisionsTable = hasArticleRevisionsTable(db);
 
   const effectiveModeSql = explicitMode
@@ -828,6 +835,10 @@ export const load: PageServerLoad = async ({
   const enclosureChaptersTypeExpr = hasEnclosureChaptersType
     ? 'a.enclosure_chapters_type'
     : 'NULL AS enclosure_chapters_type';
+  const noteExpr = hasNote ? "COALESCE(a.note, '') AS note" : "'' AS note";
+  const noteUpdatedAtExpr = hasNoteUpdatedAt
+    ? 'a.note_updated_at'
+    : 'NULL AS note_updated_at';
   const readingTimeExpr = readingTimeSelectExpression(db, 'a');
 
   const article = db
@@ -842,6 +853,8 @@ export const load: PageServerLoad = async ({
            ${bodyOriginExpr},
            ${contentUpdatedAtExpr},
            ${revisionCountExpr},
+           ${noteExpr},
+           ${noteUpdatedAtExpr},
            ${readingTimeExpr},
            a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind,
            a.enclosure_length, a.enclosure_duration_seconds,

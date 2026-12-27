@@ -21,6 +21,7 @@ export interface ArticleMarkdownInput {
   publishedAt?: number | string | Date | null;
   canonicalUrl?: string | null;
   contentSource?: ArticleMarkdownContentSource | null;
+  note?: string | null;
   highlights?: readonly ArticleMarkdownHighlight[] | null;
 }
 
@@ -779,6 +780,11 @@ export function serializeArticleToMarkdown(
     sections.push(metadataLines.join('\n'));
   }
 
+  const formattedNote = formatArticleNoteMarkdownSection(input.note);
+  if (formattedNote) {
+    sections.push(formattedNote);
+  }
+
   const rawHtml = (input.html ?? '').trim();
   if (rawHtml) {
     const doc = parseHtmlDocument(rawHtml, options);
@@ -856,6 +862,21 @@ function formatHighlightsMarkdownSection(
   }
 
   return `## Highlights\n\n${entries.join('\n\n')}`;
+}
+
+function formatArticleNoteMarkdownSection(
+  note: string | null | undefined,
+): string {
+  const rawNote = (note ?? '').replace(/\r\n?/g, '\n').trim();
+  if (!rawNote) {
+    return '';
+  }
+
+  const safeNote = rawNote
+    .split('\n')
+    .map((line) => escapeMarkdownPlainText(line.trimEnd()))
+    .join('\n');
+  return `## Note\n\n${safeNote}`;
 }
 
 export interface CrossArticleMarkdownHighlight extends ArticleMarkdownHighlight {
