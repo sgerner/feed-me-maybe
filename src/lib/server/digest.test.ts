@@ -7486,4 +7486,417 @@ describe('weekly digest', () => {
       clientSpy.mockRestore();
     }
   });
+
+  it('excludes paused feeds, cleared articles, and excluded feedback states from getCachedOfflineDigests while keeping pure hide_on_open read items and accurate inclusionCounts', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getCachedOfflineDigests, getWeeklyDigestArticles } =
+      await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+    const hourMs = 60 * 60 * 1000;
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-offline-active',
+      'https://active.example.com/rss',
+      'Active Feed',
+      'Tech',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-offline-paused',
+      'https://paused.example.com/rss',
+      'Paused Feed',
+      'Tech',
+      now,
+      now,
+    );
+
+    const seed = (
+      id: string,
+      feedId: string,
+      title: string,
+      score: number,
+      saved = 0,
+    ) => {
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+           (id, feed_id, url, title, summary, hidden, read, saved, thumbs_down, rejected,
+            published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 0, 0, ?, 0, 0, ?, ?, ?, ?, '["tech"]', ?, ?)`,
+      ).run(
+        id,
+        feedId,
+        `https://example.com/${id}`,
+        title,
+        `Summary for ${title}`,
+        saved,
+        now - 2 * hourMs,
+        now - 2 * hourMs,
+        score,
+        score,
+        now,
+        now,
+      );
+    };
+
+    seed(
+      'off-visible-unread',
+      'feed-offline-active',
+      'Visible Unread Story',
+      95,
+      1,
+    );
+    seed(
+      'off-hide-on-open-read',
+      'feed-offline-active',
+      'Opened Auto-Hidden Story',
+      90,
+    );
+    seed('off-paused-feed', 'feed-offline-paused', 'Paused Feed Story', 88);
+    seed('off-cleared', 'feed-offline-active', 'Cleared Story', 86);
+    seed('off-thumbs-down', 'feed-offline-active', 'Thumbs Down Story', 84);
+    seed('off-rejected', 'feed-offline-active', 'Rejected Story', 82);
+    seed('off-hidden-unread', 'feed-offline-active', 'Hidden Unread Story', 80);
+    seed(
+      'off-manual-hidden-read',
+      'feed-offline-active',
+      'Manually Hidden Read Story',
+      78,
+    );
+
+    // Generate cached digest while all 8 articles are eligible so the snapshot stores all 8 IDs.
+    const live = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    expect(live.totalArticles).toBe(8);
+
+    // Mutate feed/article state after snapshot creation.
+    db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+      'feed-offline-paused',
+    );
+    db.prepare('UPDATE articles SET cleared_at = ? WHERE id = ?').run(
+      now,
+      'off-cleared',
+    );
+    db.prepare('UPDATE articles SET thumbs_down = 1 WHERE id = ?').run(
+      'off-thumbs-down',
+    );
+    db.prepare('UPDATE articles SET rejected = 1 WHERE id = ?').run(
+      'off-rejected',
+    );
+    db.prepare('UPDATE articles SET hidden = 1, read = 0 WHERE id = ?').run(
+      'off-hidden-unread',
+    );
+    db.prepare('UPDATE articles SET hidden = 1, read = 1 WHERE id = ?').run(
+      'off-manual-hidden-read',
+    );
+    db.prepare('UPDATE articles SET hidden = 1, read = 1 WHERE id = ?').run(
+      'off-hide-on-open-read',
+    );
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run('ui-off-hide-on-open', 'off-hide-on-open-read', now);
+
+    const offlineDigests = getCachedOfflineDigests(8, { now });
+    expect(offlineDigests.length).toBeGreaterThanOrEqual(1);
+    const payload = offlineDigests[0]!.payload as {
+      totalArticles: number;
+      totalFeeds: number;
+      unreadArticles: number;
+      savedArticles: number;
+      activeFeeds: Array<{ feedId: string; count: number }>;
+      allArticles: Array<{ id: string }>;
+      topStories: Array<{ article: { id: string } }>;
+      inclusionCounts: {
+        windowArticles: number;
+        eligibleArticles: number;
+        excludedArticles: number;
+        excludedThumbsDown: number;
+        excludedRejected: number;
+        excludedHiddenUnread: number;
+        visibleUnread: number;
+        hiddenRead: number;
+        read: number;
+        unread: number;
+        saved: number;
+      };
+    };
+
+    expect(payload.allArticles.map((article) => article.id)).toEqual([
+      'off-visible-unread',
+      'off-hide-on-open-read',
+    ]);
+    expect(payload.totalArticles).toBe(2);
+    expect(payload.totalFeeds).toBe(1);
+    expect(payload.unreadArticles).toBe(1);
+    expect(payload.savedArticles).toBe(1);
+    expect(payload.activeFeeds).toEqual([
+      expect.objectContaining({ feedId: 'feed-offline-active', count: 2 }),
+    ]);
+    expect(payload.inclusionCounts).toMatchObject({
+      windowArticles: 6,
+      eligibleArticles: 2,
+      excludedArticles: 4,
+      excludedThumbsDown: 1,
+      excludedRejected: 1,
+      excludedHiddenUnread: 2,
+      visibleUnread: 1,
+      hiddenRead: 1,
+      read: 1,
+      unread: 1,
+      saved: 1,
+    });
+    const serialized = JSON.stringify(payload);
+    for (const excludedId of [
+      'off-paused-feed',
+      'off-cleared',
+      'off-thumbs-down',
+      'off-rejected',
+      'off-hidden-unread',
+      'off-manual-hidden-read',
+    ]) {
+      expect(serialized).not.toContain(excludedId);
+    }
+
+    // When all remaining articles become excluded/cleared, no empty offline digest is emitted.
+    db.prepare('UPDATE articles SET cleared_at = ? WHERE id = ?').run(
+      now,
+      'off-visible-unread',
+    );
+    db.prepare('UPDATE articles SET thumbs_down = 1 WHERE id = ?').run(
+      'off-hide-on-open-read',
+    );
+    expect(getCachedOfflineDigests(8, { now })).toEqual([]);
+  });
+
+  it('excludes snoozed and globally hidden feeds from global cached snapshots across signature, initial page, offline, and neighbor lookups while preserving scoped snapshots and hide_on_open navigation', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      getCachedDigestNeighbors,
+      getCachedOfflineDigests,
+      getInitialDigestPageData,
+      getWeeklyDigestArticles,
+    } = await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+    const hourMs = 60 * 60 * 1000;
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, category, enabled, hide_globally, snoozed_until, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 0, NULL, ?, ?)',
+    ).run(
+      'feed-vis-normal',
+      'https://normal.example.com/rss',
+      'Normal Feed',
+      'Engineering',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, category, enabled, hide_globally, snoozed_until, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 0, NULL, ?, ?)',
+    ).run(
+      'feed-vis-hidden',
+      'https://hidden.example.com/rss',
+      'Globally Hidden Feed',
+      'Engineering',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, category, enabled, hide_globally, snoozed_until, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 0, NULL, ?, ?)',
+    ).run(
+      'feed-vis-snoozed',
+      'https://snoozed.example.com/rss',
+      'Snoozed Feed',
+      'Engineering',
+      now,
+      now,
+    );
+
+    const seed = (id: string, feedId: string, title: string, score: number) => {
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+           (id, feed_id, url, title, summary, hidden, read, saved, thumbs_down, rejected,
+            published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?, ?, '["engineering"]', ?, ?)`,
+      ).run(
+        id,
+        feedId,
+        `https://example.com/${id}`,
+        title,
+        `Summary for ${title}`,
+        now - 2 * hourMs,
+        now - 2 * hourMs,
+        score,
+        score,
+        now,
+        now,
+      );
+    };
+
+    seed('vis-normal-top', 'feed-vis-normal', 'Normal Top Story', 96);
+    seed(
+      'vis-hidden-feed',
+      'feed-vis-hidden',
+      'Globally Hidden Feed Story',
+      94,
+    );
+    seed('vis-normal-mid', 'feed-vis-normal', 'Normal Opened Story', 92);
+    seed('vis-snoozed-feed', 'feed-vis-snoozed', 'Snoozed Feed Story', 90);
+    seed('vis-normal-bottom', 'feed-vis-normal', 'Normal Bottom Story', 88);
+
+    // Build global and scoped snapshots before hiding/snoozing feeds.
+    const liveGlobal = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    const liveCategory = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      category: 'Engineering',
+      forceRefresh: true,
+    });
+    const liveScopedHidden = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      feedId: 'feed-vis-hidden',
+      forceRefresh: true,
+    });
+    const liveScopedSnoozed = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      feedId: 'feed-vis-snoozed',
+      forceRefresh: true,
+    });
+
+    // Apply global feed visibility restrictions and mark middle story as pure hide_on_open read.
+    db.prepare('UPDATE feeds SET hide_globally = 1 WHERE id = ?').run(
+      'feed-vis-hidden',
+    );
+    db.prepare('UPDATE feeds SET snoozed_until = ? WHERE id = ?').run(
+      now + 24 * hourMs,
+      'feed-vis-snoozed',
+    );
+    db.prepare('UPDATE articles SET hidden = 1, read = 1 WHERE id = ?').run(
+      'vis-normal-mid',
+    );
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run('ui-vis-normal-mid', 'vis-normal-mid', now);
+
+    // 1. Global snapshot hydration by signature excludes globally hidden and snoozed feeds.
+    const hydratedGlobal = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      signature: liveGlobal.signature,
+    });
+    expect(hydratedGlobal.allArticles.map((article) => article.id)).toEqual([
+      'vis-normal-top',
+      'vis-normal-mid',
+      'vis-normal-bottom',
+    ]);
+
+    // 2. Initial page data hydration for the global snapshot agrees.
+    const initialGlobal = getInitialDigestPageData({
+      windowDays: 7,
+      forceRefresh: false,
+      signature: liveGlobal.signature,
+    });
+    expect('allArticles' in initialGlobal).toBe(true);
+    if ('allArticles' in initialGlobal) {
+      expect(initialGlobal.allArticles.map((article) => article.id)).toEqual([
+        'vis-normal-top',
+        'vis-normal-mid',
+        'vis-normal-bottom',
+      ]);
+    }
+
+    // 3. Cached digest neighbors on the global snapshot skip hidden/snoozed feeds while preserving hide_on_open navigation.
+    expect(
+      getCachedDigestNeighbors('vis-normal-mid', {
+        signature: liveGlobal.signature,
+        showAll: true,
+      }),
+    ).toEqual({
+      previous: 'vis-normal-top',
+      next: 'vis-normal-bottom',
+    });
+
+    // 4. Scoped category and feed snapshots remain unfiltered by hide_globally and feed snoozed_until.
+    const hydratedCategory = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      signature: liveCategory.signature,
+    });
+    expect(hydratedCategory.allArticles.map((article) => article.id)).toEqual([
+      'vis-normal-top',
+      'vis-hidden-feed',
+      'vis-normal-mid',
+      'vis-snoozed-feed',
+      'vis-normal-bottom',
+    ]);
+
+    const hydratedScopedHidden = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      signature: liveScopedHidden.signature,
+    });
+    expect(
+      hydratedScopedHidden.allArticles.map((article) => article.id),
+    ).toEqual(['vis-hidden-feed']);
+
+    const hydratedScopedSnoozed = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      signature: liveScopedSnoozed.signature,
+    });
+    expect(
+      hydratedScopedSnoozed.allArticles.map((article) => article.id),
+    ).toEqual(['vis-snoozed-feed']);
+
+    // 5. Offline cached digests enforce the same global vs scoped feed visibility rules.
+    const offlineDigests = getCachedOfflineDigests(8, { now });
+    const offlineBySig = new Map(
+      offlineDigests.map((item) => [
+        (item.payload as { signature?: string }).signature,
+        item.payload as { allArticles: Array<{ id: string }> },
+      ]),
+    );
+
+    expect(
+      offlineBySig
+        .get(liveGlobal.signature)
+        ?.allArticles.map((article) => article.id),
+    ).toEqual(['vis-normal-top', 'vis-normal-mid', 'vis-normal-bottom']);
+    expect(
+      offlineBySig
+        .get(liveCategory.signature)
+        ?.allArticles.map((article) => article.id),
+    ).toEqual([
+      'vis-normal-top',
+      'vis-hidden-feed',
+      'vis-normal-mid',
+      'vis-snoozed-feed',
+      'vis-normal-bottom',
+    ]);
+    expect(
+      offlineBySig
+        .get(liveScopedHidden.signature)
+        ?.allArticles.map((article) => article.id),
+    ).toEqual(['vis-hidden-feed']);
+    expect(
+      offlineBySig
+        .get(liveScopedSnoozed.signature)
+        ?.allArticles.map((article) => article.id),
+    ).toEqual(['vis-snoozed-feed']);
+  });
 });

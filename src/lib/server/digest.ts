@@ -3304,6 +3304,7 @@ function hydrateSnapshotDigest(
   aiEnabled: boolean,
   history: DigestHistoryEntry[],
   isHistorical: boolean,
+  now = Date.now(),
 ): WeeklyDigestResult {
   const windowDays = normalizeWindowDays(snapshot.windowDays);
   const windowEnd =
@@ -3326,6 +3327,9 @@ function hydrateSnapshotDigest(
       allArticles = [];
       pureHideOnOpenIds = new Set();
     } else {
+      const isGlobalSnapshot =
+        !normalizeScopeValue(snapshot.category) &&
+        !normalizeScopeValue(snapshot.feedId);
       const rows: DigestArticleRow[] = [];
       for (
         let offset = 0;
@@ -3334,12 +3338,16 @@ function hydrateSnapshotDigest(
       ) {
         const chunk = uniqueIds.slice(offset, offset + SNAPSHOT_SQL_CHUNK_SIZE);
         const placeholders = chunk.map(() => '?').join(', ');
+        const whereClause = isGlobalSnapshot
+          ? `WHERE f.enabled = 1 AND COALESCE(f.hide_globally, 0) = 0 AND (f.snoozed_until IS NULL OR f.snoozed_until <= ?) AND a.id IN (${placeholders})`
+          : `WHERE f.enabled = 1 AND a.id IN (${placeholders})`;
+        const queryParams: Array<string | number> = isGlobalSnapshot
+          ? [now, ...chunk]
+          : chunk;
         const chunkRows = (
           db
-            .prepare(
-              `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.id IN (${placeholders})`,
-            )
-            .all(...chunk) as DigestQueryArticleRow[]
+            .prepare(`${buildFeedArticleSelect()} ${whereClause}`)
+            .all(...queryParams) as DigestQueryArticleRow[]
         ).map(normalizeDigestArticleRow);
         rows.push(...chunkRows);
       }
@@ -3350,15 +3358,29 @@ function hydrateSnapshotDigest(
           (orderIndex.get(b.id) ?? Number.MAX_SAFE_INTEGER),
       );
       pureHideOnOpenIds = getWindowPureHideOnOpenArticleIds(windowArticles, db);
-      allArticles = filterEligibleArticles(windowArticles, pureHideOnOpenIds);
+      allArticles = filterEligibleArticles(
+        windowArticles,
+        pureHideOnOpenIds,
+        now,
+      );
     }
   } else {
-    windowArticles = queryWindowArticles(db, windowStart, windowEnd, {
-      category: snapshot.category,
-      feedId: snapshot.feedId,
-    });
+    windowArticles = queryWindowArticles(
+      db,
+      windowStart,
+      windowEnd,
+      {
+        category: snapshot.category,
+        feedId: snapshot.feedId,
+      },
+      now,
+    );
     pureHideOnOpenIds = getWindowPureHideOnOpenArticleIds(windowArticles, db);
-    allArticles = filterEligibleArticles(windowArticles, pureHideOnOpenIds);
+    allArticles = filterEligibleArticles(
+      windowArticles,
+      pureHideOnOpenIds,
+      now,
+    );
   }
 
   let clusters: DigestCluster[];
@@ -3581,6 +3603,7 @@ export async function getWeeklyDigestArticles(
       snapshotAiState.enabled,
       history,
       true,
+      now,
     );
   }
 
@@ -4432,10 +4455,14 @@ function loadOfflineHistoryCandidates(
  */
 export function getCachedOfflineDigests(
   limit: number = DEFAULT_OFFLINE_LIMITS.digests,
-  _options?: { now?: number },
+  options?: { now?: number },
 ): OfflineDigest[] {
   const maxDigests = Math.max(0, Math.floor(limit));
   if (maxDigests === 0) return [];
+  const now =
+    typeof options?.now === 'number' && Number.isFinite(options.now)
+      ? options.now
+      : Date.now();
   const db = getDb();
   const rows = db
     .prepare(
@@ -4529,6 +4556,8 @@ export function getCachedOfflineDigests(
     feedId: string;
     title: string;
     tieBreakRank: number;
+    hideGlobally: boolean;
+    snoozedUntil: number | null;
   };
   let feedsList: FeedSlotMeta[] | null = null;
   let feedMetaById: Map<string, FeedSlotMeta> | null = null;
@@ -4538,13 +4567,22 @@ export function getCachedOfflineDigests(
   } => {
     if (!feedsList || !feedMetaById) {
       const feedRows = db
-        .prepare('SELECT id, title FROM feeds')
+        .prepare(
+          'SELECT id, title, COALESCE(hide_globally, 0), snoozed_until FROM feeds WHERE enabled = 1',
+        )
         .raw(true)
-        .all() as Array<[string, string | null]>;
-      const temp = feedRows.map(([feedId, title]) => ({
-        feedId,
-        title: title?.trim() || 'Unknown Feed',
-      }));
+        .all() as Array<[string, string | null, number, number | null]>;
+      const temp = feedRows.map(
+        ([feedId, title, hideGlobally, snoozedUntil]) => ({
+          feedId,
+          title: title?.trim() || 'Unknown Feed',
+          hideGlobally: Boolean(hideGlobally),
+          snoozedUntil:
+            typeof snoozedUntil === 'number' && Number.isFinite(snoozedUntil)
+              ? snoozedUntil
+              : null,
+        }),
+      );
       const sortedForTieBreak = [...temp].sort(
         (a, b) =>
           a.title.localeCompare(b.title) || a.feedId.localeCompare(b.feedId),
@@ -4562,6 +4600,8 @@ export function getCachedOfflineDigests(
           feedId: item.feedId,
           title: item.title,
           tieBreakRank: rankByFeedId.get(item.feedId) ?? i,
+          hideGlobally: item.hideGlobally,
+          snoozedUntil: item.snoozedUntil,
         };
         feedsList.push(meta);
         feedMetaById.set(item.feedId, meta);
@@ -4590,7 +4630,7 @@ export function getCachedOfflineDigests(
     .prepare(
       `SELECT a.id, a.feed_id, a.read
        FROM articles a
-       WHERE a.id IN (${Array.from({ length: SNAPSHOT_SQL_CHUNK_SIZE }, () => '?').join(', ')})`,
+       WHERE a.cleared_at IS NULL AND a.id IN (${Array.from({ length: SNAPSHOT_SQL_CHUNK_SIZE }, () => '?').join(', ')})`,
     )
     .raw(true);
 
@@ -4628,7 +4668,7 @@ export function getCachedOfflineDigests(
         .prepare(
           `SELECT a.id, a.feed_id, a.read, a.saved, a.hidden, a.thumbs_down, a.rejected
            FROM articles a
-           WHERE a.id IN (${missing.map(() => '?').join(', ')})`,
+           WHERE a.cleared_at IS NULL AND a.id IN (${missing.map(() => '?').join(', ')})`,
         )
         .raw(true)
         .all(...missing) as SnapshotStatsTuple[];
@@ -4667,7 +4707,7 @@ export function getCachedOfflineDigests(
         } catch {
           unreadRows = db
             .prepare(
-              'SELECT id, feed_id, saved, hidden, thumbs_down, rejected FROM articles WHERE read = 0',
+              'SELECT id, feed_id, saved, hidden, thumbs_down, rejected FROM articles WHERE read = 0 AND cleared_at IS NULL',
             )
             .raw(true)
             .all() as Array<[string, string, number, number, number, number]>;
@@ -4675,7 +4715,7 @@ export function getCachedOfflineDigests(
       } else {
         unreadRows = db
           .prepare(
-            'SELECT id, feed_id, saved, hidden, thumbs_down, rejected FROM articles WHERE read = 0',
+            'SELECT id, feed_id, saved, hidden, thumbs_down, rejected FROM articles WHERE read = 0 AND cleared_at IS NULL',
           )
           .raw(true)
           .all() as Array<[string, string, number, number, number, number]>;
@@ -4749,7 +4789,7 @@ export function getCachedOfflineDigests(
               .prepare(
                 `SELECT a.id, a.feed_id, a.read
                  FROM articles a
-                 WHERE a.id IN (${chunk.map(() => '?').join(', ')})`,
+                 WHERE a.cleared_at IS NULL AND a.id IN (${chunk.map(() => '?').join(', ')})`,
               )
               .raw(true)
               .all(...chunk)
@@ -4818,7 +4858,9 @@ export function getCachedOfflineDigests(
       const placeholders = chunk.map(() => '?').join(', ');
       const chunkRows = (
         db
-          .prepare(`${fullSelectSql} WHERE a.id IN (${placeholders})`)
+          .prepare(
+            `${fullSelectSql} WHERE f.enabled = 1 AND a.cleared_at IS NULL AND a.id IN (${placeholders})`,
+          )
           .all(...chunk) as DigestQueryArticleRow[]
       ).map(normalizeDigestArticleRow);
       for (const row of chunkRows) {
@@ -4842,6 +4884,7 @@ export function getCachedOfflineDigests(
         aiState.enabled,
         getFullHistory(),
         isHistorical,
+        now,
       );
       if (
         hydrated.totalArticles === 0 ||
@@ -4861,22 +4904,27 @@ export function getCachedOfflineDigests(
     ensureStatsLoaded(rawIds);
     const { list: allFeeds } = ensureFeedsMeta();
     const feedCounts = new Int32Array(allFeeds.length);
+    const isGlobalSnapshot =
+      !normalizeScopeValue(snapshot.category) &&
+      !normalizeScopeValue(snapshot.feedId);
 
-    // Probe only this snapshot's ids: articles has no snoozed_until index.
-    const snoozedIds = new Set(
+    // Probe only this snapshot's ids: articles has no snoozed_until or cleared_at index.
+    const excludedByRowStateIds = new Set(
       db
         .prepare(
-          'SELECT id FROM articles WHERE id IN (SELECT value FROM json_each(?)) AND snoozed_until > ?',
+          'SELECT id FROM articles WHERE id IN (SELECT value FROM json_each(?)) AND (snoozed_until > ? OR cleared_at IS NOT NULL)',
         )
         .pluck()
-        .all(JSON.stringify(rawIds), Date.now()) as string[],
+        .all(JSON.stringify(rawIds), now) as string[],
     );
 
     const stamp = nextStamp();
     const topWindowIds: string[] = [];
+    const survivingCandidateIds: string[] = [];
     const hiddenReadCandidates: string[] = [];
     let uniqueSeenCount = 0;
-    let totalArticles = 0;
+    let windowArticles = 0;
+    let eligibleArticles = 0;
     let unreadArticles = 0;
     let savedArticles = 0;
     let excludedThumbsDown = 0;
@@ -4890,7 +4938,7 @@ export function getCachedOfflineDigests(
       const raw = rawIds[i];
       if (typeof raw !== 'string') continue;
       const id = trimIdFast(raw);
-      if (!id || snoozedIds.has(id)) continue;
+      if (!id || excludedByRowStateIds.has(id)) continue;
       const entry = statsEntryById.get(id);
       if (!entry || seenStamp[entry.idx] === stamp) continue;
       seenStamp[entry.idx] = stamp;
@@ -4898,15 +4946,66 @@ export function getCachedOfflineDigests(
       if (uniqueSeenCount > SNAPSHOT_MAX_ARTICLE_IDS) break;
       if (entry.feedIdx < 0) continue;
 
-      totalArticles += 1;
-      feedCounts[entry.feedIdx] += 1;
-      if (topWindowIds.length < WEEKLY_DIGEST_LIMIT) {
-        topWindowIds.push(id);
+      if (isGlobalSnapshot) {
+        const feedMeta = allFeeds[entry.feedIdx]!;
+        if (
+          feedMeta.hideGlobally ||
+          (feedMeta.snoozedUntil !== null && feedMeta.snoozedUntil > now)
+        ) {
+          continue;
+        }
       }
+
+      windowArticles += 1;
 
       const flags = entry.flags;
       const isRead = (flags & 1) !== 0;
       const isHidden = (flags & 4) !== 0;
+
+      if ((flags & 8) !== 0) {
+        excludedThumbsDown += 1;
+        continue;
+      }
+      if ((flags & 16) !== 0) {
+        excludedRejected += 1;
+        continue;
+      }
+      if (isHidden) {
+        if (!isRead) {
+          excludedHiddenUnread += 1;
+          continue;
+        }
+        hiddenReadCandidates.push(id);
+      }
+
+      survivingCandidateIds.push(id);
+    }
+
+    if (survivingCandidateIds.length === 0) return null;
+
+    if (hiddenReadCandidates.length > 0) {
+      ensurePureHideOnOpenLoaded(hiddenReadCandidates);
+    }
+
+    const eligibleStamp = nextStamp();
+    for (let i = 0; i < survivingCandidateIds.length; i += 1) {
+      const id = survivingCandidateIds[i]!;
+      const entry = statsEntryById.get(id)!;
+      const flags = entry.flags;
+      const isRead = (flags & 1) !== 0;
+      const isHidden = (flags & 4) !== 0;
+
+      if (isHidden && isRead && !pureHideOnOpenById.get(id)) {
+        excludedHiddenUnread += 1;
+        continue;
+      }
+
+      seenStamp[entry.idx] = eligibleStamp;
+      eligibleArticles += 1;
+      feedCounts[entry.feedIdx] += 1;
+      if (topWindowIds.length < WEEKLY_DIGEST_LIMIT) {
+        topWindowIds.push(id);
+      }
 
       if (isRead) {
         readCount += 1;
@@ -4916,34 +5015,15 @@ export function getCachedOfflineDigests(
         if (!isHidden) visibleUnread += 1;
       }
       if ((flags & 2) !== 0) savedArticles += 1;
-
-      if ((flags & 8) !== 0) {
-        excludedThumbsDown += 1;
-      } else if ((flags & 16) !== 0) {
-        excludedRejected += 1;
-      } else if (isHidden) {
-        if (!isRead) {
-          excludedHiddenUnread += 1;
-        } else {
-          hiddenReadCandidates.push(id);
-        }
-      }
     }
 
-    if (totalArticles === 0) return null;
-
-    if (hiddenReadCandidates.length > 0) {
-      ensurePureHideOnOpenLoaded(hiddenReadCandidates);
-      for (const id of hiddenReadCandidates) {
-        if (!pureHideOnOpenById.get(id)) {
-          excludedHiddenUnread += 1;
-        }
-      }
-    }
+    if (eligibleArticles === 0) return null;
 
     const isSurvivingInSnapshot = (id: string): string | undefined => {
       const entry = statsEntryById.get(id);
-      return entry && entry.feedIdx >= 0 && seenStamp[entry.idx] === stamp
+      return entry &&
+        entry.feedIdx >= 0 &&
+        seenStamp[entry.idx] === eligibleStamp
         ? entry.feedId
         : undefined;
     };
@@ -4955,12 +5035,12 @@ export function getCachedOfflineDigests(
     } = reconcileStoredMultiClusters(snapshot.clusters, isSurvivingInSnapshot);
     const deduplicatedArticles = Math.max(
       0,
-      totalArticles - collapsedDuplicates,
+      eligibleArticles - collapsedDuplicates,
     );
     const inclusionCounts: DigestInclusionCounts = {
-      windowArticles: totalArticles,
-      eligibleArticles: totalArticles,
-      excludedArticles: 0,
+      windowArticles,
+      eligibleArticles,
+      excludedArticles: windowArticles - eligibleArticles,
       excludedThumbsDown,
       excludedRejected,
       excludedHiddenUnread,
@@ -4969,7 +5049,7 @@ export function getCachedOfflineDigests(
       read: readCount,
       unread: unreadArticles,
       saved: savedArticles,
-      duplicateArticles: Math.max(0, totalArticles - deduplicatedArticles),
+      duplicateArticles: Math.max(0, eligibleArticles - deduplicatedArticles),
       deduplicatedArticles,
     };
 
@@ -5169,7 +5249,7 @@ export function getCachedOfflineDigests(
         : 'heuristic';
 
     return {
-      totalArticles,
+      totalArticles: eligibleArticles,
       totalFeeds: activeFeeds.length,
       unreadArticles,
       savedArticles,
@@ -5189,7 +5269,10 @@ export function getCachedOfflineDigests(
       missedStories: projectedMissedStories,
       activeFeeds,
       allArticles: boundedAllArticles,
-      totalPages: Math.max(1, Math.ceil(totalArticles / WEEKLY_DIGEST_LIMIT)),
+      totalPages: Math.max(
+        1,
+        Math.ceil(eligibleArticles / WEEKLY_DIGEST_LIMIT),
+      ),
       limit: WEEKLY_DIGEST_LIMIT,
       briefing: projectedBriefing,
       inclusionCounts,
