@@ -1456,10 +1456,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
   }
 
+  const recoveredUnreadableSuspension =
+    !unreadableAfterPatchError &&
+    existing.poll_suspended_reason === CREDENTIALS_UNREADABLE_SUSPENDED_REASON;
+
   if (
     !urlChanged &&
     (reloadArticles ||
       webScrapeSelectorsChanged ||
+      authOrHeadersChanged ||
+      useProxyChanged ||
+      recoveredUnreadableSuspension ||
       (fullTextEnabledNow &&
         (cssSelectorChanged ||
           removeSelectorChanged ||
@@ -1471,10 +1478,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   let pendingSourceMetadataUpdate =
     !urlChanged && webScrapeSelectorsChanged ? nextWebScrapeMetadata : null;
-
-  const recoveredUnreadableSuspension =
-    !unreadableAfterPatchError &&
-    existing.poll_suspended_reason === CREDENTIALS_UNREADABLE_SUSPENDED_REASON;
   const canRecoverWebScrapeSelectors =
     webScrapeSelectorsChanged &&
     !isRedirectSuspended &&
