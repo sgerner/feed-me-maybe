@@ -133,8 +133,10 @@
   import {
     applyTriageActionToArticle,
     BatchReadTriageError,
+    BatchTriageError,
     executeArticleTriage,
     executeBatchReadTriage,
+    executeBatchTriage,
     getCardTriageActions,
     invalidateReaderCounts,
     OFFLINE_SYNC_RECONCILED_EVENT,
@@ -142,6 +144,7 @@
     selectPositionalUnreadArticleIds,
     sendArticleToExternalService,
     shareArticleLink,
+    type BatchTriageAction,
     type PositionalDirection,
     type ReaderHideReason,
     type TriageAction,
@@ -402,6 +405,7 @@
     feedbackMode = 'standard',
     onPreferenceMutation = undefined,
     onMarkAllRead = undefined,
+    selectMode = $bindable(false),
     enableTagging = false,
     tagSuggestions = [],
     onTagClick = undefined,
@@ -446,6 +450,7 @@
       restoredCount?: number;
     }) => void | Promise<void>;
     onMarkAllRead?: () => void;
+    selectMode?: boolean;
     enableTagging?: boolean;
     tagSuggestions?: string[];
     onTagClick?: (tag: string) => void;
@@ -3331,6 +3336,484 @@
     }
   }
 
+  const selectedArticleIds = new SvelteSet<string>();
+  let lastSelectedAnchorId = $state<string | null>(null);
+  let batchBusy = $state(false);
+  let batchSnoozeMenuOpen = $state(false);
+  let batchSnoozeContainerEl = $state<HTMLDivElement | null>(null);
+  let lastSelectionScopeKey = '';
+
+  const selectableArticles = $derived(
+    articles.filter((item: Article) => !item.local_only),
+  );
+  const selectedArticles = $derived(
+    selectableArticles.filter((item: Article) =>
+      selectedArticleIds.has(item.id),
+    ),
+  );
+  const selectedCount = $derived(selectedArticles.length);
+  const batchSaveAction = $derived<'save' | 'unsave'>(
+    savedOnly ||
+      (selectedCount > 0 &&
+        selectedArticles.every((item: Article) => Boolean(item.saved)))
+      ? 'unsave'
+      : 'save',
+  );
+  const selectionScopeKey = $derived.by(() => {
+    const sortedParams = Object.entries(loadMoreSearchParams)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}=${v}`)
+      .join('&');
+    return [
+      pageStore.url?.pathname ?? '',
+      pageStore.url?.search ?? '',
+      feedId ?? '',
+      unreadOnly ? '1' : '0',
+      inProgressOnly ? '1' : '0',
+      savedOnly ? '1' : '0',
+      historyOnly ? '1' : '0',
+      feedbackMode,
+      sortedParams,
+    ].join('|');
+  });
+
+  function clearSelection(): void {
+    selectedArticleIds.clear();
+    lastSelectedAnchorId = null;
+    batchSnoozeMenuOpen = false;
+  }
+
+  function exitSelectMode(): void {
+    clearSelection();
+    selectMode = false;
+  }
+
+  $effect(() => {
+    const nextScopeKey = selectionScopeKey;
+    if (lastSelectionScopeKey && lastSelectionScopeKey !== nextScopeKey) {
+      clearSelection();
+      if (selectMode) {
+        selectMode = false;
+      }
+    }
+    lastSelectionScopeKey = nextScopeKey;
+  });
+
+  $effect(() => {
+    if (!selectMode) {
+      if (selectedArticleIds.size > 0 || lastSelectedAnchorId !== null) {
+        clearSelection();
+      } else if (batchSnoozeMenuOpen) {
+        batchSnoozeMenuOpen = false;
+      }
+    }
+  });
+
+  function toggleArticleSelection(
+    articleId: string,
+    options?: { shiftKey?: boolean },
+  ): void {
+    if (batchBusy) return;
+    const targetIndex = articles.findIndex(
+      (item: Article) => item.id === articleId,
+    );
+    if (targetIndex < 0) return;
+    const targetArticle = articles[targetIndex];
+    if (!targetArticle || targetArticle.local_only) return;
+
+    if (options?.shiftKey && lastSelectedAnchorId) {
+      const anchorIndex = articles.findIndex(
+        (item: Article) => item.id === lastSelectedAnchorId,
+      );
+      if (anchorIndex >= 0) {
+        const start = Math.min(anchorIndex, targetIndex);
+        const end = Math.max(anchorIndex, targetIndex);
+        for (let idx = start; idx <= end; idx += 1) {
+          const item = articles[idx];
+          if (item && !item.local_only) {
+            selectedArticleIds.add(item.id);
+          }
+        }
+        lastSelectedAnchorId = articleId;
+        return;
+      }
+    }
+
+    if (selectedArticleIds.has(articleId)) {
+      selectedArticleIds.delete(articleId);
+    } else {
+      selectedArticleIds.add(articleId);
+    }
+    lastSelectedAnchorId = articleId;
+  }
+
+  function selectAllLoadedArticles(): void {
+    if (batchBusy) return;
+    for (const item of selectableArticles) {
+      selectedArticleIds.add(item.id);
+    }
+    if (selectableArticles.length > 0) {
+      lastSelectedAnchorId =
+        selectableArticles[selectableArticles.length - 1].id;
+    }
+  }
+
+  function handleArticleCheckboxClick(
+    event: MouseEvent,
+    articleId: string,
+  ): void {
+    event.stopPropagation();
+    toggleArticleSelection(articleId, { shiftKey: event.shiftKey });
+    if (event.currentTarget instanceof HTMLInputElement) {
+      event.currentTarget.checked = selectedArticleIds.has(articleId);
+    }
+  }
+
+  function handleArticleCheckboxKeydown(event: KeyboardEvent): void {
+    if (
+      event.key === 'Escape' &&
+      !event.repeat &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey
+    ) {
+      if (handleEscape(event)) {
+        event.stopPropagation();
+      }
+    }
+  }
+
+  function handleEscape(event: ShortcutKeyEvent): boolean {
+    if (batchSnoozeMenuOpen) {
+      event.preventDefault();
+      batchSnoozeMenuOpen = false;
+      return true;
+    }
+    if (selectMode) {
+      event.preventDefault();
+      exitSelectMode();
+      return true;
+    }
+    return false;
+  }
+
+  function snoozeSelectedArticles(preset: ArticleSnoozePreset): void {
+    batchSnoozeMenuOpen = false;
+    const snoozedUntil = preset.resolveTimestamp();
+    void executeBatchSelectionAction('snooze', { snoozedUntil });
+  }
+
+  async function executeBatchSelectionAction(
+    action: BatchTriageAction,
+    options: { snoozedUntil?: number | null } = {},
+  ): Promise<void> {
+    if (batchBusy) return;
+    const chosenArticles = selectedArticles.filter(
+      (item: Article) => !pendingArticleIds[item.id],
+    );
+    if (chosenArticles.length === 0) return;
+
+    batchSnoozeMenuOpen = false;
+    const propagateCluster = CLUSTER_PROPAGATED_ACTIONS.has(action);
+    const targetIds: string[] = [];
+    const targetIdSet = new SvelteSet<string>();
+    const chosenIdSet = new SvelteSet<string>();
+
+    for (const item of chosenArticles) {
+      chosenIdSet.add(item.id);
+      const idsForItem = propagateCluster
+        ? getClusterTargetIds(item)
+        : [item.id];
+      for (const id of idsForItem) {
+        if (!pendingArticleIds[id] && !targetIdSet.has(id)) {
+          targetIdSet.add(id);
+          targetIds.push(id);
+        }
+      }
+    }
+
+    if (targetIds.length === 0) return;
+
+    const effectiveRemoveOnUnsave = Boolean(savedOnly || removeOnUnsave);
+    const previousEntries: Array<{
+      article: Article;
+      index: number;
+      nextArticle: Article;
+      targetedClusterMemberIds: string[];
+    }> = [];
+    const previousSnapshots = new SvelteMap<string, OfflineArticle>();
+    const removedIds = new SvelteSet<string>();
+    const updatedById = new SvelteMap<string, Article>();
+
+    for (let idx = 0; idx < articles.length; idx += 1) {
+      const item = articles[idx];
+      if (!item || !chosenIdSet.has(item.id)) continue;
+      const targetedClusterMemberIds: string[] = [];
+      if (propagateCluster && item.clusterMembers?.length) {
+        for (const member of item.clusterMembers) {
+          if (member.id !== item.id && targetIdSet.has(member.id)) {
+            targetedClusterMemberIds.push(member.id);
+          }
+        }
+      }
+      const baseNextArticle = applyTriageActionToArticle(item, action, {
+        snoozedUntil: options.snoozedUntil,
+      });
+      const targetedMemberIdSet = new SvelteSet<string>(
+        targetedClusterMemberIds,
+      );
+      const nextArticle: Article =
+        (action === 'read' || action === 'unread') &&
+        baseNextArticle.clusterMembers?.length &&
+        targetedMemberIdSet.size > 0
+          ? {
+              ...baseNextArticle,
+              clusterMembers: baseNextArticle.clusterMembers.map((member) =>
+                targetedMemberIdSet.has(member.id)
+                  ? { ...member, read: action === 'read' }
+                  : member,
+              ),
+            }
+          : baseNextArticle;
+
+      previousEntries.push({
+        article: item,
+        index: idx,
+        nextArticle,
+        targetedClusterMemberIds,
+      });
+      previousSnapshots.set(item.id, toOfflineArticle(item));
+
+      const shouldRemove = matchesArticleFilter
+        ? !matchesArticleFilter(nextArticle)
+        : shouldRemoveArticleFromStream(action, {
+            unreadOnly: isUnreadOnlyView,
+            savedOnly,
+            historyOnly: isHistoryView,
+            removeOnUnsave: effectiveRemoveOnUnsave,
+            removeOnRestore,
+            keepHiddenCards,
+          });
+      if (shouldRemove) {
+        removedIds.add(item.id);
+      } else {
+        updatedById.set(item.id, nextArticle);
+      }
+    }
+
+    if (previousEntries.length === 0) return;
+
+    batchBusy = true;
+    const nextPending: Record<string, boolean> = { ...pendingArticleIds };
+    for (const id of targetIds) {
+      nextPending[id] = true;
+    }
+    pendingArticleIds = nextPending;
+
+    const hadRemovals = removedIds.size > 0;
+    skipEffectFocusCapture = true;
+    try {
+      articles = articles.reduce<Article[]>((acc, item) => {
+        if (removedIds.has(item.id)) return acc;
+        const updated = updatedById.get(item.id);
+        acc.push(updated ?? item);
+        return acc;
+      }, []);
+    } finally {
+      skipEffectFocusCapture = false;
+    }
+
+    let snapshotRemovedCount = 0;
+    for (const entry of previousEntries) {
+      if (!removedIds.has(entry.article.id)) continue;
+      if (liveOnlyArticleIds.has(entry.article.id)) {
+        onLiveArticleVisibilityChanged?.(entry.article.id, false);
+      } else if (!entry.article.local_only) {
+        snapshotRemovedCount += 1;
+      }
+    }
+    if (snapshotRemovedCount > 0) {
+      onSnapshotCountDelta?.(-snapshotRemovedCount);
+    }
+
+    const restoreBatchEntries = async (
+      idsToRestore?: string[],
+      restoreOptions?: { updateCache?: boolean; isUndo?: boolean },
+    ) => {
+      const filterSet = idsToRestore
+        ? new SvelteSet<string>(idsToRestore)
+        : null;
+      const entriesToRestore = previousEntries.filter(
+        (entry) =>
+          !filterSet ||
+          filterSet.has(entry.article.id) ||
+          entry.targetedClusterMemberIds.some((id) => filterSet.has(id)),
+      );
+      if (entriesToRestore.length === 0) return;
+
+      if (restoreOptions?.updateCache) {
+        const cacheSnapshots = entriesToRestore.map((entry) =>
+          toOfflineArticle(entry.article),
+        );
+        if (cacheSnapshots.length > 0) {
+          void cacheArticles(offlineScope(), cacheSnapshots).catch(
+            () => undefined,
+          );
+        }
+      }
+      if (liveUpdatesDisposed) return;
+
+      const next = [...articles];
+      const sortedEntries = [...entriesToRestore].sort(
+        (a, b) => a.index - b.index,
+      );
+      let snapshotRestoredCount = 0;
+      let changedArticles = false;
+
+      for (const entry of sortedEntries) {
+        const existingIdx = next.findIndex(
+          (item: Article) => item.id === entry.article.id,
+        );
+        if (existingIdx >= 0) {
+          next[existingIdx] = entry.article;
+          changedArticles = true;
+        } else {
+          next.splice(Math.min(entry.index, next.length), 0, entry.article);
+          changedArticles = true;
+          if (liveOnlyArticleIds.has(entry.article.id)) {
+            onLiveArticleVisibilityChanged?.(entry.article.id, true);
+          } else if (!entry.article.local_only) {
+            snapshotRestoredCount += 1;
+          }
+        }
+      }
+
+      if (changedArticles) {
+        skipEffectFocusCapture = true;
+        try {
+          articles = next;
+        } finally {
+          skipEffectFocusCapture = false;
+        }
+      }
+      if (snapshotRestoredCount > 0) {
+        onSnapshotCountDelta?.(snapshotRestoredCount);
+      }
+    };
+
+    const reconcileAfterStates = (
+      afterByArticleId: Record<
+        string,
+        {
+          read: boolean;
+          saved: boolean;
+          hidden: boolean;
+          snoozedUntil?: number | null;
+          thumbsUp: boolean;
+          boosted?: boolean;
+          thumbsDown: boolean;
+        }
+      >,
+    ) => {
+      if (Object.keys(afterByArticleId).length === 0) return;
+      articles = articles.map((item: Article) => {
+        const after = afterByArticleId[item.id];
+        const hasClusterAfter = Boolean(
+          item.clusterMembers?.some((member) => afterByArticleId[member.id]),
+        );
+        if (!after && !hasClusterAfter) return item;
+        const nextClusterMembers = item.clusterMembers?.length
+          ? item.clusterMembers.map((member) => {
+              const memberAfter = afterByArticleId[member.id];
+              return memberAfter
+                ? { ...member, read: memberAfter.read }
+                : member;
+            })
+          : item.clusterMembers;
+        if (!after) {
+          return {
+            ...item,
+            clusterMembers: nextClusterMembers,
+          };
+        }
+        return {
+          ...item,
+          read: after.read,
+          saved: after.saved,
+          hidden: after.hidden,
+          ...(after.snoozedUntil !== undefined
+            ? { snoozed_until: after.snoozedUntil }
+            : {}),
+          thumbs_up: after.thumbsUp,
+          thumbs_down: after.thumbsDown,
+          ...(item.rejected !== undefined
+            ? { rejected: after.thumbsDown }
+            : {}),
+          ...(after.boosted !== undefined ? { boosted: after.boosted } : {}),
+          ...(!after.hidden ? { hide_on_open: false, hide_reason: null } : {}),
+          ...(nextClusterMembers ? { clusterMembers: nextClusterMembers } : {}),
+        };
+      });
+    };
+
+    try {
+      const result = await executeBatchTriage({
+        articleIds: targetIds,
+        action,
+        snoozedUntil: options.snoozedUntil,
+        scope: offlineScope(),
+        previousSnapshots,
+        onUndo: async (restoredIds) => {
+          await restoreBatchEntries(restoredIds, {
+            updateCache: true,
+            isUndo: true,
+          });
+        },
+      });
+
+      reconcileAfterStates(result.afterByArticleId);
+      clearSelection();
+    } catch (err) {
+      const committedSet =
+        err instanceof BatchTriageError && err.committedArticleIds.length > 0
+          ? new SvelteSet<string>(err.committedArticleIds)
+          : null;
+      const rollbackIds = committedSet
+        ? targetIds.filter((id) => !committedSet.has(id))
+        : targetIds;
+      await restoreBatchEntries(rollbackIds, {
+        updateCache: false,
+        isUndo: false,
+      });
+      if (err instanceof BatchTriageError && committedSet) {
+        reconcileAfterStates(err.afterByArticleId);
+        for (const id of committedSet) {
+          selectedArticleIds.delete(id);
+        }
+      }
+      if (
+        !isUnauthorizedError(err) &&
+        !(err instanceof BatchTriageError && err.toastShown)
+      ) {
+        console.error('Batch triage action failed', err);
+        addToast(resolveTriageErrorToastMessage(err, 'Action failed'), 'error');
+      }
+    } finally {
+      batchBusy = false;
+      const remainingPending: Record<string, boolean> = {};
+      for (const [id, value] of Object.entries(pendingArticleIds)) {
+        if (!targetIdSet.has(id)) {
+          remainingPending[id] = value;
+        }
+      }
+      pendingArticleIds = remainingPending;
+      if (hadRemovals) {
+        void tick().then(maybeLoadMore);
+      }
+    }
+  }
+
   function syncFocusedIndexFromDom(): void {
     const active =
       typeof document !== 'undefined' &&
@@ -3494,6 +3977,12 @@
       return true;
     }
     if (e.key === 'x') {
+      if (selectMode) {
+        if (focusedArticle.local_only || batchBusy) return false;
+        e.preventDefault();
+        toggleArticleSelection(focusedArticle.id);
+        return true;
+      }
       if (!cardTriageActions(focusedArticle).canDislike) return false;
       e.preventDefault();
       void interact(focusedArticle.id, 'thumbs_down');
@@ -3588,6 +4077,19 @@
     event: MouseEvent,
     article: Article,
   ): void {
+    if (
+      selectMode &&
+      event.type === 'click' &&
+      event.button === 0 &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey
+    ) {
+      event.preventDefault();
+      toggleArticleSelection(article.id, { shiftKey: event.shiftKey });
+      return;
+    }
+
     const resolution = resolveCardLinkClickAction(event, {
       selection:
         typeof window !== 'undefined' &&
@@ -3641,6 +4143,27 @@
   }
 
   function handleCardBodyActivation(event: MouseEvent, article: Article): void {
+    if (
+      selectMode &&
+      event.type === 'click' &&
+      event.button === 0 &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey
+    ) {
+      const targetEl = event.target instanceof Element ? event.target : null;
+      if (
+        targetEl?.closest(
+          'button, a, input, select, textarea, summary, details, [data-card-action], [data-card-action-cluster], [data-article-select-control]',
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+      toggleArticleSelection(article.id, { shiftKey: event.shiftKey });
+      return;
+    }
+
     const resolution = resolveCardBodyClickAction(event, {
       selection:
         typeof window !== 'undefined' &&
@@ -5193,9 +5716,18 @@
 
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: handleCloseMenu,
+      onEscape: handleEscape,
       onShortcut: handleShortcut,
     });
     const onWindowPointerDown = (event: PointerEvent) => {
+      if (
+        batchSnoozeMenuOpen &&
+        batchSnoozeContainerEl &&
+        event.target instanceof Node &&
+        !batchSnoozeContainerEl.contains(event.target)
+      ) {
+        batchSnoozeMenuOpen = false;
+      }
       const openMenus = Array.from(
         document.querySelectorAll<HTMLDetailsElement>(
           '[data-article-overflow][open]',
@@ -5546,7 +6078,11 @@
   let swipeDirection = $state<CardSwipeDirection>('none');
 
   function handlePointerDown(e: PointerEvent, articleId: string) {
-    if (overflowDismissalGuard.isArmed() || !shouldStartCardSwipe(e)) {
+    if (
+      selectMode ||
+      overflowDismissalGuard.isArmed() ||
+      !shouldStartCardSwipe(e)
+    ) {
       return;
     }
     touchStartX = e.clientX;
@@ -5671,6 +6207,142 @@
   }
 </script>
 
+{#if selectMode}
+  <div
+    data-batch-triage-bar
+    role="toolbar"
+    aria-label="Batch article actions"
+    class="glass-card sticky top-2 z-30 mb-3 flex flex-wrap items-center justify-between gap-2 border-[var(--fmm-accent-border)] bg-[var(--fmm-surface)]/95 px-3 py-2.5 shadow-sm backdrop-blur-md"
+  >
+    <div class="flex flex-wrap items-center gap-2">
+      <span
+        data-batch-selected-count
+        role="status"
+        aria-live="polite"
+        class="text-xs font-semibold tabular-nums text-[var(--fmm-ink)]"
+      >
+        {selectedCount} selected
+      </span>
+      <button
+        type="button"
+        data-batch-select-all
+        class="btn preset-tonal h-8 px-2.5 text-xs"
+        disabled={selectableArticles.length === 0 || batchBusy}
+        onclick={selectAllLoadedArticles}
+      >
+        Select all loaded
+      </button>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-1.5">
+      <button
+        type="button"
+        data-batch-action="read"
+        class="btn preset-tonal h-8 px-2.5 text-xs"
+        disabled={selectedCount === 0 || batchBusy}
+        onclick={() => void executeBatchSelectionAction('read')}
+      >
+        Mark read
+      </button>
+      <button
+        type="button"
+        data-batch-action="unread"
+        class="btn preset-tonal h-8 px-2.5 text-xs"
+        disabled={selectedCount === 0 || batchBusy}
+        onclick={() => void executeBatchSelectionAction('unread')}
+      >
+        Mark unread
+      </button>
+      <button
+        type="button"
+        data-batch-action={batchSaveAction}
+        class="btn preset-tonal h-8 px-2.5 text-xs"
+        disabled={selectedCount === 0 || batchBusy}
+        onclick={() => void executeBatchSelectionAction(batchSaveAction)}
+      >
+        {batchSaveAction === 'unsave' ? 'Unsave' : 'Save'}
+      </button>
+      <div class="relative" bind:this={batchSnoozeContainerEl}>
+        <button
+          type="button"
+          data-batch-snooze-trigger
+          class="btn preset-tonal inline-flex h-8 items-center gap-1 px-2.5 text-xs"
+          disabled={selectedCount === 0 || batchBusy}
+          aria-haspopup="menu"
+          aria-expanded={batchSnoozeMenuOpen}
+          onclick={() => {
+            batchSnoozeMenuOpen = !batchSnoozeMenuOpen;
+          }}
+        >
+          <span>Snooze</span>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            class="transition-transform duration-150"
+            class:rotate-180={batchSnoozeMenuOpen}
+          >
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </button>
+        {#if batchSnoozeMenuOpen}
+          <div
+            data-batch-snooze-menu
+            role="menu"
+            aria-label="Snooze selected articles"
+            class="glass-card absolute right-0 top-full z-40 mt-1.5 min-w-[13rem] border-[var(--fmm-rule-strong)] p-1 shadow-lg"
+          >
+            {#each ARTICLE_SNOOZE_PRESETS as preset (preset.id)}
+              {@const presetTimestamp = preset.resolveTimestamp()}
+              <button
+                type="button"
+                role="menuitem"
+                data-batch-snooze-preset={preset.id}
+                class="flex w-full items-center justify-between gap-3 px-2.5 py-2 text-left text-xs text-[var(--fmm-ink)] transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:bg-[var(--fmm-surface-hover)] focus-visible:outline-none"
+                onclick={() => snoozeSelectedArticles(preset)}
+              >
+                <span class="font-medium">
+                  {getArticleSnoozePresetLabel(preset)}
+                </span>
+                <span
+                  class="text-[11px] text-[var(--fmm-ink-muted)] tabular-nums"
+                >
+                  {formatArticleSnoozedUntil(presetTimestamp)}
+                </span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+      <button
+        type="button"
+        data-batch-action="hide"
+        class="btn preset-tonal h-8 px-2.5 text-xs"
+        disabled={selectedCount === 0 || batchBusy}
+        onclick={() => void executeBatchSelectionAction('hide')}
+      >
+        Hide
+      </button>
+      <button
+        type="button"
+        data-batch-cancel
+        class="btn preset-tonal h-8 px-2.5 text-xs"
+        disabled={batchBusy}
+        onclick={exitSelectMode}
+      >
+        Cancel
+      </button>
+    </div>
+  </div>
+{/if}
+
 {#if articles.length === 0 && !loadingMore && !hasMore}
   <div
     class="glass-card stream-focus-region mt-16 p-8 text-center"
@@ -5764,6 +6436,7 @@
   >
     {#each articles as article, i (article.id)}
       {@const isPending = Boolean(pendingArticleIds[article.id])}
+      {@const isSelected = selectMode && selectedArticleIds.has(article.id)}
       {@const hasUnreadAbove =
         positionalUnreadBounds.first >= 0 && positionalUnreadBounds.first < i}
       {@const hasUnreadBelow = positionalUnreadBounds.last > i}
@@ -5907,6 +6580,7 @@
         <article
           id="article-{article.id}"
           data-article-id={article.id}
+          data-article-selected={isSelected ? 'true' : undefined}
           data-stream-density={streamDensity}
           use:trackArticleVisibility={article.id}
           onfocusin={() => (focusedIndex = i)}
@@ -5915,6 +6589,9 @@
             : i === 0
               ? `glass-card glass-card-hover article-card article-card-lead group relative flex flex-col overflow-visible p-0 ${hasCardMedia ? 'min-h-[240px] md:min-h-[320px] article-card-has-media' : 'min-h-[180px] md:min-h-[224px]'}`
               : `glass-card glass-card-hover article-card group relative flex min-h-[180px] flex-col overflow-visible p-0 md:min-h-[224px]${hasCardMedia ? ' article-card-has-media' : ''}`}
+          class:ring-2={isSelected}
+          class:ring-[var(--fmm-accent)]={isSelected}
+          class:border-[var(--fmm-accent-border)]={isSelected}
           style="touch-action: pan-y pinch-zoom; --swipe-offset: {swipeOffset}px;"
           class:article-swiping={activeSwipeId === article.id &&
             swipeDirection === 'horizontal'}
@@ -6053,6 +6730,27 @@
                 <div
                   class="flex min-w-0 flex-1 flex-col gap-1 md:flex-row md:items-center md:gap-2.5"
                 >
+                  {#if selectMode}
+                    <label
+                      data-article-select-control
+                      data-card-action
+                      class="inline-flex shrink-0 cursor-pointer items-center py-0.5"
+                    >
+                      <input
+                        type="checkbox"
+                        data-article-select-checkbox={article.id}
+                        aria-label={`Select ${article.title}`}
+                        class="h-4 w-4 cursor-pointer accent-[var(--fmm-accent)]"
+                        checked={isSelected}
+                        disabled={Boolean(article.local_only) || batchBusy}
+                        onpointerdown={(e) => e.stopPropagation()}
+                        onpointerup={(e) => e.stopPropagation()}
+                        onclick={(e) =>
+                          handleArticleCheckboxClick(e, article.id)}
+                        onkeydown={handleArticleCheckboxKeydown}
+                      />
+                    </label>
+                  {/if}
                   <span
                     class="article-source-badge inline-flex w-fit max-w-[9rem] shrink-0 items-center truncate text-[11px] font-bold uppercase tracking-[0.06em]"
                     style="color: var(--fmm-accent);"
@@ -6306,6 +7004,27 @@
                     ? undefined
                     : 'color: var(--fmm-ink-muted);'}
                 >
+                  {#if selectMode}
+                    <label
+                      data-article-select-control
+                      data-card-action
+                      class="inline-flex shrink-0 cursor-pointer items-center rounded-none bg-[var(--fmm-surface)]/85 p-0.5"
+                    >
+                      <input
+                        type="checkbox"
+                        data-article-select-checkbox={article.id}
+                        aria-label={`Select ${article.title}`}
+                        class="h-4 w-4 cursor-pointer accent-[var(--fmm-accent)]"
+                        checked={isSelected}
+                        disabled={Boolean(article.local_only) || batchBusy}
+                        onpointerdown={(e) => e.stopPropagation()}
+                        onpointerup={(e) => e.stopPropagation()}
+                        onclick={(e) =>
+                          handleArticleCheckboxClick(e, article.id)}
+                        onkeydown={handleArticleCheckboxKeydown}
+                      />
+                    </label>
+                  {/if}
                   <span
                     class="article-source-badge inline-flex items-center text-[11px] font-bold uppercase tracking-[0.08em]"
                     style={hasCardMedia

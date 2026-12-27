@@ -103,5 +103,31 @@ describe('FeedToolbar', () => {
     expect(body).toContain('aria-pressed="false"');
     expect(body).toContain('Cards');
     expect(body).toContain('Compact');
+    expect(body).toContain('data-select-mode-toggle');
+    expect(body).toContain('>Select<');
+  });
+
+  it('renders an accessible Select toggle reflecting pressed state and allows hiding it', () => {
+    const children = createRawSnippet(() => ({
+      render: () => '<div>Filters</div>',
+    }));
+
+    const inactive = render(FeedToolbar, {
+      props: { children, selectMode: false },
+    }).body;
+    expect(inactive).toContain('data-select-mode-toggle');
+    expect(inactive).toMatch(
+      /data-select-mode-toggle[^>]*aria-pressed="false"/,
+    );
+
+    const active = render(FeedToolbar, {
+      props: { children, selectMode: true },
+    }).body;
+    expect(active).toMatch(/data-select-mode-toggle[^>]*aria-pressed="true"/);
+
+    const hidden = render(FeedToolbar, {
+      props: { children, showSelectToggle: false },
+    }).body;
+    expect(hidden).not.toContain('data-select-mode-toggle');
   });
 });
