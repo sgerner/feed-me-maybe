@@ -354,6 +354,8 @@
     void refreshAll().catch(() => {});
   }
 
+  let selectMode = $state(false);
+
   const markAllReadConfig = $derived<FeedToolbarMarkAllReadConfig>({
     category: activeCategory || undefined,
     scopeLabel: activeCategory ? `“${activeCategory}”` : 'all feeds',
@@ -374,7 +376,11 @@
     title={activeCategory ? activeCategory : 'Unread'}
     showQuickJump={false}
   />
-  <FeedToolbar bind:this={toolbarRef} markAllRead={markAllReadConfig}>
+  <FeedToolbar
+    bind:this={toolbarRef}
+    bind:selectMode
+    markAllRead={markAllReadConfig}
+  >
     {#if activeCategory}
       <div
         class="feed-sort-tabs"
@@ -429,6 +435,7 @@
   {#key `${activeCategory}:${currentSort}`}
     <ArticleList
       bind:articles
+      bind:selectMode
       totalPages={hasLiveUnreadSnapshot ? activeTotalPages : data.totalPages}
       initialHasMore={hasLiveUnreadSnapshot
         ? activeInitialHasMore
