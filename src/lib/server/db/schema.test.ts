@@ -680,4 +680,68 @@ describe('Drizzle schema parity with runtime migrations', () => {
       runtimeHandle.cleanup();
     }
   });
+
+  it('adds note and note_updated_at columns to articles in migration 256 without losing data', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-256-');
+    try {
+      const db = runtimeHandle.db;
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('f-256', 'https://example.com/256.xml', 'Mig 256 Feed', 1, ?, ?)`,
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+         VALUES ('a-256', 'f-256', 'https://example.com/256', 'Mig 256 Article', ?, ?, ?)`,
+      ).run(now, now, now);
+
+      // Simulate re-running migration 256 idempotently and verify defaults on existing rows
+      db.prepare('DELETE FROM schema_migrations WHERE version = 256').run();
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+      initializeDatabase();
+
+      const columns = db.prepare('PRAGMA table_info(articles)').all() as Array<{
+        name: string;
+        type: string;
+        notnull: number;
+        dflt_value: string | null;
+      }>;
+      const noteCol = columns.find((col) => col.name === 'note');
+      const noteUpdatedAtCol = columns.find(
+        (col) => col.name === 'note_updated_at',
+      );
+      expect(noteCol).toBeDefined();
+      expect(noteCol?.type).toBe('TEXT');
+      expect(noteCol?.notnull).toBe(1);
+      expect(noteCol?.dflt_value).toBe("''");
+      expect(noteUpdatedAtCol).toBeDefined();
+      expect(noteUpdatedAtCol?.type).toBe('TEXT');
+      expect(noteUpdatedAtCol?.notnull).toBe(0);
+
+      const row = db
+        .prepare(
+          "SELECT id, title, note, note_updated_at FROM articles WHERE id = 'a-256'",
+        )
+        .get() as {
+        id: string;
+        title: string;
+        note: string;
+        note_updated_at: string | null;
+      };
+      expect(row).toEqual({
+        id: 'a-256',
+        title: 'Mig 256 Article',
+        note: '',
+        note_updated_at: null,
+      });
+
+      const recorded = db
+        .prepare('SELECT name FROM schema_migrations WHERE version = 256')
+        .get() as { name: string } | undefined;
+      expect(recorded?.name).toBe('article_note_columns');
+    } finally {
+      runtimeHandle.cleanup();
+    }
+  });
 });

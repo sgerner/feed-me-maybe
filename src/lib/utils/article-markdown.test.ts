@@ -313,6 +313,74 @@ describe('serializeArticleToMarkdown', () => {
     expect(withEmptyHighlights).toBe(withoutHighlights);
     expect(withEmptyHighlights).not.toContain('## Highlights');
   });
+
+  it('places an escaped ## Note section after metadata and before body while preserving ## Highlights', () => {
+    const md = serialize({
+      title: 'Document Note Essay',
+      feedTitle: 'Systems Weekly',
+      author: 'Ada Lovelace',
+      publishedAt: Date.UTC(2026, 2, 15, 14, 30, 0),
+      canonicalUrl: 'https://example.com/posts/doc-note',
+      note: '  First takeaway with <script>alert(1)</script> literal.\r\n\r\nSecond paragraph with <b>tags</b>.  ',
+      html: '<p>Main article body.</p>',
+      highlights: [
+        {
+          quoteText: 'Quoted passage.',
+          note: 'Highlight note.',
+        },
+      ],
+    });
+
+    expect(md).toBe(
+      [
+        '# Document Note Essay',
+        '',
+        '- Source: Systems Weekly',
+        '- Author: Ada Lovelace',
+        '- Published: 2026-03-15',
+        '- URL: https://example.com/posts/doc-note',
+        '',
+        '## Note',
+        '',
+        'First takeaway with &lt;script&gt;alert(1)&lt;/script&gt; literal.',
+        '',
+        'Second paragraph with &lt;b&gt;tags&lt;/b&gt;.',
+        '',
+        'Main article body.',
+        '',
+        '## Highlights',
+        '',
+        '> Quoted passage.',
+        '',
+        'Note: Highlight note.',
+      ].join('\n'),
+    );
+  });
+
+  it('omits ## Note when note is blank, whitespace-only, or null', () => {
+    const base = serialize({
+      title: 'No Note Essay',
+      feedTitle: 'Systems Weekly',
+      html: '<p>Body only.</p>',
+    });
+    expect(
+      serialize({
+        title: 'No Note Essay',
+        feedTitle: 'Systems Weekly',
+        note: '   \r\n  ',
+        html: '<p>Body only.</p>',
+      }),
+    ).toBe(base);
+    expect(
+      serialize({
+        title: 'No Note Essay',
+        feedTitle: 'Systems Weekly',
+        note: null,
+        html: '<p>Body only.</p>',
+      }),
+    ).toBe(base);
+    expect(base).not.toContain('## Note');
+  });
 });
 
 describe('buildArticleMarkdownFilename', () => {

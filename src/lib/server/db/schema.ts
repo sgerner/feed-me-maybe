@@ -168,6 +168,8 @@ export const articles = sqliteTable(
     }),
     contentUpdatedAt: integer('content_updated_at', { mode: 'timestamp' }),
     revisionCount: integer('revision_count').notNull().default(0),
+    note: text('note').notNull().default(''),
+    noteUpdatedAt: text('note_updated_at'),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
     updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
   },

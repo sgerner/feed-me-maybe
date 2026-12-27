@@ -2640,6 +2640,14 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 256,
+    name: 'article_note_columns',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'note', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'articles', 'note_updated_at', 'TEXT');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

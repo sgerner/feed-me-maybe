@@ -208,6 +208,7 @@
   } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
+  import ArticleNoteEditor from '#lib/components/ArticleNoteEditor.svelte';
   import ArticleTagEditor from '#lib/components/ArticleTagEditor.svelte';
   import {
     archiveAutoHidePreference,
@@ -388,6 +389,8 @@
     author?: string | null;
     categories?: string | null;
     user_tags?: string[];
+    note?: string | null;
+    note_updated_at?: string | null;
     summary?: string | null;
     content?: string | null;
     feed_content?: string | null;
@@ -761,6 +764,16 @@
   let readerAllTags = $state<string[]>(
     untrack(() => (Array.isArray(pageData.allTags) ? pageData.allTags : [])),
   );
+  let readerArticleNote = $state<string>(
+    untrack(() => (typeof article.note === 'string' ? article.note : '')),
+  );
+  let readerArticleNoteUpdatedAt = $state<string | null>(
+    untrack(() =>
+      typeof article.note_updated_at === 'string' && article.note_updated_at
+        ? article.note_updated_at
+        : null,
+    ),
+  );
   let lastTaggedArticleId = untrack(() => article.id);
 
   $effect(() => {
@@ -770,6 +783,11 @@
       readerUserTags = Array.isArray(article.user_tags)
         ? article.user_tags
         : [];
+      readerArticleNote = typeof article.note === 'string' ? article.note : '';
+      readerArticleNoteUpdatedAt =
+        typeof article.note_updated_at === 'string' && article.note_updated_at
+          ? article.note_updated_at
+          : null;
     }
     if (Array.isArray(pageData.allTags)) {
       readerAllTags = pageData.allTags;
@@ -5268,6 +5286,7 @@
       publishedAt: article.published_at,
       canonicalUrl: primaryExternalHref,
       contentSource: activeExportContentSource,
+      note: readerArticleNote,
       highlights: orderedHighlightsForExport,
     });
   }
@@ -10407,6 +10426,20 @@
                       () => undefined,
                     );
                   }
+                }
+              }}
+            />
+          </div>
+          <div class="mt-2.5" data-no-reader-swipe data-tts-ignore>
+            <ArticleNoteEditor
+              articleId={article.id}
+              note={readerArticleNote}
+              noteUpdatedAt={readerArticleNoteUpdatedAt}
+              disabled={isOfflineReader}
+              onNoteChange={(id, nextNote, nextNoteUpdatedAt) => {
+                if (article.id === id) {
+                  readerArticleNote = nextNote;
+                  readerArticleNoteUpdatedAt = nextNoteUpdatedAt;
                 }
               }}
             />
