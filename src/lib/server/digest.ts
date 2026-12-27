@@ -4165,16 +4165,6 @@ function parseOfflineCacheKeyMeta(key: string): {
   return null;
 }
 
-type SnapshotStatsTuple = [
-  id: string,
-  feedId: string,
-  read: number,
-  saved: number,
-  hidden: number,
-  thumbsDown: number,
-  rejected: number,
-];
-
 function collectProjectedReferencedArticleIds(
   projected: Pick<
     SharedWeeklyDigestResult<DigestArticle>,
@@ -4446,6 +4436,39 @@ function loadOfflineHistoryCandidates(
   }
 }
 
+const OFFLINE_STATS_CHUNK_SIZE = 2000;
+type OfflineStatsChunkStmt = {
+  all: (...params: Array<string | number>) => unknown[];
+};
+const offlineStatsFullChunkStmtByDb = new WeakMap<
+  ReturnType<typeof getDb>,
+  OfflineStatsChunkStmt
+>();
+
+function getOfflineStatsFullChunkStmt(
+  db: ReturnType<typeof getDb>,
+): OfflineStatsChunkStmt {
+  let stmt = offlineStatsFullChunkStmtByDb.get(db);
+  if (!stmt) {
+    stmt = db
+      .prepare(
+        `SELECT a.id, a.feed_id,
+                (a.read != 0)
+                  | ((a.saved != 0) << 1)
+                  | ((a.hidden != 0) << 2)
+                  | ((a.thumbs_down != 0) << 3)
+                  | ((a.rejected != 0) << 4)
+         FROM articles a
+         WHERE a.cleared_at IS NULL
+           AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?)
+           AND a.id IN (${Array.from({ length: OFFLINE_STATS_CHUNK_SIZE }, () => '?').join(', ')})`,
+      )
+      .raw(true) as OfflineStatsChunkStmt;
+    offlineStatsFullChunkStmtByDb.set(db, stmt);
+  }
+  return stmt;
+}
+
 /**
  * Hydrates cached briefings from SQLite `app_settings` for offline snapshot sync
  * without ever invoking AI synthesis or network calls.
@@ -4556,14 +4579,15 @@ export function getCachedOfflineDigests(
     feedId: string;
     title: string;
     tieBreakRank: number;
-    hideGlobally: boolean;
-    snoozedUntil: number | null;
+    excludedGlobally: boolean;
   };
   let feedsList: FeedSlotMeta[] | null = null;
   let feedMetaById: Map<string, FeedSlotMeta> | null = null;
+  let hasGlobalFeedExclusion = false;
   const ensureFeedsMeta = (): {
     list: FeedSlotMeta[];
     byId: Map<string, FeedSlotMeta>;
+    hasGlobalExclusion: boolean;
   } => {
     if (!feedsList || !feedMetaById) {
       const feedRows = db
@@ -4576,11 +4600,11 @@ export function getCachedOfflineDigests(
         ([feedId, title, hideGlobally, snoozedUntil]) => ({
           feedId,
           title: title?.trim() || 'Unknown Feed',
-          hideGlobally: Boolean(hideGlobally),
-          snoozedUntil:
-            typeof snoozedUntil === 'number' && Number.isFinite(snoozedUntil)
-              ? snoozedUntil
-              : null,
+          excludedGlobally:
+            Boolean(hideGlobally) ||
+            (typeof snoozedUntil === 'number' &&
+              Number.isFinite(snoozedUntil) &&
+              snoozedUntil > now),
         }),
       );
       const sortedForTieBreak = [...temp].sort(
@@ -4593,21 +4617,26 @@ export function getCachedOfflineDigests(
       }
       feedsList = [];
       feedMetaById = new Map<string, FeedSlotMeta>();
+      hasGlobalFeedExclusion = false;
       for (let i = 0; i < temp.length; i += 1) {
         const item = temp[i]!;
+        if (item.excludedGlobally) hasGlobalFeedExclusion = true;
         const meta: FeedSlotMeta = {
           idx: i,
           feedId: item.feedId,
           title: item.title,
           tieBreakRank: rankByFeedId.get(item.feedId) ?? i,
-          hideGlobally: item.hideGlobally,
-          snoozedUntil: item.snoozedUntil,
+          excludedGlobally: item.excludedGlobally,
         };
         feedsList.push(meta);
         feedMetaById.set(item.feedId, meta);
       }
     }
-    return { list: feedsList, byId: feedMetaById };
+    return {
+      list: feedsList,
+      byId: feedMetaById,
+      hasGlobalExclusion: hasGlobalFeedExclusion,
+    };
   };
 
   const statsEntryById = new Map<string, SnapshotStatsEntry>();
@@ -4626,18 +4655,7 @@ export function getCachedOfflineDigests(
     return currentStamp;
   };
 
-  const fullChunkFeedOnlyStmt = db
-    .prepare(
-      `SELECT a.id, a.feed_id, a.read
-       FROM articles a
-       WHERE a.cleared_at IS NULL AND a.id IN (${Array.from({ length: SNAPSHOT_SQL_CHUNK_SIZE }, () => '?').join(', ')})`,
-    )
-    .raw(true);
-
-  let minSnapshotWindowStart = Infinity;
-  let unreadIndexScanned = false;
-  let globalSavedIds: Set<string> | null = null;
-  let globalRecoveryFlags: Map<string, number> | null = null;
+  const fullChunkStatsStmt = getOfflineStatsFullChunkStmt(db);
 
   const registerStatsIds = (rawIds: readonly unknown[] | undefined): void => {
     if (!Array.isArray(rawIds)) return;
@@ -4662,16 +4680,45 @@ export function getCachedOfflineDigests(
     if (pendingStatsIds.length === 0) return;
     const { byId: feedsById } = ensureFeedsMeta();
     const missing = pendingStatsIds.splice(0, pendingStatsIds.length);
+    if (missing.length > OFFLINE_STATS_CHUNK_SIZE) {
+      missing.sort();
+    }
 
-    if (missing.length <= 128 && !unreadIndexScanned) {
-      const tuples = db
-        .prepare(
-          `SELECT a.id, a.feed_id, a.read, a.saved, a.hidden, a.thumbs_down, a.rejected
-           FROM articles a
-           WHERE a.cleared_at IS NULL AND a.id IN (${missing.map(() => '?').join(', ')})`,
-        )
-        .raw(true)
-        .all(...missing) as SnapshotStatsTuple[];
+    for (
+      let offset = 0;
+      offset < missing.length;
+      offset += OFFLINE_STATS_CHUNK_SIZE
+    ) {
+      const chunk = missing.slice(offset, offset + OFFLINE_STATS_CHUNK_SIZE);
+      let tuples: Array<[string, string, number]>;
+      if (chunk.length === OFFLINE_STATS_CHUNK_SIZE) {
+        tuples = fullChunkStatsStmt.all(now, ...chunk) as Array<
+          [string, string, number]
+        >;
+      } else if (chunk.length >= 64) {
+        const padded = chunk.concat(
+          new Array<string>(OFFLINE_STATS_CHUNK_SIZE - chunk.length).fill(''),
+        );
+        tuples = fullChunkStatsStmt.all(now, ...padded) as Array<
+          [string, string, number]
+        >;
+      } else {
+        tuples = db
+          .prepare(
+            `SELECT a.id, a.feed_id,
+                    (a.read != 0)
+                      | ((a.saved != 0) << 1)
+                      | ((a.hidden != 0) << 2)
+                      | ((a.thumbs_down != 0) << 3)
+                      | ((a.rejected != 0) << 4)
+             FROM articles a
+             WHERE a.cleared_at IS NULL
+               AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?)
+               AND a.id IN (${chunk.map(() => '?').join(', ')})`,
+          )
+          .raw(true)
+          .all(now, ...chunk) as Array<[string, string, number]>;
+      }
       for (let t = 0; t < tuples.length; t += 1) {
         const tuple = tuples[t]!;
         const feedMeta = feedsById.get(tuple[1]);
@@ -4680,132 +4727,7 @@ export function getCachedOfflineDigests(
         if (!entry) continue;
         entry.feedIdx = feedMeta.idx;
         entry.feedId = feedMeta.feedId;
-        entry.flags =
-          (tuple[2] ? 1 : 0) |
-          (tuple[3] ? 2 : 0) |
-          (tuple[4] ? 4 : 0) |
-          (tuple[5] ? 8 : 0) |
-          (tuple[6] ? 16 : 0);
-      }
-      return;
-    }
-
-    if (!unreadIndexScanned) {
-      unreadIndexScanned = true;
-      // Uses covering partial index idx_articles_search_counts (WHERE read = 0) with zero table B-tree probes!
-      let unreadRows: Array<[string, string, number, number, number, number]>;
-      if (Number.isFinite(minSnapshotWindowStart)) {
-        try {
-          unreadRows = db
-            .prepare(
-              'SELECT id, feed_id, saved, hidden, thumbs_down, rejected FROM articles INDEXED BY idx_articles_search_counts WHERE read = 0 AND COALESCE(published_at, fetched_at) >= ?',
-            )
-            .raw(true)
-            .all(minSnapshotWindowStart - DAY_MS) as Array<
-            [string, string, number, number, number, number]
-          >;
-        } catch {
-          unreadRows = db
-            .prepare(
-              'SELECT id, feed_id, saved, hidden, thumbs_down, rejected FROM articles WHERE read = 0 AND cleared_at IS NULL',
-            )
-            .raw(true)
-            .all() as Array<[string, string, number, number, number, number]>;
-        }
-      } else {
-        unreadRows = db
-          .prepare(
-            'SELECT id, feed_id, saved, hidden, thumbs_down, rejected FROM articles WHERE read = 0 AND cleared_at IS NULL',
-          )
-          .raw(true)
-          .all() as Array<[string, string, number, number, number, number]>;
-      }
-      for (let i = 0; i < unreadRows.length; i += 1) {
-        const row = unreadRows[i]!;
-        const entry = statsEntryById.get(row[0]);
-        if (!entry) continue;
-        const feedMeta = feedsById.get(row[1]);
-        if (!feedMeta) continue;
-        entry.feedIdx = feedMeta.idx;
-        entry.feedId = feedMeta.feedId;
-        entry.flags =
-          (row[2] ? 2 : 0) |
-          (row[3] ? 4 : 0) |
-          (row[4] ? 8 : 0) |
-          (row[5] ? 16 : 0);
-      }
-
-      const savedRows = db
-        .prepare('SELECT id FROM articles WHERE saved = 1')
-        .raw(true)
-        .all() as Array<[string]>;
-      globalSavedIds = new Set<string>();
-      for (let i = 0; i < savedRows.length; i += 1) {
-        globalSavedIds.add(savedRows[i]![0]);
-      }
-
-      const recoveryRows = db
-        .prepare(
-          'SELECT id, hidden, thumbs_down, rejected FROM articles WHERE hidden = 1 OR rejected = 1 OR thumbs_down = 1',
-        )
-        .raw(true)
-        .all() as Array<[string, number, number, number]>;
-      globalRecoveryFlags = new Map<string, number>();
-      for (let i = 0; i < recoveryRows.length; i += 1) {
-        const row = recoveryRows[i]!;
-        globalRecoveryFlags.set(
-          row[0],
-          (row[1] ? 4 : 0) | (row[2] ? 8 : 0) | (row[3] ? 16 : 0),
-        );
-      }
-    }
-
-    // Only remaining unresolved IDs (read = 1 or deleted) need primary key lookups!
-    const remainingIds: string[] = [];
-    for (let i = 0; i < missing.length; i += 1) {
-      const id = missing[i]!;
-      const entry = statsEntryById.get(id);
-      if (entry && entry.feedIdx < 0) {
-        remainingIds.push(id);
-      }
-    }
-    if (remainingIds.length === 0) return;
-
-    const savedIds = globalSavedIds!;
-    const recoveryFlags = globalRecoveryFlags!;
-    for (
-      let offset = 0;
-      offset < remainingIds.length;
-      offset += SNAPSHOT_SQL_CHUNK_SIZE
-    ) {
-      const chunk = remainingIds.slice(
-        offset,
-        offset + SNAPSHOT_SQL_CHUNK_SIZE,
-      );
-      const tuples = (
-        chunk.length === SNAPSHOT_SQL_CHUNK_SIZE
-          ? fullChunkFeedOnlyStmt.all(...chunk)
-          : db
-              .prepare(
-                `SELECT a.id, a.feed_id, a.read
-                 FROM articles a
-                 WHERE a.cleared_at IS NULL AND a.id IN (${chunk.map(() => '?').join(', ')})`,
-              )
-              .raw(true)
-              .all(...chunk)
-      ) as Array<[string, string, number]>;
-      for (let t = 0; t < tuples.length; t += 1) {
-        const [id, feedId, readVal] = tuples[t]!;
-        const entry = statsEntryById.get(id);
-        if (!entry || entry.feedIdx >= 0) continue;
-        const feedMeta = feedsById.get(feedId);
-        if (!feedMeta) continue;
-        entry.feedIdx = feedMeta.idx;
-        entry.feedId = feedMeta.feedId;
-        entry.flags =
-          (readVal ? 1 : 0) |
-          (savedIds.has(id) ? 2 : 0) |
-          (recoveryFlags.get(id) ?? 0);
+        entry.flags = tuple[2];
       }
     }
   };
@@ -4836,6 +4758,7 @@ export function getCachedOfflineDigests(
   };
 
   const fullRowById = new Map<string, DigestArticleRow | null>();
+  const sharedProjectedById = new Map<string, DigestArticle>();
   const fullSelectSql = buildFeedArticleSelect();
   const ensureFullRowsLoaded = (ids: readonly string[]): void => {
     const missing: string[] = [];
@@ -4872,6 +4795,7 @@ export function getCachedOfflineDigests(
   const hydrateBoundedOfflinePayload = (
     snapshot: StoredDigestSnapshot,
     isHistorical: boolean,
+    statsPreloaded = false,
   ): SharedWeeklyDigestResult<DigestArticle> | null => {
     if (
       !Array.isArray(snapshot.articleIds) ||
@@ -4901,26 +4825,19 @@ export function getCachedOfflineDigests(
     const rawIds = snapshot.articleIds;
     if (rawIds.length === 0) return null;
 
-    ensureStatsLoaded(rawIds);
-    const { list: allFeeds } = ensureFeedsMeta();
+    if (!statsPreloaded) {
+      ensureStatsLoaded(rawIds);
+    }
+    const { list: allFeeds, hasGlobalExclusion } = ensureFeedsMeta();
     const feedCounts = new Int32Array(allFeeds.length);
-    const isGlobalSnapshot =
+    const applyGlobalFeedFilter =
+      hasGlobalExclusion &&
       !normalizeScopeValue(snapshot.category) &&
       !normalizeScopeValue(snapshot.feedId);
 
-    // Probe only this snapshot's ids: articles has no snoozed_until or cleared_at index.
-    const excludedByRowStateIds = new Set(
-      db
-        .prepare(
-          'SELECT id FROM articles WHERE id IN (SELECT value FROM json_each(?)) AND (snoozed_until > ? OR cleared_at IS NOT NULL)',
-        )
-        .pluck()
-        .all(JSON.stringify(rawIds), now) as string[],
-    );
-
-    const stamp = nextStamp();
+    const visitStamp = nextStamp();
+    const eligibleStamp = nextStamp();
     const topWindowIds: string[] = [];
-    const survivingCandidateIds: string[] = [];
     const hiddenReadCandidates: string[] = [];
     let uniqueSeenCount = 0;
     let windowArticles = 0;
@@ -4938,22 +4855,22 @@ export function getCachedOfflineDigests(
       const raw = rawIds[i];
       if (typeof raw !== 'string') continue;
       const id = trimIdFast(raw);
-      if (!id || excludedByRowStateIds.has(id)) continue;
+      if (!id) continue;
       const entry = statsEntryById.get(id);
-      if (!entry || seenStamp[entry.idx] === stamp) continue;
-      seenStamp[entry.idx] = stamp;
+      if (
+        !entry ||
+        seenStamp[entry.idx] === visitStamp ||
+        seenStamp[entry.idx] === eligibleStamp
+      ) {
+        continue;
+      }
+      seenStamp[entry.idx] = visitStamp;
+      if (entry.feedIdx < 0) continue;
       uniqueSeenCount += 1;
       if (uniqueSeenCount > SNAPSHOT_MAX_ARTICLE_IDS) break;
-      if (entry.feedIdx < 0) continue;
 
-      if (isGlobalSnapshot) {
-        const feedMeta = allFeeds[entry.feedIdx]!;
-        if (
-          feedMeta.hideGlobally ||
-          (feedMeta.snoozedUntil !== null && feedMeta.snoozedUntil > now)
-        ) {
-          continue;
-        }
+      if (applyGlobalFeedFilter && allFeeds[entry.feedIdx]!.excludedGlobally) {
+        continue;
       }
 
       windowArticles += 1;
@@ -4978,28 +4895,6 @@ export function getCachedOfflineDigests(
         hiddenReadCandidates.push(id);
       }
 
-      survivingCandidateIds.push(id);
-    }
-
-    if (survivingCandidateIds.length === 0) return null;
-
-    if (hiddenReadCandidates.length > 0) {
-      ensurePureHideOnOpenLoaded(hiddenReadCandidates);
-    }
-
-    const eligibleStamp = nextStamp();
-    for (let i = 0; i < survivingCandidateIds.length; i += 1) {
-      const id = survivingCandidateIds[i]!;
-      const entry = statsEntryById.get(id)!;
-      const flags = entry.flags;
-      const isRead = (flags & 1) !== 0;
-      const isHidden = (flags & 4) !== 0;
-
-      if (isHidden && isRead && !pureHideOnOpenById.get(id)) {
-        excludedHiddenUnread += 1;
-        continue;
-      }
-
       seenStamp[entry.idx] = eligibleStamp;
       eligibleArticles += 1;
       feedCounts[entry.feedIdx] += 1;
@@ -5018,6 +4913,43 @@ export function getCachedOfflineDigests(
     }
 
     if (eligibleArticles === 0) return null;
+
+    if (hiddenReadCandidates.length > 0) {
+      ensurePureHideOnOpenLoaded(hiddenReadCandidates);
+      let hadExcludedHiddenRead = false;
+      for (let i = 0; i < hiddenReadCandidates.length; i += 1) {
+        const id = hiddenReadCandidates[i]!;
+        if (pureHideOnOpenById.get(id)) continue;
+        const entry = statsEntryById.get(id)!;
+        seenStamp[entry.idx] = visitStamp;
+        eligibleArticles -= 1;
+        feedCounts[entry.feedIdx] -= 1;
+        readCount -= 1;
+        hiddenRead -= 1;
+        if ((entry.flags & 2) !== 0) savedArticles -= 1;
+        excludedHiddenUnread += 1;
+        hadExcludedHiddenRead = true;
+      }
+      if (eligibleArticles === 0) return null;
+      if (hadExcludedHiddenRead) {
+        topWindowIds.length = 0;
+        const seenTop = new Set<string>();
+        for (
+          let i = 0;
+          i < rawIds.length && topWindowIds.length < WEEKLY_DIGEST_LIMIT;
+          i += 1
+        ) {
+          const raw = rawIds[i];
+          if (typeof raw !== 'string') continue;
+          const id = trimIdFast(raw);
+          if (!id || seenTop.has(id)) continue;
+          const entry = statsEntryById.get(id);
+          if (!entry || seenStamp[entry.idx] !== eligibleStamp) continue;
+          seenTop.add(id);
+          topWindowIds.push(id);
+        }
+      }
+    }
 
     const isSurvivingInSnapshot = (id: string): string | undefined => {
       const entry = statsEntryById.get(id);
@@ -5156,6 +5088,15 @@ export function getCachedOfflineDigests(
 
     const projectedById = new Map<string, DigestArticle>();
     const toArticle = (article: FeedArticleRow): DigestArticle => {
+      const precomputed = (article as DigestArticleRow).rank_score;
+      if (typeof precomputed === 'number' && Number.isFinite(precomputed)) {
+        let shared = sharedProjectedById.get(article.id);
+        if (!shared) {
+          shared = projectDigestArticle(article, windowEnd);
+          sharedProjectedById.set(article.id, shared);
+        }
+        return shared;
+      }
       let projected = projectedById.get(article.id);
       if (!projected) {
         projected = projectDigestArticle(article, windowEnd);
@@ -5285,22 +5226,14 @@ export function getCachedOfflineDigests(
     };
   };
 
+  const preselectedSlotIds = new Set<string>();
   const preselectedSignatures = new Set<string>();
   let preselectedCount = 0;
   const preselectionBudget = maxDigests + 2;
-  for (const [, { windowDays, cached }] of orderedSlots) {
+  for (const [slotId, { cached }] of orderedSlots) {
     if (preselectedCount >= preselectionBudget) break;
-    if (
-      Number.isFinite(cached.generatedAt) &&
-      cached.generatedAt > 0 &&
-      Array.isArray(cached.articleIds)
-    ) {
-      minSnapshotWindowStart = Math.min(
-        minSnapshotWindowStart,
-        cached.generatedAt - normalizeWindowDays(windowDays) * DAY_MS,
-      );
-    }
     registerStatsIds(cached.articleIds);
+    preselectedSlotIds.add(slotId);
     if (cached.signature) preselectedSignatures.add(cached.signature);
     preselectedCount += 1;
   }
@@ -5311,16 +5244,6 @@ export function getCachedOfflineDigests(
       continue;
     }
     if (Array.isArray(candidate.rawItem.articleIds)) {
-      if (
-        Number.isFinite(candidate.projected.generatedAt) &&
-        candidate.projected.generatedAt > 0
-      ) {
-        minSnapshotWindowStart = Math.min(
-          minSnapshotWindowStart,
-          candidate.projected.generatedAt -
-            normalizeWindowDays(candidate.projected.windowDays) * DAY_MS,
-        );
-      }
       registerStatsIds(candidate.rawItem.articleIds);
     }
     preselectedSignatures.add(sig);
@@ -5365,6 +5288,7 @@ export function getCachedOfflineDigests(
         raw: memoEntry.normalizedRaw,
       },
       false,
+      preselectedSlotIds.has(slotId),
     );
     if (!projected) {
       continue;
@@ -5411,6 +5335,7 @@ export function getCachedOfflineDigests(
         raw: candidate.normalizedRaw,
       },
       true,
+      preselectedSignatures.has(meta.signature),
     );
     if (!projected) {
       continue;
