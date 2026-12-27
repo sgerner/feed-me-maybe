@@ -1418,6 +1418,7 @@ describe('Settings inline feedback, memory archive controls, and status retry in
             global_keep_rules: 'SQLite',
             global_mark_read_rules: 'title:patch notes\ntag:changelog',
             global_auto_save_rules: 'tag:security\nauthor:Alice',
+            global_auto_tag_rules: '',
           }),
         }),
       }),
@@ -1550,6 +1551,7 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           global_keep_rules: '',
           global_mark_read_rules: '',
           global_auto_save_rules: '',
+          global_auto_tag_rules: '',
         }),
       }),
     );
@@ -1576,6 +1578,106 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     await vi.waitFor(() => {
       expect(blockTextarea.getAttribute('aria-invalid')).toBe('true');
       expect(panel.textContent).toContain('4000 characters or fewer');
+    });
+  });
+
+  it('edits, previews Auto-tagged badges, and saves global_auto_tag_rules in DOM', async () => {
+    const SettingsPage = (await import('./+page.svelte')).default;
+    mounted = mount(SettingsPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          pollInterval: 15,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+          globalBlockRules: '',
+          globalKeepRules: '',
+          globalMarkReadRules: '',
+          globalAutoSaveRules: '',
+          globalAutoTagRules: '',
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const autoTagTextarea = domEnv.container.querySelector<HTMLTextAreaElement>(
+      '#global-auto-tag-rules',
+    )!;
+    const testButton = domEnv.container.querySelector<HTMLButtonElement>(
+      '#test-global-filter-rules-trigger',
+    )!;
+    const saveButton = domEnv.container.querySelector<HTMLButtonElement>(
+      '#save-global-filter-rules-trigger',
+    )!;
+
+    autoTagTextarea.value = 'must-read <= author:Jane Doe';
+    autoTagTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    await tick();
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          evaluatedCount: 3,
+          articleLimit: 200,
+          sampleLimit: 20,
+          totalMatched: 1,
+          counts: {
+            hiddenByBlock: 0,
+            hiddenByKeep: 0,
+            autoSaved: 0,
+            markedRead: 0,
+            autoTagged: 1,
+            unchanged: 2,
+          },
+          samples: [
+            {
+              articleId: 'g-1',
+              title: 'Deep dive by Jane Doe',
+              feedId: 'feed-1',
+              feedTitle: 'Tech Daily',
+              outcome: 'auto_tagged',
+              ruleScope: 'global',
+              matchedRule: 'must-read <= author:Jane Doe',
+              matchedTags: ['must-read'],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    testButton.click();
+    await vi.waitFor(() => {
+      const panel = domEnv.container.querySelector<HTMLElement>(
+        '#global-filter-rules-preview-panel',
+      );
+      expect(panel?.textContent).toContain('Deep dive by Jane Doe');
+      expect(panel?.textContent).toContain('#must-read');
+    });
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          success: true,
+          globalBlockRules: '',
+          globalKeepRules: '',
+          globalMarkReadRules: '',
+          globalAutoSaveRules: '',
+          globalAutoTagRules: 'must-read <= author:Jane Doe',
+          message: 'Global filter rules saved.',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    saveButton.click();
+    await vi.waitFor(() => {
+      expect(saveButton.getAttribute('aria-disabled')).toBe('true');
     });
   });
 });

@@ -3532,4 +3532,67 @@ describe('settings API mutations', () => {
       { key: 'global_mark_read_rules', value: '' },
     ]);
   });
+
+  it('validates, persists, and clears global_auto_tag_rules atomically and rejects malformed lines', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const saveRes = await POST({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'global_filter_rules',
+          value: JSON.stringify({
+            global_auto_tag_rules:
+              '  security <= tag:cve \r\n\n must-read <= author:Jane Doe ',
+          }),
+        }),
+      }),
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof POST>[0]);
+    expect(saveRes.status).toBe(200);
+    expect(await saveRes.json()).toMatchObject({
+      success: true,
+      globalAutoTagRules: 'security <= tag:cve\nmust-read <= author:Jane Doe',
+    });
+
+    const badRes = await POST({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'global_filter_rules',
+          value: JSON.stringify({
+            global_auto_tag_rules: 'invalid line without arrow',
+          }),
+        }),
+      }),
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof POST>[0]);
+    expect(badRes.status).toBe(400);
+    expect(await badRes.json()).toMatchObject({
+      success: false,
+      field: 'global_auto_tag_rules',
+    });
+
+    const clearSingleRes = await POST({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'global_auto_tag_rules',
+          value: '',
+        }),
+      }),
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof POST>[0]);
+    expect(clearSingleRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'global_auto_tag_rules'",
+        )
+        .get(),
+    ).toEqual({ value: '' });
+  });
 });

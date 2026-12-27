@@ -129,6 +129,7 @@ describe('previewFilterRulesOnArticles (pure dry-run evaluator)', () => {
       hiddenByKeep: 1,
       autoSaved: 2,
       markedRead: 2,
+      autoTagged: 0,
       unchanged: 1,
     });
     expect(result.samples).toEqual([
@@ -304,6 +305,7 @@ describe('POST /api/feeds/[id]/preview-rules and POST /api/settings/preview-rule
       hiddenByKeep: 0,
       autoSaved: 0,
       markedRead: 0,
+      autoTagged: 0,
       unchanged: 0,
     });
     expect(data.samples).toEqual([]);
@@ -369,6 +371,7 @@ describe('POST /api/feeds/[id]/preview-rules and POST /api/settings/preview-rule
       hiddenByKeep: 0,
       autoSaved: 1,
       markedRead: 1,
+      autoTagged: 0,
       unchanged: 196,
     });
     expect(data.samples).toEqual([
@@ -496,6 +499,7 @@ describe('POST /api/feeds/[id]/preview-rules and POST /api/settings/preview-rule
       hiddenByKeep: 0,
       autoSaved: 1,
       markedRead: 0,
+      autoTagged: 0,
       unchanged: 1,
     });
     expect(data.samples).toEqual([
@@ -526,5 +530,116 @@ describe('POST /api/feeds/[id]/preview-rules and POST /api/settings/preview-rule
         .prepare('SELECT value FROM app_settings WHERE key = ?')
         .get(GLOBAL_AUTO_SAVE_RULES_SETTING_KEY),
     ).toBeUndefined();
+  });
+
+  it('previews per-feed and global auto_tag_rules without mutating article_tags, skips hidden items, and validates syntax', async () => {
+    const feedId = insertTestFeed(db, {
+      title: 'Security Feed',
+      url: 'https://example.com/security-preview.xml',
+    });
+    const now = Date.now();
+    insertTestArticle(db, {
+      id: 't-1',
+      feedId,
+      title: 'Sponsored CVE alert',
+      author: 'Jane Doe',
+      categories: JSON.stringify(['cve']),
+      publishedAt: now,
+    });
+    insertTestArticle(db, {
+      id: 't-2',
+      feedId,
+      title: 'OpenSSL CVE-2026-0001',
+      author: 'Jane Doe',
+      categories: JSON.stringify(['cve']),
+      publishedAt: now - 1000,
+    });
+    insertTestArticle(db, {
+      id: 't-3',
+      feedId,
+      title: 'Engineering notes',
+      author: 'Jane Doe',
+      categories: '[]',
+      publishedAt: now - 2000,
+    });
+
+    const before = snapshotReadOnlyTables(db);
+    const beforeTags = db.prepare('SELECT * FROM article_tags').all();
+
+    const feedPreviewRes = await previewFeedRules({
+      params: { id: feedId },
+      request: makeJsonRequest({
+        block_rules: 'title:Sponsored',
+        auto_save_rules: 'tag:cve',
+        auto_tag_rules: 'security <= tag:cve\nmust-read <= author:Jane Doe',
+      }),
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(feedPreviewRes.status).toBe(200);
+    const feedData = (await feedPreviewRes.json()) as FilterRulePreviewResponse;
+    expect(feedData.totalMatched).toBe(3);
+    expect(feedData.counts).toEqual({
+      hiddenByBlock: 1,
+      hiddenByKeep: 0,
+      autoSaved: 1,
+      markedRead: 0,
+      autoTagged: 2,
+      unchanged: 0,
+    });
+    expect(feedData.samples).toEqual([
+      {
+        articleId: 't-1',
+        title: 'Sponsored CVE alert',
+        outcome: 'hidden_by_block',
+        ruleScope: 'feed',
+        matchedRule: 'title:Sponsored',
+      },
+      {
+        articleId: 't-2',
+        title: 'OpenSSL CVE-2026-0001',
+        outcome: 'auto_saved',
+        ruleScope: 'feed',
+        matchedRule: 'tag:cve',
+        matchedTags: ['security', 'must-read'],
+      },
+      {
+        articleId: 't-3',
+        title: 'Engineering notes',
+        outcome: 'auto_tagged',
+        ruleScope: 'feed',
+        matchedRule: 'must-read <= author:Jane Doe',
+        matchedTags: ['must-read'],
+      },
+    ]);
+
+    const invalidGlobalRes = await previewGlobalRules({
+      request: makeJsonRequest({
+        global_auto_tag_rules: 'not-a-valid-rule',
+      }),
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(invalidGlobalRes.status).toBe(400);
+    expect(await invalidGlobalRes.json()).toMatchObject({
+      field: 'global_auto_tag_rules',
+    });
+
+    const globalPreviewRes = await previewGlobalRules({
+      request: makeJsonRequest({
+        global_auto_tag_rules: 'must-read <= author:Jane Doe',
+      }),
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(globalPreviewRes.status).toBe(200);
+    const globalData =
+      (await globalPreviewRes.json()) as FilterRulePreviewResponse;
+    expect(globalData.counts.autoTagged).toBe(3);
+    expect(globalData.samples[0]).toMatchObject({
+      outcome: 'auto_tagged',
+      ruleScope: 'global',
+      matchedTags: ['must-read'],
+    });
+
+    expect(snapshotReadOnlyTables(db)).toEqual(before);
+    expect(db.prepare('SELECT * FROM article_tags').all()).toEqual(beforeTags);
   });
 });

@@ -28,13 +28,15 @@ type GlobalPreviewArticleRow = {
   keep_rules: string | null;
   mark_read_rules: string | null;
   auto_save_rules: string | null;
+  auto_tag_rules: string | null;
 };
 
 type GlobalFilterRuleFieldName =
   | 'global_block_rules'
   | 'global_keep_rules'
   | 'global_mark_read_rules'
-  | 'global_auto_save_rules';
+  | 'global_auto_save_rules'
+  | 'global_auto_tag_rules';
 
 function mapFilterRuleFieldToGlobalField(
   field: FilterRuleFieldName,
@@ -48,6 +50,8 @@ function mapFilterRuleFieldToGlobalField(
       return 'global_mark_read_rules';
     case 'auto_save_rules':
       return 'global_auto_save_rules';
+    case 'auto_tag_rules':
+      return 'global_auto_tag_rules';
   }
 }
 
@@ -77,6 +81,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       ...(body.global_auto_save_rules !== undefined
         ? { auto_save_rules: body.global_auto_save_rules }
         : {}),
+      ...(body.global_auto_tag_rules !== undefined
+        ? { auto_tag_rules: body.global_auto_tag_rules }
+        : {}),
     },
     existingGlobal,
   );
@@ -104,7 +111,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
          f.block_rules,
          f.keep_rules,
          f.mark_read_rules,
-         f.auto_save_rules
+         f.auto_save_rules,
+         f.auto_tag_rules
        FROM articles a
        INNER JOIN feeds f ON f.id = a.feed_id
        WHERE f.enabled = 1
@@ -119,6 +127,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     keepRules: parsedFields.keepRules,
     markReadRules: parsedFields.markReadRules,
     autoSaveRules: parsedFields.autoSaveRules,
+    autoTagRules: parsedFields.autoTagRules,
   });
 
   const parsedFeedRulesByFeedId = new Map<string, ParsedFilterRuleSet>();
@@ -130,6 +139,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       keepRules: row.keep_rules,
       markReadRules: row.mark_read_rules,
       autoSaveRules: row.auto_save_rules,
+      autoTagRules: row.auto_tag_rules,
     });
     parsedFeedRulesByFeedId.set(row.feed_id, parsed);
     return parsed;

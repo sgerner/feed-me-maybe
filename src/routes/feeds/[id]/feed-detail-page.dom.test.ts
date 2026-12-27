@@ -4190,6 +4190,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
           keep_rules: '',
           mark_read_rules: '',
           auto_save_rules: '',
+          auto_tag_rules: '',
         }),
       }),
     );
@@ -4241,6 +4242,99 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       svelteClient.flushSync();
       expect(blockTextarea.getAttribute('aria-invalid')).toBe('true');
       expect(panel.textContent).toContain('4000 characters or fewer');
+    });
+  });
+
+  it('edits, previews Auto-tagged counts and tag badges, validates, and saves auto_tag_rules in feed settings', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        title: 'Engineering Feed',
+        url: 'https://example.com/eng.xml',
+        category: 'Engineering',
+        enabled: 1,
+        hide_globally: 0,
+        snoozed_until: null,
+        error_count: 0,
+        auto_tag_rules: '',
+      },
+    });
+
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    const autoTagTextarea = target.querySelector<HTMLTextAreaElement>(
+      '#feed-auto-tag-rules',
+    )!;
+    expect(autoTagTextarea).toBeTruthy();
+
+    autoTagTextarea.value = 'security <= tag:cve';
+    autoTagTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    const testButton = target.querySelector<HTMLButtonElement>(
+      '#feed-test-filter-rules-trigger',
+    )!;
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          evaluatedCount: 4,
+          articleLimit: 200,
+          sampleLimit: 20,
+          totalMatched: 1,
+          counts: {
+            hiddenByBlock: 0,
+            hiddenByKeep: 0,
+            autoSaved: 0,
+            markedRead: 0,
+            autoTagged: 1,
+            unchanged: 3,
+          },
+          samples: [
+            {
+              articleId: 'art-cve',
+              title: 'OpenSSL CVE advisory',
+              outcome: 'auto_tagged',
+              ruleScope: 'feed',
+              matchedRule: 'security <= tag:cve',
+              matchedTags: ['security'],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    testButton.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      const panel = target.querySelector<HTMLElement>(
+        '#feed-filter-rules-preview-panel',
+      );
+      expect(panel?.textContent).toContain('OpenSSL CVE advisory');
+    });
+
+    const panel = target.querySelector<HTMLElement>(
+      '#feed-filter-rules-preview-panel',
+    )!;
+    expect(panel.textContent).toContain('Auto-tagged');
+    expect(panel.textContent).toContain('#security');
+
+    // Validation 400 binds aria-invalid on auto_tag_rules
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: 'Auto-tag rule on line 1 must use "tag <= pattern" syntax.',
+          field: 'auto_tag_rules',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    testButton.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(autoTagTextarea.getAttribute('aria-invalid')).toBe('true');
     });
   });
 });
