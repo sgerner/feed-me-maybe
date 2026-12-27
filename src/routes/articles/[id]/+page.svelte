@@ -68,6 +68,7 @@
     type EnclosurePlaybackRate,
   } from '#lib/client/enclosure-playback.ts';
   import {
+    enqueueAudioTrack,
     formatAudioTime,
     getAudioPlayerState,
     getAudioResumePosition,
@@ -1496,6 +1497,22 @@
         article.enclosure_duration_seconds,
       ),
     });
+  }
+
+  function handleAudioEnqueue(position: 'next' | 'last') {
+    if (!resolvedEnclosure || resolvedEnclosure.kind !== 'audio') return;
+    enqueueAudioTrack(
+      {
+        articleId: article.id,
+        articleTitle: article.title,
+        feedTitle: article.feed_title ?? null,
+        enclosureUrl: resolvedEnclosure.url,
+        durationSeconds: parseEnclosureDuration(
+          article.enclosure_duration_seconds,
+        ),
+      },
+      position,
+    );
   }
 
   function handleAudioSeekTo(seconds: number) {
@@ -11150,7 +11167,7 @@
               <div
                 id="reader-enclosure-audio-bar"
                 data-enclosure-url={resolvedEnclosure.url}
-                class="flex items-center gap-3 rounded-none border px-3 py-2.5"
+                class="flex flex-wrap items-center gap-3 rounded-none border px-3 py-2.5"
                 style="border-color: var(--fmm-rule); background: var(--fmm-surface);"
               >
                 <button
@@ -11221,6 +11238,29 @@
                       ? formatAudioTime(displayedAudioDuration)
                       : '--:--'}
                   </span>
+                </div>
+
+                <div class="flex shrink-0 items-center gap-2">
+                  <button
+                    id="reader-enclosure-play-next"
+                    type="button"
+                    class="reader-enclosure-control inline-flex min-h-8 items-center justify-center rounded-none border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                    style="border-color: var(--fmm-rule); color: var(--fmm-ink);"
+                    aria-label={`Play next: ${article.title}`}
+                    onclick={() => handleAudioEnqueue('next')}
+                  >
+                    Play next
+                  </button>
+                  <button
+                    id="reader-enclosure-add-up-next"
+                    type="button"
+                    class="reader-enclosure-control inline-flex min-h-8 items-center justify-center rounded-none border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                    style="border-color: var(--fmm-rule); color: var(--fmm-ink);"
+                    aria-label={`Add to Up Next: ${article.title}`}
+                    onclick={() => handleAudioEnqueue('last')}
+                  >
+                    Add to Up Next
+                  </button>
                 </div>
               </div>
             {/if}

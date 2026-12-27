@@ -9,6 +9,7 @@ import {
 } from '#lib/client/enclosure-playback.ts';
 import {
   configureAudioPlayerForTests,
+  enqueueAudioTrack,
   getAudioPlayerState,
   loadAndPlayAudio,
   resetAudioPlayerForTests,
@@ -296,5 +297,167 @@ describe('AudioMiniPlayer component', () => {
     );
     expect(baseSpeedIdx).toBeGreaterThan(-1);
     expect(trailingCoarseIdx).toBeGreaterThan(baseSpeedIdx);
+  });
+
+  it('renders Next button and Up Next popover with play, reorder, remove, clear, and Escape dismissal', async () => {
+    mounted = mount(AudioMiniPlayer, {
+      target: env.container,
+      props: { inert: false, offline: false },
+    });
+    flushSync();
+
+    const audioEl = env.container.querySelector<HTMLAudioElement>(
+      '#root-audio-player-element',
+    )!;
+    bindMediaProps(audioEl, 1800);
+
+    await loadAndPlayAudio({
+      articleId: 'ep-1',
+      articleTitle: 'Episode One',
+      feedTitle: 'Daily Dispatch',
+      enclosureUrl: 'https://cdn.example.com/ep1.mp3',
+      durationSeconds: 1800,
+    });
+    flushSync();
+
+    const nextBtn = env.container.querySelector<HTMLButtonElement>(
+      '#audio-mini-player-next',
+    )!;
+    const queueToggle = env.container.querySelector<HTMLButtonElement>(
+      '#audio-mini-player-queue-toggle',
+    )!;
+    const queueCount = env.container.querySelector<HTMLElement>(
+      '#audio-mini-player-queue-count',
+    )!;
+
+    expect(nextBtn.disabled).toBe(true);
+    expect(queueCount.textContent?.trim()).toBe('0');
+    expect(queueToggle.getAttribute('aria-expanded')).toBe('false');
+
+    enqueueAudioTrack(
+      {
+        articleId: 'ep-2',
+        articleTitle: 'Episode Two',
+        feedTitle: 'Daily Dispatch',
+        enclosureUrl: 'https://cdn.example.com/ep2.mp3',
+        durationSeconds: 1200,
+      },
+      'last',
+    );
+    enqueueAudioTrack(
+      {
+        articleId: 'ep-3',
+        articleTitle: 'Episode Three',
+        feedTitle: 'Daily Dispatch',
+        enclosureUrl: 'https://cdn.example.com/ep3.mp3',
+        durationSeconds: 900,
+      },
+      'last',
+    );
+    flushSync();
+
+    expect(nextBtn.disabled).toBe(false);
+    expect(queueCount.textContent?.trim()).toBe('2');
+
+    // Open Up Next popover
+    queueToggle.click();
+    flushSync();
+    expect(queueToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      env.container.querySelector('#audio-mini-player-queue-popover'),
+    ).not.toBeNull();
+
+    const readOrder = () =>
+      Array.from(
+        env.container.querySelectorAll<HTMLElement>('[data-queue-item-id]'),
+      ).map((el) => el.getAttribute('data-queue-item-id'));
+    expect(readOrder()).toEqual(['ep-2', 'ep-3']);
+
+    // Move second item up
+    env.container
+      .querySelector<HTMLButtonElement>(
+        '[data-queue-item-id="ep-3"] [data-queue-move-up]',
+      )!
+      .click();
+    flushSync();
+    expect(readOrder()).toEqual(['ep-3', 'ep-2']);
+
+    // Move first item down
+    env.container
+      .querySelector<HTMLButtonElement>(
+        '[data-queue-item-id="ep-3"] [data-queue-move-down]',
+      )!
+      .click();
+    flushSync();
+    expect(readOrder()).toEqual(['ep-2', 'ep-3']);
+
+    // Play Now on ep-3 starts playback and removes it from queue
+    env.container
+      .querySelector<HTMLButtonElement>(
+        '[data-queue-item-id="ep-3"] [data-queue-play]',
+      )!
+      .click();
+    await Promise.resolve();
+    flushSync();
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-3');
+    expect(readOrder()).toEqual(['ep-2']);
+
+    // Add another episode and test Remove and Clear All
+    enqueueAudioTrack(
+      {
+        articleId: 'ep-4',
+        articleTitle: 'Episode Four',
+        feedTitle: 'Daily Dispatch',
+        enclosureUrl: 'https://cdn.example.com/ep4.mp3',
+        durationSeconds: 600,
+      },
+      'last',
+    );
+    flushSync();
+    expect(readOrder()).toEqual(['ep-2', 'ep-4']);
+
+    env.container
+      .querySelector<HTMLButtonElement>(
+        '[data-queue-item-id="ep-2"] [data-queue-remove]',
+      )!
+      .click();
+    flushSync();
+    expect(readOrder()).toEqual(['ep-4']);
+
+    // Next button plays ep-4 and empties queue
+    nextBtn.click();
+    await Promise.resolve();
+    flushSync();
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-4');
+    expect(nextBtn.disabled).toBe(true);
+    expect(queueCount.textContent?.trim()).toBe('0');
+
+    // Enqueue and Clear All
+    enqueueAudioTrack(
+      {
+        articleId: 'ep-5',
+        articleTitle: 'Episode Five',
+        feedTitle: 'Daily Dispatch',
+        enclosureUrl: 'https://cdn.example.com/ep5.mp3',
+        durationSeconds: 600,
+      },
+      'last',
+    );
+    flushSync();
+    env.container
+      .querySelector<HTMLButtonElement>('#audio-mini-player-queue-clear')!
+      .click();
+    flushSync();
+    expect(getAudioPlayerState().queue).toEqual([]);
+
+    // Escape closes popover
+    env.window.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'Escape' }),
+    );
+    flushSync();
+    expect(queueToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(
+      env.container.querySelector('#audio-mini-player-queue-popover'),
+    ).toBeNull();
   });
 });
