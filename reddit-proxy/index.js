@@ -20,6 +20,7 @@ const ALLOWED_CONTENT_TYPES = [
   'image/x-icon',
   'text/atom',
   'text/html',
+  'text/mf2+html',
   'text/plain',
   'text/rss',
   'text/xml',
