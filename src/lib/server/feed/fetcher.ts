@@ -2572,6 +2572,52 @@ function isHtmlFeedResponse(contentType: string, body: string): boolean {
   );
 }
 
+type ParsedFeedResult = {
+  title?: unknown;
+  description?: unknown;
+  link?: unknown;
+  selfUrl?: unknown;
+  language?: unknown;
+  dcLanguage?: unknown;
+  'dc:language'?: unknown;
+  'source:blogroll'?: unknown;
+  image?: { url?: unknown };
+  items?: Array<Record<string, unknown>>;
+};
+
+async function parseDirectSyndicationFeed(
+  xml: string,
+  finalUrl: string,
+): Promise<{ result: ParsedFeedResult; format: FeedFormat } | null> {
+  if (xml.trimStart().startsWith('{')) {
+    return {
+      result: parseJsonFeed(xml),
+      format: 'json',
+    };
+  }
+  const atomRoot = readAtomRootTag(xml);
+  if (atomRoot) {
+    const atomResult = parseAtom(xml, finalUrl, atomRoot);
+    if (atomResult) {
+      return {
+        result: atomResult,
+        format: 'atom',
+      };
+    }
+  }
+  if (hasRssOrRdfRootElement(xml)) {
+    const rssParsed = await parseRssXml(xml);
+    return {
+      result: {
+        ...rssParsed,
+        selfUrl: extractRssChannelSelfUrl(xml, finalUrl),
+      },
+      format: 'rss',
+    };
+  }
+  return null;
+}
+
 function escapePlainTextForHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -3015,21 +3061,24 @@ export async function fetchFeed(
       (bytes) => decodeFeed(bytes, responseContentType),
     );
     let format: FeedFormat = 'rss';
-    let result: {
-      title?: unknown;
-      description?: unknown;
-      link?: unknown;
-      selfUrl?: unknown;
-      language?: unknown;
-      dcLanguage?: unknown;
-      'dc:language'?: unknown;
-      'source:blogroll'?: unknown;
-      image?: { url?: unknown };
-      items?: Array<Record<string, unknown>>;
-    };
+    let result: ParsedFeedResult;
     let discoveredFallbackBlogrollUrl: string | undefined;
+    const isHtmlResponse = isHtmlFeedResponse(responseContentType, xml);
+    let directFeed: { result: ParsedFeedResult; format: FeedFormat } | null =
+      null;
 
-    if (options.discover && isHtmlFeedResponse(responseContentType, xml)) {
+    if (options.discover && isHtmlResponse) {
+      try {
+        directFeed = await parseDirectSyndicationFeed(xml, finalUrl);
+      } catch {
+        directFeed = null;
+      }
+    }
+
+    if (directFeed) {
+      result = directFeed.result;
+      format = directFeed.format;
+    } else if (options.discover && isHtmlResponse) {
       const document = new DOMParser().parseFromString(
         xml,
         'text/html',
