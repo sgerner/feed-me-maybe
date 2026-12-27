@@ -7428,7 +7428,7 @@
     {:else if loadingMore || (articles.length === 0 && hasMore)}
       <div
         class="flex flex-col items-center gap-3 text-sm"
-        style="color: var(--color-surface-300);"
+        style="color: var(--fmm-ink-secondary);"
       >
         <div class="flex items-center gap-2">
           <div
@@ -7449,7 +7449,7 @@
         </div>
       </div>
     {:else if !hasMore && articles.length > 0}
-      <p class="text-sm" style="color: var(--color-surface-400);">
+      <p class="text-sm" style="color: var(--fmm-ink-muted);">
         No more articles to show.
       </p>
     {/if}
@@ -7489,7 +7489,7 @@
     gap: 0.75rem;
     border-radius: 0.25rem;
     padding: 0.5rem 0.75rem;
-    color: var(--color-surface-100);
+    color: var(--fmm-ink);
     text-align: left;
     text-decoration: none;
     font-size: 0.875rem;

@@ -4201,7 +4201,7 @@
             </p>
             <p
               class="mt-1 max-w-2xl text-sm"
-              style="color: color-mix(in oklch, var(--color-surface-100) 84%, transparent);"
+              style="color: var(--fmm-ink-secondary);"
             >
               Showing {totalHiddenArticles} auto-hidden
               {totalHiddenArticles === 1 ? 'article' : 'articles'} from this feed.
@@ -4220,7 +4220,7 @@
           </a>
           <span
             class="inline-flex items-center gap-1 px-2 py-1 font-medium"
-            style="border-radius: 0; background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-200);"
+            style="border-radius: 0; background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--fmm-accent-fg);"
           >
             Boost removes it from this view
           </span>

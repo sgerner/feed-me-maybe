@@ -9658,7 +9658,7 @@
           <div
             role="status"
             class="flex w-full flex-wrap items-center justify-between gap-2 rounded-none border px-3.5 py-2 text-xs"
-            style="color: var(--color-warning-200, var(--color-surface-200)); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
+            style="color: var(--fmm-warning-fg); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
           >
             <span class="flex items-center gap-2">
               <svg
@@ -9692,7 +9692,7 @@
               <a
                 href={parentFeedSelectorSettingsHref}
                 class="shrink-0 font-medium underline underline-offset-2 transition-colors hover:opacity-85"
-                style="color: var(--color-warning-300, var(--color-primary-300));"
+                style="color: var(--fmm-warning-fg);"
               >
                 Edit CSS selectors
               </a>
@@ -9703,7 +9703,7 @@
           <div
             role="alert"
             class="flex w-full flex-wrap items-center justify-between gap-2 rounded-none border px-3.5 py-2 text-xs"
-            style="color: var(--color-warning-200, var(--color-error-200)); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
+            style="color: var(--fmm-warning-fg); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
           >
             <span class="flex items-center gap-2">
               <svg
@@ -9742,7 +9742,7 @@
               <a
                 href={parentFeedSelectorSettingsHref}
                 class="shrink-0 font-medium underline underline-offset-2 transition-colors hover:opacity-85"
-                style="color: var(--color-warning-300, var(--color-primary-300));"
+                style="color: var(--fmm-warning-fg);"
               >
                 Edit CSS selectors
               </a>
@@ -9833,7 +9833,7 @@
           <div
             role="status"
             class="flex w-full flex-wrap items-center justify-between gap-2 rounded-none border px-3.5 py-2 text-xs"
-            style="color: var(--color-warning-200, var(--color-surface-200)); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
+            style="color: var(--fmm-warning-fg); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
           >
             <span>
               Archived snapshot was unavailable or shorter than stored text;
@@ -9843,7 +9843,7 @@
               <a
                 href={parentFeedSelectorSettingsHref}
                 class="shrink-0 font-medium underline underline-offset-2 transition-colors hover:opacity-85"
-                style="color: var(--color-warning-300, var(--color-primary-300));"
+                style="color: var(--fmm-warning-fg);"
               >
                 Edit CSS selectors
               </a>
@@ -10474,7 +10474,7 @@
             <div class="mb-2 flex items-center justify-between gap-3">
               <div
                 class="flex items-center gap-2 text-sm font-semibold"
-                style="color: var(--color-secondary-300);"
+                style="color: var(--fmm-accent-secondary);"
               >
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
@@ -10515,7 +10515,7 @@
             aria-live="polite"
             data-summarize-loading
             class="mb-6 flex items-center gap-2.5 border px-4 py-3 text-sm"
-            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 18%, transparent); color: var(--color-secondary-200); border-radius: 0;"
+            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 18%, transparent); color: var(--fmm-accent-secondary); border-radius: 0;"
           >
             <span
               class="inline-block h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent"
@@ -10527,7 +10527,7 @@
           <div
             data-ai-summary-stale
             class="mb-6 flex flex-wrap items-center justify-between gap-3 border px-4 py-3 text-xs"
-            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 18%, transparent); color: var(--color-secondary-200); border-radius: 0;"
+            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 18%, transparent); color: var(--fmm-accent-secondary); border-radius: 0;"
           >
             <span>
               Full article text loaded. Regenerate the AI summary to cover the
@@ -10537,7 +10537,7 @@
               type="button"
               data-regenerate-summary
               class="btn btn-sm border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)]"
-              style="border-color: color-mix(in oklch, var(--color-secondary-400) 35%, transparent); color: var(--color-secondary-200);"
+              style="border-color: color-mix(in oklch, var(--color-secondary-400) 35%, transparent); color: var(--fmm-accent-secondary);"
               onclick={() => void summarizeArticle({ force: true })}
             >
               Regenerate
@@ -13652,7 +13652,7 @@
   }
 
   .reader-feed-commentary-permalink:hover {
-    color: var(--color-primary-100);
+    color: var(--fmm-accent-fg);
     background: color-mix(in oklch, var(--color-primary-500) 20%, transparent);
     border-color: color-mix(
       in oklch,
@@ -13680,7 +13680,7 @@
       var(--color-warning-400, #fbbf24) 32%,
       transparent
     );
-    color: var(--color-warning-200, #fde68a);
+    color: var(--fmm-warning-fg);
   }
 
   .reader-diff-toggle {
@@ -13711,7 +13711,7 @@
       var(--color-primary-400) 55%,
       transparent
     );
-    color: var(--color-primary-100);
+    color: var(--fmm-accent-fg);
   }
 
   .reader-diff-banner {
@@ -13748,7 +13748,7 @@
       var(--color-success-500, #22c55e) 24%,
       transparent
     );
-    color: var(--color-success-200, #bbf7d0);
+    color: var(--fmm-success-fg);
     text-decoration: none;
     border-radius: 0.2rem;
     padding: 0.05em 0.18em;
@@ -13760,7 +13760,7 @@
       var(--color-error-500, #ef4444) 24%,
       transparent
     );
-    color: var(--color-error-200, #fecaca);
+    color: var(--fmm-error-fg);
     text-decoration: line-through;
     border-radius: 0.2rem;
     padding: 0.05em 0.18em;

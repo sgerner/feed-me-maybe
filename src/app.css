@@ -2478,7 +2478,7 @@ main::-webkit-scrollbar-thumb,
   border-color: var(--fmm-rule-strong);
   color: var(--fmm-ink);
 }
-/* Status text follows the paper, which can differ from the app's light/dark mode. */
+/* Status and secondary accent text follows the paper, which can differ from the app's light/dark mode. */
 .reader-article:is(
   [data-reader-surface-theme='dark'],
   [data-reader-surface-theme='high-contrast']
@@ -2486,6 +2486,9 @@ main::-webkit-scrollbar-thumb,
   --fmm-error-fg: var(--color-error-300);
   --fmm-warning-fg: var(--color-warning-300);
   --fmm-success-fg: var(--color-success-300);
+  --fmm-accent-secondary: oklch(
+    from var(--color-secondary-400) max(l, 0.78) c h
+  );
 }
 .reader-article:is(
   [data-reader-surface-theme='light'],
@@ -2494,6 +2497,9 @@ main::-webkit-scrollbar-thumb,
   --fmm-error-fg: var(--color-error-800);
   --fmm-warning-fg: var(--color-warning-800);
   --fmm-success-fg: var(--color-success-800);
+  --fmm-accent-secondary: oklch(
+    from var(--color-secondary-600) min(l, 0.45) c h
+  );
 }
 
 .reader-article.glass-card[data-reader-surface-theme='dark'],
