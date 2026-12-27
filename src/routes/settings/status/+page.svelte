@@ -1238,9 +1238,7 @@
             </span>
           {/if}
         </div>
-        <div
-          style="color: color-mix(in oklch, var(--color-surface-100) 82%, transparent);"
-        >
+        <div style="color: var(--fmm-ink-secondary);">
           {errorRow.message}
         </div>
         {#if feedRef || articleRef || webhookRef}

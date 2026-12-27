@@ -245,4 +245,124 @@ describe('theme.svelte.ts and ThemeChooser dual-mode synchronization', () => {
     await tick();
     expect(themeStore.current).toBe('cerberus');
   });
+
+  it('uses dual-mode semantic foreground tokens across browse, feed, status, and reader surfaces', async () => {
+    const [appCss, articleList, feedPage, statusPage, readerPage] =
+      await Promise.all([
+        fs.readFile(path.resolve('src/app.css'), 'utf8'),
+        fs.readFile(
+          path.resolve('src/lib/components/ArticleList.svelte'),
+          'utf8',
+        ),
+        fs.readFile(path.resolve('src/routes/feeds/[id]/+page.svelte'), 'utf8'),
+        fs.readFile(
+          path.resolve('src/routes/settings/status/+page.svelte'),
+          'utf8',
+        ),
+        fs.readFile(
+          path.resolve('src/routes/articles/[id]/+page.svelte'),
+          'utf8',
+        ),
+      ]);
+
+    // Reader paper themes scope status and secondary accent tokens independently of app mode.
+    const darkReaderBlock = appCss.match(
+      /\.reader-article:is\(\s*\[data-reader-surface-theme='dark'\],\s*\[data-reader-surface-theme='high-contrast'\]\s*\)\s*\{[^}]+\}/,
+    )?.[0];
+    expect(darkReaderBlock).toBeDefined();
+    expect(darkReaderBlock).toContain('--fmm-error-fg:');
+    expect(darkReaderBlock).toContain('--fmm-warning-fg:');
+    expect(darkReaderBlock).toContain('--fmm-success-fg:');
+    expect(darkReaderBlock).toContain('--fmm-accent-secondary:');
+
+    const lightReaderBlock = appCss.match(
+      /\.reader-article:is\(\s*\[data-reader-surface-theme='light'\],\s*\[data-reader-surface-theme='sepia'\]\s*\)\s*\{[^}]+\}/,
+    )?.[0];
+    expect(lightReaderBlock).toBeDefined();
+    expect(lightReaderBlock).toContain('--fmm-error-fg:');
+    expect(lightReaderBlock).toContain('--fmm-warning-fg:');
+    expect(lightReaderBlock).toContain('--fmm-success-fg:');
+    expect(lightReaderBlock).toContain('--fmm-accent-secondary:');
+
+    // ArticleList overflow menu and list footer indicators use --fmm-ink* tokens.
+    const articleMenuItemRule = articleList.match(
+      /\.article-menu-item\s*\{[^}]+\}/,
+    )?.[0];
+    expect(articleMenuItemRule).toContain('color: var(--fmm-ink);');
+    expect(articleMenuItemRule).not.toContain('--color-surface-100');
+    expect(articleList).toMatch(
+      /style="color: var\(--fmm-ink-secondary\);"[\s\S]*?Loading more articles\.\.\./,
+    );
+    expect(articleList).toMatch(
+      /style="color: var\(--fmm-ink-muted\);">\s*No more articles to show\./,
+    );
+
+    // Feed detail auto-hidden banner and status error rows use semantic tokens.
+    expect(feedPage).toMatch(
+      /style="color: var\(--fmm-ink-secondary\);"[\s\S]*?Showing \{totalHiddenArticles\} auto-hidden/,
+    );
+    expect(feedPage).toMatch(
+      /color: var\(--fmm-accent-fg\);"[\s\S]*?Boost removes it from this view/,
+    );
+    expect(statusPage).toMatch(
+      /style="color: var\(--fmm-ink-secondary\);">\s*\{errorRow\.message\}/,
+    );
+
+    // Reader crawl/fetch/archive banners and selector links use --fmm-warning-fg.
+    expect(readerPage).not.toContain('var(--color-warning-200');
+    expect(readerPage).not.toContain('var(--color-warning-300');
+    expect(readerPage).toMatch(
+      /style="color: var\(--fmm-warning-fg\);[^"]*"[\s\S]*?Automatic full-text extraction was unavailable/,
+    );
+    expect(readerPage).toMatch(
+      /style="color: var\(--fmm-warning-fg\);[^"]*"[\s\S]*?\{fetchContentError\}/,
+    );
+    expect(readerPage).toMatch(
+      /style="color: var\(--fmm-warning-fg\);[^"]*"[\s\S]*?Archived snapshot was unavailable/,
+    );
+
+    // Reader AI Summary controls use --fmm-accent-secondary.
+    expect(readerPage).not.toContain('var(--color-secondary-200)');
+    expect(readerPage).not.toContain('var(--color-secondary-300)');
+    expect(readerPage).toMatch(
+      /style="color: var\(--fmm-accent-secondary\);"[\s\S]*?AI Summary/,
+    );
+    expect(readerPage).toMatch(
+      /data-summarize-loading[\s\S]*?color: var\(--fmm-accent-secondary\);/,
+    );
+    expect(readerPage).toMatch(
+      /data-ai-summary-stale[\s\S]*?color: var\(--fmm-accent-secondary\);/,
+    );
+    expect(readerPage).toMatch(
+      /data-regenerate-summary[\s\S]*?color: var\(--fmm-accent-secondary\);/,
+    );
+
+    // Reader commentary hover, edited badge, active diff toggle, and diff classes use semantic tokens.
+    const commentaryHoverRule = readerPage.match(
+      /\.reader-feed-commentary-permalink:hover\s*\{[^}]+\}/,
+    )?.[0];
+    expect(commentaryHoverRule).toContain('color: var(--fmm-accent-fg);');
+    expect(commentaryHoverRule).not.toContain('--color-primary-100');
+
+    const editedBadgeRule = readerPage.match(
+      /\.reader-edited-badge\s*\{[^}]+\}/,
+    )?.[0];
+    expect(editedBadgeRule).toContain('color: var(--fmm-warning-fg);');
+
+    const activeDiffToggleRule = readerPage.match(
+      /\.reader-diff-toggle\.is-active\s*\{[^}]+\}/,
+    )?.[0];
+    expect(activeDiffToggleRule).toContain('color: var(--fmm-accent-fg);');
+    expect(activeDiffToggleRule).not.toContain('--color-primary-100');
+
+    const diffAddedRule = readerPage.match(
+      /:global\(\.reader-diff-added\)\s*\{[^}]+\}/,
+    )?.[0];
+    expect(diffAddedRule).toContain('color: var(--fmm-success-fg);');
+
+    const diffRemovedRule = readerPage.match(
+      /:global\(\.reader-diff-removed\)\s*\{[^}]+\}/,
+    )?.[0];
+    expect(diffRemovedRule).toContain('color: var(--fmm-error-fg);');
+  });
 });
