@@ -59,6 +59,7 @@ describe('POST /api/articles/[id]/translate', () => {
 
   async function seedProviderAndArticle(options?: {
     withProvider?: boolean;
+    url?: string | null;
     title?: string;
     content?: string;
     summary?: string;
@@ -77,8 +78,9 @@ describe('POST /api/articles/[id]/translate', () => {
 
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, language, published_at, fetched_at, created_at, updated_at)
-       VALUES ('art-1', 'feed-1', 'https://example.com/post-1', ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES ('art-1', 'feed-1', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
+      options?.url === undefined ? 'https://example.com/post-1' : options.url,
       options?.title ?? 'Strukturierte Nebenläufigkeit in Go',
       options?.summary ?? 'Kurze Zusammenfassung.',
       options?.content ??
@@ -408,5 +410,159 @@ describe('POST /api/articles/[id]/translate', () => {
     expect(res.status).toBe(503);
     expect(await res.json()).toMatchObject({ retryable: true });
     expect((await callTranslate('art-1')).status).toBe(429);
+  });
+
+  it('rejects empty or script-only continuation chunks without caching truncated HTML', async () => {
+    const db = await seedProviderAndArticle({
+      content: `<p>${'Erster Absatz. '.repeat(260)}</p><p>${'Zweiter Absatz. '.repeat(260)}</p>`,
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            model: 'gpt-4o-mini',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    source_lang: 'de',
+                    translated_title: 'Part One Only',
+                    translated_html: '<p>Translated first chunk.</p>',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            model: 'gpt-4o-mini',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    translated_html: '<script>evil()</script>',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await callTranslate('art-1');
+
+    expect(res.status).toBe(502);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(
+      db.prepare('SELECT COUNT(*) FROM article_translations').pluck().get(),
+    ).toBe(0);
+  });
+
+  it('returns non-retryable 502 when provider truncates output at finish_reason length', async () => {
+    const db = await seedProviderAndArticle();
+    const fetchMock = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-4o-mini',
+          choices: [
+            {
+              finish_reason: 'length',
+              message: {
+                content: '{"source_lang":"de","translated_title":"Cut off"',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await callTranslate('art-1');
+
+    expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({ retryable: false });
+    expect(
+      db.prepare('SELECT COUNT(*) FROM article_translations').pluck().get(),
+    ).toBe(0);
+  });
+
+  it('rejects link-heavy articles that expand past MAX_TRANSLATION_SOURCE_CHARS after rendering with 422 and zero provider calls', async () => {
+    const linkHeavyContent = Array.from(
+      { length: 700 },
+      (_, i) => `<p><a href="https://example.com/${i}">x</a></p>`,
+    ).join('');
+    await seedProviderAndArticle({ content: linkHeavyContent });
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await callTranslate('art-1');
+
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({ retryable: false });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('resolves relative URLs against article.url and preserves them when article.url is empty', async () => {
+    await seedProviderAndArticle({
+      url: 'https://blog.example.com/posts/concurrency',
+      content: '<p><a href="/docs/go">Go</a> <img src="img/diagram.png"></p>',
+    });
+    mockTranslationResponse({
+      source_lang: 'de',
+      translated_title: 'Concurrency',
+      translated_html:
+        '<p><a href="/docs/go">Go</a> <img src="img/diagram.png" alt="Diagram"></p>',
+    });
+
+    const first = await callTranslate('art-1');
+    expect(first.status).toBe(200);
+    const firstData = (await first.json()) as {
+      translation: { translated_html: string };
+    };
+    expect(firstData.translation.translated_html).toContain(
+      'href="https://blog.example.com/docs/go"',
+    );
+    expect(firstData.translation.translated_html).toContain(
+      'src="https://blog.example.com/posts/img/diagram.png"',
+    );
+
+    const cached = await callTranslate('art-1');
+    expect(cached.status).toBe(200);
+    const cachedData = (await cached.json()) as {
+      cached?: boolean;
+      translation: { translated_html: string };
+    };
+    expect(cachedData.cached).toBe(true);
+    expect(cachedData.translation.translated_html).toContain(
+      'href="https://blog.example.com/docs/go"',
+    );
+
+    // Empty article.url should pass undefined baseUrl so relative paths stay intact.
+    testDb.reset();
+    await seedProviderAndArticle({
+      url: '',
+      content: '<p><a href="/docs/go">Go</a></p>',
+    });
+    mockTranslationResponse({
+      source_lang: 'de',
+      translated_title: 'Concurrency',
+      translated_html: '<p><a href="/docs/go">Go</a></p>',
+    });
+    const noBase = await callTranslate('art-1');
+    expect(noBase.status).toBe(200);
+    const noBaseData = (await noBase.json()) as {
+      translation: { translated_html: string };
+    };
+    expect(noBaseData.translation.translated_html).toContain('href="/docs/go"');
   });
 });

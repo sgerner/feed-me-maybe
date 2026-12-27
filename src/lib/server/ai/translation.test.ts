@@ -7,14 +7,19 @@ import {
   it,
   vi,
 } from 'vitest';
+import { AiTruncationError } from './client.ts';
+import { isPermanentAiError } from './provider-error.ts';
 import {
   computeTranslationContentHash,
   getCachedArticleTranslation,
   getPreferredReadingLanguage,
+  MAX_TRANSLATION_CHUNKS,
+  MAX_TRANSLATION_SOURCE_CHARS,
   resolveArticleTranslationSource,
   setPreferredReadingLanguage,
   splitHtmlIntoTranslationChunks,
   translateArticleWithClient,
+  TranslationTooLongError,
   upsertArticleTranslation,
 } from './translation.ts';
 import {
@@ -235,5 +240,264 @@ describe('translation server helpers', () => {
     expect(
       getCachedArticleTranslation(articleId, 'en', hash2, testDb.db),
     ).toBeNull();
+  });
+
+  it('rejects empty or script-only continuation chunks instead of returning truncated HTML', async () => {
+    const multiChunkBody = `<p>${'Erster Absatz '.repeat(20)}</p><p>${'Zweiter Absatz '.repeat(20)}</p>`;
+
+    for (const badContinuation of ['', '   ', '<script>evil()</script>']) {
+      const completeChatWithMeta = vi
+        .fn()
+        .mockResolvedValueOnce({
+          text: JSON.stringify({
+            source_lang: 'de',
+            translated_title: 'Hello World',
+            translated_html: '<p>First paragraph</p>',
+          }),
+          model: 'gpt-4o-mini',
+          finishReason: 'stop',
+        })
+        .mockResolvedValueOnce({
+          text: JSON.stringify({
+            translated_html: badContinuation,
+          }),
+          model: 'gpt-4o-mini',
+          finishReason: 'stop',
+        });
+
+      await expect(
+        translateArticleWithClient(
+          { completeChatWithMeta },
+          {
+            title: 'Hallo Welt',
+            bodyHtml: multiChunkBody,
+            targetLang: 'en',
+            maxChunkChars: 350,
+          },
+        ),
+      ).rejects.toThrow('AI provider did not return translated HTML content.');
+    }
+  });
+
+  it('keeps title-only articles working when bodyHtml is empty', async () => {
+    const completeChatWithMeta = vi.fn().mockResolvedValueOnce({
+      text: JSON.stringify({
+        source_lang: 'de',
+        translated_title: 'Title Only',
+        translated_html: '',
+      }),
+      model: 'gpt-4o-mini',
+      finishReason: 'stop',
+    });
+
+    const result = await translateArticleWithClient(
+      { completeChatWithMeta },
+      {
+        title: 'Nur Titel',
+        bodyHtml: '',
+        targetLang: 'en',
+      },
+    );
+
+    expect(completeChatWithMeta).toHaveBeenCalledTimes(1);
+    expect(result.translatedTitle).toBe('Title Only');
+    expect(result.translatedHtml).toBe('');
+  });
+
+  it('parses repaired provider JSON via parseLlmJsonObject and wraps invalid JSON without leaking SyntaxError', async () => {
+    const repairedComplete = vi.fn().mockResolvedValueOnce({
+      text: [
+        '<think>Considering { "ignored": true }</think>',
+        'Here is the translation:',
+        '```json',
+        '{',
+        '  "source_lang": "de",',
+        '  "translated_title": "Repaired Title",',
+        '  "translated_html": "<p>Line 1',
+        'Line 2</p>",',
+        '}',
+        '```',
+      ].join('\n'),
+      model: 'gpt-4o-mini',
+      finishReason: 'stop',
+    });
+
+    const repaired = await translateArticleWithClient(
+      { completeChatWithMeta: repairedComplete },
+      {
+        title: 'Titel',
+        bodyHtml: '<p>Zeile 1</p>',
+        targetLang: 'en',
+      },
+    );
+    expect(repaired.translatedTitle).toBe('Repaired Title');
+    expect(repaired.translatedHtml).toContain('Line 1');
+
+    const invalidComplete = vi.fn().mockResolvedValueOnce({
+      text: 'prefix {not: valid json} suffix',
+      model: 'gpt-4o-mini',
+      finishReason: 'stop',
+    });
+
+    let caught: unknown;
+    try {
+      await translateArticleWithClient(
+        { completeChatWithMeta: invalidComplete },
+        {
+          title: 'Titel',
+          bodyHtml: '<p>Text</p>',
+          targetLang: 'en',
+        },
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(SyntaxError);
+    expect((caught as Error).message).toBe(
+      'AI provider returned invalid translation JSON.',
+    );
+  });
+
+  it('throws permanent AiTruncationError when finishReason is length', async () => {
+    const completeChatWithMeta = vi.fn().mockResolvedValueOnce({
+      text: '{"source_lang":"de","translated_title":"Truncated"',
+      model: 'gpt-4o-mini',
+      finishReason: 'length',
+    });
+
+    let caught: unknown;
+    try {
+      await translateArticleWithClient(
+        { completeChatWithMeta },
+        {
+          title: 'Titel',
+          bodyHtml: '<p>Text</p>',
+          targetLang: 'en',
+        },
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AiTruncationError);
+    expect(isPermanentAiError(caught)).toBe(true);
+  });
+
+  it('enforces post-render size and MAX_TRANSLATION_CHUNKS caps with zero provider calls', async () => {
+    const linkHeavyHtml = Array.from(
+      { length: 700 },
+      (_, i) => `<p><a href="https://example.com/${i}">x</a></p>`,
+    ).join('');
+    expect(linkHeavyHtml.length).toBeLessThan(MAX_TRANSLATION_SOURCE_CHARS);
+
+    const completeChatWithMeta = vi.fn();
+    let expandedError: unknown;
+    try {
+      await translateArticleWithClient(
+        { completeChatWithMeta },
+        {
+          title: 'Links',
+          bodyHtml: linkHeavyHtml,
+          targetLang: 'en',
+        },
+      );
+    } catch (error) {
+      expandedError = error;
+    }
+    expect(expandedError).toBeInstanceOf(TranslationTooLongError);
+    expect(isPermanentAiError(expandedError)).toBe(true);
+    expect(completeChatWithMeta).not.toHaveBeenCalled();
+
+    // Custom maxChunkChars must still respect MAX_TRANSLATION_CHUNKS.
+    const manyParagraphs = Array.from(
+      { length: MAX_TRANSLATION_CHUNKS + 1 },
+      (_, i) => `<p>${String(i).repeat(210)}</p>`,
+    ).join('');
+    let chunkCapError: unknown;
+    try {
+      await translateArticleWithClient(
+        { completeChatWithMeta },
+        {
+          title: 'Many chunks',
+          bodyHtml: manyParagraphs,
+          targetLang: 'en',
+          maxChunkChars: 200,
+        },
+      );
+    } catch (error) {
+      chunkCapError = error;
+    }
+    expect(chunkCapError).toBeInstanceOf(TranslationTooLongError);
+    expect(completeChatWithMeta).not.toHaveBeenCalled();
+  });
+
+  it('resolves relative URLs against baseUrl and preserves them when baseUrl is empty or undefined', async () => {
+    const completeChatWithMeta = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        source_lang: 'de',
+        translated_title: 'Relative Media',
+        translated_html:
+          '<p><a href="/docs/guide">Guide</a> <img src="images/pic.png" alt="Pic"></p>',
+      }),
+      model: 'gpt-4o-mini',
+      finishReason: 'stop',
+    });
+
+    const withBase = await translateArticleWithClient(
+      { completeChatWithMeta },
+      {
+        title: 'Medien',
+        bodyHtml: '<p><a href="/docs/guide">Anleitung</a></p>',
+        baseUrl: 'https://blog.example.com/posts/hello',
+        targetLang: 'en',
+      },
+    );
+    expect(withBase.translatedHtml).toContain(
+      'href="https://blog.example.com/docs/guide"',
+    );
+    expect(withBase.translatedHtml).toContain(
+      'src="https://blog.example.com/posts/images/pic.png"',
+    );
+
+    const withoutBase = await translateArticleWithClient(
+      { completeChatWithMeta },
+      {
+        title: 'Medien',
+        bodyHtml: '<p><a href="/docs/guide">Anleitung</a></p>',
+        baseUrl: '',
+        targetLang: 'en',
+      },
+    );
+    expect(withoutBase.translatedHtml).toContain('href="/docs/guide"');
+    expect(withoutBase.translatedHtml).toContain('src="images/pic.png"');
+
+    const feedId = insertTestFeed(testDb.db, { language: 'de' });
+    const articleId = insertTestArticle(testDb.db, {
+      feedId,
+      title: 'Medien',
+      content: '<p><a href="/docs/guide">Anleitung</a></p>',
+      language: 'de',
+    });
+    const hash = computeTranslationContentHash(
+      'Medien',
+      '<p><a href="/docs/guide">Anleitung</a></p>',
+    );
+    const saved = upsertArticleTranslation(
+      {
+        articleId,
+        targetLang: 'en',
+        contentHash: hash,
+        sourceLang: 'de',
+        translatedTitle: 'Relative Media',
+        translatedHtml: '<p><a href="/docs/guide">Guide</a></p>',
+        model: 'gpt-4o-mini',
+        baseUrl: 'https://blog.example.com/posts/hello',
+      },
+      testDb.db,
+    );
+    expect(saved.translated_html).toContain(
+      'href="https://blog.example.com/docs/guide"',
+    );
   });
 });
