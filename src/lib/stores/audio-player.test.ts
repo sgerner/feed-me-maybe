@@ -1,13 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ENCLOSURE_PLAYBACK_RATES,
+  ENCLOSURE_QUEUE_MAX_ENTRIES,
+  ENCLOSURE_QUEUE_STORAGE_KEY,
   ENCLOSURE_RESUME_SAVE_INTERVAL_MS,
+  readEnclosureAudioQueue,
   readEnclosureResumePosition,
+  writeEnclosureAudioQueue,
   writeEnclosureResumePosition,
 } from '#lib/client/enclosure-playback.ts';
 import {
   attachAudioElement,
+  clearAudioQueue,
   configureAudioPlayerForTests,
+  enqueueAudioTrack,
   flushAudioResume,
   formatAudioTime,
   getAudioPlayerState,
@@ -24,6 +30,9 @@ import {
   loadAndPlayAudio,
   pauseAudio,
   playAudio,
+  playNextQueuedAudio,
+  removeQueuedAudioTrack,
+  reorderAudioQueue,
   resetAudioPlayerForTests,
   seekAudioBy,
   seekAudioTo,
@@ -832,6 +841,259 @@ describe('audio-player store', () => {
       );
     } finally {
       unregisterTts();
+    }
+  });
+
+  it('queues tracks with next/last positioning, deduplicates by moving, reorders, removes, and clears', () => {
+    const EPISODE_3: AudioTrack = {
+      articleId: 'ep-3',
+      articleTitle: 'Episode Three: Finale',
+      feedTitle: 'Tech Talk Podcast',
+      enclosureUrl: 'https://cdn.example.com/ep3.mp3',
+      durationSeconds: 1200,
+    };
+
+    enqueueAudioTrack(EPISODE_1, 'last');
+    enqueueAudioTrack(EPISODE_2, 'last');
+    enqueueAudioTrack(EPISODE_3, 'next');
+
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-3',
+      'ep-1',
+      'ep-2',
+    ]);
+
+    // Re-enqueueing an already queued track moves it instead of duplicating.
+    enqueueAudioTrack(EPISODE_2, 'next');
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-3',
+      'ep-1',
+    ]);
+
+    enqueueAudioTrack(EPISODE_2, 'last');
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-3',
+      'ep-1',
+      'ep-2',
+    ]);
+
+    // Reorder queue items and ignore out-of-bounds indices.
+    reorderAudioQueue(2, 0);
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-3',
+      'ep-1',
+    ]);
+    reorderAudioQueue(-1, 1);
+    reorderAudioQueue(0, 99);
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-3',
+      'ep-1',
+    ]);
+
+    // Remove a single track by articleId + enclosureUrl.
+    removeQueuedAudioTrack(EPISODE_3.articleId, EPISODE_3.enclosureUrl);
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-1',
+    ]);
+
+    // Clear removes all items and clears persisted storage key.
+    clearAudioQueue();
+    expect(getAudioPlayerState().queue).toEqual([]);
+    expect(storage.getItem(ENCLOSURE_QUEUE_STORAGE_KEY)).toBeNull();
+  });
+
+  it('persists Up Next queue across reloads, bounds size at 100, and handles malformed or throwing storage safely', () => {
+    enqueueAudioTrack(EPISODE_1, 'last');
+    enqueueAudioTrack(EPISODE_2, 'last');
+
+    // Simulate page reload by resetting store and hydrating from the same storage.
+    resetAudioPlayerForTests();
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: false,
+    });
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-1',
+      'ep-2',
+    ]);
+
+    // Malformed JSON returns empty queue without throwing.
+    storage.setItem(ENCLOSURE_QUEUE_STORAGE_KEY, '{not-valid-json');
+    expect(readEnclosureAudioQueue(storage)).toEqual([]);
+
+    // Cap at ENCLOSURE_QUEUE_MAX_ENTRIES (100).
+    const oversized: AudioTrack[] = Array.from(
+      { length: ENCLOSURE_QUEUE_MAX_ENTRIES + 15 },
+      (_, idx) => ({
+        articleId: `ep-${idx}`,
+        articleTitle: `Episode ${idx}`,
+        feedTitle: 'Podcast',
+        enclosureUrl: `https://cdn.example.com/ep-${idx}.mp3`,
+        durationSeconds: 600,
+      }),
+    );
+    writeEnclosureAudioQueue(oversized, storage);
+    expect(readEnclosureAudioQueue(storage)).toHaveLength(
+      ENCLOSURE_QUEUE_MAX_ENTRIES,
+    );
+
+    // Throwing storage does not crash reads or writes.
+    const throwingStorage = {
+      ...storage,
+      getItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+    } as unknown as Storage;
+    expect(() => readEnclosureAudioQueue(throwingStorage)).not.toThrow();
+    expect(() =>
+      writeEnclosureAudioQueue([EPISODE_1], throwingStorage),
+    ).not.toThrow();
+  });
+
+  it('auto-advances to the next queued track on ended and clears completed resume position', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    mockAudio.setCurrentTime(420);
+    handleAudioPauseEvent();
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(420);
+
+    enqueueAudioTrack(EPISODE_2, 'last');
+    // At "ended" a media element sits at its duration.
+    mockAudio.setCurrentTime(1800);
+
+    handleAudioEndedEvent();
+    mockAudio.setDuration(2400);
+    await vi.runAllTimersAsync();
+
+    // Completed episode resume position stays cleared and EPISODE_2 is now playing.
+    expect(readEnclosureResumePosition('ep-1', storage)).toBeNull();
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-2');
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().queue).toEqual([]);
+    expect(mockAudio.getSrc()).toBe(EPISODE_2.enclosureUrl);
+  });
+
+  it('registers nexttrack Media Session handler when queue is non-empty and clears it when empty', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+
+    expect(mockMediaSession.handlers.get('nexttrack')).toBeNull();
+
+    enqueueAudioTrack(EPISODE_2, 'last');
+    expect(mockMediaSession.handlers.get('nexttrack')).toBeTypeOf('function');
+
+    // Triggering OS nexttrack advances to EPISODE_2 and clears nexttrack when queue empties.
+    mockMediaSession.handlers.get('nexttrack')?.({ action: 'nexttrack' });
+    await vi.runAllTimersAsync();
+
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-2');
+    expect(getAudioPlayerState().queue).toEqual([]);
+    expect(mockMediaSession.handlers.get('nexttrack')).toBeNull();
+  });
+
+  it('allows local queue management while offline and surfaces offline error when advancing playback', async () => {
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: true,
+    });
+
+    enqueueAudioTrack(EPISODE_1, 'last');
+    enqueueAudioTrack(EPISODE_2, 'next');
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-1',
+    ]);
+
+    reorderAudioQueue(0, 1);
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-1',
+      'ep-2',
+    ]);
+
+    await playNextQueuedAudio();
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-1');
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().error).toContain('while offline');
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+    ]);
+  });
+
+  it('keeps persisting the resume position when a finished episode is replayed', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    handleAudioEndedEvent();
+
+    await playAudio();
+    mockAudio.setCurrentTime(300);
+    handleAudioPauseEvent();
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(300);
+  });
+
+  it('never leaves the playing episode in Up Next', async () => {
+    enqueueAudioTrack(EPISODE_1);
+    enqueueAudioTrack(EPISODE_2);
+    await loadAndPlayAudio(EPISODE_1);
+    const queuedIds = () => getAudioPlayerState().queue.map((t) => t.articleId);
+    expect(queuedIds()).toEqual(['ep-2']);
+    expect(readEnclosureAudioQueue(storage)).toHaveLength(1);
+
+    enqueueAudioTrack(EPISODE_1, 'next');
+    expect(queuedIds()).toEqual(['ep-2']);
+
+    // Once ended it can be queued to replay, and playing it dequeues it.
+    clearAudioQueue();
+    handleAudioEndedEvent();
+    Object.defineProperty(mockAudio.el, 'ended', {
+      configurable: true,
+      value: true,
+    });
+    enqueueAudioTrack(EPISODE_1);
+    expect(queuedIds()).toEqual(['ep-1']);
+    await playAudio();
+    expect(queuedIds()).toEqual([]);
+  });
+
+  it('follows queue changes from other tabs and drops the queue on private data clear', async () => {
+    const target = new EventTarget();
+    vi.stubGlobal('window', target);
+    vi.resetModules();
+    try {
+      const player = await import('./audio-player.svelte.ts');
+      player.configureAudioPlayerForTests({ storage, mediaSession: null });
+      const queuedIds = () =>
+        player.getAudioPlayerState().queue.map((t) => t.articleId);
+      const emitStorage = (key: string | null) =>
+        target.dispatchEvent(Object.assign(new Event('storage'), { key }));
+
+      writeEnclosureAudioQueue([EPISODE_2], storage);
+      emitStorage('unrelated');
+      expect(queuedIds()).toEqual([]);
+      emitStorage(ENCLOSURE_QUEUE_STORAGE_KEY);
+      expect(queuedIds()).toEqual(['ep-2']);
+
+      storage.clear();
+      emitStorage(null);
+      expect(queuedIds()).toEqual([]);
+
+      player.enqueueAudioTrack(EPISODE_1);
+      target.dispatchEvent(new Event('feed-me-maybe:private-data-cleared'));
+      expect(queuedIds()).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

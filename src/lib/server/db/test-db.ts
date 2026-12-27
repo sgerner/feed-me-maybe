@@ -114,6 +114,7 @@ export type InsertTestFeedOptions = {
   useProxy?: boolean | number;
   pollIntervalMins?: number;
   openMode?: string | null;
+  dedupStrategy?: string;
   autoMarkReadDays?: number | null;
   sourceType?: string;
   etag?: string | null;
@@ -124,6 +125,7 @@ export type InsertTestFeedOptions = {
   keepRules?: string;
   markReadRules?: string;
   autoSaveRules?: string;
+  autoTagRules?: string;
   now?: number;
 };
 
@@ -137,10 +139,10 @@ export function insertTestFeed(
   db.prepare(
     `INSERT INTO feeds (
       id, url, title, category, enabled, use_proxy, poll_interval_mins,
-      open_mode, auto_mark_read_days, source_type, etag, last_modified_header,
+      open_mode, dedup_strategy, auto_mark_read_days, source_type, etag, last_modified_header,
       error_count, language, block_rules, keep_rules, mark_read_rules,
-      auto_save_rules, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      auto_save_rules, auto_tag_rules, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     url,
@@ -150,6 +152,7 @@ export function insertTestFeed(
     options.useProxy ? 1 : 0,
     options.pollIntervalMins ?? 15,
     options.openMode ?? null,
+    options.dedupStrategy ?? 'default',
     options.autoMarkReadDays ?? null,
     options.sourceType ?? 'rss',
     options.etag ?? null,
@@ -160,6 +163,7 @@ export function insertTestFeed(
     options.keepRules ?? '',
     options.markReadRules ?? '',
     options.autoSaveRules ?? '',
+    options.autoTagRules ?? '',
     now,
     now,
   );

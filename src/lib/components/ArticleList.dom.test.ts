@@ -5383,4 +5383,119 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       }
     }
   });
+
+  it('exposes Play next and Add to Up Next controls on audio cards with valid enclosure_url without triggering navigation', async () => {
+    const audioStore = await import('#lib/stores/audio-player.svelte.ts');
+    audioStore.resetAudioPlayerForTests();
+    audioStore.configureAudioPlayerForTests({
+      storage: createStorageMock(),
+      mediaSession: null,
+      offline: false,
+    });
+    const windowOpen = vi.spyOn(window, 'open').mockImplementation(() => null);
+    let mounted: Record<string, unknown> | null = null;
+    try {
+      const articles = [
+        {
+          id: 'pod-ep-1',
+          url: 'https://podcast.example/ep1',
+          title: 'Podcast Episode One',
+          feed_id: 'feed-pod',
+          feed_title: 'Podcast Feed',
+          feed_open_mode: 'app',
+          published_at: Date.now() - 60_000,
+          enclosure_kind: 'audio',
+          enclosure_url: 'https://cdn.podcast.example/ep1.mp3',
+          enclosure_duration_seconds: 1800,
+        },
+        {
+          id: 'pod-ep-2',
+          url: 'https://podcast.example/ep2',
+          title: 'Podcast Episode Two',
+          feed_id: 'feed-pod',
+          feed_title: 'Podcast Feed',
+          feed_open_mode: 'app',
+          published_at: Date.now() - 120_000,
+          enclosure_kind: 'audio',
+          enclosure_url: 'https://cdn.podcast.example/ep2.mp3',
+          enclosure_duration_seconds: 2400,
+        },
+        {
+          id: 'pod-ep-no-url',
+          url: 'https://podcast.example/ep3',
+          title: 'Audio Without URL',
+          feed_id: 'feed-pod',
+          feed_title: 'Podcast Feed',
+          feed_open_mode: 'app',
+          published_at: Date.now() - 180_000,
+          enclosure_kind: 'audio',
+          enclosure_url: null,
+          enclosure_duration_seconds: 900,
+        },
+        {
+          id: 'vid-ep-1',
+          url: 'https://video.example/v1',
+          title: 'Video Episode',
+          feed_id: 'feed-vid',
+          feed_title: 'Video Feed',
+          feed_open_mode: 'app',
+          published_at: Date.now() - 240_000,
+          enclosure_kind: 'video',
+          enclosure_url: 'https://cdn.video.example/v1.mp4',
+          enclosure_duration_seconds: 1200,
+        },
+      ];
+
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          articles,
+          loading: false,
+          loadingMore: false,
+          hasMore: false,
+          emptyTitle: 'Empty',
+          emptyDescription: 'No articles',
+          streamOrigin: '/',
+        },
+      });
+      flushSync();
+
+      // Only audio cards with valid http/https enclosure_url expose queue controls.
+      expect(
+        env.container.querySelector(
+          '#article-pod-ep-no-url [data-audio-queue-next]',
+        ),
+      ).toBeNull();
+      expect(
+        env.container.querySelector(
+          '#article-vid-ep-1 [data-audio-queue-next]',
+        ),
+      ).toBeNull();
+
+      const addLastBtn = env.container.querySelector<HTMLButtonElement>(
+        '#article-pod-ep-1 [data-audio-queue-last]',
+      )!;
+      const playNextBtn = env.container.querySelector<HTMLButtonElement>(
+        '#article-pod-ep-2 [data-audio-queue-next]',
+      )!;
+      expect(addLastBtn).not.toBeNull();
+      expect(playNextBtn).not.toBeNull();
+
+      addLastBtn.click();
+      playNextBtn.click();
+      await tick();
+
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      expect(windowOpen).not.toHaveBeenCalled();
+      expect(
+        audioStore.getAudioPlayerState().queue.map((item) => item.articleId),
+      ).toEqual(['pod-ep-2', 'pod-ep-1']);
+    } finally {
+      windowOpen.mockRestore();
+      audioStore.resetAudioPlayerForTests();
+      if (mounted) {
+        await unmount(mounted);
+      }
+    }
+  });
 });

@@ -465,6 +465,9 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 253, name: 'article_enclosure_chapters' },
         { version: 254, name: 'article_highlights_daily_review' },
         { version: 255, name: 'article_translations' },
+        { version: 256, name: 'article_note_columns' },
+        { version: 257, name: 'feed_dedup_strategy' },
+        { version: 258, name: 'feed_auto_tag_rules' },
       ]);
       expect(readCoveringIndexState(firstConn)).toEqual([
         'idx_articles_feed_stats',
@@ -539,6 +542,9 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 253, name: 'article_enclosure_chapters' },
         { version: 254, name: 'article_highlights_daily_review' },
         { version: 255, name: 'article_translations' },
+        { version: 256, name: 'article_note_columns' },
+        { version: 257, name: 'feed_dedup_strategy' },
+        { version: 258, name: 'feed_auto_tag_rules' },
       ]);
       expect(readCoveringIndexState(secondConn)).toEqual([
         'idx_articles_feed_stats',

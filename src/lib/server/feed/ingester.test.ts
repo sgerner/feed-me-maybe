@@ -9539,4 +9539,323 @@ describe('feed ingester identity and duplicate handling', () => {
       ).toBe(feedBody ?? '');
     }
   });
+
+  it('generates deterministic article IDs per dedup strategy', async () => {
+    const { generateArticleId } = await import('./ingester');
+    const feedId = 'feed-dedup-ids';
+    const url = 'https://example.com/posts/hello-world/?utm_source=rss';
+    const title = '  Hello World  ';
+
+    // default matches existing GUID-first or URL+title behavior
+    expect(generateArticleId(feedId, url, title, 'guid-1')).toBe(
+      generateArticleId(feedId, url, title, 'guid-1', 'default'),
+    );
+    expect(generateArticleId(feedId, url, title, undefined, 'default')).toBe(
+      generateArticleId(feedId, url, title, undefined),
+    );
+    expect(generateArticleId(feedId, url, title, 'guid-1', 'default')).not.toBe(
+      generateArticleId(feedId, url, title, 'guid-2', 'default'),
+    );
+
+    // url ignores GUID and title differences
+    expect(
+      generateArticleId(feedId, url, 'Original Headline', 'guid-1', 'url'),
+    ).toBe(
+      generateArticleId(
+        feedId,
+        'https://example.com/posts/hello-world/',
+        'Edited Headline',
+        'guid-2',
+        'url',
+      ),
+    );
+
+    // title ignores URL and GUID differences, falls back to URL for blank/Untitled
+    expect(
+      generateArticleId(
+        feedId,
+        'https://example.com/track/1',
+        'Breaking Story',
+        'guid-1',
+        'title',
+      ),
+    ).toBe(
+      generateArticleId(
+        feedId,
+        'https://example.com/track/2',
+        '  breaking story ',
+        'guid-2',
+        'title',
+      ),
+    );
+    expect(
+      generateArticleId(
+        feedId,
+        'https://example.com/no-title-a',
+        'Untitled',
+        'guid-1',
+        'title',
+      ),
+    ).not.toBe(
+      generateArticleId(
+        feedId,
+        'https://example.com/no-title-b',
+        'Untitled',
+        'guid-2',
+        'title',
+      ),
+    );
+    expect(
+      generateArticleId(
+        feedId,
+        'https://example.com/no-title-a',
+        '   ',
+        'guid-1',
+        'title',
+      ),
+    ).toBe(
+      generateArticleId(
+        feedId,
+        'https://example.com/no-title-a',
+        'Untitled',
+        'guid-2',
+        'title',
+      ),
+    );
+
+    // url_and_title ignores GUID but distinguishes different titles on same URL
+    expect(
+      generateArticleId(feedId, url, title, 'guid-1', 'url_and_title'),
+    ).toBe(generateArticleId(feedId, url, title, 'guid-2', 'url_and_title'));
+    expect(
+      generateArticleId(feedId, url, 'Title A', 'guid-1', 'url_and_title'),
+    ).not.toBe(
+      generateArticleId(feedId, url, 'Title B', 'guid-1', 'url_and_title'),
+    );
+  });
+
+  it('deduplicates by normalized URL when feed dedup_strategy is url (rotated GUID and edited headline)', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, dedup_strategy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'url', ?, ?)`,
+    ).run(
+      'feed-dedup-url',
+      'https://url-dedup.example/rss.xml',
+      'URL Feed',
+      now,
+      now,
+    );
+
+    const first = commitFetchedFeedResult({
+      feedId: 'feed-dedup-url',
+      now: () => now + 1000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'rotating-guid-1',
+            url: 'https://url-dedup.example/story?utm_source=a',
+            title: 'Original Headline',
+            summary: 'First summary',
+            categories: [],
+          },
+          {
+            guid: 'rotating-guid-dup-in-batch',
+            url: 'https://url-dedup.example/story?utm_source=b',
+            title: 'Duplicate In Same Fetch',
+            summary: 'Ignored dup',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(first.articlesNew).toBe(1);
+
+    const second = commitFetchedFeedResult({
+      feedId: 'feed-dedup-url',
+      now: () => now + 2000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'rotating-guid-2',
+            url: 'https://url-dedup.example/story',
+            title: 'Edited Headline',
+            summary: 'Updated summary',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(second.articlesNew).toBe(0);
+
+    const rows = db
+      .prepare('SELECT id, url, title FROM articles WHERE feed_id = ?')
+      .all('feed-dedup-url') as Array<{
+      id: string;
+      url: string;
+      title: string;
+    }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0].title).toBe('Edited Headline');
+  });
+
+  it('deduplicates by normalized title when feed dedup_strategy is title and falls back to URL for placeholder titles', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, dedup_strategy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'title', ?, ?)`,
+    ).run(
+      'feed-dedup-title',
+      'https://title-dedup.example/rss.xml',
+      'Title Feed',
+      now,
+      now,
+    );
+
+    const first = commitFetchedFeedResult({
+      feedId: 'feed-dedup-title',
+      now: () => now + 1000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'g-1',
+            url: 'https://title-dedup.example/r/token-1',
+            title: 'Stable Headline',
+            summary: 'Summary 1',
+            categories: [],
+          },
+          {
+            guid: 'g-2',
+            url: 'https://title-dedup.example/r/token-dup',
+            title: '  stable headline  ',
+            summary: 'Batch dup',
+            categories: [],
+          },
+          {
+            guid: '',
+            url: 'https://title-dedup.example/untitled-a',
+            title: 'Untitled',
+            summary: 'Untitled A',
+            categories: [],
+          },
+          {
+            guid: '',
+            url: 'https://title-dedup.example/untitled-b',
+            title: 'Untitled',
+            summary: 'Untitled B',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(first.articlesNew).toBe(3);
+
+    const second = commitFetchedFeedResult({
+      feedId: 'feed-dedup-title',
+      now: () => now + 2000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'g-3',
+            url: 'https://title-dedup.example/r/token-2',
+            title: 'Stable Headline',
+            summary: 'Summary 1',
+            categories: [],
+          },
+          {
+            guid: '',
+            url: 'https://title-dedup.example/untitled-a',
+            title: 'Untitled',
+            summary: 'Untitled A',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(second.articlesNew).toBe(0);
+
+    const rows = db
+      .prepare('SELECT url, title FROM articles WHERE feed_id = ? ORDER BY url')
+      .all('feed-dedup-title') as Array<{ url: string; title: string }>;
+    expect(rows).toHaveLength(3);
+    expect(rows.find((r) => r.title === 'Stable Headline')?.url).toBe(
+      'https://title-dedup.example/r/token-2',
+    );
+  });
+
+  it('deduplicates by URL + title and ignores unstable GUIDs when feed dedup_strategy is url_and_title', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, dedup_strategy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'url_and_title', ?, ?)`,
+    ).run(
+      'feed-dedup-url-title',
+      'https://url-title-dedup.example/rss.xml',
+      'URL+Title Feed',
+      now,
+      now,
+    );
+
+    const first = commitFetchedFeedResult({
+      feedId: 'feed-dedup-url-title',
+      now: () => now + 1000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'unstable-guid-1',
+            url: 'https://url-title-dedup.example/post',
+            title: 'Weekly Roundup',
+            summary: 'Roundup',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(first.articlesNew).toBe(1);
+
+    const second = commitFetchedFeedResult({
+      feedId: 'feed-dedup-url-title',
+      now: () => now + 2000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'unstable-guid-2',
+            url: 'https://url-title-dedup.example/post',
+            title: '  weekly roundup ',
+            summary: 'Roundup',
+            categories: [],
+          },
+          {
+            guid: 'unstable-guid-3',
+            url: 'https://url-title-dedup.example/post',
+            title: 'Different Headline Same URL',
+            summary: 'Distinct item',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(second.articlesNew).toBe(1);
+
+    const count = db
+      .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+      .pluck()
+      .get('feed-dedup-url-title');
+    expect(count).toBe(2);
+  });
 });

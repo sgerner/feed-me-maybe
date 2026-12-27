@@ -330,6 +330,11 @@ describe('client auth, shell gating, returnTo, and logout helpers', () => {
     vi.stubGlobal('window', {
       location: { assign },
     });
+    const removeItem = vi.fn();
+    vi.stubGlobal('localStorage', { removeItem });
+    mocks.clearReaderWebStorage.mockImplementationOnce(() => {
+      throw new Error('cleanup unavailable');
+    });
 
     const onServerLoggedOut = vi.fn();
     const onAborted = vi.fn();
@@ -351,6 +356,7 @@ describe('client auth, shell gating, returnTo, and logout helpers', () => {
       expect(onServerLoggedOut).toHaveBeenCalledOnce();
       expect(onAborted).not.toHaveBeenCalled();
       expect(mocks.clearReaderWebStorage).toHaveBeenCalledOnce();
+      expect(removeItem).toHaveBeenCalledWith('fmm:enclosure-queue:v1');
       expect(mocks.clearPrivateCacheStorage).toHaveBeenCalledOnce();
       expect(postMessage).toHaveBeenCalledWith({
         type: 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA',

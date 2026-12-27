@@ -80,6 +80,7 @@ export const feeds = sqliteTable('feeds', {
   keepRules: text('keep_rules').default(''),
   markReadRules: text('mark_read_rules').default(''),
   autoSaveRules: text('auto_save_rules').default(''),
+  autoTagRules: text('auto_tag_rules').default(''),
   errorCount: integer('error_count').notNull().default(0),
   pollSuspendedReason: text('poll_suspended_reason'),
   lastHttpStatus: integer('last_http_status'),
@@ -91,6 +92,7 @@ export const feeds = sqliteTable('feeds', {
   lastModifiedHeader: text('last_modified_header'),
   pollIntervalMins: integer('poll_interval_mins').default(15),
   openMode: text('open_mode'), // null = use global, 'app', 'iframe', 'tab'
+  dedupStrategy: text('dedup_strategy').notNull().default('default'),
   autoMarkReadDays: integer('auto_mark_read_days'), // null = use global, 0 = never, 1..365 = days
   sourceType: text('source_type').default('rss'),
   sourceMetadata: text('source_metadata').default('{}'),
@@ -168,6 +170,8 @@ export const articles = sqliteTable(
     }),
     contentUpdatedAt: integer('content_updated_at', { mode: 'timestamp' }),
     revisionCount: integer('revision_count').notNull().default(0),
+    note: text('note').notNull().default(''),
+    noteUpdatedAt: text('note_updated_at'),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
     updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
   },

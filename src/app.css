@@ -3729,6 +3729,166 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   }
 }
 
+.audio-mini-player-queue-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.audio-mini-player-queue-toggle {
+  gap: 0.375rem;
+}
+
+.audio-mini-player-queue-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.25rem;
+  padding: 0 0.25rem;
+  background: var(--fmm-surface-active);
+  color: var(--fmm-accent-fg);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.25rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.audio-mini-player-queue-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 0.5rem);
+  z-index: 40;
+  width: min(22rem, calc(100vw - 1.5rem));
+  max-height: 20rem;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--fmm-rule-strong);
+  background: var(--fmm-surface);
+  color: var(--fmm-ink);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 28%);
+}
+
+.audio-mini-player-queue-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--fmm-rule);
+}
+
+.audio-mini-player-queue-title {
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fmm-ink-muted);
+}
+
+.audio-mini-player-queue-clear {
+  border: 1px solid var(--fmm-rule);
+  background: transparent;
+  color: var(--fmm-ink-muted);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  padding: 0.2rem 0.45rem;
+  cursor: pointer;
+}
+
+.audio-mini-player-queue-clear:hover:not(:disabled) {
+  background: var(--fmm-surface-hover);
+  color: var(--fmm-ink);
+}
+
+.audio-mini-player-queue-clear:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.audio-mini-player-queue-empty {
+  margin: 0;
+  padding: 1rem 0.75rem;
+  font-size: 0.75rem;
+  color: var(--fmm-ink-muted);
+}
+
+.audio-mini-player-queue-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.audio-mini-player-queue-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--fmm-rule);
+}
+
+.audio-mini-player-queue-item:last-child {
+  border-bottom: none;
+}
+
+.audio-mini-player-queue-item-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.audio-mini-player-queue-item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--fmm-ink);
+}
+
+.audio-mini-player-queue-item-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.6875rem;
+  color: var(--fmm-ink-muted);
+}
+
+.audio-mini-player-queue-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
+
+.audio-mini-player-queue-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.75rem;
+  min-height: 1.75rem;
+  border: 1px solid var(--fmm-rule);
+  background: transparent;
+  color: var(--fmm-ink);
+  cursor: pointer;
+}
+
+.audio-mini-player-queue-action-btn:hover:not(:disabled) {
+  background: var(--fmm-surface-hover);
+}
+
+.audio-mini-player-queue-action-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.audio-mini-player-queue-clear:focus-visible,
+.audio-mini-player-queue-action-btn:focus-visible {
+  outline: 2px solid var(--fmm-focus-ring);
+  outline-offset: 1px;
+}
+
 @media (min-width: 768px) {
   :root {
     --fmm-mini-player-height: 4.25rem;
@@ -3816,9 +3976,18 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   }
 }
 
+/* Restored or idle queue: only Next and Up Next are shown. */
+.audio-mini-player-queue-only .audio-mini-player-controls {
+  justify-content: flex-end;
+}
+
 @media (max-width: 767px) {
   .audio-mini-player-speed {
     margin-inline-start: auto;
+  }
+
+  body:has(.audio-mini-player-queue-only) {
+    --fmm-mini-player-height: 3.75rem;
   }
 
   body:has(.mobile-status-strip) .audio-mini-player {

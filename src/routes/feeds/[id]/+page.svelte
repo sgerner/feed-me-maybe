@@ -44,6 +44,11 @@
     syncFeed,
   } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
+  import {
+    DEDUP_STRATEGIES,
+    normalizeDedupStrategy,
+    type DedupStrategy,
+  } from '#lib/constants/dedup-strategies.ts';
   import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
@@ -125,6 +130,7 @@
     last_fetch_at?: number | null;
     last_error?: string | null;
     open_mode?: string | null;
+    dedup_strategy?: string | null;
     poll_interval_mins?: number | null;
     auto_mark_read_days?: number | null;
     hide_globally?: boolean | number | null;
@@ -146,6 +152,7 @@
     keep_rules?: string | null;
     mark_read_rules?: string | null;
     auto_save_rules?: string | null;
+    auto_tag_rules?: string | null;
     source_type?: string | null;
     source_metadata?: string | null;
   };
@@ -247,6 +254,7 @@
     enabled: boolean;
     hideGlobally: boolean;
     openMode: string;
+    dedupStrategy: DedupStrategy;
     pollInterval: string;
     autoMarkReadDays: string;
     useProxy: boolean;
@@ -257,6 +265,7 @@
     keepRules: string;
     markReadRules: string;
     autoSaveRules: string;
+    autoTagRules: string;
     authUsername: string;
     userAgent: string;
     scrapeItemSelector: string;
@@ -279,6 +288,7 @@
       enabled: Boolean(sourceFeed?.enabled),
       hideGlobally: Boolean(sourceFeed?.hide_globally),
       openMode: sourceFeed?.open_mode ?? '',
+      dedupStrategy: normalizeDedupStrategy(sourceFeed?.dedup_strategy),
       pollInterval:
         sourceFeed?.poll_interval_mins == null
           ? ''
@@ -295,6 +305,7 @@
       keepRules: String(sourceFeed?.keep_rules ?? ''),
       markReadRules: String(sourceFeed?.mark_read_rules ?? ''),
       autoSaveRules: String(sourceFeed?.auto_save_rules ?? ''),
+      autoTagRules: String(sourceFeed?.auto_tag_rules ?? ''),
       authUsername: String(sourceFeed?.auth_username ?? ''),
       userAgent: String(sourceFeed?.user_agent ?? ''),
       scrapeItemSelector: scrapeSelectors.item_selector,
@@ -402,6 +413,8 @@
     void refreshAll().catch(() => {});
   }
 
+  let selectMode = $state(false);
+
   const markAllReadConfig = $derived<FeedToolbarMarkAllReadConfig | undefined>(
     pageData.showHiddenContent
       ? undefined
@@ -432,6 +445,7 @@
     | 'keep_rules'
     | 'mark_read_rules'
     | 'auto_save_rules'
+    | 'auto_tag_rules'
     | 'item_selector'
     | 'title_selector'
     | 'link_selector'
@@ -457,6 +471,11 @@
   );
   const isSnoozed = $derived(isFeedSnoozed(snoozedUntil));
   let openMode = $state(initialBaseline.openMode);
+  let dedupStrategy = $state<DedupStrategy>(initialBaseline.dedupStrategy);
+  const selectedDedupStrategyInfo = $derived(
+    DEDUP_STRATEGIES.find((option) => option.value === dedupStrategy) ??
+      DEDUP_STRATEGIES[0],
+  );
   let pollInterval = $state<string | number | null>(
     initialBaseline.pollInterval,
   );
@@ -518,6 +537,7 @@
   let keepRules = $state(initialBaseline.keepRules);
   let markReadRules = $state(initialBaseline.markReadRules);
   let autoSaveRules = $state(initialBaseline.autoSaveRules);
+  let autoTagRules = $state(initialBaseline.autoTagRules);
   let scrapeItemSelector = $state(initialBaseline.scrapeItemSelector);
   let scrapeTitleSelector = $state(initialBaseline.scrapeTitleSelector);
   let scrapeLinkSelector = $state(initialBaseline.scrapeLinkSelector);
@@ -551,6 +571,7 @@
     keepRules: string;
     markReadRules: string;
     autoSaveRules: string;
+    autoTagRules: string;
   } | null>(null);
   let filterPreviewTriggerEl = $state<HTMLButtonElement | null>(null);
   let filterPreviewRequest = 0;
@@ -560,7 +581,8 @@
       (blockRules !== filterPreviewSnapshot.blockRules ||
         keepRules !== filterPreviewSnapshot.keepRules ||
         markReadRules !== filterPreviewSnapshot.markReadRules ||
-        autoSaveRules !== filterPreviewSnapshot.autoSaveRules),
+        autoSaveRules !== filterPreviewSnapshot.autoSaveRules ||
+        autoTagRules !== filterPreviewSnapshot.autoTagRules),
   );
   let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
@@ -606,6 +628,7 @@
   const openModeDirty = $derived(
     (openMode || '') !== (baseline.openMode || ''),
   );
+  const dedupStrategyDirty = $derived(dedupStrategy !== baseline.dedupStrategy);
   const pollIntervalDirty = $derived(
     String(pollInterval ?? '').trim() !== baseline.pollInterval.trim(),
   );
@@ -633,6 +656,9 @@
   );
   const autoSaveRulesDirty = $derived(
     autoSaveRules.trim() !== baseline.autoSaveRules.trim(),
+  );
+  const autoTagRulesDirty = $derived(
+    autoTagRules.trim() !== baseline.autoTagRules.trim(),
   );
   const authUsernameDirty = $derived(
     authUsername.trim() !== baseline.authUsername.trim(),
@@ -670,6 +696,7 @@
       feedUrlDirty,
       categoryDirty,
       openModeDirty,
+      dedupStrategyDirty,
       pollIntervalDirty,
       autoMarkReadDaysDirty,
       enabledDirty,
@@ -682,6 +709,7 @@
       keepRulesDirty,
       markReadRulesDirty,
       autoSaveRulesDirty,
+      autoTagRulesDirty,
       authUsernameDirty,
       authPasswordDirty,
       cookieHeaderDirty,
@@ -1061,6 +1089,7 @@
       explicitField === 'keep_rules' ||
       explicitField === 'mark_read_rules' ||
       explicitField === 'auto_save_rules' ||
+      explicitField === 'auto_tag_rules' ||
       explicitField === 'item_selector' ||
       explicitField === 'title_selector' ||
       explicitField === 'link_selector' ||
@@ -1070,6 +1099,13 @@
       return explicitField;
     }
     const lower = message.toLowerCase();
+    if (
+      lower.includes('auto_tag_rules') ||
+      lower.includes('auto-tag rule') ||
+      lower.includes('auto tag rule')
+    ) {
+      return 'auto_tag_rules';
+    }
     if (
       lower.includes('auto_save_rules') ||
       lower.includes('auto-save rule') ||
@@ -1460,6 +1496,7 @@
       enabled = nextBaseline.enabled;
       hideGlobally = nextBaseline.hideGlobally;
       openMode = nextBaseline.openMode;
+      dedupStrategy = nextBaseline.dedupStrategy;
       pollInterval = nextBaseline.pollInterval;
       autoMarkReadDays = nextBaseline.autoMarkReadDays;
       useProxy = nextBaseline.useProxy;
@@ -1470,6 +1507,7 @@
       keepRules = nextBaseline.keepRules;
       markReadRules = nextBaseline.markReadRules;
       autoSaveRules = nextBaseline.autoSaveRules;
+      autoTagRules = nextBaseline.autoTagRules;
       authUsername = nextBaseline.authUsername;
       userAgent = nextBaseline.userAgent;
       authPassword = '';
@@ -1498,6 +1536,7 @@
         if (!enabledDirty) enabled = nextBaseline.enabled;
         if (!hideGloballyDirty) hideGlobally = nextBaseline.hideGlobally;
         if (!openModeDirty) openMode = nextBaseline.openMode;
+        if (!dedupStrategyDirty) dedupStrategy = nextBaseline.dedupStrategy;
         if (!pollIntervalDirty) pollInterval = nextBaseline.pollInterval;
         if (!autoMarkReadDaysDirty) {
           autoMarkReadDays = nextBaseline.autoMarkReadDays;
@@ -1510,6 +1549,7 @@
         if (!keepRulesDirty) keepRules = nextBaseline.keepRules;
         if (!markReadRulesDirty) markReadRules = nextBaseline.markReadRules;
         if (!autoSaveRulesDirty) autoSaveRules = nextBaseline.autoSaveRules;
+        if (!autoTagRulesDirty) autoTagRules = nextBaseline.autoTagRules;
         if (!authUsernameDirty) authUsername = nextBaseline.authUsername;
         if (!userAgentDirty) userAgent = nextBaseline.userAgent;
         if (
@@ -1634,6 +1674,7 @@
     enabled = nextBaseline.enabled;
     hideGlobally = nextBaseline.hideGlobally;
     openMode = nextBaseline.openMode;
+    dedupStrategy = nextBaseline.dedupStrategy;
     pollInterval = nextBaseline.pollInterval;
     autoMarkReadDays = nextBaseline.autoMarkReadDays;
     useProxy = nextBaseline.useProxy;
@@ -1652,6 +1693,7 @@
     keepRules = nextBaseline.keepRules;
     markReadRules = nextBaseline.markReadRules;
     autoSaveRules = nextBaseline.autoSaveRules;
+    autoTagRules = nextBaseline.autoTagRules;
     scrapeItemSelector = nextBaseline.scrapeItemSelector;
     scrapeTitleSelector = nextBaseline.scrapeTitleSelector;
     scrapeLinkSelector = nextBaseline.scrapeLinkSelector;
@@ -2291,6 +2333,7 @@
       const existingEnabled = Boolean(feed.enabled);
       const existingHideGlobally = Boolean(feed.hide_globally);
       const existingOpenMode = feed.open_mode ?? null;
+      const existingDedupStrategy = normalizeDedupStrategy(feed.dedup_strategy);
       const existingPollInterval =
         feed.poll_interval_mins == null
           ? null
@@ -2307,6 +2350,7 @@
       const existingKeepRules = String(feed.keep_rules ?? '').trim();
       const existingMarkReadRules = String(feed.mark_read_rules ?? '').trim();
       const existingAutoSaveRules = String(feed.auto_save_rules ?? '').trim();
+      const existingAutoTagRules = String(feed.auto_tag_rules ?? '').trim();
       const existingAuthUsername = String(feed.auth_username ?? '').trim();
       const existingUserAgent = String(feed.user_agent ?? '').trim();
 
@@ -2365,6 +2409,9 @@
       if ((openMode || null) !== existingOpenMode) {
         payload.open_mode = openMode || null;
       }
+      if (dedupStrategy !== existingDedupStrategy) {
+        payload.dedup_strategy = dedupStrategy;
+      }
       if (nextPollInterval !== existingPollInterval) {
         payload.poll_interval_mins = nextPollInterval;
       }
@@ -2394,6 +2441,9 @@
       }
       if (autoSaveRules.trim() !== existingAutoSaveRules) {
         payload.auto_save_rules = autoSaveRules.trim();
+      }
+      if (autoTagRules.trim() !== existingAutoTagRules) {
+        payload.auto_tag_rules = autoTagRules.trim();
       }
       if (authUsername.trim() !== existingAuthUsername) {
         payload.auth_username = authUsername.trim();
@@ -3014,6 +3064,7 @@
       keepRules,
       markReadRules,
       autoSaveRules,
+      autoTagRules,
     };
     const request = ++filterPreviewRequest;
     filterPreviewOpen = true;
@@ -3030,6 +3081,7 @@
             keep_rules: snapshot.keepRules,
             mark_read_rules: snapshot.markReadRules,
             auto_save_rules: snapshot.autoSaveRules,
+            auto_tag_rules: snapshot.autoTagRules,
           }),
         },
       );
@@ -3061,7 +3113,8 @@
         saveErrorField === 'block_rules' ||
         saveErrorField === 'keep_rules' ||
         saveErrorField === 'mark_read_rules' ||
-        saveErrorField === 'auto_save_rules'
+        saveErrorField === 'auto_save_rules' ||
+        saveErrorField === 'auto_tag_rules'
       ) {
         saveError = '';
         saveErrorField = null;
@@ -4483,6 +4536,33 @@
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
+            Deduplication Strategy{@render dirtyBadge(dedupStrategyDirty)}
+          </span>
+          <select
+            class="select glass-input"
+            bind:value={dedupStrategy}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-describedby="feed-dedup-strategy-help"
+            onmousedown={(event) => guardAriaDisabledClick(event, saving)}
+            onclick={(event) => guardAriaDisabledClick(event, saving)}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, saving, {
+                keys: SELECT_ACTIVATION_KEYS,
+              })}
+          >
+            {#each DEDUP_STRATEGIES as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+          <span
+            id="feed-dedup-strategy-help"
+            class="mt-1 block text-xs opacity-70"
+          >
+            {selectedDedupStrategyInfo.description}
+          </span>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
             Poll Interval (minutes){@render dirtyBadge(pollIntervalDirty)}
           </span>
           <input
@@ -5635,6 +5715,44 @@
             <code>author:</code>, <code>url:</code>, <code>tag:</code>.
           </span>
         </label>
+        <label class="label md:col-span-2">
+          <span class="mb-1 block text-sm font-medium">
+            Auto-tag rules (optional){@render dirtyBadge(autoTagRulesDirty)}
+          </span>
+          <textarea
+            id="feed-auto-tag-rules"
+            class="textarea glass-input font-mono text-sm"
+            rows="3"
+            bind:value={autoTagRules}
+            oninput={() => {
+              if (saveErrorField === 'auto_tag_rules') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="security <= tag:cve&#10;must-read <= author:Jane Doe"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'auto_tag_rules'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'auto_tag_rules' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-auto-tag-rules-help feed-settings-error'
+              : 'feed-auto-tag-rules-help'}></textarea>
+          <span
+            id="feed-auto-tag-rules-help"
+            class="mt-1 block text-xs"
+            style="color: var(--fmm-ink-muted);"
+          >
+            One rule per line using <code>tag &lt;= pattern</code>. Matching
+            visible new items receive the custom tag on ingest alongside any
+            auto-save or mark-read action. Optional prefixes:
+            <code>title:</code>, <code>author:</code>, <code>url:</code>,
+            <code>tag:</code>.
+          </span>
+        </label>
         <div class="md:col-span-2">
           <div class="flex flex-wrap items-center gap-2">
             <button
@@ -5896,7 +6014,11 @@
     </div>
   {/if}
 
-  <FeedToolbar bind:this={toolbarRef} markAllRead={markAllReadConfig}>
+  <FeedToolbar
+    bind:this={toolbarRef}
+    bind:selectMode
+    markAllRead={markAllReadConfig}
+  >
     <div class="feed-sort-tabs" role="group" aria-label="Filter feed articles">
       <button
         type="button"
@@ -5943,6 +6065,7 @@
   {#key `${pageData.feedId}:${currentUnreadOnly}:${currentSort}:${Boolean(pageData.showHiddenContent)}:${Boolean(feed.enabled)}`}
     <ArticleList
       bind:articles
+      bind:selectMode
       totalPages={pageData.totalPages}
       initialPage={pageData.page}
       initialHasMore={pageData.initialHasMore}

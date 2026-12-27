@@ -4135,7 +4135,7 @@ describe('feed settings, refresh, and batch APIs', () => {
         remove_selector: '.sponsor-card, .newsletter-modal',
       });
 
-      const jobRun1 = await runDueJobs({ now: now + 50, maxJobs: 10 });
+      const jobRun1 = await runDueJobs({ now: Date.now() + 50, maxJobs: 10 });
       expect(jobRun1.completed).toBeGreaterThanOrEqual(2);
 
       const afterStripRows = db
@@ -4200,7 +4200,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       expect((await patchClearRemove.json()).queuedCrawls).toBe(2);
       expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
 
-      await runDueJobs({ now: now + 100, maxJobs: 10 });
+      await runDueJobs({ now: Date.now() + 100, maxJobs: 10 });
       expect(
         db
           .prepare('SELECT content FROM articles WHERE id = ?')

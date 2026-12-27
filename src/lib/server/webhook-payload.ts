@@ -42,6 +42,15 @@ function toWebhookFeedMetadata(
   };
 }
 
+/** The reader's private note must never leave the app. */
+function stripPrivateFields(
+  row: Record<string, unknown>,
+): Record<string, unknown> {
+  delete row.note;
+  delete row.note_updated_at;
+  return row;
+}
+
 export function buildArticleWebhookPayload(
   articleId: string,
   db = getDb(),
@@ -64,7 +73,7 @@ export function buildArticleWebhookPayload(
 
   return {
     article: {
-      ...article,
+      ...stripPrivateFields(article),
       feed_title: feed.title,
       feed_url: feed.url,
       feed_site_url: feed.site_url,
@@ -124,7 +133,7 @@ export function buildArticleWebhookPayloadsBatch(
     const feed = toWebhookFeedMetadata(feedId, feedsById.get(feedId));
     result.set(id, {
       article: {
-        ...article,
+        ...stripPrivateFields(article),
         feed_title: feed.title,
         feed_url: feed.url,
         feed_site_url: feed.site_url,

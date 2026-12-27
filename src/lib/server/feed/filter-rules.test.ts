@@ -15,6 +15,7 @@ import {
   evaluateCombinedFilterRules,
   evaluateFeedFilterRules,
   GLOBAL_AUTO_SAVE_RULES_SETTING_KEY,
+  GLOBAL_AUTO_TAG_RULES_SETTING_KEY,
   GLOBAL_BLOCK_RULES_SETTING_KEY,
   GLOBAL_KEEP_RULES_SETTING_KEY,
   GLOBAL_MARK_READ_RULES_SETTING_KEY,
@@ -109,10 +110,12 @@ describe('feed filter rules engine', () => {
       keepRulesProvided: true,
       markReadRulesProvided: false,
       autoSaveRulesProvided: false,
+      autoTagRulesProvided: false,
       blockRules: 'Sponsored\ntitle:Podcast',
       keepRules: 'SQLite',
       markReadRules: '',
       autoSaveRules: '',
+      autoTagRules: '',
     });
 
     const tooLong = parseFeedFilterRulesFields(
@@ -1114,10 +1117,12 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
       keepRulesProvided: false,
       markReadRulesProvided: true,
       autoSaveRulesProvided: true,
+      autoTagRulesProvided: false,
       blockRules: 'Sponsored',
       keepRules: '',
       markReadRules: 'title:patch notes\ntag:changelog',
       autoSaveRules: 'tag:security\nauthor:Jane Doe',
+      autoTagRules: '',
     });
 
     const overBudget = parseFeedFilterRulesFields(
@@ -2218,5 +2223,219 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
         process.env.JEV_API_KEY = prevJevApiKey;
       }
     }
+  });
+
+  it('validates auto_tag_rules syntax, tag constraints, and shared 4000-character budget via PATCH /api/feeds/[id]', async () => {
+    const db = testDb.db;
+    const { PATCH } = await import('../../../routes/api/feeds/[id]/+server.ts');
+    const feedId = insertTestFeed(db, {
+      title: 'Security Engineering',
+      url: 'https://example.com/sec-eng.xml',
+    });
+
+    const validRes = await PATCH({
+      params: { id: feedId },
+      request: new Request(`http://localhost/api/feeds/${feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          auto_tag_rules:
+            '  security <= tag:cve \r\n\n must-read <= author:Jane Doe  ',
+        }),
+      }),
+      locals: { sessionId: 'sess-1' },
+    } as Parameters<typeof PATCH>[0]);
+    expect(validRes.status).toBe(200);
+    const validPayload = (await validRes.json()) as {
+      feed: { auto_tag_rules: string };
+    };
+    expect(validPayload.feed.auto_tag_rules).toBe(
+      'security <= tag:cve\nmust-read <= author:Jane Doe',
+    );
+
+    const invalidCases = [
+      'missing-separator-rule',
+      '<= title:no tag',
+      `${'t'.repeat(51)} <= title:too long tag`,
+      'security <=   ',
+      'security <= tag:   ',
+    ];
+    for (const badRules of invalidCases) {
+      const badRes = await PATCH({
+        params: { id: feedId },
+        request: new Request(`http://localhost/api/feeds/${feedId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ auto_tag_rules: badRules }),
+        }),
+        locals: { sessionId: 'sess-1' },
+      } as Parameters<typeof PATCH>[0]);
+      expect(badRes.status).toBe(400);
+      expect(await badRes.json()).toMatchObject({
+        field: 'auto_tag_rules',
+      });
+    }
+
+    const overBudget = parseFeedFilterRulesFields(
+      {
+        auto_tag_rules: `security <= ${'x'.repeat(2500)}`,
+      },
+      {
+        blockRules: 'b'.repeat(1600),
+        keepRules: '',
+      },
+    );
+    expect(overBudget.valid).toBe(false);
+    if (!overBudget.valid) {
+      expect(overBudget.field).toBe('auto_tag_rules');
+      expect(overBudget.error).toContain(String(MAX_FEED_FILTER_RULES_CHARS));
+    }
+  });
+
+  it('applies per-feed and global auto_tag_rules during ingestFeed, skips hidden items, combines with auto-save/mark-read, deduplicates case-insensitively, and enforces MAX_ARTICLE_TAGS_PER_ARTICLE', async () => {
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, {
+      title: 'Auto-Tag Feed',
+      url: 'https://example.com/auto-tag.xml',
+      blockRules: 'title:Sponsored',
+      autoSaveRules: 'tag:cve',
+      markReadRules: 'title:Digest',
+      autoTagRules: [
+        'security <= tag:cve',
+        'SECURITY <= title:Advisory',
+        'digest <= title:Digest',
+      ].join('\n'),
+    });
+
+    db.prepare(
+      'INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run(
+      GLOBAL_AUTO_TAG_RULES_SETTING_KEY,
+      ['must-read <= author:Jane Doe', 'Security <= url:/advisory'].join('\n'),
+      now,
+    );
+
+    commitFetchedFeedResult({
+      feedId,
+      fetchResult: {
+        success: true,
+        notModified: false,
+        title: 'Auto-Tag Feed',
+        description: 'Auto-tag test feed',
+        items: [
+          {
+            guid: 'tag-1',
+            title: 'Sponsored CVE Advisory',
+            url: 'https://example.com/advisory/sponsored',
+            author: 'Jane Doe',
+            summary: 'Hidden item should not be tagged',
+            content: '<p>Hidden item</p>',
+            categories: ['cve'],
+            publishedAt: new Date(now),
+          },
+          {
+            guid: 'tag-2',
+            title: 'Critical Advisory for OpenSSL',
+            url: 'https://example.com/advisory/2',
+            author: 'Jane Doe',
+            summary: 'Important security release',
+            content: '<p>Security release</p>',
+            categories: ['cve'],
+            publishedAt: new Date(now - 1000),
+          },
+          {
+            guid: 'tag-3',
+            title: 'Weekly Digest',
+            url: 'https://example.com/digest/3',
+            author: 'Bob',
+            summary: 'Weekly summary',
+            content: '<p>Weekly summary</p>',
+            categories: [],
+            publishedAt: new Date(now - 2000),
+          },
+        ],
+      },
+      now,
+    });
+
+    const rows = db
+      .prepare(
+        'SELECT id, title, hidden, saved, read FROM articles WHERE feed_id = ?',
+      )
+      .all(feedId) as Array<{
+      id: string;
+      title: string;
+      hidden: number;
+      saved: number;
+      read: number;
+    }>;
+    const byTitle = new Map(rows.map((r) => [r.title, r]));
+
+    const readTags = (articleId: string) =>
+      (
+        db
+          .prepare(
+            'SELECT tag FROM article_tags WHERE article_id = ? ORDER BY created_at ASC, tag ASC',
+          )
+          .all(articleId) as Array<{ tag: string }>
+      ).map((r) => r.tag);
+
+    // 1. Blocked article is hidden and receives zero auto-tags
+    const hiddenArticle = byTitle.get('Sponsored CVE Advisory')!;
+    expect(hiddenArticle.hidden).toBe(1);
+    expect(readTags(hiddenArticle.id)).toEqual([]);
+
+    // 2. Visible article receives BOTH auto-save and deduplicated feed+global tags
+    const savedArticle = byTitle.get('Critical Advisory for OpenSSL')!;
+    expect(savedArticle.hidden).toBe(0);
+    expect(savedArticle.saved).toBe(1);
+    expect(readTags(savedArticle.id)).toEqual(['security', 'must-read']);
+
+    // 3. Visible article receives BOTH mark-read and auto-tag
+    const readArticle = byTitle.get('Weekly Digest')!;
+    expect(readArticle.hidden).toBe(0);
+    expect(readArticle.read).toBe(1);
+    expect(readTags(readArticle.id)).toEqual(['digest']);
+
+    // 4. Enforce MAX_ARTICLE_TAGS_PER_ARTICLE (20) without failing ingestion or rolling back auto-save
+    const capRules = Array.from(
+      { length: 25 },
+      (_, idx) => `tag-${idx + 1} <= title:CapTest`,
+    ).join('\n');
+    const capFeedId = insertTestFeed(db, {
+      title: 'Cap Feed',
+      url: 'https://example.com/cap.xml',
+      autoSaveRules: 'title:CapTest',
+      autoTagRules: capRules,
+    });
+
+    commitFetchedFeedResult({
+      feedId: capFeedId,
+      fetchResult: {
+        success: true,
+        notModified: false,
+        title: 'Cap Feed',
+        description: 'Cap test feed',
+        items: [
+          {
+            guid: 'cap-1',
+            title: 'CapTest Overflow Article',
+            url: 'https://example.com/cap/1',
+            summary: 'Triggers 25 auto-tag rules',
+            content: '<p>Triggers 25 auto-tag rules</p>',
+            categories: [],
+            publishedAt: new Date(now),
+          },
+        ],
+      },
+      now,
+    });
+
+    const capArticle = db
+      .prepare('SELECT id, saved FROM articles WHERE feed_id = ?')
+      .get(capFeedId) as { id: string; saved: number };
+    expect(capArticle.saved).toBe(1);
+    expect(readTags(capArticle.id)).toHaveLength(20);
   });
 });

@@ -47,6 +47,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     globalKeepRules: globalFilterRules.keepRules,
     globalMarkReadRules: globalFilterRules.markReadRules,
     globalAutoSaveRules: globalFilterRules.autoSaveRules,
+    globalAutoTagRules: globalFilterRules.autoTagRules,
     speechConfig: getPublicSpeechConfig(),
     rankingProvider: getRankingProvider(),
     rankingProviderConfigured: {

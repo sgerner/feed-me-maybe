@@ -14,10 +14,12 @@
 
 <script lang="ts">
   import { onMount, type Snippet } from 'svelte';
+  import { page as pageStore } from '$app/state';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import MarkAllReadControl, {
     type PendingScopedMarkReadConfirm,
   } from '#lib/components/MarkAllReadControl.svelte';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     DEFAULT_STREAM_DENSITY,
     isStreamDensityStorageEvent,
@@ -35,6 +37,8 @@
     filters,
     markAllRead = undefined,
     showDensityToggle = true,
+    showSelectToggle = true,
+    selectMode = $bindable(false),
     class: className = '',
   }: {
     children: Snippet;
@@ -42,10 +46,13 @@
     filters?: Snippet;
     markAllRead?: FeedToolbarMarkAllReadConfig;
     showDensityToggle?: boolean;
+    showSelectToggle?: boolean;
+    selectMode?: boolean;
     class?: string;
   } = $props();
 
   let streamDensity = $state<StreamDensity>(DEFAULT_STREAM_DENSITY);
+  let lastSelectScopeKey = '';
   let markAllReadRef = $state<{
     triggerMarkAllRead: () => void;
     confirmPending: (
@@ -59,6 +66,14 @@
     null,
   );
   let markReadBusy = $state(false);
+
+  $effect(() => {
+    const scopeKey = `${pageStore.url?.pathname ?? ''}${pageStore.url?.search ?? ''}`;
+    if (lastSelectScopeKey && lastSelectScopeKey !== scopeKey && selectMode) {
+      selectMode = false;
+    }
+    lastSelectScopeKey = scopeKey;
+  });
 
   onMount(() => {
     streamDensity = readStreamDensity();
@@ -89,7 +104,7 @@
     <div class="flex min-w-0 flex-wrap items-center gap-2">
       {@render children()}
     </div>
-    {#if showDensityToggle || markAllRead || actions}
+    {#if showDensityToggle || showSelectToggle || markAllRead || actions}
       <div class="flex flex-wrap items-center gap-2 empty:hidden">
         {#if showDensityToggle}
           <!-- Phones change density in Settings to keep this toolbar on one row. -->
@@ -112,6 +127,39 @@
               </button>
             {/each}
           </div>
+        {/if}
+        {#if showSelectToggle}
+          <ToggleButton
+            pressed={selectMode}
+            label="Select"
+            data-select-mode-toggle
+            class="btn preset-tonal inline-flex h-9 items-center gap-1.5 px-3 text-xs"
+            pressedClass="border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]"
+            onclick={() => {
+              selectMode = !selectMode;
+            }}
+          >
+            {#snippet icon()}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="5" width="6" height="6" rx="1" />
+                <path d="m4 17 2 2 4-4" />
+                <path d="M13 6h8" />
+                <path d="M13 12h8" />
+                <path d="M13 18h8" />
+              </svg>
+            {/snippet}
+          </ToggleButton>
         {/if}
         {#if markAllRead}
           <MarkAllReadControl

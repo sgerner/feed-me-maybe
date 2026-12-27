@@ -52,6 +52,8 @@ import {
   getCardTriageActions,
   isOpenHiddenReaderState,
   matchesSearchStateFilters,
+  BatchTriageError,
+  executeBatchTriage,
   MAX_ARTICLE_STATE_BATCH_SIZE,
   OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
   ONLINE_ONLY_CONNECTION_REQUIRED_TOAST_MESSAGE,
@@ -3581,6 +3583,240 @@ describe('executeScopedMarkRead', () => {
       'user-1',
       ['art-unsnooze-cache'],
       futureTs,
+    );
+  });
+
+  it('executeBatchTriage undo only inverts ids the batch actually changed', async () => {
+    const after = { read: true, saved: false, hidden: false };
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-mixed',
+          changes: [
+            { articleId: 'was-read', changed: false, after },
+            { articleId: 'was-unread', changed: true, after },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: ['was-read', 'was-unread'],
+          conflicts: [],
+        }),
+      );
+    const onUndo = vi.fn();
+
+    await executeBatchTriage({
+      articleIds: ['was-read', 'was-unread'],
+      action: 'read',
+      scope: 'mixed-undo',
+      onUndo,
+    });
+    mocks.applyMutationToCachedArticle.mockClear();
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+
+    expect(mocks.applyMutationToCachedArticle.mock.calls).toEqual([
+      ['mixed-undo', 'was-unread', 'unread'],
+    ]);
+    expect(onUndo).toHaveBeenCalledWith(['was-unread']);
+  });
+
+  it('executeBatchTriage chunks >500 IDs for hide/save/unsave/unread/snooze and supports reverse-order undo and partial failure rollback details', async () => {
+    const ids = Array.from(
+      { length: MAX_ARTICLE_STATE_BATCH_SIZE + 2 },
+      (_, idx) => `batch-${idx + 1}`,
+    );
+
+    // 1. Multi-chunk hide with reverse-order Undo
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-hide-chunk-1',
+          changes: ids
+            .slice(0, MAX_ARTICLE_STATE_BATCH_SIZE)
+            .map((articleId) => ({
+              articleId,
+              changed: true,
+              after: {
+                read: false,
+                saved: false,
+                hidden: true,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-hide-chunk-2',
+          changes: ids.slice(MAX_ARTICLE_STATE_BATCH_SIZE).map((articleId) => ({
+            articleId,
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: true,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          })),
+        }),
+      );
+
+    const onUndo = vi.fn();
+    const hideResult = await executeBatchTriage({
+      articleIds: ids,
+      action: 'hide',
+      scope: 'user-1',
+      onUndo,
+    });
+
+    expect(hideResult.mode).toBe('online');
+    expect(hideResult.operationIds).toEqual([
+      'op-hide-chunk-1',
+      'op-hide-chunk-2',
+    ]);
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    const firstBody = JSON.parse(
+      String((mocks.fetchWithCsrf.mock.calls[0]?.[1] as RequestInit).body),
+    ) as { articleIds: string[]; action: string; skipFeedback?: boolean };
+    expect(firstBody.articleIds).toHaveLength(MAX_ARTICLE_STATE_BATCH_SIZE);
+    expect(firstBody.action).toBe('hide');
+    expect(firstBody.skipFeedback).toBeUndefined();
+
+    // Run undo and verify reverse order
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: ids.slice(MAX_ARTICLE_STATE_BATCH_SIZE),
+          conflicts: [],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: ids.slice(0, MAX_ARTICLE_STATE_BATCH_SIZE),
+          conflicts: [],
+        }),
+      );
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+    expect(
+      JSON.parse(
+        String((mocks.fetchWithCsrf.mock.calls[2]?.[1] as RequestInit).body),
+      ),
+    ).toEqual({ operationId: 'op-hide-chunk-2' });
+    expect(
+      JSON.parse(
+        String((mocks.fetchWithCsrf.mock.calls[3]?.[1] as RequestInit).body),
+      ),
+    ).toEqual({ operationId: 'op-hide-chunk-1' });
+    expect(onUndo).toHaveBeenCalledWith([
+      ...ids.slice(MAX_ARTICLE_STATE_BATCH_SIZE),
+      ...ids.slice(0, MAX_ARTICLE_STATE_BATCH_SIZE),
+    ]);
+
+    // 2. Partial chunk failure on save throws BatchTriageError with committedArticleIds
+    vi.clearAllMocks();
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-save-chunk-1',
+          changes: ids
+            .slice(0, MAX_ARTICLE_STATE_BATCH_SIZE)
+            .map((articleId) => ({
+              articleId,
+              changed: true,
+              after: {
+                read: false,
+                saved: true,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Chunk 2 rejected' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+    let caughtError: unknown;
+    try {
+      await executeBatchTriage({
+        articleIds: ids,
+        action: 'save',
+        scope: 'user-1',
+        onUndo: vi.fn(),
+      });
+    } catch (err) {
+      caughtError = err;
+    }
+
+    expect(caughtError).toBeInstanceOf(BatchTriageError);
+    const batchErr = caughtError as BatchTriageError;
+    expect(batchErr.committedArticleIds).toHaveLength(
+      MAX_ARTICLE_STATE_BATCH_SIZE,
+    );
+    expect(batchErr.failedCount).toBe(2);
+    expect(batchErr.toastShown).toBe(true);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      expect.stringContaining('Saved 500 articles; 2 failed'),
+      'warning',
+      3000,
+      expect.objectContaining({ label: 'Undo' }),
+    );
+
+    // 3. Batch snooze sends snoozed_until and updates snoozed cache
+    vi.clearAllMocks();
+    const snoozeUntil = Date.now() + 4 * 60 * 60 * 1000;
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-snooze-batch',
+        changes: ['s1', 's2'].map((articleId) => ({
+          articleId,
+          changed: true,
+          after: {
+            read: false,
+            saved: false,
+            hidden: false,
+            snoozedUntil: snoozeUntil,
+            thumbsUp: false,
+            thumbsDown: false,
+          },
+        })),
+      }),
+    );
+
+    const snoozeResult = await executeBatchTriage({
+      articleIds: ['s1', 's2'],
+      action: 'snooze',
+      snoozedUntil: snoozeUntil,
+      scope: 'user-1',
+      onUndo: vi.fn(),
+    });
+    expect(snoozeResult.mode).toBe('online');
+    expect(
+      JSON.parse(
+        String((mocks.fetchWithCsrf.mock.calls[0]?.[1] as RequestInit).body),
+      ),
+    ).toMatchObject({
+      articleIds: ['s1', 's2'],
+      action: 'snooze',
+      snoozed_until: snoozeUntil,
+    });
+    expect(mocks.updateCachedArticleSnoozedUntil).toHaveBeenCalledWith(
+      'user-1',
+      ['s1', 's2'],
+      snoozeUntil,
     );
   });
 });

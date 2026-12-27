@@ -146,6 +146,7 @@ const FALLBACK_SIDEBAR_OPEN_CATEGORIES_KEY =
   'feed-me-maybe:sidebar-open-categories';
 const FALLBACK_READER_QUEUE_KEY = 'feed-me-maybe:reader-queue';
 const FALLBACK_SESSION_FEED_TOKEN_KEY = 'feed-me-maybe:session-feed-token';
+const FALLBACK_ENCLOSURE_QUEUE_KEY = 'fmm:enclosure-queue:v1';
 const FALLBACK_SCROLL_PREFIX = 'feed-me-maybe:article-list-scroll:';
 
 function runFallbackWebStorageCleanup(): void {
@@ -165,6 +166,7 @@ function runFallbackWebStorageCleanup(): void {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(FALLBACK_READING_PROGRESS_KEY);
       localStorage.removeItem(FALLBACK_SIDEBAR_OPEN_CATEGORIES_KEY);
+      localStorage.removeItem(FALLBACK_ENCLOSURE_QUEUE_KEY);
     }
   } catch {
     // Ignore Web Storage access errors after server logout.

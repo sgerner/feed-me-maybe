@@ -3,6 +3,7 @@ import {
   isRedditUrl,
 } from '#lib/reddit-comments.ts';
 import { buildAuthorSearchQuery } from '#lib/search-query.ts';
+import { extractSameDocumentFragment } from '#lib/utils/format.ts';
 import { stripTrackingParamsFromUrl } from '#lib/utils/tracking-url.ts';
 
 export type ArticleLinkRecord = {
@@ -246,4 +247,156 @@ export function resolveOverflowMenuDiscussionHeightAllowance(
   article: ArticleLinkRecord,
 ): number {
   return resolveArticleDiscussionUrl(article) ? 48 : 0;
+}
+
+export interface ExtractedArticleLink {
+  url: string;
+  normalizedUrl: string;
+  label: string;
+  host: string;
+}
+
+export interface ExtractArticleLinkCandidate {
+  href: string | null | undefined;
+  text?: string | null | undefined;
+}
+
+export interface ExtractArticleLinksOptions {
+  articleUrl?: string | null;
+  alternateSameDocUrl?: string | null;
+}
+
+function cleanLinkAnchorText(value: string | null | undefined): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+function formatFallbackLinkLabel(parsed: URL, displayHost: string): string {
+  const trimmedPath = parsed.pathname.replace(/\/+$/, '');
+  if (!trimmedPath) {
+    return displayHost;
+  }
+  return `${displayHost}${trimmedPath}`;
+}
+
+function resolveCandidateHttpHref(
+  rawHref: string,
+  articleUrl?: string | null,
+): string {
+  const direct = safeHttpHref(rawHref);
+  if (direct) return direct;
+
+  if (!articleUrl?.trim()) return '';
+  if (/^\s*[a-z][a-z0-9+.-]*:/i.test(rawHref)) {
+    return '';
+  }
+
+  try {
+    const base = new URL(articleUrl.trim());
+    if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+      return '';
+    }
+    const resolved = new URL(rawHref.trim(), base);
+    return safeHttpHref(resolved.href);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Extracts unique, tracking-stripped HTTP(S) outbound links from candidate
+ * `{ href, text }` pairs while rejecting non-HTTP(S) schemes, URLs with
+ * embedded credentials, and same-page fragment anchors. Deduplicates by
+ * normalized URL while preserving first-seen order.
+ */
+export function extractArticleLinksFromCandidates(
+  candidates: Iterable<ExtractArticleLinkCandidate>,
+  options: ExtractArticleLinksOptions = {},
+): ExtractedArticleLink[] {
+  const results: ExtractedArticleLink[] = [];
+  const indexByNormalizedUrl = new Map<string, number>();
+  const hasExplicitLabelByNormalizedUrl = new Map<string, boolean>();
+
+  for (const candidate of candidates) {
+    const rawHref =
+      typeof candidate.href === 'string' ? candidate.href.trim() : '';
+    if (!rawHref) continue;
+
+    if (
+      extractSameDocumentFragment(
+        rawHref,
+        options.articleUrl,
+        options.alternateSameDocUrl,
+      ) !== null
+    ) {
+      continue;
+    }
+
+    const safeUrl = resolveCandidateHttpHref(rawHref, options.articleUrl);
+    if (!safeUrl) continue;
+
+    const normalizedUrl = normalizeComparableUrl(safeUrl);
+    if (!normalizedUrl) continue;
+
+    let parsed: URL;
+    try {
+      parsed = new URL(safeUrl);
+    } catch {
+      continue;
+    }
+
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (!host) continue;
+
+    const cleanedText = cleanLinkAnchorText(candidate.text);
+    const existingIndex = indexByNormalizedUrl.get(normalizedUrl);
+    if (existingIndex !== undefined) {
+      if (cleanedText && !hasExplicitLabelByNormalizedUrl.get(normalizedUrl)) {
+        results[existingIndex] = {
+          ...results[existingIndex],
+          label: cleanedText,
+        };
+        hasExplicitLabelByNormalizedUrl.set(normalizedUrl, true);
+      }
+      continue;
+    }
+
+    const label = cleanedText || formatFallbackLinkLabel(parsed, host);
+    indexByNormalizedUrl.set(normalizedUrl, results.length);
+    hasExplicitLabelByNormalizedUrl.set(normalizedUrl, Boolean(cleanedText));
+    results.push({
+      url: safeUrl,
+      normalizedUrl,
+      label,
+      host,
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Read-only DOM extraction of unique external HTTP(S) links from a rendered
+ * article container (such as `articleContentEl`).
+ */
+export function extractArticleLinks(
+  container: ParentNode | null | undefined,
+  options: ExtractArticleLinksOptions = {},
+): ExtractedArticleLink[] {
+  if (!container) return [];
+  const anchors = container.querySelectorAll('a[href]');
+  const candidates: ExtractArticleLinkCandidate[] = [];
+  for (const anchor of anchors) {
+    if (
+      anchor.hasAttribute('data-timestamp') ||
+      anchor.closest('[data-tts-ignore]')
+    ) {
+      continue;
+    }
+    candidates.push({
+      href: anchor.getAttribute('href'),
+      text: anchor.textContent,
+    });
+  }
+  return extractArticleLinksFromCandidates(candidates, options);
 }

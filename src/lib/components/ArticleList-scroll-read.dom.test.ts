@@ -1216,4 +1216,51 @@ describe('ArticleList opt-in mark-as-read on scroll', () => {
       domEnv.container.querySelector('#article-art-3')?.textContent,
     ).not.toContain('Read');
   });
+
+  it.each(['unread', 'read'] as const)(
+    'does not re-read cards on scroll after a batch Mark unread or undone Mark read (%s)',
+    async (action) => {
+      (
+        pageState.page.data.globalSettings as Record<string, unknown>
+      ).markReadOnScroll = true;
+
+      mounted = mount(ArticleList, {
+        target: domEnv.container,
+        props: { articles: makeArticles(3), selectMode: true },
+      });
+      flushSync();
+      await tick();
+
+      domEnv.container
+        .querySelector<HTMLInputElement>(
+          '[data-article-select-checkbox="art-1"]',
+        )!
+        .click();
+      flushSync();
+      const card = domEnv.container.querySelector('#article-art-1')!;
+      // A scroll read already pending when the batch action starts.
+      scrollMainTo(300);
+      ioControl.triggerExit(card, { bottom: -40, rootTop: 0 });
+      domEnv.container
+        .querySelector<HTMLButtonElement>(`[data-batch-action="${action}"]`)!
+        .click();
+      await vi.advanceTimersByTimeAsync(0);
+      if (action === 'read') {
+        await getToasts()
+          .find((t) => Boolean(t.action))
+          ?.action?.run();
+      }
+      flushSync();
+      await tick();
+
+      scrollMainTo(450);
+      ioControl.triggerExit(domEnv.container.querySelector('#article-art-1')!, {
+        bottom: -40,
+        rootTop: 0,
+      });
+      await vi.advanceTimersByTimeAsync(700);
+
+      expect(getArticleStateBatchCalls()).toHaveLength(1);
+    },
+  );
 });

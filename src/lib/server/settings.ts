@@ -32,6 +32,7 @@ import {
 } from '#lib/server/ranking-freshness.ts';
 import {
   GLOBAL_AUTO_SAVE_RULES_SETTING_KEY,
+  GLOBAL_AUTO_TAG_RULES_SETTING_KEY,
   GLOBAL_BLOCK_RULES_SETTING_KEY,
   GLOBAL_KEEP_RULES_SETTING_KEY,
   GLOBAL_MARK_READ_RULES_SETTING_KEY,
@@ -842,7 +843,8 @@ type GlobalFilterRuleSettingKey =
   | typeof GLOBAL_BLOCK_RULES_SETTING_KEY
   | typeof GLOBAL_KEEP_RULES_SETTING_KEY
   | typeof GLOBAL_MARK_READ_RULES_SETTING_KEY
-  | typeof GLOBAL_AUTO_SAVE_RULES_SETTING_KEY;
+  | typeof GLOBAL_AUTO_SAVE_RULES_SETTING_KEY
+  | typeof GLOBAL_AUTO_TAG_RULES_SETTING_KEY;
 
 function mapFilterRuleFieldToGlobalKey(
   field: FilterRuleFieldName,
@@ -854,6 +856,8 @@ function mapFilterRuleFieldToGlobalKey(
       return GLOBAL_MARK_READ_RULES_SETTING_KEY;
     case 'auto_save_rules':
       return GLOBAL_AUTO_SAVE_RULES_SETTING_KEY;
+    case 'auto_tag_rules':
+      return GLOBAL_AUTO_TAG_RULES_SETTING_KEY;
     case 'block_rules':
       return GLOBAL_BLOCK_RULES_SETTING_KEY;
   }
@@ -875,6 +879,7 @@ export function applySettingsMutation(
   globalKeepRules?: string;
   globalMarkReadRules?: string;
   globalAutoSaveRules?: string;
+  globalAutoTagRules?: string;
   restoredCount?: number;
 } {
   const db = getDb();
@@ -885,7 +890,8 @@ export function applySettingsMutation(
     key === GLOBAL_BLOCK_RULES_SETTING_KEY ||
     key === GLOBAL_KEEP_RULES_SETTING_KEY ||
     key === GLOBAL_MARK_READ_RULES_SETTING_KEY ||
-    key === GLOBAL_AUTO_SAVE_RULES_SETTING_KEY
+    key === GLOBAL_AUTO_SAVE_RULES_SETTING_KEY ||
+    key === GLOBAL_AUTO_TAG_RULES_SETTING_KEY
   ) {
     const existing = getGlobalFilterRules(db);
     const body =
@@ -895,7 +901,9 @@ export function applySettingsMutation(
           ? { keep_rules: value }
           : key === GLOBAL_MARK_READ_RULES_SETTING_KEY
             ? { mark_read_rules: value }
-            : { auto_save_rules: value };
+            : key === GLOBAL_AUTO_SAVE_RULES_SETTING_KEY
+              ? { auto_save_rules: value }
+              : { auto_tag_rules: value };
     const parsed = parseFeedFilterRulesFields(body, existing);
     if (!parsed.valid) {
       return {
@@ -926,11 +934,18 @@ export function applySettingsMutation(
         parsed.markReadRules,
         now,
       );
-    } else {
+    } else if (key === GLOBAL_AUTO_SAVE_RULES_SETTING_KEY) {
       upsertAppSetting(
         db,
         GLOBAL_AUTO_SAVE_RULES_SETTING_KEY,
         parsed.autoSaveRules,
+        now,
+      );
+    } else {
+      upsertAppSetting(
+        db,
+        GLOBAL_AUTO_TAG_RULES_SETTING_KEY,
+        parsed.autoTagRules,
         now,
       );
     }
@@ -941,13 +956,16 @@ export function applySettingsMutation(
           ? 'Global keep rules saved.'
           : key === GLOBAL_MARK_READ_RULES_SETTING_KEY
             ? 'Global mark-read rules saved.'
-            : 'Global auto-save rules saved.';
+            : key === GLOBAL_AUTO_SAVE_RULES_SETTING_KEY
+              ? 'Global auto-save rules saved.'
+              : 'Global auto-tag rules saved.';
     return {
       success: true,
       globalBlockRules: parsed.blockRules,
       globalKeepRules: parsed.keepRules,
       globalMarkReadRules: parsed.markReadRules,
       globalAutoSaveRules: parsed.autoSaveRules,
+      globalAutoTagRules: parsed.autoTagRules,
       message,
     };
   }
@@ -973,12 +991,14 @@ export function applySettingsMutation(
       global_keep_rules?: unknown;
       global_mark_read_rules?: unknown;
       global_auto_save_rules?: unknown;
+      global_auto_tag_rules?: unknown;
     };
     const hasBlock = candidate.global_block_rules !== undefined;
     const hasKeep = candidate.global_keep_rules !== undefined;
     const hasMarkRead = candidate.global_mark_read_rules !== undefined;
     const hasAutoSave = candidate.global_auto_save_rules !== undefined;
-    if (!hasBlock && !hasKeep && !hasMarkRead && !hasAutoSave) {
+    const hasAutoTag = candidate.global_auto_tag_rules !== undefined;
+    if (!hasBlock && !hasKeep && !hasMarkRead && !hasAutoSave && !hasAutoTag) {
       return {
         success: false,
         message: 'Specify global filter rules to save.',
@@ -994,6 +1014,9 @@ export function applySettingsMutation(
           : {}),
         ...(hasAutoSave
           ? { auto_save_rules: candidate.global_auto_save_rules }
+          : {}),
+        ...(hasAutoTag
+          ? { auto_tag_rules: candidate.global_auto_tag_rules }
           : {}),
       },
       existing,
@@ -1039,6 +1062,14 @@ export function applySettingsMutation(
           now,
         );
       }
+      if (parsed.autoTagRulesProvided) {
+        upsertAppSetting(
+          db,
+          GLOBAL_AUTO_TAG_RULES_SETTING_KEY,
+          parsed.autoTagRules,
+          now,
+        );
+      }
     }).immediate();
     return {
       success: true,
@@ -1046,6 +1077,7 @@ export function applySettingsMutation(
       globalKeepRules: parsed.keepRules,
       globalMarkReadRules: parsed.markReadRules,
       globalAutoSaveRules: parsed.autoSaveRules,
+      globalAutoTagRules: parsed.autoTagRules,
       message: 'Global filter rules saved.',
     };
   }

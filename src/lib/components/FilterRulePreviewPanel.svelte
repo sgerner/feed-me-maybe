@@ -38,6 +38,8 @@
         return 'Auto-saved';
       case 'marked_read':
         return 'Marked read';
+      case 'auto_tagged':
+        return 'Auto-tagged';
     }
   }
 
@@ -50,6 +52,8 @@
         return 'border-[var(--fmm-success-border)] bg-[var(--fmm-success-bg)] text-[var(--fmm-success-fg)]';
       case 'marked_read':
         return 'border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] text-[var(--fmm-ink-muted)]';
+      case 'auto_tagged':
+        return 'border-[var(--fmm-accent-border)] bg-[var(--fmm-canvas)] text-[var(--fmm-accent-fg)]';
     }
   }
 
@@ -118,7 +122,7 @@
           {result.articleLimit}).
         </p>
 
-        <dl class="grid grid-cols-2 gap-2 sm:grid-cols-5">
+        <dl class="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
           <div
             class="rounded-none border p-2"
             style="border-color: var(--fmm-rule); background: var(--fmm-canvas);"
@@ -163,6 +167,15 @@
             class="rounded-none border p-2"
             style="border-color: var(--fmm-rule); background: var(--fmm-canvas);"
           >
+            <dt class="text-[11px] text-[var(--fmm-ink-muted)]">Auto-tagged</dt>
+            <dd class="mt-0.5 text-base font-semibold text-[var(--fmm-ink)]">
+              {result.counts.autoTagged ?? 0}
+            </dd>
+          </div>
+          <div
+            class="rounded-none border p-2"
+            style="border-color: var(--fmm-rule); background: var(--fmm-canvas);"
+          >
             <dt class="text-[11px] text-[var(--fmm-ink-muted)]">Unchanged</dt>
             <dd class="mt-0.5 text-base font-semibold text-[var(--fmm-ink)]">
               {result.counts.unchanged}
@@ -172,7 +185,8 @@
 
         {#if result.samples.length === 0}
           <p class="text-xs text-[var(--fmm-ink-muted)]">
-            No recent stored articles matched any hide or action rule.
+            No recent stored articles matched any hide, action, or auto-tag
+            rule.
           </p>
         {:else}
           <div class="space-y-2">
@@ -209,6 +223,16 @@
                     >
                       {outcomeLabel(sample.outcome)}
                     </span>
+                    {#if sample.matchedTags && sample.matchedTags.length > 0}
+                      {#each sample.matchedTags as tag (tag)}
+                        <span
+                          class="rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-canvas)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--fmm-accent-fg)]"
+                          data-auto-tag={tag}
+                        >
+                          #{tag}
+                        </span>
+                      {/each}
+                    {/if}
                     <span
                       class="rounded-none border border-[var(--fmm-rule)] px-1.5 py-0.5 text-[11px] text-[var(--fmm-ink-muted)]"
                     >

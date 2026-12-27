@@ -2640,6 +2640,33 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 256,
+    name: 'article_note_columns',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'note', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, 'articles', 'note_updated_at', 'TEXT');
+    },
+  },
+  {
+    version: 257,
+    name: 'feed_dedup_strategy',
+    apply: (db) => {
+      ensureColumn(
+        db,
+        'feeds',
+        'dedup_strategy',
+        "TEXT NOT NULL DEFAULT 'default'",
+      );
+    },
+  },
+  {
+    version: 258,
+    name: 'feed_auto_tag_rules',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'auto_tag_rules', "TEXT DEFAULT ''");
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2733,6 +2760,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'keep_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'mark_read_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'auto_save_rules', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'auto_tag_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'poll_suspended_reason', 'TEXT');
   ensureColumn(db, 'feeds', 'last_http_status', 'INTEGER');
   ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');
