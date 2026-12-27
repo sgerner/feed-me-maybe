@@ -108,6 +108,7 @@ import {
   cacheSavedArticles,
   clearOfflineCache,
   clearOfflinePrivateData,
+  clearReaderWebStorage,
   getCachedArticleById,
   getCachedArticles,
   getCachedDigests,
@@ -131,6 +132,7 @@ import {
   syncOfflineFeedUpdates,
   updateCachedArticleSnoozedUntil,
 } from './store';
+import { ENCLOSURE_QUEUE_STORAGE_KEY } from '#lib/client/enclosure-playback.ts';
 import type { CachedArticle, OfflineJsonValue, OfflineMutation } from './types';
 
 function cachedArticle(id: string, updatedAt: number): CachedArticle {
@@ -10397,6 +10399,19 @@ describe('offline article cache', () => {
       ).toBe(2);
     } finally {
       vi.restoreAllMocks();
+    }
+  });
+});
+
+describe('reader web storage cleanup', () => {
+  it('removes the Up Next queue, whose podcast URLs can hold private tokens', () => {
+    const removeItem = vi.fn();
+    vi.stubGlobal('localStorage', { removeItem });
+    try {
+      clearReaderWebStorage();
+      expect(removeItem).toHaveBeenCalledWith(ENCLOSURE_QUEUE_STORAGE_KEY);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

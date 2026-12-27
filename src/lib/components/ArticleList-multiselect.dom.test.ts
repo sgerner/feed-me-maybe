@@ -630,4 +630,132 @@ describe('ArticleList multi-select mode and sticky batch triage bar', () => {
       domEnv.container.querySelector('[data-batch-triage-bar]'),
     ).toBeNull();
   });
+
+  it('omits batch Hide on the Saved view', async () => {
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: [makeArticle('a1', 1, { saved: true })],
+        selectMode: true,
+        savedOnly: true,
+        showInfiniteScroll: false,
+      },
+    });
+    await tick();
+
+    expect(
+      domEnv.container.querySelector('[data-batch-action="unsave"]'),
+    ).not.toBeNull();
+    expect(
+      domEnv.container.querySelector('[data-batch-action="hide"]'),
+    ).toBeNull();
+  });
+
+  it('moves focus to the card link after a pointer click on its checkbox only', async () => {
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: [makeArticle('a1', 1)],
+        selectMode: true,
+        showInfiniteScroll: false,
+      },
+    });
+    await tick();
+    const cb = domEnv.container.querySelector<HTMLInputElement>(
+      '[data-article-select-checkbox="a1"]',
+    )!;
+
+    // linkedom drops MouseEvent.detail, so set it explicitly.
+    const click = (detail: number) => {
+      const event = new MouseEvent('click', {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(event, 'detail', { value: detail });
+      cb.dispatchEvent(event);
+    };
+
+    // Keyboard activation reports detail 0 and keeps focus where it is.
+    cb.focus();
+    click(0);
+    expect(document.activeElement).toBe(cb);
+
+    click(1);
+    expect(document.activeElement).toBe(
+      domEnv.container.querySelector('#article-a1 a.article-card-link'),
+    );
+  });
+
+  it('toggles selection with Space on a focused card instead of opening it', async () => {
+    const shell = createShortcutShellMock();
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: [makeArticle('a1', 1)],
+        selectMode: true,
+        showInfiniteScroll: false,
+      },
+      context: new Map([[SHORTCUT_SHELL_CONTEXT_KEY, shell.context]]),
+    });
+    await tick();
+    const link = domEnv.container.querySelector<HTMLElement>(
+      '#article-a1 a.article-card-link',
+    )!;
+    const pressSpace = async () => {
+      expect(
+        shell
+          .getHandler()
+          ?.onShortcut?.(makeShortcutEvent(' ', { target: link })),
+      ).toBe(true);
+      flushSync();
+      await tick();
+      return domEnv.container
+        .querySelector('[data-batch-selected-count]')
+        ?.textContent?.trim();
+    };
+
+    expect(await pressSpace()).toBe('1 selected');
+    expect(await pressSpace()).toBe('0 selected');
+    expect(navMocks.goto).not.toHaveBeenCalled();
+  });
+
+  it('returns a removed but unchanged card when a batch Mark read is undone', async () => {
+    pageState.page.url = new URL('http://localhost/');
+    const props = createReactiveProps({
+      articles: [makeArticle('a1', 1, { read: true }), makeArticle('a2', 2)],
+      selectMode: true,
+      unreadOnly: true,
+      showInfiniteScroll: false,
+    });
+    mounted = mount(ArticleList, { target: domEnv.container, props });
+    await tick();
+
+    domEnv.container
+      .querySelector<HTMLButtonElement>('[data-batch-select-all]')!
+      .click();
+    flushSync();
+    const response = await mockArticleStateSuccess(
+      ['a1', 'a2'],
+      { read: true },
+      'op-mixed',
+    ).json();
+    response.changes[0].changed = false;
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(Response.json(response))
+      .mockResolvedValueOnce(
+        Response.json({ restoredArticleIds: ['a1', 'a2'], conflicts: [] }),
+      );
+    domEnv.container
+      .querySelector<HTMLButtonElement>('[data-batch-action="read"]')!
+      .click();
+    await flushAsync();
+    expect(props.articles).toEqual([]);
+
+    await getToasts().at(-1)?.action?.run();
+    await flushAsync();
+    expect(props.articles.map((a) => [a.id, a.read])).toEqual([
+      ['a1', true],
+      ['a2', false],
+    ]);
+  });
 });

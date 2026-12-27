@@ -2,6 +2,8 @@ import { parseHTML } from 'linkedom';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import { resetArticleNoteMemory } from '#lib/components/ArticleNoteEditor.svelte';
+import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 
 const navMocks = vi.hoisted(() => ({
@@ -80,6 +82,7 @@ describe('reader document note editor', () => {
   beforeEach(() => {
     domEnv = setupDomTestEnv();
     clearAllToasts();
+    resetArticleNoteMemory();
     originalDomParser = globalThis.DOMParser;
     class LinkedomDOMParser {
       parseFromString(html: string): Document {
@@ -335,5 +338,198 @@ describe('reader document note editor', () => {
     expect(textarea?.disabled).toBe(true);
     expect(saveBtn?.disabled).toBe(true);
     expect(clearBtn?.disabled).toBe(true);
+  });
+
+  const settle = async () => {
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+  };
+  const query = <T extends Element = HTMLButtonElement>(selector: string) =>
+    domEnv.container.querySelector(selector) as unknown as T;
+  const input = () => query<HTMLTextAreaElement>('[data-article-note-input]');
+  const type = (value: string) => {
+    input().value = value;
+    input().dispatchEvent(
+      new domEnv.window.Event('input', { bubbles: true }) as unknown as Event,
+    );
+    flushSync();
+  };
+
+  /** Note PATCHes stay pending until the test answers them. */
+  function setupDeferred(initial: ReturnType<typeof makeArticleData>) {
+    vi.stubGlobal('navigator', { ...domEnv.window.navigator, onLine: true });
+    const requests: {
+      url: string;
+      note: string;
+      respond: (status?: number) => Promise<void>;
+    }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((target: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== 'PATCH') {
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        }
+        const { note } = JSON.parse(String(init.body)) as { note: string };
+        return new Promise<Response>((resolve) => {
+          requests.push({
+            url: String(target),
+            note,
+            respond: async (status = 200) => {
+              resolve(
+                new Response(
+                  JSON.stringify(
+                    status === 200
+                      ? {
+                          note,
+                          noteUpdatedAt: note
+                            ? '2026-05-11T00:00:00.000Z'
+                            : null,
+                        }
+                      : { error: 'Save exploded' },
+                  ),
+                  { status },
+                ),
+              );
+              await settle();
+              await settle();
+            },
+          });
+        });
+      }),
+    );
+    const box = createReactiveBox(initial);
+    mounted = mount(ArticlePage, {
+      target: domEnv.container,
+      props: {
+        get data() {
+          return box.current as never;
+        },
+      },
+    });
+    flushSync();
+    const show = async (next: ReturnType<typeof makeArticleData>) => {
+      box.current = next;
+      await settle();
+    };
+    return { requests, show };
+  }
+
+  const first = (overrides: Record<string, unknown> = {}) =>
+    makeArticleData({ note: 'Stored', ...overrides });
+  const second = () => makeArticleData({ id: 'art-note-2', note: 'Other' });
+
+  it('is disabled while the note is unknown and adopts it when server data arrives', async () => {
+    const { requests, show } = setupDeferred(
+      makeArticleData({ note: undefined }),
+    );
+    expect(query('[data-article-note-toggle]').disabled).toBe(true);
+    expect(input()).toBeNull();
+
+    await show(first());
+    expect(input().value).toBe('Stored');
+    expect(input().disabled).toBe(false);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('adopts a changed note for the same article only while the draft is clean', async () => {
+    const { show } = setupDeferred(first());
+    await show(first({ note: 'Changed elsewhere' }));
+    expect(input().value).toBe('Changed elsewhere');
+
+    type('My edit');
+    await show(first({ note: 'Changed again' }));
+    expect(input().value).toBe('My edit');
+  });
+
+  it('does not let stale article data replace a note just saved', async () => {
+    const { requests, show } = setupDeferred(first());
+    type('Saved locally');
+    query('[data-article-note-save]').click();
+    await requests[0].respond();
+
+    await show(first());
+    expect(input().value).toBe('Saved locally');
+  });
+
+  it('reports a save that fails after navigating away and restores the draft', async () => {
+    const { requests, show } = setupDeferred(first());
+    type('Precious text');
+    query('[data-article-note-save]').click();
+    await show(second());
+    expect(input().value).toBe('Other');
+
+    await requests[0].respond(500);
+    expect(getToasts().map((toast) => toast.message)).toContain(
+      'Save exploded. Reopen that article to retry.',
+    );
+    expect(input().value).toBe('Other');
+
+    await show(first());
+    expect(input().value).toBe('Precious text');
+    expect(query('[data-article-note-save]').disabled).toBe(false);
+  });
+
+  it('saves a dirty draft to the old article when it changes without a blur', async () => {
+    const { requests, show } = setupDeferred(first());
+    type('Typed then pressed Back');
+    await show(second());
+
+    expect(requests.map(({ url, note }) => [url, note])).toEqual([
+      ['/api/articles/art-note-1/note', 'Typed then pressed Back'],
+    ]);
+    expect(input().value).toBe('Other');
+  });
+
+  it('saves a dirty draft when the reader is destroyed', async () => {
+    const { requests } = setupDeferred(first());
+    type('Leaving the reader');
+    await unmount(mounted!);
+    mounted = null;
+    expect(requests.map(({ note }) => note)).toEqual(['Leaving the reader']);
+  });
+
+  it('stays editable during a save and keeps text typed meanwhile', async () => {
+    const { requests } = setupDeferred(first());
+    type('First');
+    query('[data-article-note-save]').click();
+    flushSync();
+    expect(input().disabled).toBe(false);
+
+    type('First and more');
+    await requests[0].respond();
+    expect(input().value).toBe('First and more');
+    expect(query('[data-article-note-save]').disabled).toBe(false);
+  });
+
+  it('keeps textarea focus when pressing Save or Clear', () => {
+    setupDeferred(first());
+    type('Edited');
+    for (const selector of [
+      '[data-article-note-save]',
+      '[data-article-note-clear]',
+    ]) {
+      const event = new domEnv.window.Event('mousedown', {
+        bubbles: true,
+        cancelable: true,
+      }) as unknown as Event;
+      query(selector).dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
+  });
+
+  it('exports the current draft as Markdown', async () => {
+    setupDeferred(first());
+    const writeText = vi.fn(async (_text: string) => undefined);
+    vi.stubGlobal('navigator', {
+      ...domEnv.window.navigator,
+      onLine: true,
+      clipboard: { writeText },
+    });
+    type('Just typed');
+    query<HTMLDetailsElement>('[data-reader-more]').open = true;
+    query('[data-reader-copy-markdown]').click();
+    await settle();
+    expect(writeText.mock.calls[0]?.[0]).toContain('## Note\n\nJust typed');
   });
 });

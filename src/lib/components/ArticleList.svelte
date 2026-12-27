@@ -3466,6 +3466,13 @@
     toggleArticleSelection(articleId, { shiftKey: event.shiftKey });
     if (event.currentTarget instanceof HTMLInputElement) {
       event.currentTarget.checked = selectedArticleIds.has(articleId);
+      // A focused input swallows j/k/x, so hand pointer focus back to the card.
+      if (event.detail > 0) {
+        event.currentTarget
+          .closest('article')
+          ?.querySelector<HTMLElement>('a.article-card-link')
+          ?.focus({ preventScroll: true });
+      }
     }
   }
 
@@ -3604,6 +3611,27 @@
 
     if (previousEntries.length === 0) return;
 
+    // Same mark-read-on-scroll bookkeeping as the single-card read/unread path.
+    const priorManuallyUnreadIds = new SvelteSet<string>(
+      targetIds.filter((id) => manuallyUnreadArticleIds.has(id)),
+    );
+    const priorScrollMarkedIds = new SvelteSet<string>(
+      targetIds.filter((id) => scrollMarkedReadIds.has(id)),
+    );
+    if (action === 'read' || action === 'unread') {
+      for (const id of targetIds) {
+        cancelPendingScrollRead(id);
+        if (action === 'unread') {
+          manuallyUnreadArticleIds.add(id);
+          scrollMarkedReadIds.delete(id);
+        } else {
+          manuallyUnreadArticleIds.delete(id);
+        }
+      }
+    }
+    // Filled once the request settles, before the user can press Undo.
+    let changedIdSet: SvelteSet<string> | null = null;
+
     batchBusy = true;
     const nextPending: Record<string, boolean> = { ...pendingArticleIds };
     for (const id of targetIds) {
@@ -3644,11 +3672,33 @@
       const filterSet = idsToRestore
         ? new SvelteSet<string>(idsToRestore)
         : null;
+      if (action === 'read' || action === 'unread') {
+        for (const id of targetIds) {
+          if (filterSet && !filterSet.has(id)) continue;
+          // An undone Mark read must not be re-read by scrolling past it.
+          if (
+            priorManuallyUnreadIds.has(id) ||
+            (action === 'read' && restoreOptions?.isUndo)
+          ) {
+            manuallyUnreadArticleIds.add(id);
+          } else {
+            manuallyUnreadArticleIds.delete(id);
+          }
+          if (priorScrollMarkedIds.has(id)) {
+            scrollMarkedReadIds.add(id);
+          }
+        }
+      }
       const entriesToRestore = previousEntries.filter(
         (entry) =>
           !filterSet ||
           filterSet.has(entry.article.id) ||
-          entry.targetedClusterMemberIds.some((id) => filterSet.has(id)),
+          entry.targetedClusterMemberIds.some((id) => filterSet.has(id)) ||
+          // Undo omits unchanged rows, but their removed cards must return.
+          (restoreOptions?.isUndo &&
+            removedIds.has(entry.article.id) &&
+            changedIdSet !== null &&
+            !changedIdSet.has(entry.article.id)),
       );
       if (entriesToRestore.length === 0) return;
 
@@ -3772,9 +3822,13 @@
         },
       });
 
+      changedIdSet = new SvelteSet<string>(result.changedArticleIds);
       reconcileAfterStates(result.afterByArticleId);
       clearSelection();
     } catch (err) {
+      if (err instanceof BatchTriageError) {
+        changedIdSet = new SvelteSet<string>(err.changedArticleIds);
+      }
       const committedSet =
         err instanceof BatchTriageError && err.committedArticleIds.length > 0
           ? new SvelteSet<string>(err.committedArticleIds)
@@ -3901,7 +3955,11 @@
         : undefined;
       if (!targetArticle) return false;
       e.preventDefault();
-      void openArticle(targetArticle);
+      if (selectMode) {
+        toggleArticleSelection(targetArticle.id);
+      } else {
+        void openArticle(targetArticle);
+      }
       return true;
     }
 
@@ -6321,15 +6379,17 @@
           </div>
         {/if}
       </div>
-      <button
-        type="button"
-        data-batch-action="hide"
-        class="btn preset-tonal h-8 px-2.5 text-xs"
-        disabled={selectedCount === 0 || batchBusy}
-        onclick={() => void executeBatchSelectionAction('hide')}
-      >
-        Hide
-      </button>
+      {#if !savedOnly}
+        <button
+          type="button"
+          data-batch-action="hide"
+          class="btn preset-tonal h-8 px-2.5 text-xs"
+          disabled={selectedCount === 0 || batchBusy}
+          onclick={() => void executeBatchSelectionAction('hide')}
+        >
+          Hide
+        </button>
+      {/if}
       <button
         type="button"
         data-batch-cancel

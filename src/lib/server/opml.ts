@@ -114,6 +114,7 @@ type OpmlExportFeedRow = {
   keep_rules: string | null;
   mark_read_rules: string | null;
   auto_save_rules: string | null;
+  auto_tag_rules: string | null;
   hide_globally: number | null;
   blogroll_url: string | null;
   poll_suspended_reason?: string | null;
@@ -149,6 +150,7 @@ type ExistingOpmlFeedRow = {
   keep_rules: string | null;
   mark_read_rules: string | null;
   auto_save_rules: string | null;
+  auto_tag_rules: string | null;
   hide_globally: number | null;
   blogroll_url: string | null;
   error_count: number | null;
@@ -475,6 +477,10 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
     feed.auto_save_rules,
   );
   attrs.push(`fmmAutoSaveRules="${escapeXml(normalizedAutoSaveRules)}"`);
+  const normalizedAutoTagRules = normalizeFeedFilterRulesText(
+    feed.auto_tag_rules,
+  );
+  attrs.push(`fmmAutoTagRules="${escapeXml(normalizedAutoTagRules)}"`);
   if (feed.blogroll_url && feed.blogroll_url.trim()) {
     const safeBlogrollUrl = normalizePublicBlogrollUrl(feed.blogroll_url);
     if (safeBlogrollUrl) {
@@ -585,7 +591,7 @@ export function exportOpml(options: OpmlExportOptions = {}): string {
               source_metadata, enabled, use_proxy, fetch_full_text,
               css_selector, remove_selector, auth_username, user_agent, open_mode,
               dedup_strategy, poll_interval_mins, auto_mark_read_days, custom_title, block_rules,
-              keep_rules, mark_read_rules, auto_save_rules, hide_globally,
+              keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules, hide_globally,
               blogroll_url, poll_suspended_reason, redirected_from_url
        FROM feeds
        ${whereSql}
@@ -609,7 +615,7 @@ export function exportOpml(options: OpmlExportOptions = {}): string {
   });
 
   let xml = `<?xml version="1.0" encoding="UTF-8"?>
-<opml version="1.0">
+<opml version="1.0" xmlns:frss="https://freshrss.org/opml">
 <head><title>Feed Me Maybe Export</title></head>
 <body>\n`;
 
@@ -684,6 +690,7 @@ export interface OpmlOutline {
   fmmKeepRules?: string;
   fmmMarkReadRules?: string;
   fmmAutoSaveRules?: string;
+  fmmAutoTagRules?: string;
   fmmHideGlobally?: string;
   fmmBlogrollUrl?: string;
   fmmSuspendedReason?: string;
@@ -1258,6 +1265,7 @@ export function parseOpml(xml: string): OpmlOutline[] {
         const fmmKeepRules = getAttr(child, 'fmmKeepRules');
         const fmmMarkReadRules = getAttr(child, 'fmmMarkReadRules');
         const fmmAutoSaveRules = getAttr(child, 'fmmAutoSaveRules');
+        const fmmAutoTagRules = getAttr(child, 'fmmAutoTagRules');
         const fmmHideGlobally = getAttr(child, 'fmmHideGlobally');
         const fmmBlogrollUrl = getAttr(child, 'fmmBlogrollUrl');
         const fmmSuspendedReason = getAttr(child, 'fmmSuspendedReason');
@@ -1313,6 +1321,7 @@ export function parseOpml(xml: string): OpmlOutline[] {
           ...(fmmKeepRules !== undefined ? { fmmKeepRules } : {}),
           ...(fmmMarkReadRules !== undefined ? { fmmMarkReadRules } : {}),
           ...(fmmAutoSaveRules !== undefined ? { fmmAutoSaveRules } : {}),
+          ...(fmmAutoTagRules !== undefined ? { fmmAutoTagRules } : {}),
           ...(fmmHideGlobally !== undefined ? { fmmHideGlobally } : {}),
           ...(fmmBlogrollUrl !== undefined ? { fmmBlogrollUrl } : {}),
           ...(fmmSuspendedReason !== undefined ? { fmmSuspendedReason } : {}),
@@ -1997,7 +2006,7 @@ export function importOpml(
             fetch_full_text, css_selector, auth_username, auth_password,
             cookie_header, custom_headers, user_agent, remove_selector, open_mode,
             dedup_strategy, poll_interval_mins, auto_mark_read_days, block_rules, keep_rules,
-            mark_read_rules, auto_save_rules, hide_globally, blogroll_url,
+            mark_read_rules, auto_save_rules, auto_tag_rules, hide_globally, blogroll_url,
             error_count, last_error, last_http_status, last_fetch_status,
             poll_suspended_reason, redirected_from_url, updated_at, rowid AS _order
      FROM feeds
@@ -2010,10 +2019,10 @@ export function importOpml(
       fetch_full_text, css_selector, remove_selector,
       auth_username, auth_password, cookie_header, user_agent,
       open_mode, dedup_strategy, custom_title, poll_interval_mins, auto_mark_read_days,
-      block_rules, keep_rules, mark_read_rules, auto_save_rules,
+      block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules,
       hide_globally, blogroll_url, poll_suspended_reason,
       redirected_from_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const updateStmtCache = new Map<string, Database.Statement>();
   const getUpdateFeedStmt = (updatesSql: string): Database.Statement => {
@@ -2462,10 +2471,12 @@ export function importOpml(
             const existingKeepRules = existing.keep_rules ?? '';
             const existingMarkReadRules = existing.mark_read_rules ?? '';
             const existingAutoSaveRules = existing.auto_save_rules ?? '';
+            const existingAutoTagRules = existing.auto_tag_rules ?? '';
             let nextBlockRules = existingBlockRules;
             let nextKeepRules = existingKeepRules;
             let nextMarkReadRules = existingMarkReadRules;
             let nextAutoSaveRules = existingAutoSaveRules;
+            let nextAutoTagRules = existingAutoTagRules;
             let filterRulesWarning: string | null = null;
             const filterRulesBody: Record<string, unknown> = {};
             if (outline.fmmBlockRules !== undefined) {
@@ -2484,11 +2495,15 @@ export function importOpml(
             if (outline.fmmAutoSaveRules !== undefined) {
               filterRulesBody.auto_save_rules = outline.fmmAutoSaveRules;
             }
+            if (outline.fmmAutoTagRules !== undefined) {
+              filterRulesBody.auto_tag_rules = outline.fmmAutoTagRules;
+            }
             if (
               filterRulesBody.block_rules !== undefined ||
               filterRulesBody.keep_rules !== undefined ||
               filterRulesBody.mark_read_rules !== undefined ||
-              filterRulesBody.auto_save_rules !== undefined
+              filterRulesBody.auto_save_rules !== undefined ||
+              filterRulesBody.auto_tag_rules !== undefined
             ) {
               const parsedFilterRules = parseFeedFilterRulesFields(
                 filterRulesBody,
@@ -2497,6 +2512,7 @@ export function importOpml(
                   keepRules: existingKeepRules,
                   markReadRules: existingMarkReadRules,
                   autoSaveRules: existingAutoSaveRules,
+                  autoTagRules: existingAutoTagRules,
                 },
               );
               if (parsedFilterRules.valid) {
@@ -2504,6 +2520,7 @@ export function importOpml(
                 nextKeepRules = parsedFilterRules.keepRules;
                 nextMarkReadRules = parsedFilterRules.markReadRules;
                 nextAutoSaveRules = parsedFilterRules.autoSaveRules;
+                nextAutoTagRules = parsedFilterRules.autoTagRules;
               } else {
                 filterRulesWarning = `Ignored invalid filter rules for ${redactUrlCredentials(outline.text || outline.xmlUrl || '')}: ${parsedFilterRules.error}`;
               }
@@ -2782,6 +2799,10 @@ export function importOpml(
               updates.push('auto_save_rules = ?');
               values.push(nextAutoSaveRules);
             }
+            if (nextAutoTagRules !== existingAutoTagRules) {
+              updates.push('auto_tag_rules = ?');
+              values.push(nextAutoTagRules);
+            }
             if (nextHideGlobally !== existingHideGlobally) {
               updates.push('hide_globally = ?');
               values.push(nextHideGlobally);
@@ -2917,6 +2938,7 @@ export function importOpml(
               keep_rules: nextKeepRules,
               mark_read_rules: nextMarkReadRules,
               auto_save_rules: nextAutoSaveRules,
+              auto_tag_rules: nextAutoTagRules,
               hide_globally: nextHideGlobally,
               blogroll_url: nextBlogrollUrl,
               error_count: nextErrorCount,
@@ -3026,12 +3048,14 @@ export function importOpml(
           let keepRules = '';
           let markReadRules = '';
           let autoSaveRules = '';
+          let autoTagRules = '';
           let filterRulesWarning: string | null = null;
           if (
             outline.fmmBlockRules !== undefined ||
             outline.fmmKeepRules !== undefined ||
             outline.fmmMarkReadRules !== undefined ||
-            outline.fmmAutoSaveRules !== undefined
+            outline.fmmAutoSaveRules !== undefined ||
+            outline.fmmAutoTagRules !== undefined
           ) {
             const parsedFilterRules = parseFeedFilterRulesFields(
               {
@@ -3047,12 +3071,16 @@ export function importOpml(
                 ...(outline.fmmAutoSaveRules !== undefined
                   ? { auto_save_rules: outline.fmmAutoSaveRules }
                   : {}),
+                ...(outline.fmmAutoTagRules !== undefined
+                  ? { auto_tag_rules: outline.fmmAutoTagRules }
+                  : {}),
               },
               {
                 blockRules: '',
                 keepRules: '',
                 markReadRules: '',
                 autoSaveRules: '',
+                autoTagRules: '',
               },
             );
             if (parsedFilterRules.valid) {
@@ -3060,6 +3088,7 @@ export function importOpml(
               keepRules = parsedFilterRules.keepRules;
               markReadRules = parsedFilterRules.markReadRules;
               autoSaveRules = parsedFilterRules.autoSaveRules;
+              autoTagRules = parsedFilterRules.autoTagRules;
             } else {
               filterRulesWarning = `Ignored invalid filter rules for ${redactUrlCredentials(outline.text || outline.xmlUrl || '')}: ${parsedFilterRules.error}`;
             }
@@ -3136,6 +3165,7 @@ export function importOpml(
               keepRules,
               markReadRules,
               autoSaveRules,
+              autoTagRules,
               hideGlobally,
               initialBlogrollUrl,
               initialSuspendedReason,
@@ -3174,6 +3204,7 @@ export function importOpml(
             keep_rules: keepRules,
             mark_read_rules: markReadRules,
             auto_save_rules: autoSaveRules,
+            auto_tag_rules: autoTagRules,
             hide_globally: hideGlobally ? 1 : 0,
             blogroll_url: initialBlogrollUrl,
             error_count: 0,
@@ -3372,6 +3403,7 @@ export function importOpml(
         (final.keep_rules ?? '') !== (initial.keep_rules ?? '') ||
         (final.mark_read_rules ?? '') !== (initial.mark_read_rules ?? '') ||
         (final.auto_save_rules ?? '') !== (initial.auto_save_rules ?? '') ||
+        (final.auto_tag_rules ?? '') !== (initial.auto_tag_rules ?? '') ||
         (final.hide_globally ? 1 : 0) !== (initial.hide_globally ? 1 : 0) ||
         (final.blogroll_url?.trim() || null) !==
           (initial.blogroll_url?.trim() || null);

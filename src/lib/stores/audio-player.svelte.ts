@@ -1,5 +1,6 @@
 import {
   clearEnclosureResumePosition,
+  ENCLOSURE_QUEUE_STORAGE_KEY,
   ENCLOSURE_PLAYBACK_RATES,
   ENCLOSURE_QUEUE_MAX_ENTRIES,
   ENCLOSURE_RESUME_SAVE_INTERVAL_MS,
@@ -260,6 +261,28 @@ registerPlaybackSource('audio', {
   },
 });
 
+// Module-level so these apply even while the mini-player is not mounted.
+if (
+  typeof window !== 'undefined' &&
+  typeof window.addEventListener === 'function'
+) {
+  // Another tab changed the queue (key is null when storage was cleared).
+  window.addEventListener('storage', (event: StorageEvent) => {
+    if (event.key !== null && event.key !== ENCLOSURE_QUEUE_STORAGE_KEY) return;
+    state.queue = readEnclosureAudioQueue(storageOverride);
+    if (state.track) {
+      syncAudioMediaSession();
+    }
+  });
+  // Dispatched on logout; queued podcast URLs can contain private tokens.
+  window.addEventListener('feed-me-maybe:private-data-cleared', () => {
+    state.queue = [];
+    if (state.track) {
+      syncAudioMediaSession();
+    }
+  });
+}
+
 export function formatAudioTime(seconds: number | null | undefined): string {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
     return '0:00';
@@ -385,6 +408,8 @@ export async function playAudio(): Promise<void> {
     syncAudioMediaSession();
     return;
   }
+  // A playing episode must not also wait in Up Next.
+  removeQueuedAudioTrack(state.track.articleId, state.track.enclosureUrl);
   if (!audioEl) {
     notifyPlaybackStarted('audio');
     state.isPlaying = true;
@@ -590,6 +615,8 @@ export function enqueueAudioTrack(
   const normalized = normalizeQueuedTrack(track);
   if (!normalized) return;
   const targetKey = getTrackKey(normalized);
+  // The loaded episode is only worth queueing (to replay) once it has ended.
+  if (targetKey === getTrackKey(state.track) && !audioEl?.ended) return;
   const filtered = state.queue.filter(
     (item) => getTrackKey(item) !== targetKey,
   );
@@ -788,7 +815,6 @@ export function handleAudioEndedEvent(): void {
   clearEnclosureResumePosition(track.articleId, storageOverride);
   state.resumeVersion += 1;
   lastResumeSavedAt = Date.now();
-  resumeRestoredTrackKey = null;
   if (state.queue.length > 0) {
     void playNextQueuedAudio();
     return;

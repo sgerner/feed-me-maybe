@@ -1,5 +1,40 @@
+<script module lang="ts">
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
+  type NoteVersion = { note: string; updatedAt: string | null };
+
+  // In-memory only, so they survive article switches and leaving the reader.
+  // Text the server has not confirmed yet, by article id.
+  const unsavedDrafts = new SvelteMap<string, string>();
+  // The last save per article, plus the versions it replaced, so stale
+  // article data cannot bring an old note back.
+  const savedVersions = new SvelteMap<
+    string,
+    { latest: NoteVersion; replaced: Set<string> }
+  >();
+
+  const versionKey = (version: NoteVersion): string =>
+    JSON.stringify([version.note, version.updatedAt]);
+
+  export function resetArticleNoteMemory(): void {
+    unsavedDrafts.clear();
+    savedVersions.clear();
+  }
+
+  // Dispatched on logout; drafts must not reach the next account.
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+  ) {
+    window.addEventListener(
+      'feed-me-maybe:private-data-cleared',
+      resetArticleNoteMemory,
+    );
+  }
+</script>
+
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { slide } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
@@ -15,29 +50,23 @@
 
   let {
     articleId,
-    note = '',
+    note = undefined,
     noteUpdatedAt = null,
     disabled = false,
-    onNoteChange = undefined,
   }: {
     articleId: string;
+    /** `undefined` means the stored note is unknown (offline snapshot). */
     note?: string;
     noteUpdatedAt?: string | null;
     disabled?: boolean;
-    onNoteChange?: (
-      articleId: string,
-      nextNote: string,
-      nextNoteUpdatedAt: string | null,
-    ) => void;
   } = $props();
 
-  let savedNote = $state(untrack(() => normalizeArticleNote(note)));
-  let savedUpdatedAt = $state<string | null>(
-    untrack(() => noteUpdatedAt ?? null),
-  );
-  let draft = $state(untrack(() => normalizeArticleNote(note)));
-  let expanded = $state(untrack(() => normalizeArticleNote(note).length > 0));
-  let saving = $state(false);
+  let known = $state(false);
+  let savedNote = $state('');
+  let savedUpdatedAt = $state<string | null>(null);
+  let draft = $state('');
+  let expanded = $state(false);
+  const inFlight = new SvelteSet<string>();
   let statusMessage = $state('');
   let errorMessage = $state('');
   let browserOffline = $state(
@@ -45,9 +74,11 @@
   );
   let containerEl = $state<HTMLElement | null>(null);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
-  let lastArticleId = untrack(() => articleId);
+  let lastArticleId = '';
 
-  const isDisabled = $derived(disabled || browserOffline);
+  const offline = $derived(disabled || browserOffline);
+  const isDisabled = $derived(offline || !known);
+  const saving = $derived(inFlight.has(articleId));
   const normalizedDraft = $derived(normalizeArticleNote(draft));
   const hasUnsavedChanges = $derived(normalizedDraft !== savedNote);
   const remainingChars = $derived(
@@ -60,21 +91,80 @@
   const canClear = $derived(
     !isDisabled && !saving && (savedNote.length > 0 || draft.trim().length > 0),
   );
-  const toggleDisabled = $derived(isDisabled && savedNote.length === 0);
+  const toggleDisabled = $derived(
+    isDisabled && savedNote.length === 0 && draft.length === 0,
+  );
+
+  /** The note as the user currently sees it, saved or not. */
+  export function currentNote(): string {
+    return normalizedDraft;
+  }
+
+  function resolveIncoming(id: string): NoteVersion {
+    const incoming = {
+      note: normalizeArticleNote(note ?? ''),
+      updatedAt: noteUpdatedAt ?? null,
+    };
+    const record = savedVersions.get(id);
+    return record?.replaced.has(versionKey(incoming))
+      ? record.latest
+      : incoming;
+  }
+
+  function loadArticle(id: string): void {
+    lastArticleId = id;
+    known = note !== undefined;
+    const version = known ? resolveIncoming(id) : { note: '', updatedAt: null };
+    savedNote = version.note;
+    savedUpdatedAt = version.updatedAt;
+    draft = unsavedDrafts.get(id) ?? version.note;
+    expanded = draft.length > 0;
+    statusMessage = '';
+    errorMessage = '';
+  }
+
+  /** Newer data for the article on screen: adopt it unless the draft is dirty. */
+  function adoptIncoming(): void {
+    const version = resolveIncoming(articleId);
+    const clean = normalizeArticleNote(draft) === savedNote;
+    if (version.note && !savedNote) expanded = true;
+    known = true;
+    savedNote = version.note;
+    savedUpdatedAt = version.updatedAt;
+    if (clean) draft = version.note;
+  }
+
+  /** Keep, and try to save, the draft of the article being left. */
+  function leaveArticle(): void {
+    // An unknown note must never be overwritten without the user seeing it.
+    if (!known) return;
+    const id = lastArticleId;
+    if (normalizeArticleNote(draft) === savedNote && !inFlight.has(id)) {
+      unsavedDrafts.delete(id);
+      return;
+    }
+    unsavedDrafts.set(id, draft);
+    void persistNote(id, draft, {
+      note: savedNote,
+      updatedAt: savedUpdatedAt,
+    });
+  }
+
+  untrack(() => loadArticle(articleId));
+  onDestroy(leaveArticle);
 
   $effect(() => {
     const incomingId = articleId;
-    if (incomingId !== lastArticleId) {
-      lastArticleId = incomingId;
-      const incomingNote = normalizeArticleNote(note);
-      savedNote = incomingNote;
-      savedUpdatedAt = noteUpdatedAt ?? null;
-      draft = incomingNote;
-      expanded = incomingNote.length > 0;
-      saving = false;
-      statusMessage = '';
-      errorMessage = '';
-    }
+    const incomingNote = note;
+    void noteUpdatedAt;
+    untrack(() => {
+      if (incomingId !== lastArticleId) {
+        leaveArticle();
+        loadArticle(incomingId);
+      } else if (incomingNote !== undefined) {
+        adoptIncoming();
+      }
+    });
   });
 
   $effect(() => {
@@ -113,84 +203,111 @@
     }
   }
 
-  async function persistNote(rawValue: string): Promise<void> {
-    if (isDisabled || checkOffline() || saving) return;
+  async function persistNote(
+    id: string,
+    rawValue: string,
+    base: NoteVersion,
+  ): Promise<void> {
+    if (checkOffline() || inFlight.has(id)) return;
+    const isCurrent = () => articleId === id;
+
+    const fail = (message: string) => {
+      if (isCurrent()) {
+        errorMessage = message;
+        statusMessage = '';
+        addToast(message, 'error');
+      } else {
+        addToast(`${message}. Reopen that article to retry.`, 'error');
+      }
+    };
 
     const validated = validateArticleNote(rawValue);
     if (!validated.ok) {
-      errorMessage = validated.error;
-      statusMessage = '';
+      fail(validated.error);
+      return;
+    }
+    const value = validated.value;
+
+    if (value === base.note) {
+      unsavedDrafts.delete(id);
+      if (isCurrent()) {
+        draft = value;
+        errorMessage = '';
+      }
       return;
     }
 
-    if (validated.value === savedNote) {
-      draft = validated.value;
+    inFlight.add(id);
+    unsavedDrafts.set(id, value);
+    if (isCurrent()) {
       errorMessage = '';
-      return;
+      statusMessage = 'Saving…';
     }
 
-    const requestArticleId = articleId;
-    saving = true;
-    errorMessage = '';
-    statusMessage = 'Saving…';
-
+    let saved: NoteVersion;
     try {
       const res = await fetchWithCsrf(
-        `/api/articles/${encodeURIComponent(requestArticleId)}/note`,
+        `/api/articles/${encodeURIComponent(id)}/note`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ note: validated.value }),
+          body: JSON.stringify({ note: value }),
         },
       );
       const payload = (await res.json().catch(() => ({}))) as {
-        articleId?: string;
         note?: string;
         noteUpdatedAt?: string | null;
         error?: string;
       };
 
-      if (articleId !== requestArticleId) {
-        return;
-      }
-
       if (!res.ok) {
         if (res.status === 401) {
           markSessionExpired();
         }
-        const message = payload.error || 'Failed to save article note';
-        errorMessage = message;
-        statusMessage = '';
-        addToast(message, 'error');
+        fail(payload.error || 'Failed to save article note');
         return;
       }
 
       clearSessionExpired();
-      const nextNote =
-        typeof payload.note === 'string' ? payload.note : validated.value;
-      const nextUpdatedAt =
-        typeof payload.noteUpdatedAt === 'string' && payload.noteUpdatedAt
-          ? payload.noteUpdatedAt
-          : null;
-
-      savedNote = nextNote;
-      savedUpdatedAt = nextUpdatedAt;
-      draft = nextNote;
-      errorMessage = '';
-      statusMessage = nextNote ? 'Saved' : 'Note cleared';
-      onNoteChange?.(requestArticleId, nextNote, nextUpdatedAt);
+      saved = {
+        note: typeof payload.note === 'string' ? payload.note : value,
+        updatedAt: payload.noteUpdatedAt || null,
+      };
     } catch {
-      if (articleId === requestArticleId) {
-        const message = 'Failed to save article note';
-        errorMessage = message;
-        statusMessage = '';
-        addToast(message, 'error');
-      }
+      fail('Failed to save article note');
+      return;
     } finally {
-      if (articleId === requestArticleId) {
-        saving = false;
-      }
+      inFlight.delete(id);
     }
+
+    const replaced = savedVersions.get(id)?.replaced ?? new SvelteSet<string>();
+    replaced.add(versionKey(base));
+    replaced.delete(versionKey(saved));
+    savedVersions.set(id, { latest: saved, replaced });
+
+    // A newer draft may have been stashed while this request was running.
+    const pending = unsavedDrafts.get(id);
+    if (pending === value) unsavedDrafts.delete(id);
+
+    if (isCurrent()) {
+      // Never replace text typed during the save.
+      const untouched = normalizeArticleNote(draft) === value;
+      savedNote = saved.note;
+      savedUpdatedAt = saved.updatedAt;
+      if (untouched) draft = saved.note;
+      errorMessage = '';
+      statusMessage = !untouched ? '' : saved.note ? 'Saved' : 'Note cleared';
+    } else if (pending !== undefined && pending !== value) {
+      void persistNote(id, pending, saved);
+    }
+  }
+
+  function saveDraft(value: string): void {
+    if (isDisabled) return;
+    void persistNote(articleId, value, {
+      note: savedNote,
+      updatedAt: savedUpdatedAt,
+    });
   }
 
   function handleClear(): void {
@@ -201,14 +318,14 @@
       statusMessage = '';
       return;
     }
-    void persistNote('');
+    saveDraft('');
   }
 
   function handleKeydown(event: KeyboardEvent): void {
     event.stopPropagation();
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && canSave) {
       event.preventDefault();
-      void persistNote(draft);
+      saveDraft(draft);
     }
   }
 
@@ -223,7 +340,7 @@
       return;
     }
     if (canSave) {
-      void persistNote(draft);
+      saveDraft(draft);
     }
   }
 </script>
@@ -239,7 +356,11 @@
     aria-expanded={expanded}
     aria-controls={`article-note-panel-${articleId}`}
     disabled={toggleDisabled}
-    title={toggleDisabled ? 'Article notes are unavailable offline' : undefined}
+    title={!toggleDisabled
+      ? undefined
+      : offline
+        ? 'Article notes are unavailable offline'
+        : 'This article note has not loaded'}
     class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-[var(--fmm-ink-secondary)] transition-colors hover:bg-[var(--fmm-surface-hover)] hover:text-[var(--fmm-ink)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--fmm-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50"
     onclick={() => void toggleExpanded()}
   >
@@ -266,8 +387,10 @@
       {/if}
     </span>
     <span class="shrink-0 text-[11px] font-normal text-[var(--fmm-ink-muted)]">
-      {#if isDisabled}
+      {#if offline}
         Offline
+      {:else if !known}
+        Unavailable
       {:else if saving}
         Saving…
       {:else if hasUnsavedChanges}
@@ -293,8 +416,10 @@
         aria-label="Article note"
         rows="3"
         maxlength={MAX_ARTICLE_NOTE_LENGTH}
-        disabled={isDisabled || saving}
-        placeholder="Write a summary or takeaway for this article…"
+        disabled={isDisabled}
+        placeholder={known
+          ? 'Write a summary or takeaway for this article…'
+          : 'This note has not loaded'}
         bind:value={draft}
         oninput={() => {
           errorMessage = '';
@@ -354,6 +479,7 @@
               type="button"
               data-article-note-clear
               disabled={!canClear}
+              onmousedown={(event) => event.preventDefault()}
               class="fmm-chip h-7 justify-center px-2.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40"
               onclick={handleClear}
             >
@@ -364,8 +490,9 @@
             type="button"
             data-article-note-save
             disabled={!canSave}
+            onmousedown={(event) => event.preventDefault()}
             class="inline-flex h-7 items-center justify-center border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-2.5 text-xs font-medium text-[var(--fmm-accent-fg)] transition-colors hover:bg-[var(--fmm-surface-hover)] disabled:cursor-not-allowed disabled:opacity-40"
-            onclick={() => void persistNote(draft)}
+            onclick={() => saveDraft(draft)}
           >
             {saving ? 'Saving…' : 'Save note'}
           </button>

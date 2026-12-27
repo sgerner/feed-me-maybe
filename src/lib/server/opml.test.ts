@@ -10555,4 +10555,88 @@ describe('previewOpml and selective importOpml', () => {
     expect(updated.updated).toBe(1);
     expect(getStrategy('https://dedup-frss-id.example/rss.xml')).toBe('url');
   });
+
+  it('declares the frss namespace so exports are well-formed XML', () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    importOpml(
+      '<opml><body><outline text="NS" xmlUrl="https://ns.example/rss.xml" fmmDedupStrategy="url"/></body></opml>',
+    );
+
+    // linkedom is not namespace-strict, so check the prefix bindings directly.
+    const exported = exportOpml();
+    const prefixes = new Set(
+      Array.from(exported.matchAll(/\s([a-z]+):[\w.-]+="/gi), (m) => m[1]),
+    );
+    prefixes.delete('xmlns');
+    expect([...prefixes]).toEqual(['frss']);
+    expect(exported).toMatch(
+      /<opml [^>]*xmlns:frss="https:\/\/freshrss\.org\/opml"/,
+    );
+  });
+
+  it('round-trips fmmAutoTagRules through both import paths', () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    const feedUrl = 'https://auto-tag.example/rss.xml';
+    const rules = 'news <= title:foo\nci <= title:"a" & <b>';
+    const getRules = () =>
+      db
+        .prepare('SELECT auto_tag_rules FROM feeds WHERE url = ?')
+        .pluck()
+        .get(feedUrl);
+    importOpml(
+      `<opml><body><outline text="Tags" xmlUrl="${feedUrl}"/></body></opml>`,
+    );
+    db.prepare('UPDATE feeds SET auto_tag_rules = ?').run(rules);
+
+    const exported = exportOpml();
+    expect(exported).toContain(
+      'fmmAutoTagRules="news &lt;= title:foo&#10;ci &lt;= title:&quot;a&quot; &amp; &lt;b&gt;"',
+    );
+
+    // New feed
+    db.prepare('DELETE FROM feeds').run();
+    expect(importOpml(exported).added).toBe(1);
+    expect(getRules()).toBe(rules);
+    expect(importOpml(exported).unchanged).toBe(1);
+
+    // Existing feed
+    db.prepare("UPDATE feeds SET auto_tag_rules = ''").run();
+    expect(importOpml(exported).updated).toBe(1);
+    expect(getRules()).toBe(rules);
+
+    // Absent preserves, invalid warns and preserves, blank clears
+    const withAttr = (attr: string) =>
+      importOpml(
+        `<opml><body><outline text="Tags" xmlUrl="${feedUrl}" ${attr}/></body></opml>`,
+      );
+    withAttr('');
+    expect(getRules()).toBe(rules);
+    expect(withAttr('fmmAutoTagRules="nope"').warnings?.join()).toContain(
+      'Auto-tag rule on line 1',
+    );
+    expect(getRules()).toBe(rules);
+    expect(withAttr('fmmAutoTagRules=""').updated).toBe(1);
+    expect(getRules()).toBe('');
+  });
+
+  it('counts stored auto_tag_rules against the combined rule budget on import', () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    const feedUrl = 'https://auto-tag-budget.example/rss.xml';
+    importOpml(
+      `<opml><body><outline text="Budget" xmlUrl="${feedUrl}"/></body></opml>`,
+    );
+    db.prepare('UPDATE feeds SET auto_tag_rules = ?').run(
+      `news <= title:${'a'.repeat(3000)}`,
+    );
+
+    const result = importOpml(
+      `<opml><body><outline text="Budget" xmlUrl="${feedUrl}" fmmBlockRules="title:${'b'.repeat(1500)}"/></body></opml>`,
+    );
+
+    expect(result.warnings?.join()).toContain('Combined filter rules');
+    expect(db.prepare('SELECT block_rules FROM feeds').pluck().get()).toBe('');
+  });
 });

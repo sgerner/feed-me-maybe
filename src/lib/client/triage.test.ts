@@ -3586,6 +3586,44 @@ describe('executeScopedMarkRead', () => {
     );
   });
 
+  it('executeBatchTriage undo only inverts ids the batch actually changed', async () => {
+    const after = { read: true, saved: false, hidden: false };
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-mixed',
+          changes: [
+            { articleId: 'was-read', changed: false, after },
+            { articleId: 'was-unread', changed: true, after },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: ['was-read', 'was-unread'],
+          conflicts: [],
+        }),
+      );
+    const onUndo = vi.fn();
+
+    await executeBatchTriage({
+      articleIds: ['was-read', 'was-unread'],
+      action: 'read',
+      scope: 'mixed-undo',
+      onUndo,
+    });
+    mocks.applyMutationToCachedArticle.mockClear();
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+
+    expect(mocks.applyMutationToCachedArticle.mock.calls).toEqual([
+      ['mixed-undo', 'was-unread', 'unread'],
+    ]);
+    expect(onUndo).toHaveBeenCalledWith(['was-unread']);
+  });
+
   it('executeBatchTriage chunks >500 IDs for hide/save/unsave/unread/snooze and supports reverse-order undo and partial failure rollback details', async () => {
     const ids = Array.from(
       { length: MAX_ARTICLE_STATE_BATCH_SIZE + 2 },

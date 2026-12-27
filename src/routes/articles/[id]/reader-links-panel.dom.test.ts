@@ -339,7 +339,8 @@ describe('reader collapsible Links panel with one-click page save', () => {
 
       // In-flight saving state
       expect(firstSaveBtn.textContent?.trim()).toBe('Saving...');
-      expect(firstSaveBtn.disabled).toBe(true);
+      expect(firstSaveBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(firstSaveBtn.disabled).toBe(false);
 
       // Resolve HTTP 201 created
       resolveFirstSave!(
@@ -586,5 +587,66 @@ describe('reader collapsible Links panel with one-click page save', () => {
     expect(
       firstRow.querySelector('[data-reader-link-error]')?.textContent?.trim(),
     ).toBe('Saving a web page requires an internet connection.');
+  });
+
+  it('keeps focus on the row, marks the current article saved, and refreshes counts', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async (input: RequestInfo | URL) =>
+          new Response(
+            JSON.stringify(
+              String(input) === '/api/articles/save-url'
+                ? {
+                    article: makeSavedArticlePayload({ id: 'art-links-1' }),
+                    alreadyExisted: true,
+                  }
+                : { ok: true },
+            ),
+            { status: 200 },
+          ),
+      ),
+    );
+    mounted = mount(ArticlePage, {
+      target: domEnv.container,
+      props: { data: makeArticleData() as never },
+    });
+    flushSync();
+    domEnv.container
+      .querySelector<HTMLButtonElement>('[data-reader-links-toggle]')!
+      .click();
+    flushSync();
+    await tick();
+    navMocks.invalidate.mockClear();
+
+    const row = domEnv.container.querySelector('[data-reader-link-row]')!;
+    const button = row.querySelector<HTMLButtonElement>(
+      '[data-reader-link-save]',
+    )!;
+    // linkedom does not track focus.
+    Object.defineProperty(document, 'activeElement', {
+      configurable: true,
+      get: () => button,
+    });
+    const focus = vi.spyOn(
+      domEnv.window.HTMLElement.prototype as unknown as { focus: () => void },
+      'focus',
+    );
+
+    button.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await tick();
+    flushSync();
+
+    expect(focus.mock.contexts).toContain(
+      row.querySelector('[data-reader-link-open-saved]'),
+    );
+    expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    expect(
+      domEnv.container
+        .querySelector('[aria-label="Save article"]')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+    focus.mockRestore();
   });
 });

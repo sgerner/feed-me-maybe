@@ -13,6 +13,7 @@ import {
   getAudioPlayerState,
   loadAndPlayAudio,
   resetAudioPlayerForTests,
+  type AudioTrack,
 } from '#lib/stores/audio-player.svelte.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 
@@ -450,14 +451,107 @@ describe('AudioMiniPlayer component', () => {
     flushSync();
     expect(getAudioPlayerState().queue).toEqual([]);
 
-    // Escape closes popover
-    env.window.dispatchEvent(
-      new env.window.KeyboardEvent('keydown', { key: 'Escape' }),
-    );
+    // Clearing the queue keeps the popover open; Escape closes it.
+    const escape = new env.window.KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    env.document.body.dispatchEvent(escape);
     flushSync();
+    expect(escape.defaultPrevented).toBe(true);
+    expect(env.document.activeElement).toBe(queueToggle);
     expect(queueToggle.getAttribute('aria-expanded')).toBe('false');
     expect(
       env.container.querySelector('#audio-mini-player-queue-popover'),
     ).toBeNull();
+  });
+
+  const queued: AudioTrack = {
+    articleId: 'q-1',
+    articleTitle: 'Queued Episode',
+    feedTitle: null,
+    enclosureUrl: 'https://cdn.example.com/q1.mp3',
+    durationSeconds: 600,
+  };
+  const find = <T extends Element = HTMLButtonElement>(selector: string) =>
+    env.container.querySelector<T>(selector);
+  function render(offline = false) {
+    mounted = mount(AudioMiniPlayer, {
+      target: env.container,
+      props: { offline },
+    });
+    flushSync();
+  }
+  function pressEscape(prevented = false) {
+    const event = new env.window.KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    if (prevented) event.preventDefault();
+    env.document.body.dispatchEvent(event);
+    flushSync();
+    return event;
+  }
+
+  it('leaves Escape alone when already handled or a modal is open above the popover', () => {
+    enqueueAudioTrack(queued);
+    render();
+    const toggle = find('#audio-mini-player-queue-toggle')!;
+    toggle.click();
+    flushSync();
+
+    pressEscape(true);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+
+    const modal = env.document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    env.document.body.append(modal);
+    expect(pressEscape().defaultPrevented).toBe(false);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+
+    modal.remove();
+    expect(pressEscape().defaultPrevented).toBe(true);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('shows queue controls without a track and keeps the queue reachable after close', async () => {
+    enqueueAudioTrack(queued);
+    render();
+    expect(find('.audio-mini-player-queue-only')).not.toBeNull();
+    expect(find('#audio-mini-player-next')!.disabled).toBe(false);
+    for (const id of ['link', 'toggle', 'seek', 'speed', 'close']) {
+      expect(find(`#audio-mini-player-${id}`)).toBeNull();
+    }
+    find('#audio-mini-player-queue-toggle')!.click();
+    flushSync();
+    expect(find('#audio-mini-player-queue-popover')).not.toBeNull();
+
+    find('#audio-mini-player-next')!.click();
+    await Promise.resolve();
+    flushSync();
+    expect(getAudioPlayerState().track?.articleId).toBe('q-1');
+
+    enqueueAudioTrack({ ...queued, articleId: 'q-2' });
+    flushSync();
+    find('#audio-mini-player-close')!.click();
+    flushSync();
+    expect(getAudioPlayerState().track).toBeNull();
+    expect(find('#audio-mini-player-queue-toggle')).not.toBeNull();
+
+    find('#audio-mini-player-queue-clear')!.click();
+    flushSync();
+    expect(find('#audio-mini-player')).toBeNull();
+  });
+
+  it('disables Next and Play now while offline', () => {
+    enqueueAudioTrack(queued);
+    render(true);
+    expect(find('#audio-mini-player-next')!.disabled).toBe(true);
+    find('#audio-mini-player-queue-toggle')!.click();
+    flushSync();
+    expect(find('[data-queue-play]')!.disabled).toBe(true);
   });
 });

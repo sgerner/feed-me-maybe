@@ -1704,6 +1704,11 @@ export async function executeBatchTriage(options: {
       run: async () => {
         const restoredIds: string[] = [];
         const conflictIds: string[] = [];
+        // The server also reports rows the batch left as they were (e.g. an
+        // already-read cluster sibling). Inverting those would corrupt them.
+        const changedIdSet = new Set(changedArticleIds);
+        const onlyChanged = (ids: string[]): string[] =>
+          ids.filter((id) => changedIdSet.has(id));
 
         try {
           for (let opIdx = 0; opIdx < reversedOpIds.length; opIdx += 1) {
@@ -1745,10 +1750,10 @@ export async function executeBatchTriage(options: {
 
             const outcome = undoTransport.data;
             if (Array.isArray(outcome.restoredArticleIds)) {
-              restoredIds.push(...outcome.restoredArticleIds);
+              restoredIds.push(...onlyChanged(outcome.restoredArticleIds));
             }
             if (Array.isArray(outcome.conflicts)) {
-              conflictIds.push(...outcome.conflicts);
+              conflictIds.push(...onlyChanged(outcome.conflicts));
             }
           }
 

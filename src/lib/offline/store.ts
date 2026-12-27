@@ -302,6 +302,9 @@ interface BrowserStorageHost {
   sessionStorage?: WebStorageLike;
 }
 
+// Mirrors ENCLOSURE_QUEUE_STORAGE_KEY; the service worker cannot import lib/client.
+const ENCLOSURE_QUEUE_KEY = 'fmm:enclosure-queue:v1';
+
 function removeReaderWebStorageEntries(): void {
   const host = globalThis as unknown as BrowserStorageHost;
 
@@ -311,6 +314,7 @@ function removeReaderWebStorageEntries(): void {
     host.localStorage?.removeItem(
       SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY,
     );
+    host.localStorage?.removeItem(ENCLOSURE_QUEUE_KEY);
   } catch {
     // Ignore storage access errors in restricted contexts.
   }

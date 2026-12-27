@@ -764,16 +764,7 @@
   let readerAllTags = $state<string[]>(
     untrack(() => (Array.isArray(pageData.allTags) ? pageData.allTags : [])),
   );
-  let readerArticleNote = $state<string>(
-    untrack(() => (typeof article.note === 'string' ? article.note : '')),
-  );
-  let readerArticleNoteUpdatedAt = $state<string | null>(
-    untrack(() =>
-      typeof article.note_updated_at === 'string' && article.note_updated_at
-        ? article.note_updated_at
-        : null,
-    ),
-  );
+  let noteEditor = $state<ReturnType<typeof ArticleNoteEditor>>();
   let lastTaggedArticleId = untrack(() => article.id);
 
   $effect(() => {
@@ -783,11 +774,6 @@
       readerUserTags = Array.isArray(article.user_tags)
         ? article.user_tags
         : [];
-      readerArticleNote = typeof article.note === 'string' ? article.note : '';
-      readerArticleNoteUpdatedAt =
-        typeof article.note_updated_at === 'string' && article.note_updated_at
-          ? article.note_updated_at
-          : null;
     }
     if (Array.isArray(pageData.allTags)) {
       readerAllTags = pageData.allTags;
@@ -5286,7 +5272,7 @@
       publishedAt: article.published_at,
       canonicalUrl: primaryExternalHref,
       contentSource: activeExportContentSource,
-      note: readerArticleNote,
+      note: noteEditor?.currentNote() ?? article.note ?? '',
       highlights: orderedHighlightsForExport,
     });
   }
@@ -7033,7 +7019,10 @@
     readerLinksButton?.focus({ preventScroll: true });
   }
 
-  async function saveReaderLink(link: ExtractedArticleLink): Promise<void> {
+  async function saveReaderLink(
+    link: ExtractedArticleLink,
+    button: HTMLElement,
+  ): Promise<void> {
     const key = link.normalizedUrl;
     const currentState = linkSaveStates[key];
     if (
@@ -7130,7 +7119,14 @@
         window.dispatchEvent(new CustomEvent(OFFLINE_ARTICLES_CHANGED_EVENT));
       }
 
+      if (!isReaderDestroyed) {
+        if (savedArticle.id === article.id) saved = true;
+        invalidateReaderCounts();
+      }
+
       if (!isReaderDestroyed && article.id === requestArticleId) {
+        const hadFocus = document.activeElement === button;
+        const row = button.closest('li');
         linkSaveStates = {
           ...linkSaveStates,
           [key]: {
@@ -7139,6 +7135,12 @@
             articleTitle: savedArticle.title,
           },
         };
+        if (hadFocus) {
+          await tick();
+          row
+            ?.querySelector<HTMLElement>('[data-reader-link-open-saved]')
+            ?.focus({ preventScroll: true });
+        }
       }
     } catch {
       if (!isReaderDestroyed && article.id === requestArticleId) {
@@ -10432,16 +10434,11 @@
           </div>
           <div class="mt-2.5" data-no-reader-swipe data-tts-ignore>
             <ArticleNoteEditor
+              bind:this={noteEditor}
               articleId={article.id}
-              note={readerArticleNote}
-              noteUpdatedAt={readerArticleNoteUpdatedAt}
+              note={article.note === null ? '' : article.note}
+              noteUpdatedAt={article.note_updated_at}
               disabled={isOfflineReader}
-              onNoteChange={(id, nextNote, nextNoteUpdatedAt) => {
-                if (article.id === id) {
-                  readerArticleNote = nextNote;
-                  readerArticleNoteUpdatedAt = nextNoteUpdatedAt;
-                }
-              }}
             />
           </div>
         </div>
@@ -11039,11 +11036,12 @@
                         <button
                           type="button"
                           data-reader-link-save
-                          disabled={saveState?.kind === 'saving'}
+                          aria-disabled={saveState?.kind === 'saving'}
                           aria-busy={saveState?.kind === 'saving'}
-                          class="btn btn-sm border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] disabled:opacity-60"
+                          class="btn btn-sm border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] aria-disabled:opacity-60"
                           style="border-color: var(--fmm-rule); color: var(--fmm-ink-secondary); border-radius: 0;"
-                          onclick={() => void saveReaderLink(link)}
+                          onclick={(event) =>
+                            void saveReaderLink(link, event.currentTarget)}
                         >
                           {saveState?.kind === 'saving'
                             ? 'Saving...'
