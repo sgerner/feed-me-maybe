@@ -129,6 +129,7 @@ import {
   refreshOfflineArticleBodies,
   syncOfflineFeedAction,
   syncOfflineFeedUpdates,
+  updateCachedArticleSnoozedUntil,
 } from './store';
 import type { CachedArticle, OfflineJsonValue, OfflineMutation } from './types';
 
@@ -10303,6 +10304,97 @@ describe('offline article cache', () => {
       const afterClear = await getCachedArticleById('reader', 'art-tags-sync');
       expect(afterClear?.user_tags).toEqual([]);
       expect(afterClear?.updatedAt).toBe(15_000);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('normalizes snoozed_until, detects diffs, excludes actively snoozed unread items from storage summary, and patches via updateCachedArticleSnoozedUntil', async () => {
+    const baseNow = 1_750_000_000_000;
+    const futureSnooze = baseNow + 3_600_000;
+    const pastSnooze = baseNow - 60_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+
+    try {
+      await activateOfflineUser('reader');
+      await cacheArticles('reader', [
+        {
+          id: 'art-snooze-active',
+          url: 'https://example.com/snooze-active',
+          title: 'Active Snooze',
+          read: false,
+          saved: false,
+          hidden: false,
+          feed_enabled: true,
+          snoozed_until: futureSnooze,
+        },
+        {
+          id: 'art-snooze-expired',
+          url: 'https://example.com/snooze-expired',
+          title: 'Expired Snooze',
+          read: false,
+          saved: false,
+          hidden: false,
+          feed_enabled: true,
+          snoozed_until: pastSnooze,
+        },
+        {
+          id: 'art-snooze-nan',
+          url: 'https://example.com/snooze-nan',
+          title: 'Invalid Snooze',
+          read: false,
+          saved: false,
+          hidden: false,
+          feed_enabled: true,
+          snoozed_until: Number.NaN,
+        },
+      ]);
+
+      expect(
+        (await getCachedArticleById('reader', 'art-snooze-active'))
+          ?.snoozed_until,
+      ).toBe(futureSnooze);
+      expect(
+        (await getCachedArticleById('reader', 'art-snooze-nan'))?.snoozed_until,
+      ).toBeNull();
+
+      // Actively snoozed article is excluded from unread count; expired and null are counted.
+      const summaryBefore = await getOfflineStorageSummary('reader');
+      expect(summaryBefore.unreadArticleCount).toBe(2);
+
+      // Patching snoozed_until to null immediately includes it in unread counts and updates updatedAt.
+      nowSpy.mockReturnValue(baseNow + 1_000);
+      await updateCachedArticleSnoozedUntil(
+        'reader',
+        ['art-snooze-active'],
+        null,
+      );
+      const afterUnsnooze = await getCachedArticleById(
+        'reader',
+        'art-snooze-active',
+      );
+      expect(afterUnsnooze?.snoozed_until).toBeNull();
+      expect(afterUnsnooze?.updatedAt).toBe(baseNow + 1_000);
+      expect(
+        (await getOfflineStorageSummary('reader')).unreadArticleCount,
+      ).toBe(3);
+
+      // Patching snoozed_until to a future timestamp immediately removes it from unread counts.
+      nowSpy.mockReturnValue(baseNow + 2_000);
+      await updateCachedArticleSnoozedUntil(
+        'reader',
+        ['art-snooze-active'],
+        futureSnooze,
+      );
+      const afterResnooze = await getCachedArticleById(
+        'reader',
+        'art-snooze-active',
+      );
+      expect(afterResnooze?.snoozed_until).toBe(futureSnooze);
+      expect(afterResnooze?.updatedAt).toBe(baseNow + 2_000);
+      expect(
+        (await getOfflineStorageSummary('reader')).unreadArticleCount,
+      ).toBe(2);
     } finally {
       vi.restoreAllMocks();
     }

@@ -319,4 +319,139 @@ describe('article snooze UI (Snoozed view and card overflow menu)', () => {
 
     await unmount(component);
   });
+
+  it('appends ?from=/snoozed to article links, hands keyboard focus across rows to empty state on unsnooze, renders offlineFallback notice, and enforces 44px coarse-pointer touch targets', async () => {
+    const { readFileSync } = await import('node:fs');
+    const now = Date.now();
+    const soonTs = now + 2 * 60 * 60 * 1000;
+    const laterTs = now + 48 * 60 * 60 * 1000;
+
+    csrfMocks.fetchWithCsrf.mockImplementation(async () =>
+      Response.json({
+        operationId: 'op-unsnooze-focus',
+        changes: [
+          {
+            articleId: 'art-1',
+            action: 'unsnooze',
+            changed: true,
+          },
+        ],
+      }),
+    );
+
+    const component = mount(SnoozedPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [
+            {
+              id: 'art-1',
+              feed_id: 'feed-1',
+              url: 'https://example.com/1',
+              title: 'First Snoozed',
+              author: 'Ada',
+              summary: null,
+              published_at: now - 3600_000,
+              fetched_at: now - 3600_000,
+              read: 0,
+              saved: 0,
+              hidden: 0,
+              snoozed_until: soonTs,
+              reading_time_minutes: 5,
+              feed_title: 'Systems Blog',
+              feed_category: 'Tech',
+              feed_url: 'https://example.com/rss',
+            },
+            {
+              id: 'art-2',
+              feed_id: 'feed-1',
+              url: 'https://example.com/2',
+              title: 'Second Snoozed',
+              author: 'Grace',
+              summary: null,
+              published_at: now - 7200_000,
+              fetched_at: now - 7200_000,
+              read: 0,
+              saved: 0,
+              hidden: 0,
+              snoozed_until: laterTs,
+              reading_time_minutes: 8,
+              feed_title: 'Systems Blog',
+              feed_category: 'Tech',
+              feed_url: 'https://example.com/rss',
+            },
+          ],
+          total: 2,
+          snapshotAt: now,
+        },
+      },
+    });
+    flushSync();
+
+    // Return-path contract: article links include ?from=/snoozed
+    const links = Array.from(env.container.querySelectorAll('h2 a')).map((a) =>
+      a.getAttribute('href'),
+    );
+    expect(links).toEqual([
+      '/articles/art-1?from=/snoozed',
+      '/articles/art-2?from=/snoozed',
+    ]);
+
+    // Keyboard focus handoff: unsnoozing first row moves focus to next row's unsnooze button
+    const firstBtn = env.container.querySelector(
+      '[data-unsnooze-btn="art-1"]',
+    ) as HTMLButtonElement;
+    firstBtn.focus();
+    expect(document.activeElement).toBe(firstBtn);
+    firstBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      const secondBtn = env.container.querySelector(
+        '[data-unsnooze-btn="art-2"]',
+      ) as HTMLButtonElement | null;
+      expect(secondBtn).not.toBeNull();
+      expect(document.activeElement).toBe(secondBtn);
+    });
+
+    // Unsnoozing the last remaining row moves focus to the empty state container
+    const secondBtn = env.container.querySelector(
+      '[data-unsnooze-btn="art-2"]',
+    ) as HTMLButtonElement;
+    secondBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      const emptyEl = env.container.querySelector('[data-snoozed-empty]');
+      expect(emptyEl).not.toBeNull();
+      expect(document.activeElement).toBe(emptyEl);
+    });
+
+    await unmount(component);
+
+    // Offline fallback notice renders when data.offlineFallback is true
+    const offlineComponent = mount(SnoozedPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          total: 0,
+          snapshotAt: now,
+          offlineFallback: true,
+        },
+      },
+    });
+    flushSync();
+    expect(
+      env.container.querySelector('[data-snoozed-offline-notice]')?.textContent,
+    ).toContain('Snoozed articles unavailable offline');
+    await unmount(offlineComponent);
+
+    // Coarse-pointer 44px touch target rule covers [data-unsnooze-btn]
+    const appCss = readFileSync('src/app.css', 'utf8');
+    const coarseMatch = appCss.match(
+      /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\[data-unsnooze-btn\][\s\S]*?min-width:\s*2\.75rem;[\s\S]*?min-height:\s*2\.75rem;/,
+    );
+    expect(coarseMatch).not.toBeNull();
+  });
 });

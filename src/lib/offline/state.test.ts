@@ -303,6 +303,70 @@ describe('offline article visibility', () => {
     ).toBe(true);
   });
 
+  it('excludes articles with active per-article snoozed_until from visible streams while keeping expired, searchable, history, hidden, and rejected accessible', () => {
+    const now = 1_750_000_000_000;
+    const activeArticleSnoozed = {
+      feed_id: 'feed-1',
+      feed_enabled: true,
+      feed_category: 'Engineering',
+      hidden: false,
+      thumbs_down: false,
+      read: false,
+      saved: false,
+      snoozed_until: now + 60_000,
+    };
+    const expiredArticleSnoozed = {
+      ...activeArticleSnoozed,
+      snoozed_until: now - 1,
+    };
+    const boundaryArticleSnoozed = {
+      ...activeArticleSnoozed,
+      snoozed_until: now,
+    };
+
+    expect(matchesOfflineVisibility(activeArticleSnoozed, { now })).toBe(false);
+    expect(
+      matchesOfflineVisibility(activeArticleSnoozed, {
+        feedId: 'feed-1',
+        now,
+      }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(activeArticleSnoozed, {
+        category: 'Engineering',
+        now,
+      }),
+    ).toBe(false);
+    expect(matchesOfflineVisibility(expiredArticleSnoozed, { now })).toBe(true);
+    expect(matchesOfflineVisibility(boundaryArticleSnoozed, { now })).toBe(
+      true,
+    );
+    expect(
+      matchesOfflineVisibility(activeArticleSnoozed, {
+        filter: 'searchable',
+        now,
+      }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...activeArticleSnoozed, read: true },
+        { filter: 'history', now },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...activeArticleSnoozed, hidden: true },
+        { filter: 'hidden', now },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...activeArticleSnoozed, thumbs_down: true },
+        { filter: 'rejected', now },
+      ),
+    ).toBe(true);
+  });
+
   it('restores hidden and rejected cached articles and coalesces rejection intent', () => {
     const restored = applyMutationToArticle(
       {

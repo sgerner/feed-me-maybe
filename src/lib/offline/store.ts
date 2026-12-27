@@ -1,3 +1,4 @@
+import { isArticleSnoozed } from '#lib/article-snooze.ts';
 import { normalizeCategoryKey } from '#lib/category.ts';
 import { isFeedSnoozed } from '#lib/feed-snooze.ts';
 import {
@@ -1248,6 +1249,7 @@ function hasCachedArticleChanged(
     (previous.feed_enabled ?? null) !== (next.feed_enabled ?? null) ||
     (previous.feed_hide_globally ?? null) !==
       (next.feed_hide_globally ?? null) ||
+    (previous.snoozed_until ?? null) !== (next.snoozed_until ?? null) ||
     (previous.feed_snoozed_until ?? null) !==
       (next.feed_snoozed_until ?? null) ||
     (previous.cleared_at ?? null) !== (next.cleared_at ?? null) ||
@@ -1389,6 +1391,15 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     ...(article.feed_hide_globally !== undefined &&
     article.feed_hide_globally !== null
       ? { feed_hide_globally: Boolean(article.feed_hide_globally) }
+      : {}),
+    ...(article.snoozed_until !== undefined
+      ? {
+          snoozed_until:
+            typeof article.snoozed_until === 'number' &&
+            Number.isFinite(article.snoozed_until)
+              ? article.snoozed_until
+              : null,
+        }
       : {}),
     ...(article.feed_snoozed_until !== undefined
       ? {
@@ -7945,6 +7956,7 @@ export async function getOfflineStorageSummary(
       article.feed_enabled !== 0 &&
       article.feed_hide_globally !== true &&
       article.feed_hide_globally !== 1 &&
+      !isArticleSnoozed(article.snoozed_until, currentTime) &&
       !isFeedSnoozed(article.feed_snoozed_until, currentTime),
   ).length;
   const savedArticleCount = scopedArticles.filter(
@@ -9014,6 +9026,97 @@ export async function reconcileMutedArticlesInCache(
     }
 
     if (changed.size === 0 || generation !== clearGeneration) return;
+
+    let recordsToWrite = [...changed.values()];
+    const protectedTargetKeys = new Set(
+      recordsToWrite.map((article) => article.key),
+    );
+    await withQuotaRecovery(
+      () => putRecords('articles', recordsToWrite),
+      async (pass) => {
+        const eviction = await evictCachedDataForQuotaInternal(scope, pass, {
+          protectedArticleKeys: protectedTargetKeys,
+        });
+        if (!eviction.freed && pass >= MAX_QUOTA_EVICTION_PASSES) {
+          let strippedAny = false;
+          recordsToWrite = recordsToWrite.map((article) => {
+            if (
+              article.saved !== true &&
+              estimateArticleBodyBytes(article) > 0
+            ) {
+              strippedAny = true;
+              return { ...article, content: null };
+            }
+            return article;
+          });
+          return strippedAny;
+        }
+        return eviction.freed;
+      },
+    );
+    notifyOfflineArticlesChanged();
+  });
+}
+
+export async function updateCachedArticleSnoozedUntil(
+  userScope: string,
+  articleIds: readonly string[],
+  snoozedUntil: number | null,
+  expectedGeneration = clearGeneration,
+): Promise<void> {
+  if (expectedGeneration !== clearGeneration || inFlightClears > 0) {
+    return;
+  }
+
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of articleIds) {
+    const trimmed = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    uniqueIds.push(trimmed);
+  }
+  if (uniqueIds.length === 0) return;
+
+  const normalizedSnoozedUntil =
+    typeof snoozedUntil === 'number' && Number.isFinite(snoozedUntil)
+      ? snoozedUntil
+      : null;
+
+  return serialize(async () => {
+    const scope = await resolveWritableScopeInternal(
+      userScope,
+      expectedGeneration,
+    );
+    if (!scope || expectedGeneration !== clearGeneration) return;
+
+    const articles = await getScopedArticles(scope);
+    if (expectedGeneration !== clearGeneration) return;
+
+    const byId = new Map(articles.map((item) => [item.id, item]));
+    const changed = new Map<string, CachedArticle>();
+
+    for (const articleId of uniqueIds) {
+      const original = byId.get(articleId);
+      if (!original) continue;
+
+      const updated = makeCachedArticle(
+        scope,
+        {
+          ...original,
+          snoozed_until: normalizedSnoozedUntil,
+        },
+        original,
+      );
+
+      if (updated === original) {
+        changed.delete(articleId);
+      } else {
+        changed.set(articleId, updated);
+      }
+    }
+
+    if (changed.size === 0 || expectedGeneration !== clearGeneration) return;
 
     let recordsToWrite = [...changed.values()];
     const protectedTargetKeys = new Set(

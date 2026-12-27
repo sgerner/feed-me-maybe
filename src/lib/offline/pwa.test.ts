@@ -4241,6 +4241,71 @@ describe('offline PWA contract', () => {
         ),
       ).toEqual(['/', '/inbox', '/saved', '/digest', '/history']);
     });
+
+    it('renders an offline notice card on /snoozed instead of falling through to the main stream and excludes actively snoozed articles from offline streams', async () => {
+      const futureSnooze = Date.now() + 2 * 60 * 60 * 1000;
+      const pastSnooze = Date.now() - 60_000;
+
+      const snoozedEnv = await bootOfflinePage({
+        pathname: '/snoozed',
+        articles: [
+          {
+            id: 'art-1',
+            title: 'Cached Story Should Not Render On Snoozed Route',
+            read: false,
+            published_at: 1000,
+          },
+        ],
+      });
+
+      expect(snoozedEnv.heading.textContent).toBe(
+        'Snoozed articles unavailable offline',
+      );
+      expect(snoozedEnv.results.querySelectorAll('article')).toHaveLength(0);
+      const notice = snoozedEnv.results.querySelector(
+        '[data-offline-snoozed-notice]',
+      );
+      expect(notice).not.toBeNull();
+      expect(
+        Array.from(notice?.querySelectorAll('a') ?? []).map((a) =>
+          a.getAttribute('href'),
+        ),
+      ).toEqual(['/', '/inbox', '/saved', '/digest', '/history']);
+
+      const streamEnv = await bootOfflinePage({
+        pathname: '/',
+        articles: [
+          {
+            id: 'art-snoozed-future',
+            title: 'Snoozed Until Later',
+            read: false,
+            snoozed_until: futureSnooze,
+            published_at: 3000,
+          },
+          {
+            id: 'art-snoozed-expired',
+            title: 'Expired Snooze Story',
+            read: false,
+            snoozed_until: pastSnooze,
+            published_at: 2000,
+          },
+          {
+            id: 'art-active',
+            title: 'Active Story',
+            read: false,
+            snoozed_until: null,
+            published_at: 1000,
+          },
+        ],
+      });
+
+      const renderedTitles = Array.from(
+        streamEnv.results.querySelectorAll('article h2, article a'),
+      ).map((el) => el.textContent?.trim());
+      expect(renderedTitles).not.toContain('Snoozed Until Later');
+      expect(renderedTitles).toContain('Expired Snooze Story');
+      expect(renderedTitles).toContain('Active Story');
+    });
     it('filters and sorts /history by feedId, normalized category, preset/custom date range, and sort=oldest in static/offline.js', async () => {
       const now = Date.now();
       const dayMs = 86_400_000;

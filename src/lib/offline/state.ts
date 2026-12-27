@@ -1,3 +1,4 @@
+import { isArticleSnoozed } from '#lib/article-snooze.ts';
 import { normalizeCategoryKey } from '#lib/category.ts';
 import { isFeedSnoozed } from '#lib/feed-snooze.ts';
 import type {
@@ -166,6 +167,7 @@ export function matchesOfflineVisibility(
     thumbs_down?: boolean | number | null;
     feed_enabled?: boolean | number | null;
     feed_hide_globally?: boolean | number | null;
+    snoozed_until?: number | null;
     feed_snoozed_until?: number | null;
     feed_category?: string | null;
     cleared_at?: number | null;
@@ -239,6 +241,12 @@ export function matchesOfflineVisibility(
     (article.feed_hide_globally === true ||
       article.feed_hide_globally === 1 ||
       isFeedSnoozed(article.feed_snoozed_until, nowMs))
+  ) {
+    return false;
+  }
+  if (
+    filter !== 'searchable' &&
+    isArticleSnoozed(article.snoozed_until, nowMs)
   ) {
     return false;
   }

@@ -4434,6 +4434,7 @@
     '/recovery': 'Offline recovery',
     '/feeds': 'Feed subscription unavailable offline',
     '/highlights': 'Highlights unavailable offline',
+    '/snoozed': 'Snoozed articles unavailable offline',
   };
   if (heading) {
     heading.textContent = isLoginPath
@@ -4566,6 +4567,12 @@
   function isVisibleInFeed(article, allowHiddenGlobally) {
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
+      return false;
+    if (
+      typeof article.snoozed_until === 'number' &&
+      Number.isFinite(article.snoozed_until) &&
+      article.snoozed_until > Date.now()
+    )
       return false;
     if (
       allowHiddenGlobally !== true &&
@@ -11734,6 +11741,13 @@
             renderOfflineNoticeCard(
               'data-offline-highlights-notice',
               'Reconnect to view highlights.',
+              titles[path] || '',
+              'Reconnect or browse cached views.',
+            );
+          } else if (path === '/snoozed') {
+            renderOfflineNoticeCard(
+              'data-offline-snoozed-notice',
+              'Reconnect to view snoozed articles.',
               titles[path] || '',
               'Reconnect or browse cached views.',
             );

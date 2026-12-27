@@ -55,6 +55,7 @@ export {
   shouldSkipWaitingForUpgradedClients,
   syncOfflineFeedAction,
   syncOfflineFeedUpdates,
+  updateCachedArticleSnoozedUntil,
   type ClearCachedHistoryOptions,
   type ReconcileCachedFeedAction,
   type ReconcileCachedFeedUpdateEntry,

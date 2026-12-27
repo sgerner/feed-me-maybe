@@ -731,7 +731,8 @@ mark {
   [data-save-note],
   [data-cancel-note],
   [data-highlight-tag-chip],
-  [data-load-more-highlights] {
+  [data-load-more-highlights],
+  [data-unsnooze-btn] {
     min-width: 2.75rem;
     min-height: 2.75rem;
   }

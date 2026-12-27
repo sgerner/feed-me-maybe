@@ -62,6 +62,7 @@ function buildOfflineUnreadVisibleWhere(referenceTimeMs: number): string {
   a.read = 0 AND f.enabled = 1
   AND COALESCE(f.hide_globally, 0) = 0
   AND (f.snoozed_until IS NULL OR f.snoozed_until <= ${safeNow})
+  AND (a.snoozed_until IS NULL OR a.snoozed_until <= ${safeNow})
   AND COALESCE(a.hidden, 0) = 0
   AND COALESCE(a.rejected, 0) = 0
   AND COALESCE(a.thumbs_down, 0) = 0
@@ -240,7 +241,7 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
                    ${readingTimeExpr},
                    a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind, a.enclosure_length,
                    a.enclosure_duration_seconds,
-                   a.language, a.categories, a.published_at, a.fetched_at, a.updated_at,
+                   a.language, a.categories, a.published_at, a.fetched_at, a.snoozed_until, a.updated_at,
                    a.read, a.read_at, a.saved, a.saved_at,
                    a.hidden, (${rejectedExpr}) AS rejected, a.thumbs_up, a.boosted, a.thumbs_down, a.cleared_at,
                    a.heuristic_score, a.combined_score,
@@ -285,6 +286,8 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
       Number(row.feed_hide_globally ?? 0) === 0 &&
       (row.feed_snoozed_until == null ||
         Number(row.feed_snoozed_until) <= referenceTimeMs) &&
+      (row.snoozed_until == null ||
+        Number(row.snoozed_until) <= referenceTimeMs) &&
       Number(row.hidden ?? 0) === 0 &&
       Number(row.rejected ?? 0) === 0 &&
       Number(row.thumbs_down ?? 0) === 0 &&
@@ -335,6 +338,7 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
           AND f.enabled = 1
           AND COALESCE(f.hide_globally, 0) = 0
           AND (f.snoozed_until IS NULL OR f.snoozed_until <= ?)
+          AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?)
           AND (COALESCE(a.hidden, 0) = 0 OR ${buildPureHideOnOpenWhereClause('a')})
           AND COALESCE(a.rejected, 0) = 0
           AND COALESCE(a.thumbs_down, 0) = 0
@@ -343,6 +347,7 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
       .all(
         MAX_BODY_CHARS,
         ...candidateBriefingIds,
+        referenceTimeMs,
         referenceTimeMs,
       ) as OfflineArticle[];
     const priorityMap = new Map(
@@ -789,7 +794,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
               ${readingTimeSelectExpression(db, 'a')},
               a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind, a.enclosure_length,
               a.enclosure_duration_seconds,
-              a.language, a.categories, a.published_at, a.fetched_at,
+              a.language, a.categories, a.published_at, a.fetched_at, a.snoozed_until,
               a.read, a.read_at, a.saved, a.saved_at,
               a.hidden, a.rejected, a.thumbs_up, a.boosted, a.thumbs_down, a.cleared_at,
               (${hideReasonExpr}) AS hide_reason,
