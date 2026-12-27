@@ -8,7 +8,12 @@ import {
   vi,
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
-import { protectFeedSecret } from '#lib/server/feed-auth.ts';
+import {
+  protectFeedSecret,
+  UNREADABLE_FEED_COOKIE_ERROR,
+  UNREADABLE_FEED_CUSTOM_HEADERS_ERROR,
+  UNREADABLE_FEED_PASSWORD_ERROR,
+} from '#lib/server/feed-auth.ts';
 
 const pollerMocks = vi.hoisted(() => ({
   wakePoller: vi.fn(),
@@ -122,6 +127,7 @@ describe('POST /api/feeds/[id]/discover-replacement', () => {
       auth_username: string | null;
       auth_password: string | null;
       cookie_header: string | null;
+      custom_headers: string | null;
       user_agent: string | null;
     }> = {},
   ) {
@@ -142,6 +148,7 @@ describe('POST /api/feeds/[id]/discover-replacement', () => {
       auth_username: null,
       auth_password: null,
       cookie_header: null,
+      custom_headers: null,
       user_agent: null,
       ...overrides,
     };
@@ -150,9 +157,9 @@ describe('POST /api/feeds/[id]/discover-replacement', () => {
         `INSERT INTO feeds (
           id, url, title, site_url, source_type, source_metadata, enabled, error_count,
           poll_suspended_reason, last_http_status, last_error,
-          use_proxy, auth_username, auth_password, cookie_header, user_agent,
+          use_proxy, auth_username, auth_password, cookie_header, custom_headers, user_agent,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.id,
@@ -170,6 +177,7 @@ describe('POST /api/feeds/[id]/discover-replacement', () => {
         row.auth_username,
         row.auth_password,
         row.cookie_header,
+        row.custom_headers,
         row.user_agent,
         now,
         now,
@@ -515,6 +523,205 @@ describe('POST /api/feeds/[id]/discover-replacement', () => {
       {}) as Record<string, unknown>;
     expect(typeof firstCallOptions.authorization).toBe('string');
     expect(firstCallOptions.cookie).toBe('sid=same-origin-cookie');
+  });
+
+  it('fails closed with HTTP 422 and zero fetchFeed calls when same-origin stored credentials cannot decrypt', async () => {
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(
+      'https://proxy.example.com',
+    );
+    proxyMocks.hasConfiguredProxy.mockReturnValue(true);
+
+    const unreadableCases = [
+      {
+        id: 'feed-unreadable-password',
+        overrides: {
+          auth_username: 'member',
+          auth_password: 'v1:bad:corrupted-password-ciphertext',
+        },
+        expectedError: UNREADABLE_FEED_PASSWORD_ERROR,
+        expectedField: 'auth_password',
+      },
+      {
+        id: 'feed-unreadable-cookie',
+        overrides: {
+          cookie_header: 'v1:bad:corrupted-cookie-ciphertext',
+        },
+        expectedError: UNREADABLE_FEED_COOKIE_ERROR,
+        expectedField: 'cookie_header',
+      },
+      {
+        id: 'feed-unreadable-custom-headers',
+        overrides: {
+          custom_headers: 'v1:bad:corrupted-custom-headers-ciphertext',
+        },
+        expectedError: UNREADABLE_FEED_CUSTOM_HEADERS_ERROR,
+        expectedField: 'custom_headers',
+      },
+    ] as const;
+
+    for (const testCase of unreadableCases) {
+      insertFeed({
+        id: testCase.id,
+        url: `https://members.example.com/${testCase.id}.xml`,
+        site_url: 'https://members.example.com/home',
+        use_proxy: 1,
+        ...testCase.overrides,
+      });
+
+      const res = await callDiscover(testCase.id);
+      expect(res.status).toBe(422);
+      const data = await res.json();
+      expect(data).toEqual({
+        error: testCase.expectedError,
+        field: testCase.expectedField,
+      });
+    }
+
+    expect(fetcherMocks.fetchFeed).not.toHaveBeenCalled();
+  });
+
+  it('clears proxyBaseUrl and disables proxy fallback on same-origin discovery with readable credentials and use_proxy enabled', async () => {
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(
+      'https://proxy.example.com',
+    );
+    proxyMocks.hasConfiguredProxy.mockReturnValue(true);
+
+    insertFeed({
+      id: 'feed-auth-proxy-blocked',
+      url: 'https://members.example.com/old.xml',
+      site_url: 'https://members.example.com/home',
+      use_proxy: 1,
+      auth_username: 'member',
+      auth_password: protectFeedSecret('same-origin-pass'),
+    });
+
+    // Return a proxy-eligible HTTP 403 to verify proxy fallback does not trigger.
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: false,
+      error: 'HTTP 403 Forbidden',
+      httpStatus: 403,
+      items: [],
+    });
+
+    const failedRes = await callDiscover('feed-auth-proxy-blocked');
+    expect(failedRes.status).toBe(422);
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+    const failedCallOptions = (fetcherMocks.fetchFeed.mock.calls[0]?.[1] ??
+      {}) as Record<string, unknown>;
+    expect(failedCallOptions.proxyBaseUrl).toBeUndefined();
+    expect(typeof failedCallOptions.authorization).toBe('string');
+
+    // When discovery succeeds, preview cache is keyed with effective proxyBaseUrl (undefined).
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://members.example.com/new.xml',
+      title: 'Members Feed',
+      format: 'rss',
+      items: [],
+    });
+
+    const okRes = await callDiscover('feed-auth-proxy-blocked');
+    expect(okRes.status).toBe(200);
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(2);
+    const okCallOptions = (fetcherMocks.fetchFeed.mock.calls[1]?.[1] ??
+      {}) as Record<string, unknown>;
+    expect(okCallOptions.proxyBaseUrl).toBeUndefined();
+
+    const { getCachedFeedPreview } =
+      await import('#lib/server/feed-preview.ts');
+    const { buildFeedAuthCacheFingerprint, resolvePlainFeedOutboundHeaders } =
+      await import('#lib/server/feed-auth.ts');
+    const authFingerprint = buildFeedAuthCacheFingerprint(
+      resolvePlainFeedOutboundHeaders({
+        authUsername: 'member',
+        authPassword: 'same-origin-pass',
+      }),
+    );
+    expect(
+      getCachedFeedPreview(
+        'https://members.example.com/new.xml',
+        undefined,
+        Date.now(),
+        authFingerprint,
+      ),
+    ).not.toBeNull();
+    expect(
+      getCachedFeedPreview(
+        'https://members.example.com/new.xml',
+        'https://proxy.example.com',
+        Date.now(),
+        authFingerprint,
+      ),
+    ).toBeNull();
+
+    // Also verify a feed with only auth_username stored still blocks proxy routing.
+    insertFeed({
+      id: 'feed-username-only-proxy-blocked',
+      url: 'https://members.example.com/old-user.xml',
+      site_url: 'https://members.example.com/home',
+      use_proxy: 1,
+      auth_username: 'member-only',
+    });
+
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: false,
+      error: 'HTTP 403 Forbidden',
+      httpStatus: 403,
+      items: [],
+    });
+
+    const userOnlyRes = await callDiscover('feed-username-only-proxy-blocked');
+    expect(userOnlyRes.status).toBe(422);
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(3);
+    const userOnlyCallOptions = (fetcherMocks.fetchFeed.mock.calls[2]?.[1] ??
+      {}) as Record<string, unknown>;
+    expect(userOnlyCallOptions.proxyBaseUrl).toBeUndefined();
+  });
+
+  it('still runs cross-origin discovery without forwarding credentials when stored secrets cannot decrypt', async () => {
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(
+      'https://proxy.example.com',
+    );
+    proxyMocks.hasConfiguredProxy.mockReturnValue(true);
+
+    insertFeed({
+      id: 'feed-cross-origin-unreadable',
+      url: 'https://private.example.com/old.xml',
+      site_url: 'https://moved.other-example.org',
+      use_proxy: 1,
+      auth_username: 'member',
+      auth_password: 'v1:bad:corrupted-password-ciphertext',
+      cookie_header: 'v1:bad:corrupted-cookie-ciphertext',
+      custom_headers: 'v1:bad:corrupted-custom-headers-ciphertext',
+      user_agent: 'CustomReader/2.0',
+    });
+
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://moved.other-example.org/feed.xml',
+      title: 'Moved Feed',
+      format: 'rss',
+      items: [],
+    });
+
+    const res = await callDiscover('feed-cross-origin-unreadable');
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.candidates).toHaveLength(1);
+    expect(data.candidates[0].url).toBe(
+      'https://moved.other-example.org/feed.xml',
+    );
+
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+    const options = (fetcherMocks.fetchFeed.mock.calls[0]?.[1] ?? {}) as Record<
+      string,
+      unknown
+    >;
+    expect(options.authorization).toBeUndefined();
+    expect(options.cookie).toBeUndefined();
+    expect(options.customHeaders).toBeUndefined();
+    expect(options.userAgent).toBe('CustomReader/2.0');
+    expect(options.proxyBaseUrl).toBe('https://proxy.example.com');
   });
 
   it('returns empty candidates when discovery only finds the current broken URL, and 422 when site discovery fails', async () => {

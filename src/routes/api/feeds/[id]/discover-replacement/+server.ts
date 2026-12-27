@@ -3,10 +3,12 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   extractFeedUrlCredentials,
   getHttpOrigin,
+  hasStoredSensitiveFeedCredentials,
+  inspectStoredFeedSecrets,
   isSameHttpOrigin,
   redactUrlCredentials,
   resolvePlainFeedOutboundHeaders,
-  resolveStoredFeedOutboundHeaders,
+  type ResolvedFeedOutboundHeaders,
 } from '#lib/server/feed-auth.ts';
 import {
   discoverAndValidateFeedSource,
@@ -104,18 +106,45 @@ export const POST: RequestHandler = async ({ params, locals }) => {
   }
 
   const sameOriginAsStoredFeed = isSameHttpOrigin(discoveryUrl, existing.url);
-  const outboundHeaders = sameOriginAsStoredFeed
-    ? resolveStoredFeedOutboundHeaders(existing, { strictSecretRead: false })
-    : resolvePlainFeedOutboundHeaders({ userAgent: existing.user_agent });
+  let outboundHeaders: ResolvedFeedOutboundHeaders;
+  if (sameOriginAsStoredFeed) {
+    const inspected = inspectStoredFeedSecrets(existing);
+    if (inspected.unreadableError) {
+      return Response.json(
+        {
+          error: inspected.unreadableError,
+          field: inspected.unreadableField,
+        },
+        { status: 422 },
+      );
+    }
+    outboundHeaders = resolvePlainFeedOutboundHeaders({
+      authUsername: existing.auth_username,
+      authPassword: inspected.authPassword,
+      cookieHeader: inspected.cookieHeader,
+      userAgent: existing.user_agent,
+      customHeaders: inspected.customHeaders,
+    });
+  } else {
+    outboundHeaders = resolvePlainFeedOutboundHeaders({
+      userAgent: existing.user_agent,
+    });
+  }
 
-  const proxyBaseUrl = getConfiguredProxyBaseUrl();
-  const requestedUseProxy =
-    Boolean(existing.use_proxy) && !outboundHeaders.hasSensitiveAuthHeaders;
+  const blockProxyForAuth =
+    sameOriginAsStoredFeed &&
+    (outboundHeaders.hasSensitiveAuthHeaders ||
+      hasStoredSensitiveFeedCredentials(existing));
+  const rawProxyBaseUrl = getConfiguredProxyBaseUrl();
+  const proxyBaseUrl = blockProxyForAuth ? undefined : rawProxyBaseUrl;
+  const requestedUseProxy = Boolean(existing.use_proxy) && !blockProxyForAuth;
+  const allowProxyFallback = !blockProxyForAuth;
 
   const discovered = await discoverAndValidateFeedSource({
     url: discoveryUrl,
     proxyBaseUrl,
     requestedUseProxy,
+    allowProxyFallback,
     discover: true,
     discoverFallbackIcon: false,
     ...(outboundHeaders.authorization
