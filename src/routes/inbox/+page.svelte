@@ -354,8 +354,6 @@
     void refreshAll().catch(() => {});
   }
 
-  let selectMode = $state(false);
-
   const markAllReadConfig = $derived<FeedToolbarMarkAllReadConfig>({
     category: activeCategory || undefined,
     scopeLabel: activeCategory ? `“${activeCategory}”` : 'all feeds',
@@ -376,11 +374,7 @@
     title={activeCategory ? activeCategory : 'Unread'}
     showQuickJump={false}
   />
-  <FeedToolbar
-    bind:this={toolbarRef}
-    bind:selectMode
-    markAllRead={markAllReadConfig}
-  >
+  <FeedToolbar bind:this={toolbarRef} markAllRead={markAllReadConfig}>
     {#if activeCategory}
       <div
         class="feed-sort-tabs"
@@ -405,14 +399,16 @@
         </button>
       </div>
     {/if}
-    <ArticleSortPills
-      sort={currentSort}
-      defaultSort={defaultArticleSort}
-      feedFilter={activeCategory ? 'unread' : undefined}
-      ariaLabel="Sort unread stories"
-      replace
-      enableSaveDefault
-    />
+    {#snippet sort()}
+      <ArticleSortPills
+        sort={currentSort}
+        defaultSort={defaultArticleSort}
+        feedFilter={activeCategory ? 'unread' : undefined}
+        ariaLabel="Sort unread stories"
+        replace
+        enableSaveDefault
+      />
+    {/snippet}
     {#snippet actions()}
       {#if activeCategory}
         <a
@@ -435,7 +431,6 @@
   {#key `${activeCategory}:${currentSort}`}
     <ArticleList
       bind:articles
-      bind:selectMode
       totalPages={hasLiveUnreadSnapshot ? activeTotalPages : data.totalPages}
       initialHasMore={hasLiveUnreadSnapshot
         ? activeInitialHasMore

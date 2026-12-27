@@ -413,8 +413,6 @@
     void refreshAll().catch(() => {});
   }
 
-  let selectMode = $state(false);
-
   const markAllReadConfig = $derived<FeedToolbarMarkAllReadConfig | undefined>(
     pageData.showHiddenContent
       ? undefined
@@ -6014,11 +6012,7 @@
     </div>
   {/if}
 
-  <FeedToolbar
-    bind:this={toolbarRef}
-    bind:selectMode
-    markAllRead={markAllReadConfig}
-  >
+  <FeedToolbar bind:this={toolbarRef} markAllRead={markAllReadConfig}>
     <div class="feed-sort-tabs" role="group" aria-label="Filter feed articles">
       <button
         type="button"
@@ -6039,7 +6033,7 @@
         Unread
       </button>
     </div>
-    {#snippet actions()}
+    {#snippet sort()}
       <ArticleSortPills
         sort={currentSort}
         defaultSort={defaultArticleSort}
@@ -6050,6 +6044,8 @@
         urlSource="window"
         enableSaveDefault
       />
+    {/snippet}
+    {#snippet actions()}
       <a
         href={buildFeedSearchHref(
           pageData.feedId ?? feed.id,
@@ -6065,7 +6061,6 @@
   {#key `${pageData.feedId}:${currentUnreadOnly}:${currentSort}:${Boolean(pageData.showHiddenContent)}:${Boolean(feed.enabled)}`}
     <ArticleList
       bind:articles
-      bind:selectMode
       totalPages={pageData.totalPages}
       initialPage={pageData.page}
       initialHasMore={pageData.initialHasMore}

@@ -3285,6 +3285,20 @@ main::-webkit-scrollbar-thumb,
   outline-offset: -3px;
 }
 
+.stream-sort-row .feed-sort-tabs {
+  flex-wrap: nowrap;
+}
+
+@media (max-width: 24rem) {
+  .stream-sort-row .feed-sort-tabs {
+    gap: 0;
+  }
+
+  .stream-sort-row .feed-sort-tab {
+    padding: 0 0.5rem;
+  }
+}
+
 /* ── Settings Nav Tab ── */
 .settings-tab {
   position: relative;
