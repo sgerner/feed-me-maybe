@@ -752,4 +752,60 @@ const config :Workerd.Config = (
     expect(upstreamRequests).toHaveLength(1);
     expect(upstreamRequests[0]?.url).toBe('/favicon.ico');
   });
+
+  it('allows text/mf2+html responses with parameters and mixed casing while still rejecting disallowed types', async () => {
+    const mf2ContentTypes = [
+      'text/mf2+html',
+      'text/mf2+html; charset=utf-8',
+      'TEXT/MF2+HTML; charset=UTF-8',
+    ];
+    const payload = Buffer.from(
+      '<!doctype html><html><body><div class="h-feed"><article class="h-entry"><a class="u-url p-name" href="https://example.com/1">Post 1</a></article></div></body></html>',
+      'utf8',
+    );
+
+    for (const contentType of mf2ContentTypes) {
+      upstreamRequests = [];
+      upstreamHandler = (_req, res) => {
+        res.writeHead(200, {
+          'content-type': contentType,
+          'content-length': String(payload.byteLength),
+        });
+        res.end(payload);
+      };
+
+      const res = await fetch(
+        `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/feed')}`,
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe(contentType);
+      expect(res.headers.get('x-proxy-error-code')).toBeNull();
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('content-security-policy')).toBe(
+        "sandbox; default-src 'none'",
+      );
+      expect(Buffer.from(await res.arrayBuffer())).toEqual(payload);
+      expect(upstreamRequests).toHaveLength(1);
+      expect(upstreamRequests[0]?.url).toBe('/feed');
+    }
+
+    upstreamRequests = [];
+    upstreamHandler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'image/svg+xml' });
+      res.end(
+        '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+      );
+    };
+
+    const disallowedRes = await fetch(
+      `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/feed')}`,
+    );
+    expect(disallowedRes.status).toBe(415);
+    expect(disallowedRes.headers.get('x-proxy-error-code')).toBe(
+      'unsupported_content_type',
+    );
+    expect(await disallowedRes.text()).toContain('Unsupported content type');
+    expect(upstreamRequests).toHaveLength(1);
+    expect(upstreamRequests[0]?.url).toBe('/feed');
+  });
 });
