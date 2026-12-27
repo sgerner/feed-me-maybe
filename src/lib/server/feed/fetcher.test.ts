@@ -6199,4 +6199,237 @@ describe('Feed Fetcher', () => {
       );
     }
   });
+
+  it.each([
+    {
+      name: 'RSS 2.0',
+      url: 'https://html-header-feed.example/custom-rss',
+      expectedFormat: 'rss',
+      expectedTitle: 'Direct RSS Feed',
+      expectedItemTitle: 'Direct RSS Post',
+      body: `<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0">
+          <channel>
+            <title>Direct RSS Feed</title>
+            <link>https://html-header-feed.example/</link>
+            <item>
+              <guid>rss-1</guid>
+              <title>Direct RSS Post</title>
+              <link>https://html-header-feed.example/rss-1</link>
+            </item>
+          </channel>
+        </rss>`,
+    },
+    {
+      name: 'RDF 1.0',
+      url: 'https://html-header-feed.example/custom-rdf',
+      expectedFormat: 'rss',
+      expectedTitle: 'Direct RDF Feed',
+      expectedItemTitle: 'Direct RDF Post',
+      body: `<?xml version="1.0" encoding="UTF-8"?>
+        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/">
+          <channel rdf:about="https://html-header-feed.example/">
+            <title>Direct RDF Feed</title>
+            <link>https://html-header-feed.example/</link>
+          </channel>
+          <item rdf:about="https://html-header-feed.example/rdf-1">
+            <title>Direct RDF Post</title>
+            <link>https://html-header-feed.example/rdf-1</link>
+          </item>
+        </rdf:RDF>`,
+    },
+    {
+      name: 'Atom 1.0',
+      url: 'https://html-header-feed.example/custom-atom',
+      expectedFormat: 'atom',
+      expectedTitle: 'Direct Atom Feed',
+      expectedItemTitle: 'Direct Atom Post',
+      body: `<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <id>urn:uuid:direct-atom-feed</id>
+          <title>Direct Atom Feed</title>
+          <updated>2026-04-22T18:30:00Z</updated>
+          <entry>
+            <id>urn:uuid:direct-atom-1</id>
+            <title>Direct Atom Post</title>
+            <link href="https://html-header-feed.example/atom-1" />
+            <updated>2026-04-22T18:30:00Z</updated>
+          </entry>
+        </feed>`,
+    },
+    {
+      name: 'JSON Feed 1.1',
+      url: 'https://html-header-feed.example/custom-json',
+      expectedFormat: 'json',
+      expectedTitle: 'Direct JSON Feed',
+      expectedItemTitle: 'Direct JSON Post',
+      body: JSON.stringify({
+        version: 'https://jsonfeed.org/version/1.1',
+        title: 'Direct JSON Feed',
+        home_page_url: 'https://html-header-feed.example/',
+        items: [
+          {
+            id: 'json-1',
+            title: 'Direct JSON Post',
+            url: 'https://html-header-feed.example/json-1',
+            content_text: 'Hello from JSON Feed',
+          },
+        ],
+      }),
+    },
+  ])(
+    'parses direct $name served with text/html during discovery without probing fallback /feed',
+    async ({ url, expectedFormat, expectedTitle, expectedItemTitle, body }) => {
+      const requestedUrls: string[] = [];
+      const fetchMock = vi.fn(async (input: string | URL) => {
+        const requestUrl = String(input);
+        requestedUrls.push(requestUrl);
+        if (requestUrl === url) {
+          return new Response(body, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (requestUrl === 'https://html-header-feed.example/feed') {
+          return new Response(
+            '<rss version="2.0"><channel><title>Competing Fallback Feed</title></channel></rss>',
+            { headers: { 'content-type': 'application/rss+xml' } },
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed(url, { discover: true });
+
+      expect(result).toMatchObject({
+        success: true,
+        format: expectedFormat,
+        subscriptionUrl: url,
+        title: expectedTitle,
+      });
+      expect(result.items).toHaveLength(1);
+      expect(result.items[0]?.title).toBe(expectedItemTitle);
+      expect(requestedUrls).toEqual([url]);
+    },
+  );
+
+  it('keeps HTML link discovery and microformats parsing intact for real HTML pages', async () => {
+    const htmlWithAlternate = `<!doctype html>
+      <html>
+        <head>
+          <link rel="alternate" type="application/rss+xml" href="/blog.xml" />
+        </head>
+        <body><h1>Normal Blog</h1></body>
+      </html>`;
+    const htmlHFeed = `<!doctype html>
+      <html>
+        <head><title>Microformats Site</title></head>
+        <body>
+          <div class="h-feed">
+            <h1 class="p-name">Microformats Site</h1>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="/note-1">Note One</a></h2>
+            </article>
+          </div>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const requestUrl = String(input);
+        if (requestUrl === 'https://real-html.example/') {
+          return new Response(htmlWithAlternate, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (requestUrl === 'https://real-html.example/blog.xml') {
+          return new Response(
+            '<rss version="2.0"><channel><title>Blog RSS</title></channel></rss>',
+            { headers: { 'content-type': 'application/rss+xml' } },
+          );
+        }
+        if (requestUrl === 'https://real-hfeed.example/') {
+          return new Response(htmlHFeed, {
+            headers: { 'content-type': 'text/mf2+html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const alternateResult = await fetchFeed('https://real-html.example/', {
+      discover: true,
+    });
+    expect(alternateResult).toMatchObject({
+      success: true,
+      format: 'rss',
+      subscriptionUrl: 'https://real-html.example/blog.xml',
+      title: 'Blog RSS',
+    });
+
+    const hfeedResult = await fetchFeed('https://real-hfeed.example/', {
+      discover: true,
+    });
+    expect(hfeedResult).toMatchObject({
+      success: true,
+      format: 'hfeed',
+      subscriptionUrl: 'https://real-hfeed.example/',
+      title: 'Microformats Site',
+    });
+    expect(hfeedResult.items).toHaveLength(1);
+    expect(hfeedResult.items[0]?.title).toBe('Note One');
+  });
+
+  it.each([
+    {
+      name: 'non-feed JSON error payload starting with {',
+      body: '{"error":"not a feed"}',
+    },
+    {
+      name: 'broken RSS markup',
+      body: '<rss version="2.0"><channel><title>Broken',
+    },
+    {
+      name: 'truncated Atom markup',
+      body: '<feed xmlns="http://www.w3.org/2005/Atom"><title>Broken',
+    },
+  ])(
+    'falls through to HTML discovery when a text/html response has $name',
+    async ({ body }) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => {
+          const requestUrl = String(input);
+          if (requestUrl === 'https://fallback-discovery.example/') {
+            return new Response(body, {
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            });
+          }
+          if (requestUrl === 'https://fallback-discovery.example/feed') {
+            return new Response(
+              '<rss version="2.0"><channel><title>Recovered Fallback Feed</title></channel></rss>',
+              { headers: { 'content-type': 'application/rss+xml' } },
+            );
+          }
+          return new Response('Not found', { status: 404 });
+        }),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://fallback-discovery.example/', {
+        discover: true,
+      });
+
+      expect(result).toMatchObject({
+        success: true,
+        format: 'rss',
+        subscriptionUrl: 'https://fallback-discovery.example/feed',
+        title: 'Recovered Fallback Feed',
+      });
+    },
+  );
 });
