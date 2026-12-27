@@ -3565,6 +3565,271 @@ describe('parseOpml', () => {
     });
   });
 
+  it('auto-clears non-redirect suspensions, resets error state, and queues superseding feed_fetch jobs on non-full OPML fetch config fixes', async () => {
+    const { revealFeedSecret } = await import('./feed-auth');
+    const db = getDb();
+    const now = Date.now();
+    const basicAuthCreds = ['new-opml-user', 'new-opml-pass'].join(':');
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, user_agent,
+        source_type, source_metadata, etag,
+        poll_suspended_reason, error_count, last_error, last_http_status, last_fetch_status,
+        created_at, updated_at
+      ) VALUES
+        ('recover-cookie', 'https://recover-cookie.example/rss.xml', 'Recover Cookie', 'Tech', 1, 0, '', 'rss', '{}', '"etag-cookie"', 'error_limit', 5, 'HTTP 403 Forbidden', 403, 'error', ?, ?),
+        ('recover-ua', 'https://recover-ua.example/rss.xml', 'Recover UA', 'Tech', 1, 0, '', 'rss', '{}', '"etag-ua"', 'error_limit', 4, 'HTTP 403 Forbidden', 403, 'error', ?, ?),
+        ('recover-basic', 'https://recover-basic.example/rss.xml', 'Recover Basic', 'Tech', 1, 0, '', 'rss', '{}', '"etag-basic"', 'error_limit', 3, 'HTTP 401 Unauthorized', 401, 'error', ?, ?),
+        ('recover-proxy', 'https://recover-proxy.example/rss.xml', 'Recover Proxy', 'Tech', 1, 0, '', 'rss', '{}', '"etag-proxy"', 'error_limit', 5, 'HTTP 429 Too Many Requests', 429, 'error', ?, ?),
+        ('recover-scrape', 'https://recover-scrape.example/news', 'Recover Scrape', 'Tech', 1, 0, '', 'web_scrape', '{"item_selector":"article.old","title_selector":"h2","link_selector":"a"}', '"etag-scrape"', 'error_limit', 5, 'No matching items', 200, 'error', ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now, now);
+
+    const feedIds = [
+      'recover-cookie',
+      'recover-ua',
+      'recover-basic',
+      'recover-proxy',
+      'recover-scrape',
+    ];
+    db.prepare(
+      `DELETE FROM jobs WHERE type = 'feed_fetch' AND json_extract(payload, '$.feedId') IN (${feedIds.map(() => '?').join(', ')})`,
+    ).run(...feedIds);
+
+    // Seed an existing queued feed_fetch job to verify superseding replacement
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('stale-fetch-cookie', 'feed_fetch', 'queued', '{"feedId":"recover-cookie"}', 0, 3, ?, ?)`,
+    ).run(now + 60_000, now);
+
+    vi.mocked(wakePoller).mockClear();
+    const result = importOpml(
+      `<opml version="2.0" xmlns:frss="https://freshrss.org/opml"><body>
+        <outline text="Recover Cookie" xmlUrl="https://recover-cookie.example/rss.xml" frss:CURLOPT_COOKIE="session=fresh-cookie-token"/>
+        <outline text="Recover UA" xmlUrl="https://recover-ua.example/rss.xml" frss:CURLOPT_USERAGENT="CustomFreshRSSBot/2.0"/>
+        <outline text="Recover Basic" xmlUrl="https://${basicAuthCreds}@recover-basic.example/rss.xml"/>
+        <outline text="Recover Proxy" xmlUrl="https://recover-proxy.example/rss.xml" fmmUseProxy="true"/>
+        <outline text="Recover Scrape" xmlUrl="https://recover-scrape.example/news" fmmSourceType="web_scrape" fmmWebScrapeItemSelector="article.new" fmmWebScrapeTitleSelector="h2.title" fmmWebScrapeLinkSelector="a.link"/>
+      </body></opml>`,
+    );
+
+    expect(result.updated).toBe(5);
+    expect(result.errors).toEqual([]);
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+
+    for (const id of feedIds) {
+      expect(
+        db
+          .prepare(
+            'SELECT poll_suspended_reason, error_count, last_error, last_http_status, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get(id),
+      ).toEqual({
+        poll_suspended_reason: null,
+        error_count: 0,
+        last_error: null,
+        last_http_status: null,
+        last_fetch_status: 'never',
+      });
+
+      const queuedJobs = db
+        .prepare(
+          "SELECT id, payload, scheduled_at FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = ?",
+        )
+        .all(id) as Array<{
+        id: string;
+        payload: string;
+        scheduled_at: number;
+      }>;
+      expect(queuedJobs).toHaveLength(1);
+      expect(queuedJobs[0].scheduled_at).toBeLessThanOrEqual(Date.now());
+      expect(JSON.parse(queuedJobs[0].payload)).toMatchObject({
+        feedId: id,
+        force: true,
+        supersedeProcessing: true,
+      });
+    }
+
+    const cookieRow = db
+      .prepare('SELECT cookie_header FROM feeds WHERE id = ?')
+      .get('recover-cookie') as { cookie_header: string };
+    expect(revealFeedSecret(cookieRow.cookie_header)).toBe(
+      'session=fresh-cookie-token',
+    );
+
+    expect(
+      db.prepare('SELECT user_agent FROM feeds WHERE id = ?').get('recover-ua'),
+    ).toEqual({ user_agent: 'CustomFreshRSSBot/2.0' });
+
+    const basicRow = db
+      .prepare('SELECT auth_username, auth_password FROM feeds WHERE id = ?')
+      .get('recover-basic') as { auth_username: string; auth_password: string };
+    expect(basicRow.auth_username).toBe('new-opml-user');
+    expect(revealFeedSecret(basicRow.auth_password)).toBe('new-opml-pass');
+
+    expect(
+      db
+        .prepare('SELECT use_proxy FROM feeds WHERE id = ?')
+        .get('recover-proxy'),
+    ).toEqual({ use_proxy: 1 });
+
+    const scrapeRow = db
+      .prepare(
+        'SELECT source_type, source_metadata, etag FROM feeds WHERE id = ?',
+      )
+      .get('recover-scrape') as {
+      source_type: string;
+      source_metadata: string;
+      etag: string | null;
+    };
+    expect(scrapeRow.source_type).toBe('web_scrape');
+    expect(scrapeRow.etag).toBeNull();
+    expect(JSON.parse(scrapeRow.source_metadata)).toEqual({
+      item_selector: 'article.new',
+      title_selector: 'h2.title',
+      link_selector: 'a.link',
+    });
+  });
+
+  it('preserves suspensions on non-full OPML updates for redirect suspensions, gone_410 web_scrape-only updates, explicit fmmSuspendedReason directives, disabled feeds, and non-fetch crawl selectors', () => {
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, user_agent,
+        css_selector, remove_selector, source_type, source_metadata,
+        poll_suspended_reason, error_count, last_error, last_http_status, last_fetch_status,
+        created_at, updated_at
+      ) VALUES
+        ('keep-auth-redirect', 'https://keep-auth-redirect.example/rss.xml', 'Keep Auth Redirect', 'Tech', 1, 0, '', '', '', 'rss', '{"pending_redirect_url":"https://moved-auth.example/rss.xml"}', 'auth_redirect', 1, 'Cross-origin redirect', 301, 'error', ?, ?),
+        ('keep-dup-redirect', 'https://keep-dup-redirect.example/rss.xml', 'Keep Dup Redirect', 'Tech', 1, 0, '', '', '', 'rss', '{"pending_redirect_url":"https://existing-dup.example/rss.xml"}', 'duplicate_redirect', 1, 'Duplicate redirect', 301, 'error', ?, ?),
+        ('keep-gone-scrape', 'https://keep-gone-scrape.example/news', 'Keep Gone Scrape', 'Tech', 1, 0, '', '', '', 'web_scrape', '{"item_selector":"article.old","title_selector":"h2","link_selector":"a"}', 'gone_410', 1, 'HTTP 410 Gone', 410, 'error', ?, ?),
+        ('keep-explicit-directive', 'https://keep-explicit-directive.example/rss.xml', 'Keep Explicit', 'Tech', 1, 0, '', '', '', 'rss', '{}', 'error_limit', 5, 'HTTP 503', 503, 'error', ?, ?),
+        ('keep-disabled', 'https://keep-disabled.example/rss.xml', 'Keep Disabled', 'Tech', 0, 0, '', '', '', 'rss', '{}', 'error_limit', 5, 'HTTP 403', 403, 'error', ?, ?),
+        ('keep-crawl-only', 'https://keep-crawl-only.example/rss.xml', 'Keep Crawl Only', 'Tech', 1, 0, '', '', '', 'rss', '{}', 'error_limit', 5, 'HTTP 503', 503, 'error', ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now, now, now, now);
+
+    const feedIds = [
+      'keep-auth-redirect',
+      'keep-dup-redirect',
+      'keep-gone-scrape',
+      'keep-explicit-directive',
+      'keep-disabled',
+      'keep-crawl-only',
+    ];
+    db.prepare(
+      `DELETE FROM jobs WHERE type = 'feed_fetch' AND json_extract(payload, '$.feedId') IN (${feedIds.map(() => '?').join(', ')})`,
+    ).run(...feedIds);
+
+    vi.mocked(wakePoller).mockClear();
+    const result = importOpml(
+      `<opml version="2.0" xmlns:frss="https://freshrss.org/opml"><body>
+        <outline text="Keep Auth Redirect" xmlUrl="https://keep-auth-redirect.example/rss.xml" frss:CURLOPT_COOKIE="session=new-cookie" frss:CURLOPT_USERAGENT="NewUA/1.0"/>
+        <outline text="Keep Dup Redirect" xmlUrl="https://keep-dup-redirect.example/rss.xml" fmmUseProxy="true"/>
+        <outline text="Keep Gone Scrape" xmlUrl="https://keep-gone-scrape.example/news" fmmSourceType="web_scrape" fmmWebScrapeItemSelector="article.new" fmmWebScrapeTitleSelector="h2.new" fmmWebScrapeLinkSelector="a.new"/>
+        <outline text="Keep Explicit" xmlUrl="https://keep-explicit-directive.example/rss.xml" fmmUseProxy="true" fmmSuspendedReason="error_limit"/>
+        <outline text="Keep Disabled" xmlUrl="https://keep-disabled.example/rss.xml" frss:CURLOPT_COOKIE="session=disabled-cookie" frss:CURLOPT_USERAGENT="DisabledUA/1.0" fmmUseProxy="true"/>
+        <outline text="Keep Crawl Only" xmlUrl="https://keep-crawl-only.example/rss.xml" fmmCssSelector="main article" fmmRemoveSelector=".ads"/>
+      </body></opml>`,
+    );
+
+    expect(result.updated).toBe(6);
+    expect(result.errors).toEqual([]);
+    expect(wakePoller).not.toHaveBeenCalled();
+
+    expect(
+      db
+        .prepare(
+          'SELECT poll_suspended_reason, error_count, user_agent FROM feeds WHERE id = ?',
+        )
+        .get('keep-auth-redirect'),
+    ).toEqual({
+      poll_suspended_reason: 'auth_redirect',
+      error_count: 1,
+      user_agent: 'NewUA/1.0',
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT poll_suspended_reason, error_count, use_proxy FROM feeds WHERE id = ?',
+        )
+        .get('keep-dup-redirect'),
+    ).toEqual({
+      poll_suspended_reason: 'duplicate_redirect',
+      error_count: 1,
+      use_proxy: 1,
+    });
+
+    const goneScrape = db
+      .prepare(
+        'SELECT poll_suspended_reason, error_count, source_metadata FROM feeds WHERE id = ?',
+      )
+      .get('keep-gone-scrape') as {
+      poll_suspended_reason: string;
+      error_count: number;
+      source_metadata: string;
+    };
+    expect(goneScrape.poll_suspended_reason).toBe('gone_410');
+    expect(goneScrape.error_count).toBe(1);
+    expect(JSON.parse(goneScrape.source_metadata)).toEqual({
+      item_selector: 'article.new',
+      title_selector: 'h2.new',
+      link_selector: 'a.new',
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT poll_suspended_reason, error_count, use_proxy FROM feeds WHERE id = ?',
+        )
+        .get('keep-explicit-directive'),
+    ).toEqual({
+      poll_suspended_reason: 'error_limit',
+      error_count: 5,
+      use_proxy: 1,
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT enabled, poll_suspended_reason, error_count, use_proxy, user_agent FROM feeds WHERE id = ?',
+        )
+        .get('keep-disabled'),
+    ).toEqual({
+      enabled: 0,
+      poll_suspended_reason: 'error_limit',
+      error_count: 5,
+      use_proxy: 1,
+      user_agent: 'DisabledUA/1.0',
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT poll_suspended_reason, error_count, css_selector, remove_selector FROM feeds WHERE id = ?',
+        )
+        .get('keep-crawl-only'),
+    ).toEqual({
+      poll_suspended_reason: 'error_limit',
+      error_count: 5,
+      css_selector: 'main article',
+      remove_selector: '.ads',
+    });
+
+    for (const id of feedIds) {
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = ?",
+          )
+          .pluck()
+          .get(id),
+      ).toBe(0);
+    }
+  });
+
   it('round-trips unmodified exportOpml keeping gone_410 and auth_redirect feeds suspended with 0 forced feed_fetch jobs while preserving fmmRedirectedFromUrl and fmmAuthUsername', async () => {
     const { protectFeedSecret } = await import('./feed-auth');
     const db = getDb();

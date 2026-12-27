@@ -2216,16 +2216,17 @@ export function importOpml(
 
             const existingSuspendedReason =
               existing.poll_suspended_reason?.trim() || null;
+            const isRedirectSuspended =
+              existingSuspendedReason === 'auth_redirect' ||
+              existingSuspendedReason === 'duplicate_redirect';
             const existingRedirectedFromUrl =
               existing.redirected_from_url?.trim() || null;
-            const existingPendingRedirectUrl =
-              existingSuspendedReason === 'auth_redirect' ||
-              existingSuspendedReason === 'duplicate_redirect'
-                ? extractSuspendedRedirectTargetUrl(
-                    existing.last_error,
-                    existing.source_metadata,
-                  )
-                : null;
+            const existingPendingRedirectUrl = isRedirectSuspended
+              ? extractSuspendedRedirectTargetUrl(
+                  existing.last_error,
+                  existing.source_metadata,
+                )
+              : null;
             const hasForwardRedirectEvidence =
               redirectedFromDirective.kind === 'set' &&
               (redirectedFromDirective.url === existing.url ||
@@ -2464,6 +2465,44 @@ export function importOpml(
               filterRulesWarning,
             ].filter((w): w is string => Boolean(w));
 
+            const existingSourceType = existing.source_type ?? 'rss';
+            let nextSourceType = existingSourceType;
+            const existingSourceMetadata = existing.source_metadata ?? '{}';
+            let nextWebScrapeSelectors: ReturnType<
+              typeof parseWebScrapeSourceMetadata
+            > = null;
+            if (isWebScrapeOpmlOutline(outline)) {
+              const webScrapeValidation =
+                validateOpmlWebScrapeSelectors(outline);
+              if (webScrapeValidation.valid) {
+                nextSourceType = 'web_scrape';
+                nextWebScrapeSelectors = webScrapeValidation.selectors;
+              } else {
+                outlineWarnings.push(
+                  `Ignored invalid web scrape selectors for ${redactUrlCredentials(outline.text || outline.xmlUrl || '')}: ${webScrapeValidation.error}`,
+                );
+              }
+            }
+            const sourceTypeChanged = nextSourceType !== existingSourceType;
+            const webScrapeConfigChanged =
+              nextWebScrapeSelectors !== null &&
+              (sourceTypeChanged ||
+                JSON.stringify(
+                  parseWebScrapeSourceMetadata(existingSourceMetadata),
+                ) !== JSON.stringify(nextWebScrapeSelectors));
+
+            const authOrHeadersChanged =
+              nextAuthUsername !== existingAuthUsername ||
+              nextAuthPassword !== existingAuthPassword ||
+              nextCookieHeader !== existingCookieHeader ||
+              nextCustomHeaders !== existingCustomHeaders ||
+              nextUserAgent !== existingUserAgent;
+            const useProxyChanged = nextUseProxy !== existingUseProxy;
+            const canRecoverWebScrapeSelectors =
+              webScrapeConfigChanged &&
+              !isRedirectSuspended &&
+              existingSuspendedReason !== 'gone_410';
+
             const canAutoClearExistingSuspension =
               !existingSuspendedReason ||
               isAllowedOpmlSuspendedReason(existingSuspendedReason) ||
@@ -2484,7 +2523,13 @@ export function importOpml(
                     (urlChanged && canAutoClearExistingSuspension) ||
                     (existingSuspendedReason ===
                       CREDENTIALS_UNREADABLE_SUSPENDED_REASON &&
-                      secretsClearedOrReplaced)
+                      secretsClearedOrReplaced) ||
+                    (Boolean(nextEnabled) &&
+                      canAutoClearExistingSuspension &&
+                      !isRedirectSuspended &&
+                      (authOrHeadersChanged ||
+                        useProxyChanged ||
+                        canRecoverWebScrapeSelectors))
                   ? { kind: 'clear' }
                   : { kind: 'unset' };
 
@@ -2535,9 +2580,6 @@ export function importOpml(
               nextRedirectedFromUrl = redirectedFromDirective.url;
             }
 
-            const existingSourceType = existing.source_type ?? 'rss';
-            let nextSourceType = existingSourceType;
-            const existingSourceMetadata = existing.source_metadata ?? '{}';
             const shouldClearPendingRedirect =
               !clampUnreadableSuspension &&
               (urlChanged ||
@@ -2548,23 +2590,12 @@ export function importOpml(
             const baseSourceMetadata = shouldClearPendingRedirect
               ? clearPendingRedirectMetadata(existingSourceMetadata)
               : existingSourceMetadata;
-            let nextSourceMetadata = baseSourceMetadata;
-            if (isWebScrapeOpmlOutline(outline)) {
-              const webScrapeValidation =
-                validateOpmlWebScrapeSelectors(outline);
-              if (webScrapeValidation.valid) {
-                nextSourceType = 'web_scrape';
-                nextSourceMetadata = mergeWebScrapeSourceMetadata(
+            const nextSourceMetadata = nextWebScrapeSelectors
+              ? mergeWebScrapeSourceMetadata(
                   baseSourceMetadata,
-                  webScrapeValidation.selectors,
-                );
-              } else {
-                outlineWarnings.push(
-                  `Ignored invalid web scrape selectors for ${redactUrlCredentials(outline.text || outline.xmlUrl || '')}: ${webScrapeValidation.error}`,
-                );
-              }
-            }
-            const sourceTypeChanged = nextSourceType !== existingSourceType;
+                  nextWebScrapeSelectors,
+                )
+              : baseSourceMetadata;
 
             const updates: string[] = [];
             const values: Array<string | number | null> = [];
