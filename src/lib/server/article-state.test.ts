@@ -7287,4 +7287,273 @@ describe('article state foundation', () => {
     expect(resC.affectedArticleIds).toEqual([]);
     expect(resC.serverRevision).toBe(revBeforeC);
   });
+
+  it('preserves active snoozes in expireAgingUnreadArticles and keeps snoozed_until in history for undo and markArticlesReadByScope', async () => {
+    const {
+      expireAgingUnreadArticles,
+      markArticlesReadByScope,
+      undoArticleState,
+    } = await import('./article-state');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const dayMs = 86_400_000;
+    const now = 1_760_000_000_000;
+
+    db.exec(`
+      DELETE FROM article_ai_metadata;
+      DELETE FROM article_state_history;
+      DELETE FROM user_interactions;
+      DELETE FROM articles;
+      DELETE FROM feeds;
+    `);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, auto_mark_read_days, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?, ?)`,
+    ).run(
+      'snooze-feed',
+      'https://snooze-feed.example/rss',
+      'Snooze Feed',
+      7,
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, published_at, fetched_at,
+         read, saved, hidden, thumbs_down, rejected, cleared_at, snoozed_until,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, NULL, ?, ?, ?)`,
+    );
+
+    const activeSnoozeUntil = now + 2 * dayMs;
+    const expiredSnoozeUntil = now - 60_000;
+    const boundarySnoozeUntil = now;
+
+    insertArt.run(
+      'art-active-snooze',
+      'snooze-feed',
+      's1',
+      'https://snooze-feed.example/1',
+      'Active Snooze',
+      now - 10 * dayMs,
+      now - 10 * dayMs,
+      activeSnoozeUntil,
+      now - 10 * dayMs,
+      now - 10 * dayMs,
+    );
+    insertArt.run(
+      'art-expired-snooze',
+      'snooze-feed',
+      's2',
+      'https://snooze-feed.example/2',
+      'Expired Snooze',
+      now - 10 * dayMs,
+      now - 10 * dayMs,
+      expiredSnoozeUntil,
+      now - 10 * dayMs,
+      now - 10 * dayMs,
+    );
+    insertArt.run(
+      'art-boundary-snooze',
+      'snooze-feed',
+      's3',
+      'https://snooze-feed.example/3',
+      'Boundary Snooze',
+      now - 10 * dayMs,
+      now - 10 * dayMs,
+      boundarySnoozeUntil,
+      now - 10 * dayMs,
+      now - 10 * dayMs,
+    );
+
+    // 1) expireAgingUnreadArticles skips actively snoozed articles and expires past/boundary snoozes
+    const expireRes = expireAgingUnreadArticles(now, db);
+    expect(expireRes.expiredCount).toBe(2);
+    expect([...expireRes.affectedArticleIds].sort()).toEqual([
+      'art-boundary-snooze',
+      'art-expired-snooze',
+    ]);
+
+    const afterExpire = db
+      .prepare('SELECT id, read, snoozed_until FROM articles ORDER BY id ASC')
+      .all() as Array<{
+      id: string;
+      read: number;
+      snoozed_until: number | null;
+    }>;
+    expect(afterExpire).toEqual([
+      {
+        id: 'art-active-snooze',
+        read: 0,
+        snoozed_until: activeSnoozeUntil,
+      },
+      {
+        id: 'art-boundary-snooze',
+        read: 1,
+        snoozed_until: boundarySnoozeUntil,
+      },
+      {
+        id: 'art-expired-snooze',
+        read: 1,
+        snoozed_until: expiredSnoozeUntil,
+      },
+    ]);
+
+    // Verify history before_state/after_state preserve snoozedUntil
+    const expireHistory = db
+      .prepare(
+        `SELECT operation_id, article_id, before_state, after_state
+         FROM article_state_history
+         WHERE action = 'read'
+         ORDER BY article_id ASC`,
+      )
+      .all() as Array<{
+      operation_id: string;
+      article_id: string;
+      before_state: string;
+      after_state: string;
+    }>;
+    expect(expireHistory).toHaveLength(2);
+    expect(
+      (JSON.parse(expireHistory[0].before_state) as { snoozedUntil: number })
+        .snoozedUntil,
+    ).toBe(boundarySnoozeUntil);
+    expect(
+      (JSON.parse(expireHistory[0].after_state) as { snoozedUntil: number })
+        .snoozedUntil,
+    ).toBe(boundarySnoozeUntil);
+    expect(
+      (JSON.parse(expireHistory[1].before_state) as { snoozedUntil: number })
+        .snoozedUntil,
+    ).toBe(expiredSnoozeUntil);
+    expect(
+      (JSON.parse(expireHistory[1].after_state) as { snoozedUntil: number })
+        .snoozedUntil,
+    ).toBe(expiredSnoozeUntil);
+
+    // 2) undoArticleState restores unread state and preserves snoozed_until
+    const undoExpireRes = undoArticleState(expireHistory[0].operation_id);
+    expect(undoExpireRes.alreadyUndone).toBe(false);
+    expect([...undoExpireRes.restoredArticleIds].sort()).toEqual([
+      'art-boundary-snooze',
+      'art-expired-snooze',
+    ]);
+    const afterUndoExpire = db
+      .prepare('SELECT id, read, snoozed_until FROM articles ORDER BY id ASC')
+      .all() as Array<{
+      id: string;
+      read: number;
+      snoozed_until: number | null;
+    }>;
+    expect(afterUndoExpire).toEqual([
+      {
+        id: 'art-active-snooze',
+        read: 0,
+        snoozed_until: activeSnoozeUntil,
+      },
+      {
+        id: 'art-boundary-snooze',
+        read: 0,
+        snoozed_until: boundarySnoozeUntil,
+      },
+      {
+        id: 'art-expired-snooze',
+        read: 0,
+        snoozed_until: expiredSnoozeUntil,
+      },
+    ]);
+
+    // 3) markArticlesReadByScope excludes active snoozes and preserves expired snoozed_until in row & before_state
+    const bulkRes = markArticlesReadByScope({
+      feedId: 'snooze-feed',
+      snapshotAt: now,
+      now,
+    });
+    expect(bulkRes.markedCount).toBe(2);
+    expect([...bulkRes.affectedArticleIds].sort()).toEqual([
+      'art-boundary-snooze',
+      'art-expired-snooze',
+    ]);
+    expect(bulkRes.operationId).not.toBeNull();
+
+    const afterBulk = db
+      .prepare('SELECT id, read, snoozed_until FROM articles ORDER BY id ASC')
+      .all() as Array<{
+      id: string;
+      read: number;
+      snoozed_until: number | null;
+    }>;
+    expect(afterBulk).toEqual([
+      {
+        id: 'art-active-snooze',
+        read: 0,
+        snoozed_until: activeSnoozeUntil,
+      },
+      {
+        id: 'art-boundary-snooze',
+        read: 1,
+        snoozed_until: boundarySnoozeUntil,
+      },
+      {
+        id: 'art-expired-snooze',
+        read: 1,
+        snoozed_until: expiredSnoozeUntil,
+      },
+    ]);
+
+    const bulkHistory = db
+      .prepare(
+        `SELECT article_id, before_state, after_state
+         FROM article_state_history
+         WHERE operation_id = ?
+         ORDER BY article_id ASC`,
+      )
+      .all(bulkRes.operationId) as Array<{
+      article_id: string;
+      before_state: string;
+      after_state: string;
+    }>;
+    expect(bulkHistory).toHaveLength(2);
+    expect(
+      (JSON.parse(bulkHistory[0].before_state) as { snoozedUntil: number })
+        .snoozedUntil,
+    ).toBe(boundarySnoozeUntil);
+    expect(
+      (JSON.parse(bulkHistory[1].before_state) as { snoozedUntil: number })
+        .snoozedUntil,
+    ).toBe(expiredSnoozeUntil);
+
+    const undoBulkRes = undoArticleState(bulkRes.operationId!);
+    expect(undoBulkRes.alreadyUndone).toBe(false);
+    expect([...undoBulkRes.restoredArticleIds].sort()).toEqual([
+      'art-boundary-snooze',
+      'art-expired-snooze',
+    ]);
+    const afterUndoBulk = db
+      .prepare('SELECT id, read, snoozed_until FROM articles ORDER BY id ASC')
+      .all() as Array<{
+      id: string;
+      read: number;
+      snoozed_until: number | null;
+    }>;
+    expect(afterUndoBulk).toEqual([
+      {
+        id: 'art-active-snooze',
+        read: 0,
+        snoozed_until: activeSnoozeUntil,
+      },
+      {
+        id: 'art-boundary-snooze',
+        read: 0,
+        snoozed_until: boundarySnoozeUntil,
+      },
+      {
+        id: 'art-expired-snooze',
+        read: 0,
+        snoozed_until: expiredSnoozeUntil,
+      },
+    ]);
+  });
 });
