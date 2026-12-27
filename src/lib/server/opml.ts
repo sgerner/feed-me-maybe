@@ -69,6 +69,11 @@ import { isSameFeedAuthScope } from './feed-preview.ts';
 import { normalizeExplicitFeedUriOrHandle } from './source-url.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
+  isDedupStrategy,
+  normalizeDedupStrategy,
+  type DedupStrategy,
+} from '#lib/constants/dedup-strategies.ts';
+import {
   BROWSER_USER_AGENT,
   DEFAULT_MAX_REDIRECTS,
   fetchSafe,
@@ -101,6 +106,7 @@ type OpmlExportFeedRow = {
   user_agent: string | null;
   remove_selector: string | null;
   open_mode: string | null;
+  dedup_strategy?: string | null;
   poll_interval_mins: number | null;
   auto_mark_read_days: number | null;
   custom_title: number | null;
@@ -136,6 +142,7 @@ type ExistingOpmlFeedRow = {
   user_agent: string | null;
   remove_selector: string | null;
   open_mode: string | null;
+  dedup_strategy?: string | null;
   poll_interval_mins: number | null;
   auto_mark_read_days: number | null;
   block_rules: string | null;
@@ -331,6 +338,43 @@ function safeRevealSecretForCompare(stored: string | null | undefined): string {
   }
 }
 
+const FRSS_UNICITY_CRITERIA_TO_DEDUP_STRATEGY: Record<string, DedupStrategy> = {
+  id: 'default',
+  link: 'url',
+  'sha1:title': 'title',
+  'sha1:link_published_title': 'url_and_title',
+};
+
+const DEDUP_STRATEGY_TO_FRSS_UNICITY_CRITERIA: Record<
+  Exclude<DedupStrategy, 'default'>,
+  string
+> = {
+  url: 'link',
+  title: 'sha1:title',
+  url_and_title: 'sha1:link_published_title',
+};
+
+function parseOpmlDedupStrategy(
+  outline: Pick<OpmlOutline, 'fmmDedupStrategy' | 'frssUnicityCriteria'>,
+): DedupStrategy | undefined {
+  if (outline.fmmDedupStrategy !== undefined) {
+    const trimmed = outline.fmmDedupStrategy.trim();
+    if (isDedupStrategy(trimmed)) {
+      return trimmed;
+    }
+  }
+  if (outline.frssUnicityCriteria !== undefined) {
+    const mapped =
+      FRSS_UNICITY_CRITERIA_TO_DEDUP_STRATEGY[
+        outline.frssUnicityCriteria.trim().toLowerCase()
+      ];
+    if (mapped) {
+      return mapped;
+    }
+  }
+  return undefined;
+}
+
 function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   const xmlUrl = redactUrlCredentials(getExportUrl(feed));
   const rawTitle = feed.title?.trim() ? feed.title : xmlUrl;
@@ -385,6 +429,13 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   }
   if (feed.open_mode && isArticleOpenMode(feed.open_mode)) {
     attrs.push(`fmmOpenMode="${escapeXml(feed.open_mode)}"`);
+  }
+  const dedupStrategy = normalizeDedupStrategy(feed.dedup_strategy);
+  attrs.push(`fmmDedupStrategy="${dedupStrategy}"`);
+  if (dedupStrategy !== 'default') {
+    attrs.push(
+      `frss:unicityCriteria="${DEDUP_STRATEGY_TO_FRSS_UNICITY_CRITERIA[dedupStrategy]}"`,
+    );
   }
   if (
     feed.poll_interval_mins !== undefined &&
@@ -533,7 +584,7 @@ export function exportOpml(options: OpmlExportOptions = {}): string {
       `SELECT url, title, site_url, description, icon_url, category, source_type,
               source_metadata, enabled, use_proxy, fetch_full_text,
               css_selector, remove_selector, auth_username, user_agent, open_mode,
-              poll_interval_mins, auto_mark_read_days, custom_title, block_rules,
+              dedup_strategy, poll_interval_mins, auto_mark_read_days, custom_title, block_rules,
               keep_rules, mark_read_rules, auto_save_rules, hide_globally,
               blogroll_url, poll_suspended_reason, redirected_from_url
        FROM feeds
@@ -623,6 +674,8 @@ export interface OpmlOutline {
   scraperRules?: string;
   rewriteRules?: string;
   fmmOpenMode?: string;
+  fmmDedupStrategy?: string;
+  frssUnicityCriteria?: string;
   fmmEnabled?: string;
   fmmPollIntervalMins?: string;
   fmmAutoMarkReadDays?: string;
@@ -1193,6 +1246,10 @@ export function parseOpml(xml: string): OpmlOutline[] {
         const rewriteRules =
           getAttr(child, 'rewrite_rules') ?? getAttr(child, 'rewriteRules');
         const fmmOpenMode = getAttr(child, 'fmmOpenMode');
+        const fmmDedupStrategy = getAttr(child, 'fmmDedupStrategy');
+        const frssUnicityCriteria =
+          getAttr(child, 'frss:unicityCriteria') ??
+          getAttr(child, 'unicityCriteria');
         const fmmEnabled = getAttr(child, 'fmmEnabled');
         const fmmPollIntervalMins = getAttr(child, 'fmmPollIntervalMins');
         const fmmAutoMarkReadDays = getAttr(child, 'fmmAutoMarkReadDays');
@@ -1246,6 +1303,8 @@ export function parseOpml(xml: string): OpmlOutline[] {
           ...(scraperRules !== undefined ? { scraperRules } : {}),
           ...(rewriteRules !== undefined ? { rewriteRules } : {}),
           ...(fmmOpenMode !== undefined ? { fmmOpenMode } : {}),
+          ...(fmmDedupStrategy !== undefined ? { fmmDedupStrategy } : {}),
+          ...(frssUnicityCriteria !== undefined ? { frssUnicityCriteria } : {}),
           ...(fmmEnabled !== undefined ? { fmmEnabled } : {}),
           ...(fmmPollIntervalMins !== undefined ? { fmmPollIntervalMins } : {}),
           ...(fmmAutoMarkReadDays !== undefined ? { fmmAutoMarkReadDays } : {}),
@@ -1937,7 +1996,7 @@ export function importOpml(
             category, source_type, source_metadata, enabled, use_proxy,
             fetch_full_text, css_selector, auth_username, auth_password,
             cookie_header, custom_headers, user_agent, remove_selector, open_mode,
-            poll_interval_mins, auto_mark_read_days, block_rules, keep_rules,
+            dedup_strategy, poll_interval_mins, auto_mark_read_days, block_rules, keep_rules,
             mark_read_rules, auto_save_rules, hide_globally, blogroll_url,
             error_count, last_error, last_http_status, last_fetch_status,
             poll_suspended_reason, redirected_from_url, updated_at, rowid AS _order
@@ -1950,11 +2009,11 @@ export function importOpml(
       source_type, source_metadata, enabled, use_proxy,
       fetch_full_text, css_selector, remove_selector,
       auth_username, auth_password, cookie_header, user_agent,
-      open_mode, custom_title, poll_interval_mins, auto_mark_read_days,
+      open_mode, dedup_strategy, custom_title, poll_interval_mins, auto_mark_read_days,
       block_rules, keep_rules, mark_read_rules, auto_save_rules,
       hide_globally, blogroll_url, poll_suspended_reason,
       redirected_from_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const updateStmtCache = new Map<string, Database.Statement>();
   const getUpdateFeedStmt = (updatesSql: string): Database.Statement => {
@@ -2349,6 +2408,13 @@ export function importOpml(
               nextOpenMode = null;
             }
 
+            const existingDedupStrategy = normalizeDedupStrategy(
+              existing.dedup_strategy,
+            );
+            const parsedDedupStrategy = parseOpmlDedupStrategy(outline);
+            const nextDedupStrategy: DedupStrategy =
+              parsedDedupStrategy ?? existingDedupStrategy;
+
             const existingPollIntervalMins =
               existing.poll_interval_mins ?? null;
             let nextPollIntervalMins = existingPollIntervalMins;
@@ -2688,6 +2754,10 @@ export function importOpml(
               updates.push('open_mode = ?');
               values.push(nextOpenMode);
             }
+            if (nextDedupStrategy !== existingDedupStrategy) {
+              updates.push('dedup_strategy = ?');
+              values.push(nextDedupStrategy);
+            }
             if (nextPollIntervalMins !== existingPollIntervalMins) {
               updates.push('poll_interval_mins = ?');
               values.push(nextPollIntervalMins);
@@ -2840,6 +2910,7 @@ export function importOpml(
               custom_headers: nextCustomHeaders,
               user_agent: nextUserAgent,
               open_mode: nextOpenMode,
+              dedup_strategy: nextDedupStrategy,
               poll_interval_mins: nextPollIntervalMins,
               auto_mark_read_days: nextAutoMarkReadDays,
               block_rules: nextBlockRules,
@@ -2942,6 +3013,8 @@ export function importOpml(
             outline.fmmOpenMode && isArticleOpenMode(outline.fmmOpenMode)
               ? outline.fmmOpenMode
               : null;
+          const dedupStrategy: DedupStrategy =
+            parseOpmlDedupStrategy(outline) ?? 'default';
           const pollIntervalMins = parseOpmlPollInterval(
             outline.fmmPollIntervalMins,
           );
@@ -3055,6 +3128,7 @@ export function importOpml(
               cookieHeader,
               userAgent,
               openMode,
+              dedupStrategy,
               customTitle,
               pollIntervalMins,
               autoMarkReadDays,
@@ -3093,6 +3167,7 @@ export function importOpml(
             user_agent: userAgent,
             remove_selector: removeSelector,
             open_mode: openMode,
+            dedup_strategy: dedupStrategy,
             poll_interval_mins: pollIntervalMins,
             auto_mark_read_days: autoMarkReadDays,
             block_rules: blockRules,
@@ -3287,6 +3362,8 @@ export function importOpml(
         netAuthOrHeadersChanged ||
         (final.remove_selector ?? '') !== (initial.remove_selector ?? '') ||
         (final.open_mode ?? null) !== (initial.open_mode ?? null) ||
+        normalizeDedupStrategy(final.dedup_strategy) !==
+          normalizeDedupStrategy(initial.dedup_strategy) ||
         (final.poll_interval_mins ?? null) !==
           (initial.poll_interval_mins ?? null) ||
         (final.auto_mark_read_days ?? null) !==

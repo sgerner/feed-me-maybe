@@ -4243,4 +4243,83 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       expect(panel.textContent).toContain('4000 characters or fewer');
     });
   });
+
+  it('renders Deduplication Strategy selector, tracks unsaved changes, and saves dedup_strategy', async () => {
+    const feed = {
+      id: 'feed-1',
+      url: 'https://alpha.example.com/rss.xml',
+      title: 'Alpha Feed',
+      category: 'Engineering',
+      enabled: 1,
+      hide_globally: 0,
+      snoozed_until: null,
+      error_count: 0,
+      dedup_strategy: 'default',
+    };
+    const target = mountFeedDetail({ feed });
+    await flushUi();
+
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    const dedupSelect = target.querySelector<HTMLSelectElement>(
+      'select[aria-describedby="feed-dedup-strategy-help"]',
+    );
+    expect(dedupSelect).not.toBeNull();
+    const optionValues = Array.from(
+      dedupSelect!.querySelectorAll('option'),
+    ).map((opt) => opt.getAttribute('value'));
+    expect(optionValues).toEqual(['default', 'url', 'title', 'url_and_title']);
+
+    const helpText = target.querySelector('#feed-dedup-strategy-help');
+    expect(helpText?.textContent).toContain('Matches items by GUID');
+
+    // Select 'url' option and dispatch change
+    for (const opt of Array.from(dedupSelect!.querySelectorAll('option'))) {
+      if (opt.getAttribute('value') === 'url') {
+        opt.setAttribute('selected', '');
+      } else {
+        opt.removeAttribute('selected');
+      }
+    }
+    dedupSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    expect(helpText?.textContent).toContain('ignoring rotated GUIDs');
+    const dedupLabel = dedupSelect!.closest('label');
+    expect(dedupLabel?.querySelector('[data-dirty-badge]')).not.toBeNull();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          feed: {
+            ...feed,
+            dedup_strategy: 'url',
+          },
+          queuedCrawls: 0,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const saveBtn = findButtonByText(target, 'Save Changes');
+    saveBtn.click();
+
+    await vi.waitFor(() => {
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/feeds/feed-1',
+        expect.objectContaining({
+          method: 'PATCH',
+        }),
+      );
+    });
+    const patchCall = mocks.fetchWithCsrf.mock.calls.find(
+      ([url, init]) => url === '/api/feeds/feed-1' && init?.method === 'PATCH',
+    );
+    expect(patchCall).toBeDefined();
+    expect(JSON.parse(String(patchCall![1]!.body))).toMatchObject({
+      dedup_strategy: 'url',
+    });
+  });
 });

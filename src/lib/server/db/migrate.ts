@@ -2640,6 +2640,18 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 256,
+    name: 'feed_dedup_strategy',
+    apply: (db) => {
+      ensureColumn(
+        db,
+        'feeds',
+        'dedup_strategy',
+        "TEXT NOT NULL DEFAULT 'default'",
+      );
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

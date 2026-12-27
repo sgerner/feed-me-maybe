@@ -10464,4 +10464,95 @@ describe('previewOpml and selective importOpml', () => {
       poll_suspended_reason: null,
     });
   });
+
+  it('round-trips fmmDedupStrategy and maps FreshRSS frss:unicityCriteria with fmmDedupStrategy precedence', () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    const importXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0" xmlns:frss="https://freshrss.org/opml">
+  <head><title>Dedup Test</title></head>
+  <body>
+    <outline text="FRSS Link" type="rss" xmlUrl="https://dedup-frss-link.example/rss.xml" frss:unicityCriteria="link" />
+    <outline text="FRSS Title" type="rss" xmlUrl="https://dedup-frss-title.example/rss.xml" frss:unicityCriteria="sha1:title" />
+    <outline text="FRSS UrlTitle" type="rss" xmlUrl="https://dedup-frss-urltitle.example/rss.xml" frss:unicityCriteria="sha1:link_published_title" />
+    <outline text="FRSS Id" type="rss" xmlUrl="https://dedup-frss-id.example/rss.xml" frss:unicityCriteria="id" />
+    <outline text="FMM Precedence" type="rss" xmlUrl="https://dedup-precedence.example/rss.xml" fmmDedupStrategy="title" frss:unicityCriteria="link" />
+  </body>
+</opml>`;
+
+    const imported = importOpml(importXml);
+    expect(imported.errors).toEqual([]);
+    expect(imported.added).toBe(5);
+
+    const getStrategy = (url: string) =>
+      db
+        .prepare('SELECT dedup_strategy FROM feeds WHERE url = ?')
+        .pluck()
+        .get(url);
+
+    expect(getStrategy('https://dedup-frss-link.example/rss.xml')).toBe('url');
+    expect(getStrategy('https://dedup-frss-title.example/rss.xml')).toBe(
+      'title',
+    );
+    expect(getStrategy('https://dedup-frss-urltitle.example/rss.xml')).toBe(
+      'url_and_title',
+    );
+    expect(getStrategy('https://dedup-frss-id.example/rss.xml')).toBe(
+      'default',
+    );
+    expect(getStrategy('https://dedup-precedence.example/rss.xml')).toBe(
+      'title',
+    );
+
+    const exported = exportOpml();
+    expect(exported).toContain(
+      'xmlUrl="https://dedup-frss-link.example/rss.xml"',
+    );
+    expect(exported).toContain(
+      'fmmDedupStrategy="url" frss:unicityCriteria="link"',
+    );
+    expect(exported).toContain(
+      'fmmDedupStrategy="title" frss:unicityCriteria="sha1:title"',
+    );
+    expect(exported).toContain(
+      'fmmDedupStrategy="url_and_title" frss:unicityCriteria="sha1:link_published_title"',
+    );
+    // Default strategy emits fmmDedupStrategy="default" without frss:unicityCriteria
+    const defaultOutlineLine = exported
+      .split('\n')
+      .find((line) => line.includes('https://dedup-frss-id.example/rss.xml'));
+    expect(defaultOutlineLine).toContain('fmmDedupStrategy="default"');
+    expect(defaultOutlineLine).not.toContain('frss:unicityCriteria');
+
+    // Clear feeds and re-import exported OPML to verify full round-trip
+    db.prepare('DELETE FROM feeds').run();
+    const reimported = importOpml(exported);
+    expect(reimported.errors).toEqual([]);
+    expect(reimported.added).toBe(5);
+    expect(getStrategy('https://dedup-frss-link.example/rss.xml')).toBe('url');
+    expect(getStrategy('https://dedup-frss-title.example/rss.xml')).toBe(
+      'title',
+    );
+    expect(getStrategy('https://dedup-frss-urltitle.example/rss.xml')).toBe(
+      'url_and_title',
+    );
+    expect(getStrategy('https://dedup-frss-id.example/rss.xml')).toBe(
+      'default',
+    );
+    expect(getStrategy('https://dedup-precedence.example/rss.xml')).toBe(
+      'title',
+    );
+
+    // Updating an existing feed's dedup_strategy via OPML marks it updated
+    const updateXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0">
+  <head><title>Update Dedup</title></head>
+  <body>
+    <outline text="FRSS Id" type="rss" xmlUrl="https://dedup-frss-id.example/rss.xml" fmmDedupStrategy="url" />
+  </body>
+</opml>`;
+    const updated = importOpml(updateXml);
+    expect(updated.updated).toBe(1);
+    expect(getStrategy('https://dedup-frss-id.example/rss.xml')).toBe('url');
+  });
 });
