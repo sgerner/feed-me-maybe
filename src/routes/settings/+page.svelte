@@ -78,6 +78,8 @@
   let savedGlobalMarkReadRules = $state('');
   let globalAutoSaveRules = $state('');
   let savedGlobalAutoSaveRules = $state('');
+  let globalAutoTagRules = $state('');
+  let savedGlobalAutoTagRules = $state('');
   let savingGlobalFilterRules = $state(false);
   let globalFilterRulesMessage = $state('');
   let globalFilterRulesError = $state('');
@@ -86,6 +88,7 @@
     | 'global_keep_rules'
     | 'global_mark_read_rules'
     | 'global_auto_save_rules'
+    | 'global_auto_tag_rules'
     | null
   >(null);
   let saveGlobalFilterRulesButtonEl = $state<HTMLButtonElement | null>(null);
@@ -101,6 +104,7 @@
     keepRules: string;
     markReadRules: string;
     autoSaveRules: string;
+    autoTagRules: string;
   } | null>(null);
   const globalFilterPreviewStale = $derived(
     globalFilterPreviewResult !== null &&
@@ -108,13 +112,15 @@
       (globalBlockRules !== globalFilterPreviewSnapshot.blockRules ||
         globalKeepRules !== globalFilterPreviewSnapshot.keepRules ||
         globalMarkReadRules !== globalFilterPreviewSnapshot.markReadRules ||
-        globalAutoSaveRules !== globalFilterPreviewSnapshot.autoSaveRules),
+        globalAutoSaveRules !== globalFilterPreviewSnapshot.autoSaveRules ||
+        globalAutoTagRules !== globalFilterPreviewSnapshot.autoTagRules),
   );
   const globalFilterRulesDirty = $derived(
     globalBlockRules !== savedGlobalBlockRules ||
       globalKeepRules !== savedGlobalKeepRules ||
       globalMarkReadRules !== savedGlobalMarkReadRules ||
-      globalAutoSaveRules !== savedGlobalAutoSaveRules,
+      globalAutoSaveRules !== savedGlobalAutoSaveRules ||
+      globalAutoTagRules !== savedGlobalAutoTagRules,
   );
 
   $effect(() => {
@@ -128,6 +134,7 @@
     const nextKeep = data.globalKeepRules ?? '';
     const nextMarkRead = data.globalMarkReadRules ?? '';
     const nextAutoSave = data.globalAutoSaveRules ?? '';
+    const nextAutoTag = data.globalAutoTagRules ?? '';
     globalBlockRules = nextBlock;
     savedGlobalBlockRules = nextBlock;
     globalKeepRules = nextKeep;
@@ -136,6 +143,8 @@
     savedGlobalMarkReadRules = nextMarkRead;
     globalAutoSaveRules = nextAutoSave;
     savedGlobalAutoSaveRules = nextAutoSave;
+    globalAutoTagRules = nextAutoTag;
+    savedGlobalAutoTagRules = nextAutoTag;
   });
 
   async function saveGlobalFilterRules(triggerEl?: HTMLElement | null) {
@@ -158,6 +167,7 @@
             global_keep_rules: globalKeepRules,
             global_mark_read_rules: globalMarkReadRules,
             global_auto_save_rules: globalAutoSaveRules,
+            global_auto_tag_rules: globalAutoTagRules,
           }),
         }),
       });
@@ -174,9 +184,11 @@
               ? 'global_mark_read_rules'
               : result.field === 'global_auto_save_rules'
                 ? 'global_auto_save_rules'
-                : result.field === 'global_block_rules'
-                  ? 'global_block_rules'
-                  : null;
+                : result.field === 'global_auto_tag_rules'
+                  ? 'global_auto_tag_rules'
+                  : result.field === 'global_block_rules'
+                    ? 'global_block_rules'
+                    : null;
         return;
       }
       savedGlobalBlockRules =
@@ -199,6 +211,11 @@
           ? result.globalAutoSaveRules
           : globalAutoSaveRules;
       globalAutoSaveRules = savedGlobalAutoSaveRules;
+      savedGlobalAutoTagRules =
+        typeof result.globalAutoTagRules === 'string'
+          ? result.globalAutoTagRules
+          : globalAutoTagRules;
+      globalAutoTagRules = savedGlobalAutoTagRules;
       globalFilterRulesMessage = result.message || 'Global filter rules saved.';
     } catch {
       globalFilterRulesError = 'Could not save global filter rules.';
@@ -219,6 +236,7 @@
       keepRules: globalKeepRules,
       markReadRules: globalMarkReadRules,
       autoSaveRules: globalAutoSaveRules,
+      autoTagRules: globalAutoTagRules,
     };
     globalFilterPreviewOpen = true;
     globalFilterPreviewLoading = true;
@@ -234,6 +252,7 @@
           global_keep_rules: snapshot.keepRules,
           global_mark_read_rules: snapshot.markReadRules,
           global_auto_save_rules: snapshot.autoSaveRules,
+          global_auto_tag_rules: snapshot.autoTagRules,
         }),
       });
       const result = (await response.json().catch(() => null)) as
@@ -254,9 +273,11 @@
               ? 'global_mark_read_rules'
               : result?.field === 'global_auto_save_rules'
                 ? 'global_auto_save_rules'
-                : result?.field === 'global_block_rules'
-                  ? 'global_block_rules'
-                  : null;
+                : result?.field === 'global_auto_tag_rules'
+                  ? 'global_auto_tag_rules'
+                  : result?.field === 'global_block_rules'
+                    ? 'global_block_rules'
+                    : null;
         if (mappedField) {
           globalFilterRulesError = message;
           globalFilterRulesErrorField = mappedField;
@@ -1347,6 +1368,42 @@
           saved automatically on ingest and stay unread (overrides mark-read
           rules). Optional prefixes: <code>title:</code>, <code>author:</code>,
           <code>url:</code>, <code>tag:</code>.
+        </span>
+      </label>
+      <label class="label">
+        <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
+          Global auto-tag rules (optional)
+        </span>
+        <textarea
+          id="global-auto-tag-rules"
+          class="textarea glass-input font-mono text-sm"
+          rows="3"
+          bind:value={globalAutoTagRules}
+          oninput={() => {
+            globalFilterRulesMessage = '';
+            if (globalFilterRulesErrorField === 'global_auto_tag_rules') {
+              globalFilterRulesError = '';
+              globalFilterRulesErrorField = null;
+            }
+          }}
+          placeholder="security <= tag:cve&#10;must-read <= author:Jane Doe"
+          readonly={savingGlobalFilterRules}
+          aria-disabled={savingGlobalFilterRules ? 'true' : undefined}
+          aria-invalid={globalFilterRulesErrorField === 'global_auto_tag_rules'
+            ? 'true'
+            : undefined}
+          aria-describedby={globalFilterRulesErrorField ===
+            'global_auto_tag_rules' && globalFilterRulesError
+            ? 'global-auto-tag-rules-help global-filter-rules-error'
+            : 'global-auto-tag-rules-help'}></textarea>
+        <span
+          id="global-auto-tag-rules-help"
+          class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
+        >
+          One rule per line using <code>tag &lt;= pattern</code>. Matching
+          visible new items receive the custom tag on ingest alongside any
+          auto-save or mark-read action. Optional prefixes: <code>title:</code>,
+          <code>author:</code>, <code>url:</code>, <code>tag:</code>.
         </span>
       </label>
       {#if globalFilterRulesError}

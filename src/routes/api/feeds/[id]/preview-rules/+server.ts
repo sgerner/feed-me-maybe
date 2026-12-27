@@ -19,6 +19,7 @@ type FeedRow = {
   keep_rules: string | null;
   mark_read_rules: string | null;
   auto_save_rules: string | null;
+  auto_tag_rules: string | null;
 };
 
 type ArticlePreviewRow = {
@@ -43,7 +44,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const feed = db
     .prepare(
-      `SELECT id, block_rules, keep_rules, mark_read_rules, auto_save_rules
+      `SELECT id, block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules
        FROM feeds
        WHERE id = ?
          AND ${excludeSavedPagesFeedSql(undefined, db)}`,
@@ -58,6 +59,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     keepRules: feed.keep_rules ?? '',
     markReadRules: feed.mark_read_rules ?? '',
     autoSaveRules: feed.auto_save_rules ?? '',
+    autoTagRules: feed.auto_tag_rules ?? '',
   });
   if (!parsedFields.valid) {
     return Response.json(
@@ -81,6 +83,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     keepRules: parsedFields.keepRules,
     markReadRules: parsedFields.markReadRules,
     autoSaveRules: parsedFields.autoSaveRules,
+    autoTagRules: parsedFields.autoTagRules,
   });
   const savedGlobalRules = parseFilterRuleSet(getGlobalFilterRules(db));
 

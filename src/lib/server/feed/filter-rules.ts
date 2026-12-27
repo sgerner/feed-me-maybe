@@ -1,5 +1,14 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
+import {
+  MAX_ARTICLE_TAGS_PER_ARTICLE,
+  normalizeArticleTagKey,
+  validateArticleTag,
+} from '#lib/article-tags.ts';
+import {
+  addArticleTag,
+  ArticleTagValidationError,
+} from '#lib/server/article-tags.ts';
 import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { isArticleExemptFromAutoHide } from '#lib/server/preferences.ts';
@@ -22,6 +31,7 @@ export const GLOBAL_BLOCK_RULES_SETTING_KEY = 'global_block_rules';
 export const GLOBAL_KEEP_RULES_SETTING_KEY = 'global_keep_rules';
 export const GLOBAL_MARK_READ_RULES_SETTING_KEY = 'global_mark_read_rules';
 export const GLOBAL_AUTO_SAVE_RULES_SETTING_KEY = 'global_auto_save_rules';
+export const GLOBAL_AUTO_TAG_RULES_SETTING_KEY = 'global_auto_tag_rules';
 
 export type FilterRuleField = 'any' | 'title' | 'author' | 'url' | 'tag';
 
@@ -30,7 +40,11 @@ export type FilterRuleType = 'block' | 'keep';
 export type FilterRuleActionType = 'auto_save' | 'mark_read';
 
 export type FilterRuleFieldName =
-  'block_rules' | 'keep_rules' | 'mark_read_rules' | 'auto_save_rules';
+  | 'block_rules'
+  | 'keep_rules'
+  | 'mark_read_rules'
+  | 'auto_save_rules'
+  | 'auto_tag_rules';
 
 export type FilterRuleScope = 'feed' | 'global';
 
@@ -40,11 +54,26 @@ export type ParsedFilterRule = {
   needle: string;
 };
 
+export type ParsedAutoTagRule = {
+  raw: string;
+  tag: string;
+  normalizedTag: string;
+  matcher: ParsedFilterRule;
+};
+
+export type MatchedAutoTagRule = {
+  tag: string;
+  normalizedTag: string;
+  ruleScope: FilterRuleScope;
+  matchedRule: string;
+};
+
 export type FeedFilterRulesInput = {
   blockRules?: string | null;
   keepRules?: string | null;
   markReadRules?: string | null;
   autoSaveRules?: string | null;
+  autoTagRules?: string | null;
 };
 
 export type FilterRuleArticleInput = {
@@ -88,10 +117,12 @@ export type ParsedFeedFilterRulesFieldsResult =
       keepRulesProvided: boolean;
       markReadRulesProvided: boolean;
       autoSaveRulesProvided: boolean;
+      autoTagRulesProvided: boolean;
       blockRules: string;
       keepRules: string;
       markReadRules: string;
       autoSaveRules: string;
+      autoTagRules: string;
     }
   | {
       valid: false;
@@ -128,17 +159,20 @@ export function parseFeedFilterRulesFields(
     keepRules: string;
     markReadRules?: string;
     autoSaveRules?: string;
+    autoTagRules?: string;
   },
 ): ParsedFeedFilterRulesFieldsResult {
   const blockRulesProvided = body.block_rules !== undefined;
   const keepRulesProvided = body.keep_rules !== undefined;
   const markReadRulesProvided = body.mark_read_rules !== undefined;
   const autoSaveRulesProvided = body.auto_save_rules !== undefined;
+  const autoTagRulesProvided = body.auto_tag_rules !== undefined;
 
   let nextBlockRules = existing.blockRules;
   let nextKeepRules = existing.keepRules;
   let nextMarkReadRules = existing.markReadRules ?? '';
   let nextAutoSaveRules = existing.autoSaveRules ?? '';
+  let nextAutoTagRules = existing.autoTagRules ?? '';
 
   if (blockRulesProvided) {
     if (body.block_rules !== null && typeof body.block_rules !== 'string') {
@@ -194,11 +228,35 @@ export function parseFeedFilterRulesFields(
     );
   }
 
+  if (autoTagRulesProvided) {
+    if (
+      body.auto_tag_rules !== null &&
+      typeof body.auto_tag_rules !== 'string'
+    ) {
+      return {
+        valid: false,
+        error: 'auto_tag_rules must be text',
+        field: 'auto_tag_rules',
+      };
+    }
+    const rawAutoTagRules = body.auto_tag_rules ?? '';
+    const autoTagValidation = validateAutoTagRulesText(rawAutoTagRules);
+    if (!autoTagValidation.valid) {
+      return {
+        valid: false,
+        error: autoTagValidation.error,
+        field: 'auto_tag_rules',
+      };
+    }
+    nextAutoTagRules = normalizeFeedFilterRulesText(rawAutoTagRules);
+  }
+
   const combinedLength =
     nextBlockRules.length +
     nextKeepRules.length +
     nextMarkReadRules.length +
-    nextAutoSaveRules.length;
+    nextAutoSaveRules.length +
+    nextAutoTagRules.length;
   if (combinedLength > MAX_FEED_FILTER_RULES_CHARS) {
     const candidates: Array<{
       field: FilterRuleFieldName;
@@ -225,6 +283,11 @@ export function parseFeedFilterRulesFields(
         provided: autoSaveRulesProvided,
         length: nextAutoSaveRules.length,
       },
+      {
+        field: 'auto_tag_rules',
+        provided: autoTagRulesProvided,
+        length: nextAutoTagRules.length,
+      },
     ];
     const providedCandidates = candidates.filter((entry) => entry.provided);
     const pool =
@@ -248,10 +311,12 @@ export function parseFeedFilterRulesFields(
     keepRulesProvided,
     markReadRulesProvided,
     autoSaveRulesProvided,
+    autoTagRulesProvided,
     blockRules: nextBlockRules,
     keepRules: nextKeepRules,
     markReadRules: nextMarkReadRules,
     autoSaveRules: nextAutoSaveRules,
+    autoTagRules: nextAutoTagRules,
   };
 }
 
@@ -299,6 +364,7 @@ export function appendFeedMuteRule(
     keepRules?: string | null;
     markReadRules?: string | null;
     autoSaveRules?: string | null;
+    autoTagRules?: string | null;
   },
   field: MuteRuleField,
   value: string,
@@ -323,6 +389,9 @@ export function appendFeedMuteRule(
   const normalizedAutoSaveRules = normalizeFeedFilterRulesText(
     existing.autoSaveRules,
   );
+  const normalizedAutoTagRules = normalizeFeedFilterRulesText(
+    existing.autoTagRules,
+  );
   const targetNeedle = sanitized.toLowerCase();
 
   const alreadyExists = parseFilterRules(normalizedBlockRules).some(
@@ -345,7 +414,8 @@ export function appendFeedMuteRule(
     nextBlockRules.length +
       normalizedKeepRules.length +
       normalizedMarkReadRules.length +
-      normalizedAutoSaveRules.length >
+      normalizedAutoSaveRules.length +
+      normalizedAutoTagRules.length >
     MAX_FEED_FILTER_RULES_CHARS
   ) {
     return {
@@ -443,6 +513,86 @@ export function parseFilterRules(
       raw: line,
       field: 'any',
       needle: line.toLowerCase(),
+    });
+  }
+  return rules;
+}
+
+/**
+ * Validate and parse newline-separated auto-tag rules using
+ * `tag_name <= field:pattern` syntax (reusing `parseFilterRules` for the
+ * match expression and `validateArticleTag` for `tag_name`).
+ */
+export function validateAutoTagRulesText(
+  raw: string | null | undefined,
+):
+  | { valid: true; rules: ParsedAutoTagRule[] }
+  | { valid: false; error: string } {
+  if (!raw) return { valid: true, rules: [] };
+  const rules: ParsedAutoTagRule[] = [];
+  const rawLines = raw.split(/\r?\n/);
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i].trim();
+    if (!line) continue;
+    const lineNumber = i + 1;
+    const sepIndex = line.indexOf('<=');
+    if (sepIndex === -1) {
+      return {
+        valid: false,
+        error: `Auto-tag rule on line ${lineNumber} must use "tag <= pattern" syntax.`,
+      };
+    }
+    const tagValidation = validateArticleTag(line.slice(0, sepIndex));
+    if (!tagValidation.ok) {
+      return {
+        valid: false,
+        error: `Auto-tag rule on line ${lineNumber}: ${tagValidation.error}.`,
+      };
+    }
+    const rawPattern = line.slice(sepIndex + 2).trim();
+    const parsedMatchers = parseFilterRules(rawPattern);
+    if (parsedMatchers.length === 0) {
+      return {
+        valid: false,
+        error: `Auto-tag rule on line ${lineNumber} must include a non-empty pattern after "<=".`,
+      };
+    }
+    const matcher = parsedMatchers[0];
+    rules.push({
+      raw: `${tagValidation.value.tag} <= ${matcher.raw}`,
+      tag: tagValidation.value.tag,
+      normalizedTag: tagValidation.value.normalizedTag,
+      matcher,
+    });
+  }
+  return { valid: true, rules };
+}
+
+/**
+ * Best-effort parser for stored auto-tag rules. Skips any malformed lines
+ * without throwing during ingestion or read-only preview.
+ */
+export function parseAutoTagRules(
+  raw: string | null | undefined,
+): ParsedAutoTagRule[] {
+  if (!raw) return [];
+  const rules: ParsedAutoTagRule[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const sepIndex = line.indexOf('<=');
+    if (sepIndex === -1) continue;
+    const tagValidation = validateArticleTag(line.slice(0, sepIndex));
+    if (!tagValidation.ok) continue;
+    const rawPattern = line.slice(sepIndex + 2).trim();
+    const parsedMatchers = parseFilterRules(rawPattern);
+    if (parsedMatchers.length === 0) continue;
+    const matcher = parsedMatchers[0];
+    rules.push({
+      raw: `${tagValidation.value.tag} <= ${matcher.raw}`,
+      tag: tagValidation.value.tag,
+      normalizedTag: tagValidation.value.normalizedTag,
+      matcher,
     });
   }
   return rules;
@@ -684,6 +834,40 @@ function evaluateActionRulesAgainstFields(
   return { action: 'none' };
 }
 
+function evaluateAutoTagRulesAgainstFields(
+  fields: NormalizedArticleFilterFields,
+  parsed: {
+    feedAutoTagRules: readonly ParsedAutoTagRule[];
+    globalAutoTagRules: readonly ParsedAutoTagRule[];
+  },
+): MatchedAutoTagRule[] {
+  const matched: MatchedAutoTagRule[] = [];
+  const seenKeys = new Set<string>();
+
+  const consider = (
+    rules: readonly ParsedAutoTagRule[],
+    ruleScope: FilterRuleScope,
+  ) => {
+    for (const rule of rules) {
+      const key = normalizeArticleTagKey(rule.tag);
+      if (!key || seenKeys.has(key)) continue;
+      if (ruleMatchesArticle(rule.matcher, fields)) {
+        seenKeys.add(key);
+        matched.push({
+          tag: rule.tag,
+          normalizedTag: key,
+          ruleScope,
+          matchedRule: rule.raw,
+        });
+      }
+    }
+  };
+
+  consider(parsed.feedAutoTagRules, 'feed');
+  consider(parsed.globalAutoTagRules, 'global');
+  return matched;
+}
+
 /**
  * Evaluate combined per-feed and global rules in strict precedence order:
  * 1. Per-feed block rules hide matching articles first.
@@ -748,11 +932,32 @@ export function evaluateCombinedActionFilterRules(
   );
 }
 
+export function evaluateCombinedAutoTagRules(
+  article: Omit<FilterRuleArticleInput, 'id'>,
+  parsed: {
+    feedAutoTagRules: readonly ParsedAutoTagRule[];
+    globalAutoTagRules: readonly ParsedAutoTagRule[];
+  },
+): MatchedAutoTagRule[] {
+  if (
+    parsed.feedAutoTagRules.length === 0 &&
+    parsed.globalAutoTagRules.length === 0
+  ) {
+    return [];
+  }
+
+  return evaluateAutoTagRulesAgainstFields(
+    extractArticleFilterFields(article),
+    parsed,
+  );
+}
+
 export type ParsedFilterRuleSet = {
   blockRules: ParsedFilterRule[];
   keepRules: ParsedFilterRule[];
   markReadRules: ParsedFilterRule[];
   autoSaveRules: ParsedFilterRule[];
+  autoTagRules: ParsedAutoTagRule[];
 };
 
 export function parseFilterRuleSet(
@@ -763,6 +968,7 @@ export function parseFilterRuleSet(
     keepRules: parseFilterRules(input.keepRules),
     markReadRules: parseFilterRules(input.markReadRules),
     autoSaveRules: parseFilterRules(input.autoSaveRules),
+    autoTagRules: parseAutoTagRules(input.autoTagRules),
   };
 }
 
@@ -776,8 +982,8 @@ export type FilterRulePreviewCandidate = FilterRuleArticleInput & {
  * Pure read-only dry-run evaluator for per-feed and global filter rules.
  * Mirrors ingestion precedence:
  * 1. `evaluateCombinedFilterRules` runs first (feed block > feed keep > global keep > global block).
- * 2. `evaluateCombinedActionFilterRules` runs only on non-hidden articles
- *    (feed auto-save > global auto-save > feed mark-read > global mark-read).
+ * 2. `evaluateCombinedActionFilterRules` and `evaluateCombinedAutoTagRules` run only on non-hidden
+ *    articles (auto-save > mark-read; auto-tag is non-exclusive with state actions).
  */
 export function previewFilterRulesOnArticles(
   articles: readonly FilterRulePreviewCandidate[],
@@ -796,14 +1002,17 @@ export function previewFilterRulesOnArticles(
     hiddenByKeep: 0,
     autoSaved: 0,
     markedRead: 0,
+    autoTagged: 0,
     unchanged: 0,
   };
+  let totalMatched = 0;
   const samples: FilterRulePreviewSample[] = [];
 
   for (const article of articles) {
     const title =
       (article.title || '').trim() || (article.url || '').trim() || 'Untitled';
-    const hideDecision = evaluateCombinedFilterRules(article, {
+    const fields = extractArticleFilterFields(article);
+    const hideDecision = evaluateCombinedHideRulesAgainstFields(fields, {
       feedBlockRules: article.feedRules.blockRules,
       feedKeepRules: article.feedRules.keepRules,
       globalBlockRules: globalRules.blockRules,
@@ -820,6 +1029,7 @@ export function previewFilterRulesOnArticles(
       } else {
         counts.hiddenByKeep += 1;
       }
+      totalMatched += 1;
       if (samples.length < sampleLimit) {
         samples.push({
           articleId: article.id,
@@ -836,15 +1046,24 @@ export function previewFilterRulesOnArticles(
       continue;
     }
 
-    const actionDecision = evaluateCombinedActionFilterRules(article, {
+    const actionDecision = evaluateActionRulesAgainstFields(fields, {
       feedAutoSaveRules: article.feedRules.autoSaveRules,
       globalAutoSaveRules: globalRules.autoSaveRules,
       feedMarkReadRules: article.feedRules.markReadRules,
       globalMarkReadRules: globalRules.markReadRules,
     });
+    const matchedAutoTags = evaluateAutoTagRulesAgainstFields(fields, {
+      feedAutoTagRules: article.feedRules.autoTagRules,
+      globalAutoTagRules: globalRules.autoTagRules,
+    }).slice(0, MAX_ARTICLE_TAGS_PER_ARTICLE);
+    const matchedTagNames = matchedAutoTags.map((entry) => entry.tag);
+    if (matchedTagNames.length > 0) {
+      counts.autoTagged += 1;
+    }
 
     if (actionDecision.action === 'auto_save') {
       counts.autoSaved += 1;
+      totalMatched += 1;
       if (samples.length < sampleLimit) {
         samples.push({
           articleId: article.id,
@@ -856,10 +1075,14 @@ export function previewFilterRulesOnArticles(
           outcome: 'auto_saved',
           ruleScope: actionDecision.ruleScope,
           matchedRule: actionDecision.matchedRule,
+          ...(matchedTagNames.length > 0
+            ? { matchedTags: matchedTagNames }
+            : {}),
         });
       }
     } else if (actionDecision.action === 'mark_read') {
       counts.markedRead += 1;
+      totalMatched += 1;
       if (samples.length < sampleLimit) {
         samples.push({
           articleId: article.id,
@@ -871,18 +1094,33 @@ export function previewFilterRulesOnArticles(
           outcome: 'marked_read',
           ruleScope: actionDecision.ruleScope,
           matchedRule: actionDecision.matchedRule,
+          ...(matchedTagNames.length > 0
+            ? { matchedTags: matchedTagNames }
+            : {}),
+        });
+      }
+    } else if (matchedAutoTags.length > 0) {
+      totalMatched += 1;
+      if (samples.length < sampleLimit) {
+        samples.push({
+          articleId: article.id,
+          title,
+          ...(article.feedId ? { feedId: article.feedId } : {}),
+          ...(article.feedTitle !== undefined
+            ? { feedTitle: article.feedTitle }
+            : {}),
+          outcome: 'auto_tagged',
+          ruleScope: matchedAutoTags[0].ruleScope,
+          matchedRule: matchedAutoTags
+            .map((entry) => entry.matchedRule)
+            .join(', '),
+          matchedTags: matchedTagNames,
         });
       }
     } else {
       counts.unchanged += 1;
     }
   }
-
-  const totalMatched =
-    counts.hiddenByBlock +
-    counts.hiddenByKeep +
-    counts.autoSaved +
-    counts.markedRead;
 
   return {
     evaluatedCount: articles.length,
@@ -899,14 +1137,16 @@ export function getGlobalFilterRules(db: Database.Database): {
   keepRules: string;
   markReadRules: string;
   autoSaveRules: string;
+  autoTagRules: string;
 } {
   const rows = db
-    .prepare('SELECT key, value FROM app_settings WHERE key IN (?, ?, ?, ?)')
+    .prepare('SELECT key, value FROM app_settings WHERE key IN (?, ?, ?, ?, ?)')
     .all(
       GLOBAL_BLOCK_RULES_SETTING_KEY,
       GLOBAL_KEEP_RULES_SETTING_KEY,
       GLOBAL_MARK_READ_RULES_SETTING_KEY,
       GLOBAL_AUTO_SAVE_RULES_SETTING_KEY,
+      GLOBAL_AUTO_TAG_RULES_SETTING_KEY,
     ) as Array<{
     key: string;
     value: string;
@@ -915,6 +1155,7 @@ export function getGlobalFilterRules(db: Database.Database): {
   let keepRules = '';
   let markReadRules = '';
   let autoSaveRules = '';
+  let autoTagRules = '';
   for (const row of rows) {
     if (row.key === GLOBAL_BLOCK_RULES_SETTING_KEY) {
       blockRules = normalizeFeedFilterRulesText(row.value);
@@ -924,9 +1165,11 @@ export function getGlobalFilterRules(db: Database.Database): {
       markReadRules = normalizeFeedFilterRulesText(row.value);
     } else if (row.key === GLOBAL_AUTO_SAVE_RULES_SETTING_KEY) {
       autoSaveRules = normalizeFeedFilterRulesText(row.value);
+    } else if (row.key === GLOBAL_AUTO_TAG_RULES_SETTING_KEY) {
+      autoTagRules = normalizeFeedFilterRulesText(row.value);
     }
   }
-  return { blockRules, keepRules, markReadRules, autoSaveRules };
+  return { blockRules, keepRules, markReadRules, autoSaveRules, autoTagRules };
 }
 
 function serializeFilterRuleMetadata(
@@ -963,20 +1206,22 @@ export function applyFeedFilterRulesToArticles(
     onActions?: (actions: {
       autoSavedIds: Set<string>;
       markedReadIds: Set<string>;
+      autoTaggedIds: Set<string>;
     }) => void;
   } = {},
 ): Set<string> {
   const hiddenIds = new Set<string>();
   const autoSavedIds = new Set<string>();
   const markedReadIds = new Set<string>();
+  const autoTaggedIds = new Set<string>();
   if (!feedId || articles.length === 0) {
-    options.onActions?.({ autoSavedIds, markedReadIds });
+    options.onActions?.({ autoSavedIds, markedReadIds, autoTaggedIds });
     return hiddenIds;
   }
 
   const feedRow = db
     .prepare(
-      'SELECT block_rules, keep_rules, mark_read_rules, auto_save_rules FROM feeds WHERE id = ?',
+      'SELECT block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules FROM feeds WHERE id = ?',
     )
     .get(feedId) as
     | {
@@ -984,10 +1229,11 @@ export function applyFeedFilterRulesToArticles(
         keep_rules: string | null;
         mark_read_rules: string | null;
         auto_save_rules: string | null;
+        auto_tag_rules: string | null;
       }
     | undefined;
   if (!feedRow) {
-    options.onActions?.({ autoSavedIds, markedReadIds });
+    options.onActions?.({ autoSavedIds, markedReadIds, autoTaggedIds });
     return hiddenIds;
   }
 
@@ -996,10 +1242,12 @@ export function applyFeedFilterRulesToArticles(
   const feedKeepRules = parseFilterRules(feedRow.keep_rules);
   const feedMarkReadRules = parseFilterRules(feedRow.mark_read_rules);
   const feedAutoSaveRules = parseFilterRules(feedRow.auto_save_rules);
+  const feedAutoTagRules = parseAutoTagRules(feedRow.auto_tag_rules);
   const globalBlockRules = parseFilterRules(globalRules.blockRules);
   const globalKeepRules = parseFilterRules(globalRules.keepRules);
   const globalMarkReadRules = parseFilterRules(globalRules.markReadRules);
   const globalAutoSaveRules = parseFilterRules(globalRules.autoSaveRules);
+  const globalAutoTagRules = parseAutoTagRules(globalRules.autoTagRules);
 
   const hasHideRules =
     feedBlockRules.length > 0 ||
@@ -1011,9 +1259,11 @@ export function applyFeedFilterRulesToArticles(
     globalAutoSaveRules.length > 0 ||
     feedMarkReadRules.length > 0 ||
     globalMarkReadRules.length > 0;
+  const hasAutoTagRules =
+    feedAutoTagRules.length > 0 || globalAutoTagRules.length > 0;
 
-  if (!hasHideRules && !hasActionRules) {
-    options.onActions?.({ autoSavedIds, markedReadIds });
+  if (!hasHideRules && !hasActionRules && !hasAutoTagRules) {
+    options.onActions?.({ autoSavedIds, markedReadIds, autoTaggedIds });
     return hiddenIds;
   }
 
@@ -1076,60 +1326,82 @@ export function applyFeedFilterRulesToArticles(
       }
     }
 
-    if (!hasActionRules) continue;
+    if (hasActionRules) {
+      const actionDecision = evaluateActionRulesAgainstFields(fields, {
+        feedAutoSaveRules,
+        globalAutoSaveRules,
+        feedMarkReadRules,
+        globalMarkReadRules,
+      });
+      if (actionDecision.action === 'auto_save') {
+        if (!autoSaveArticleStmt) {
+          autoSaveArticleStmt = db.prepare(
+            'UPDATE articles SET saved = 1, saved_at = COALESCE(saved_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0 AND saved = 0',
+          );
+        }
+        const updated = autoSaveArticleStmt.run(now, now, article.id);
+        if (updated.changes > 0) {
+          getInsertInteractionStmt().run(
+            crypto.randomUUID(),
+            article.id,
+            'save',
+            now,
+            serializeFilterRuleMetadata(
+              'auto_save',
+              actionDecision.matchedRule,
+              actionDecision.ruleScope,
+            ),
+          );
+          autoSavedIds.add(article.id);
+        }
+      } else if (actionDecision.action === 'mark_read') {
+        if (!markReadArticleStmt) {
+          markReadArticleStmt = db.prepare(
+            'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0 AND saved = 0 AND read = 0',
+          );
+        }
+        const updated = markReadArticleStmt.run(now, now, article.id);
+        if (updated.changes > 0) {
+          getInsertInteractionStmt().run(
+            crypto.randomUUID(),
+            article.id,
+            'read',
+            now,
+            serializeFilterRuleMetadata(
+              'mark_read',
+              actionDecision.matchedRule,
+              actionDecision.ruleScope,
+            ),
+          );
+          markedReadIds.add(article.id);
+        }
+      }
+    }
 
-    const actionDecision = evaluateActionRulesAgainstFields(fields, {
-      feedAutoSaveRules,
-      globalAutoSaveRules,
-      feedMarkReadRules,
-      globalMarkReadRules,
-    });
-    if (actionDecision.action === 'auto_save') {
-      if (!autoSaveArticleStmt) {
-        autoSaveArticleStmt = db.prepare(
-          'UPDATE articles SET saved = 1, saved_at = COALESCE(saved_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0 AND saved = 0',
-        );
+    if (hasAutoTagRules) {
+      const matchedAutoTags = evaluateAutoTagRulesAgainstFields(fields, {
+        feedAutoTagRules,
+        globalAutoTagRules,
+      });
+      let appliedAnyTag = false;
+      for (let i = 0; i < matchedAutoTags.length; i += 1) {
+        try {
+          addArticleTag(article.id, matchedAutoTags[i].tag, db, now + i);
+          appliedAnyTag = true;
+        } catch (err) {
+          if (err instanceof ArticleTagValidationError) {
+            break;
+          }
+          throw err;
+        }
       }
-      const updated = autoSaveArticleStmt.run(now, now, article.id);
-      if (updated.changes > 0) {
-        getInsertInteractionStmt().run(
-          crypto.randomUUID(),
-          article.id,
-          'save',
-          now,
-          serializeFilterRuleMetadata(
-            'auto_save',
-            actionDecision.matchedRule,
-            actionDecision.ruleScope,
-          ),
-        );
-        autoSavedIds.add(article.id);
-      }
-    } else if (actionDecision.action === 'mark_read') {
-      if (!markReadArticleStmt) {
-        markReadArticleStmt = db.prepare(
-          'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0 AND saved = 0 AND read = 0',
-        );
-      }
-      const updated = markReadArticleStmt.run(now, now, article.id);
-      if (updated.changes > 0) {
-        getInsertInteractionStmt().run(
-          crypto.randomUUID(),
-          article.id,
-          'read',
-          now,
-          serializeFilterRuleMetadata(
-            'mark_read',
-            actionDecision.matchedRule,
-            actionDecision.ruleScope,
-          ),
-        );
-        markedReadIds.add(article.id);
+      if (appliedAnyTag) {
+        autoTaggedIds.add(article.id);
       }
     }
   }
 
-  options.onActions?.({ autoSavedIds, markedReadIds });
+  options.onActions?.({ autoSavedIds, markedReadIds, autoTaggedIds });
   return hiddenIds;
 }
 

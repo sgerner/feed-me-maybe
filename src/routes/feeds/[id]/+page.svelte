@@ -152,6 +152,7 @@
     keep_rules?: string | null;
     mark_read_rules?: string | null;
     auto_save_rules?: string | null;
+    auto_tag_rules?: string | null;
     source_type?: string | null;
     source_metadata?: string | null;
   };
@@ -264,6 +265,7 @@
     keepRules: string;
     markReadRules: string;
     autoSaveRules: string;
+    autoTagRules: string;
     authUsername: string;
     userAgent: string;
     scrapeItemSelector: string;
@@ -303,6 +305,7 @@
       keepRules: String(sourceFeed?.keep_rules ?? ''),
       markReadRules: String(sourceFeed?.mark_read_rules ?? ''),
       autoSaveRules: String(sourceFeed?.auto_save_rules ?? ''),
+      autoTagRules: String(sourceFeed?.auto_tag_rules ?? ''),
       authUsername: String(sourceFeed?.auth_username ?? ''),
       userAgent: String(sourceFeed?.user_agent ?? ''),
       scrapeItemSelector: scrapeSelectors.item_selector,
@@ -442,6 +445,7 @@
     | 'keep_rules'
     | 'mark_read_rules'
     | 'auto_save_rules'
+    | 'auto_tag_rules'
     | 'item_selector'
     | 'title_selector'
     | 'link_selector'
@@ -533,6 +537,7 @@
   let keepRules = $state(initialBaseline.keepRules);
   let markReadRules = $state(initialBaseline.markReadRules);
   let autoSaveRules = $state(initialBaseline.autoSaveRules);
+  let autoTagRules = $state(initialBaseline.autoTagRules);
   let scrapeItemSelector = $state(initialBaseline.scrapeItemSelector);
   let scrapeTitleSelector = $state(initialBaseline.scrapeTitleSelector);
   let scrapeLinkSelector = $state(initialBaseline.scrapeLinkSelector);
@@ -566,6 +571,7 @@
     keepRules: string;
     markReadRules: string;
     autoSaveRules: string;
+    autoTagRules: string;
   } | null>(null);
   let filterPreviewTriggerEl = $state<HTMLButtonElement | null>(null);
   let filterPreviewRequest = 0;
@@ -575,7 +581,8 @@
       (blockRules !== filterPreviewSnapshot.blockRules ||
         keepRules !== filterPreviewSnapshot.keepRules ||
         markReadRules !== filterPreviewSnapshot.markReadRules ||
-        autoSaveRules !== filterPreviewSnapshot.autoSaveRules),
+        autoSaveRules !== filterPreviewSnapshot.autoSaveRules ||
+        autoTagRules !== filterPreviewSnapshot.autoTagRules),
   );
   let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
@@ -650,6 +657,9 @@
   const autoSaveRulesDirty = $derived(
     autoSaveRules.trim() !== baseline.autoSaveRules.trim(),
   );
+  const autoTagRulesDirty = $derived(
+    autoTagRules.trim() !== baseline.autoTagRules.trim(),
+  );
   const authUsernameDirty = $derived(
     authUsername.trim() !== baseline.authUsername.trim(),
   );
@@ -699,6 +709,7 @@
       keepRulesDirty,
       markReadRulesDirty,
       autoSaveRulesDirty,
+      autoTagRulesDirty,
       authUsernameDirty,
       authPasswordDirty,
       cookieHeaderDirty,
@@ -1078,6 +1089,7 @@
       explicitField === 'keep_rules' ||
       explicitField === 'mark_read_rules' ||
       explicitField === 'auto_save_rules' ||
+      explicitField === 'auto_tag_rules' ||
       explicitField === 'item_selector' ||
       explicitField === 'title_selector' ||
       explicitField === 'link_selector' ||
@@ -1087,6 +1099,13 @@
       return explicitField;
     }
     const lower = message.toLowerCase();
+    if (
+      lower.includes('auto_tag_rules') ||
+      lower.includes('auto-tag rule') ||
+      lower.includes('auto tag rule')
+    ) {
+      return 'auto_tag_rules';
+    }
     if (
       lower.includes('auto_save_rules') ||
       lower.includes('auto-save rule') ||
@@ -1488,6 +1507,7 @@
       keepRules = nextBaseline.keepRules;
       markReadRules = nextBaseline.markReadRules;
       autoSaveRules = nextBaseline.autoSaveRules;
+      autoTagRules = nextBaseline.autoTagRules;
       authUsername = nextBaseline.authUsername;
       userAgent = nextBaseline.userAgent;
       authPassword = '';
@@ -1529,6 +1549,7 @@
         if (!keepRulesDirty) keepRules = nextBaseline.keepRules;
         if (!markReadRulesDirty) markReadRules = nextBaseline.markReadRules;
         if (!autoSaveRulesDirty) autoSaveRules = nextBaseline.autoSaveRules;
+        if (!autoTagRulesDirty) autoTagRules = nextBaseline.autoTagRules;
         if (!authUsernameDirty) authUsername = nextBaseline.authUsername;
         if (!userAgentDirty) userAgent = nextBaseline.userAgent;
         if (
@@ -1672,6 +1693,7 @@
     keepRules = nextBaseline.keepRules;
     markReadRules = nextBaseline.markReadRules;
     autoSaveRules = nextBaseline.autoSaveRules;
+    autoTagRules = nextBaseline.autoTagRules;
     scrapeItemSelector = nextBaseline.scrapeItemSelector;
     scrapeTitleSelector = nextBaseline.scrapeTitleSelector;
     scrapeLinkSelector = nextBaseline.scrapeLinkSelector;
@@ -2328,6 +2350,7 @@
       const existingKeepRules = String(feed.keep_rules ?? '').trim();
       const existingMarkReadRules = String(feed.mark_read_rules ?? '').trim();
       const existingAutoSaveRules = String(feed.auto_save_rules ?? '').trim();
+      const existingAutoTagRules = String(feed.auto_tag_rules ?? '').trim();
       const existingAuthUsername = String(feed.auth_username ?? '').trim();
       const existingUserAgent = String(feed.user_agent ?? '').trim();
 
@@ -2418,6 +2441,9 @@
       }
       if (autoSaveRules.trim() !== existingAutoSaveRules) {
         payload.auto_save_rules = autoSaveRules.trim();
+      }
+      if (autoTagRules.trim() !== existingAutoTagRules) {
+        payload.auto_tag_rules = autoTagRules.trim();
       }
       if (authUsername.trim() !== existingAuthUsername) {
         payload.auth_username = authUsername.trim();
@@ -3038,6 +3064,7 @@
       keepRules,
       markReadRules,
       autoSaveRules,
+      autoTagRules,
     };
     const request = ++filterPreviewRequest;
     filterPreviewOpen = true;
@@ -3054,6 +3081,7 @@
             keep_rules: snapshot.keepRules,
             mark_read_rules: snapshot.markReadRules,
             auto_save_rules: snapshot.autoSaveRules,
+            auto_tag_rules: snapshot.autoTagRules,
           }),
         },
       );
@@ -3085,7 +3113,8 @@
         saveErrorField === 'block_rules' ||
         saveErrorField === 'keep_rules' ||
         saveErrorField === 'mark_read_rules' ||
-        saveErrorField === 'auto_save_rules'
+        saveErrorField === 'auto_save_rules' ||
+        saveErrorField === 'auto_tag_rules'
       ) {
         saveError = '';
         saveErrorField = null;
@@ -5684,6 +5713,44 @@
             saved automatically on ingest and stay unread (overrides mark-read
             rules). Optional prefixes: <code>title:</code>,
             <code>author:</code>, <code>url:</code>, <code>tag:</code>.
+          </span>
+        </label>
+        <label class="label md:col-span-2">
+          <span class="mb-1 block text-sm font-medium">
+            Auto-tag rules (optional){@render dirtyBadge(autoTagRulesDirty)}
+          </span>
+          <textarea
+            id="feed-auto-tag-rules"
+            class="textarea glass-input font-mono text-sm"
+            rows="3"
+            bind:value={autoTagRules}
+            oninput={() => {
+              if (saveErrorField === 'auto_tag_rules') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="security <= tag:cve&#10;must-read <= author:Jane Doe"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'auto_tag_rules'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'auto_tag_rules' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-auto-tag-rules-help feed-settings-error'
+              : 'feed-auto-tag-rules-help'}></textarea>
+          <span
+            id="feed-auto-tag-rules-help"
+            class="mt-1 block text-xs"
+            style="color: var(--fmm-ink-muted);"
+          >
+            One rule per line using <code>tag &lt;= pattern</code>. Matching
+            visible new items receive the custom tag on ingest alongside any
+            auto-save or mark-read action. Optional prefixes:
+            <code>title:</code>, <code>author:</code>, <code>url:</code>,
+            <code>tag:</code>.
           </span>
         </label>
         <div class="md:col-span-2">

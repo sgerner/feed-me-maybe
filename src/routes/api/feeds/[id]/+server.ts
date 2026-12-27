@@ -128,7 +128,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, hide_globally, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, mark_read_rules, auto_save_rules, auth_username, auth_password, cookie_header, custom_headers, user_agent, dedup_strategy, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, hide_globally, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules, auth_username, auth_password, cookie_header, custom_headers, user_agent, dedup_strategy, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -154,6 +154,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         keep_rules: string | null;
         mark_read_rules: string | null;
         auto_save_rules: string | null;
+        auto_tag_rules: string | null;
         poll_interval_mins: number | null;
         poll_suspended_reason: string | null;
         redirected_from_url: string | null;
@@ -186,6 +187,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   );
   const existingAutoSaveRules = normalizeFeedFilterRulesText(
     existing.auto_save_rules,
+  );
+  const existingAutoTagRules = normalizeFeedFilterRulesText(
+    existing.auto_tag_rules,
   );
   let nextCssSelector = existingCssSelector;
   let nextRemoveSelector = existingRemoveSelector;
@@ -392,6 +396,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     keepRules: existingKeepRules,
     markReadRules: existingMarkReadRules,
     autoSaveRules: existingAutoSaveRules,
+    autoTagRules: existingAutoTagRules,
   });
   if (!parsedFilterRules.valid) {
     return Response.json(
@@ -414,6 +419,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   if (parsedFilterRules.autoSaveRulesProvided) {
     updates.push('auto_save_rules = ?');
     values.push(parsedFilterRules.autoSaveRules);
+  }
+  if (parsedFilterRules.autoTagRulesProvided) {
+    updates.push('auto_tag_rules = ?');
+    values.push(parsedFilterRules.autoTagRules);
   }
 
   if (body.reload_articles !== undefined) {

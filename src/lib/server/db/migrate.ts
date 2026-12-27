@@ -2660,6 +2660,13 @@ const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 258,
+    name: 'feed_auto_tag_rules',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'auto_tag_rules', "TEXT DEFAULT ''");
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2753,6 +2760,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'keep_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'mark_read_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'auto_save_rules', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'auto_tag_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'poll_suspended_reason', 'TEXT');
   ensureColumn(db, 'feeds', 'last_http_status', 'INTEGER');
   ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');

@@ -168,7 +168,7 @@ export const POST: RequestHandler = async ({ params, locals, request }) => {
   const txResult = db.transaction(() => {
     const feedRow = db
       .prepare(
-        `SELECT block_rules, keep_rules, mark_read_rules, auto_save_rules
+        `SELECT block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules
          FROM feeds WHERE id = ?`,
       )
       .get(params.id) as
@@ -177,6 +177,7 @@ export const POST: RequestHandler = async ({ params, locals, request }) => {
           keep_rules: string | null;
           mark_read_rules: string | null;
           auto_save_rules: string | null;
+          auto_tag_rules: string | null;
         }
       | undefined;
     if (!feedRow) {
@@ -189,6 +190,7 @@ export const POST: RequestHandler = async ({ params, locals, request }) => {
         keepRules: feedRow.keep_rules,
         markReadRules: feedRow.mark_read_rules,
         autoSaveRules: feedRow.auto_save_rules,
+        autoTagRules: feedRow.auto_tag_rules,
       },
       field,
       sanitizedValue,
