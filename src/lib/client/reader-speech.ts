@@ -191,6 +191,7 @@ class EnhancedSpeech implements ReaderSpeech {
   pause(): void {
     if (!this.speaking || this.paused) return;
     this.paused = true;
+    preparationId += 1;
     if (this.usingDevice) getDeviceSpeech()?.pause();
     else this.audio?.pause();
   }
@@ -198,8 +199,14 @@ class EnhancedSpeech implements ReaderSpeech {
   resume(): void {
     if (!this.paused) return;
     this.paused = false;
-    if (this.usingDevice) getDeviceSpeech()?.resume();
-    else if (this.audioReady && this.current) this.start(this.current);
+    if (this.usingDevice) {
+      getDeviceSpeech()?.resume();
+      return;
+    }
+    if (this.audioReady && this.current) this.start(this.current);
+    if (this.usesGeneratedAudio && preparedTexts) {
+      void prepareReaderSpeech(preparedTexts);
+    }
   }
 
   cancel(): void {
@@ -208,6 +215,7 @@ class EnhancedSpeech implements ReaderSpeech {
     this.paused = false;
     this.audioReady = false;
     this.usingDevice = false;
+    preparedTexts = null;
     this.audio?.pause();
     if (this.audioUrl) URL.revokeObjectURL(this.audioUrl);
     this.audioUrl = '';
@@ -229,6 +237,7 @@ class EnhancedSpeech implements ReaderSpeech {
         return;
       }
       this.paused = true;
+      preparationId += 1;
       this.current?.onpause?.({} as SpeechSynthesisEvent);
     });
     audio.addEventListener('error', () => {
@@ -341,11 +350,13 @@ export function isReaderSpeechSupported(): boolean {
 
 export function cancelReaderSpeech(): void {
   preparationId += 1;
+  preparedTexts = null;
   enhancedSpeech.cancel();
   cancelSpeechSynthesisSafely();
 }
 
 let preparationId = 0;
+let preparedTexts: readonly string[] | null = null;
 
 /**
  * Generates the rest of the article while it plays. `texts` starts with the
@@ -356,8 +367,15 @@ export async function prepareReaderSpeech(
   texts: readonly string[],
 ): Promise<void> {
   const id = ++preparationId;
+  preparedTexts = texts;
   const engine = getActiveSpeechEngine();
-  if (engine === 'device' || !enhancedSpeech.usesGeneratedAudio) return;
+  if (
+    engine === 'device' ||
+    !enhancedSpeech.usesGeneratedAudio ||
+    enhancedSpeech.paused
+  ) {
+    return;
+  }
   for (const text of texts.slice(0, MAX_PASSAGES_AHEAD[engine])) {
     try {
       await loadPassage(engine, text);
@@ -366,6 +384,7 @@ export async function prepareReaderSpeech(
     }
     if (id !== preparationId) return;
   }
+  if (id === preparationId) preparedTexts = null;
 }
 
 /** Generates a short sample with the voice chosen on this device. */

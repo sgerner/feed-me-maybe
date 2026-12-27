@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { invalidateAll } from '$app/navigation';
   import {
     detectBrowserVoiceBackend,
     downloadBrowserVoice,
+    isBrowserVoiceCached,
     isBrowserVoiceReady,
     removeBrowserVoice,
   } from '#lib/client/browser-voice.ts';
@@ -40,6 +41,11 @@
   let enhancedVoice = $state('');
   let sampleStatus = $state('');
   let sampleAudio: HTMLAudioElement | null = null;
+  let sampleAudioUrl = '';
+  let sampleRequestId = 0;
+  let testAudio: HTMLAudioElement | null = null;
+  let testAudioUrl = '';
+  let destroyed = false;
   let backend = $state<'webgpu' | 'wasm' | null>(null);
   let downloaded = $state(false);
   let progress = $state<number | null>(null);
@@ -65,6 +71,55 @@
     activeEngine === 'browser' ? 'af_heart' : config.voice,
   );
 
+  function stopSampleAudio(): void {
+    sampleAudio?.pause();
+    sampleAudio = null;
+    if (sampleAudioUrl) {
+      URL.revokeObjectURL(sampleAudioUrl);
+      sampleAudioUrl = '';
+    }
+  }
+
+  function stopTestAudio(): void {
+    testAudio?.pause();
+    testAudio = null;
+    if (testAudioUrl) {
+      URL.revokeObjectURL(testAudioUrl);
+      testAudioUrl = '';
+    }
+  }
+
+  function getSelectedKokoroVoice(voice = enhancedVoice): string {
+    return findSpeechVoice('kokoro', voice)?.id ?? '';
+  }
+
+  async function syncBrowserVoiceCacheStatus(
+    warmIfOnline: boolean,
+  ): Promise<void> {
+    if (activeEngine !== 'browser' || !downloaded) return;
+    const voice = enhancedVoice;
+    const selectedVoice = getSelectedKokoroVoice(voice);
+    const cached = await isBrowserVoiceCached(selectedVoice);
+    if (destroyed || activeEngine !== 'browser' || voice !== enhancedVoice) {
+      return;
+    }
+    if (cached) {
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      sampleStatus =
+        'This voice is not downloaded for offline use yet. Connect to the internet to download it.';
+      return;
+    }
+    if (warmIfOnline) {
+      try {
+        await loadVoiceSample('browser');
+      } catch {
+        // Warming is best-effort; Play sample will report errors.
+      }
+    }
+  }
+
   onMount(() => {
     engine = readStoredSpeechEngine();
     enhancedVoice = readStoredEnhancedVoice();
@@ -72,13 +127,24 @@
     void detectBrowserVoiceBackend().then((detected) => {
       backend = detected;
     });
+    void syncBrowserVoiceCacheStatus(false);
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    sampleRequestId += 1;
+    stopSampleAudio();
+    stopTestAudio();
   });
 
   function selectEngine(event: Event): void {
     const { value } = event.currentTarget as HTMLSelectElement;
     engine = isSpeechEngine(value) ? value : '';
     cancelReaderSpeech();
+    stopSampleAudio();
+    sampleStatus = '';
     writeStoredSpeechEngine(engine);
+    void syncBrowserVoiceCacheStatus(true);
   }
 
   function selectVoice(event: Event): void {
@@ -88,20 +154,62 @@
   }
 
   async function playSample(): Promise<void> {
-    if (activeEngine === 'device') return;
+    const currentEngine = activeEngine;
+    if (currentEngine === 'device') return;
     const voice = enhancedVoice;
+    const requestId = ++sampleRequestId;
     cancelReaderSpeech();
-    sampleAudio?.pause();
+    stopSampleAudio();
+    if (currentEngine === 'browser') {
+      const selectedVoice = getSelectedKokoroVoice(voice);
+      const cached = await isBrowserVoiceCached(selectedVoice);
+      if (
+        destroyed ||
+        requestId !== sampleRequestId ||
+        voice !== enhancedVoice
+      ) {
+        return;
+      }
+      if (
+        !cached &&
+        typeof navigator !== 'undefined' &&
+        navigator.onLine === false
+      ) {
+        sampleStatus =
+          'This voice is not downloaded for offline use yet. Connect to the internet to download it.';
+        return;
+      }
+    }
     sampleStatus = 'Loading sample…';
     try {
-      const url = URL.createObjectURL(await loadVoiceSample(activeEngine));
-      // A newer choice has its own sample.
-      if (voice !== enhancedVoice) return;
-      sampleAudio = new Audio(url);
-      sampleAudio.addEventListener('ended', () => URL.revokeObjectURL(url));
+      const blob = await loadVoiceSample(currentEngine);
+      // A newer choice or unmount supersedes this sample.
+      if (
+        destroyed ||
+        requestId !== sampleRequestId ||
+        voice !== enhancedVoice
+      ) {
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      let cleanedUp = false;
+      const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        URL.revokeObjectURL(url);
+        if (sampleAudioUrl === url) sampleAudioUrl = '';
+        if (sampleAudio === audio) sampleAudio = null;
+      };
+      sampleAudio = audio;
+      sampleAudioUrl = url;
+      audio.addEventListener('ended', cleanup);
+      audio.addEventListener('error', cleanup);
       sampleStatus = '';
-      await sampleAudio.play();
+      await audio.play();
     } catch (error) {
+      if (destroyed || requestId !== sampleRequestId) return;
+      stopSampleAudio();
       // Some browsers only allow sound directly after a tap.
       sampleStatus =
         error instanceof Error && error.name === 'NotAllowedError'
@@ -115,9 +223,13 @@
     progress = 0;
     voiceStatus = '';
     try {
-      const speed = await downloadBrowserVoice(backend, (fraction) => {
-        progress = fraction;
-      });
+      const speed = await downloadBrowserVoice(
+        backend,
+        (fraction) => {
+          progress = fraction;
+        },
+        getSelectedKokoroVoice(),
+      );
       downloaded = true;
       if (speed >= 1.2) {
         engine = 'browser';
@@ -134,9 +246,11 @@
   }
 
   async function remove(): Promise<void> {
+    stopSampleAudio();
     await removeBrowserVoice();
     downloaded = false;
     voiceStatus = '';
+    sampleStatus = '';
     if (engine === 'browser') {
       engine = '';
       writeStoredSpeechEngine(engine);
@@ -190,6 +304,7 @@
   }
 
   async function testVoice(): Promise<void> {
+    stopTestAudio();
     serverStatus = 'Saved. Testing the voice…';
     const startedAt = performance.now();
     const response = await fetchWithCsrf('/api/speech', {
@@ -206,21 +321,45 @@
         `Saved, but the test failed. ${await readError(response)}`,
       );
     }
-    const url = URL.createObjectURL(await response.blob());
+    const blob = await response.blob();
+    if (destroyed) return;
+    const url = URL.createObjectURL(blob);
     const elapsed = (performance.now() - startedAt) / 1000;
     const audio = new Audio(url);
-    audio.addEventListener('ended', () => URL.revokeObjectURL(url));
-    await new Promise<void>((resolve, reject) => {
-      audio.addEventListener('loadedmetadata', () => resolve());
-      audio.addEventListener('error', () =>
-        reject(new Error('Saved, but the server sent audio we cannot play.')),
-      );
-    });
+    let cleanedUp = false;
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      URL.revokeObjectURL(url);
+      if (testAudioUrl === url) testAudioUrl = '';
+      if (testAudio === audio) testAudio = null;
+    };
+    testAudio = audio;
+    testAudioUrl = url;
+    audio.addEventListener('ended', cleanup);
+    audio.addEventListener('error', cleanup);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        audio.addEventListener('loadedmetadata', () => resolve());
+        audio.addEventListener('error', () =>
+          reject(new Error('Saved, but the server sent audio we cannot play.')),
+        );
+      });
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+    if (destroyed) {
+      cleanup();
+      return;
+    }
     serverStatus =
       elapsed > audio.duration
         ? `Saved. The voice works, but the server took ${elapsed.toFixed(1)}s to make ${audio.duration.toFixed(1)}s of speech, so playback will pause between passages.`
         : `Saved. The voice works (${elapsed.toFixed(1)}s to make ${audio.duration.toFixed(1)}s of speech).`;
-    await audio.play().catch(() => {});
+    await audio.play().catch(() => {
+      cleanup();
+    });
   }
 </script>
 

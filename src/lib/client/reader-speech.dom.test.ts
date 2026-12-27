@@ -34,6 +34,10 @@ class FakeAudio {
     this.paused = true;
     this.listeners.get('ended')?.();
   }
+  triggerExternalPause() {
+    this.paused = true;
+    this.listeners.get('pause')?.();
+  }
   addEventListener(type: string, listener: () => void) {
     this.listeners.set(type, listener);
   }
@@ -245,5 +249,170 @@ describe('reader speech', () => {
     speech.getReaderSpeech()!.speak(utterance('Bonjour.', 'fr-FR'));
     await flush();
     expect(mocks.fetchWithCsrf).toHaveBeenCalledOnce();
+  });
+
+  it('cancels prepareReaderSpeech on pause and restarts it on resume', async () => {
+    useServer();
+    let resolveFirst!: (response: Response) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    const synth = speech.getReaderSpeech()!;
+    synth.speak(utterance('One.'));
+    const run = speech.prepareReaderSpeech(['One.', 'Two.', 'Three.']);
+    synth.pause();
+    resolveFirst(new Response('mp3'));
+    await run;
+    await flush();
+    expect(requested()).toEqual(['One.']);
+
+    synth.resume();
+    await flush();
+    expect(requested()).toEqual(['One.', 'Two.', 'Three.']);
+  });
+
+  it('cancels prepareReaderSpeech on external audio pause events and resumes cleanly', async () => {
+    useServer();
+    let resolveSecond!: (response: Response) => void;
+    mocks.fetchWithCsrf
+      .mockImplementationOnce(async () => new Response('mp3'))
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+    const first = utterance('One.');
+    const synth = speech.getReaderSpeech()!;
+    synth.speak(first);
+    await flush();
+    const run = speech.prepareReaderSpeech(['One.', 'Two.', 'Three.']);
+    await flush();
+    FakeAudio.last.triggerExternalPause();
+    expect(first.onpause).toHaveBeenCalledOnce();
+    resolveSecond(new Response('mp3'));
+    await run;
+    await flush();
+    expect(requested()).toEqual(['One.', 'Two.']);
+
+    synth.resume();
+    await flush();
+    expect(requested()).toEqual(['One.', 'Two.', 'Three.']);
+  });
+
+  it('clears saved preparation passages when cancelled after pausing', async () => {
+    useServer();
+    let resolveFirst!: (response: Response) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    const synth = speech.getReaderSpeech()!;
+    synth.speak(utterance('One.'));
+    const run = speech.prepareReaderSpeech(['One.', 'Two.', 'Three.']);
+    synth.pause();
+    speech.cancelReaderSpeech();
+    resolveFirst(new Response('mp3'));
+    await run;
+    synth.resume();
+    await flush();
+    expect(requested()).toEqual(['One.']);
+  });
+});
+
+describe('browser voice caching', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('warms the selected Kokoro voice in downloadBrowserVoice', async () => {
+    vi.resetModules();
+    const sentMessages: Array<{ type: string; voice?: string; text?: string }> =
+      [];
+    class FakeWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      postMessage(data: {
+        id: number;
+        type: string;
+        voice?: string;
+        text?: string;
+      }) {
+        sentMessages.push(data);
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data:
+              data.type === 'generate'
+                ? { id: data.id, type: 'done', seconds: 2 }
+                : { id: data.id, type: 'done' },
+          } as MessageEvent);
+        });
+      }
+      terminate = vi.fn();
+    }
+    const stored = new Map<string, string>();
+    vi.stubGlobal('Worker', FakeWorker);
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+
+    const browserVoice =
+      await vi.importActual<typeof import('./browser-voice.ts')>(
+        './browser-voice.ts',
+      );
+    await browserVoice.downloadBrowserVoice('webgpu', vi.fn(), 'bf_emma');
+    expect(
+      sentMessages
+        .filter((msg) => msg.type === 'generate')
+        .map((msg) => msg.voice),
+    ).toEqual(['bf_emma', 'bf_emma']);
+
+    sentMessages.length = 0;
+    await browserVoice.downloadBrowserVoice('webgpu', vi.fn());
+    expect(
+      sentMessages
+        .filter((msg) => msg.type === 'generate')
+        .map((msg) => msg.voice),
+    ).toEqual(['af_heart', 'af_heart']);
+  });
+
+  it('checks kokoro-voices Cache Storage entries with isBrowserVoiceCached', async () => {
+    const entries = new Map<string, Response>([
+      [
+        'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/bf_emma.bin',
+        new Response('bin'),
+      ],
+    ]);
+    vi.stubGlobal('caches', {
+      has: vi.fn(async (name: string) => name === 'kokoro-voices'),
+      open: vi.fn(async () => ({
+        match: vi.fn(async (url: string) => entries.get(url)),
+      })),
+    });
+
+    const browserVoice =
+      await vi.importActual<typeof import('./browser-voice.ts')>(
+        './browser-voice.ts',
+      );
+    await expect(browserVoice.isBrowserVoiceCached('bf_emma')).resolves.toBe(
+      true,
+    );
+    await expect(browserVoice.isBrowserVoiceCached('bm_george')).resolves.toBe(
+      false,
+    );
+    await expect(browserVoice.isBrowserVoiceCached()).resolves.toBe(false);
+
+    entries.set(
+      'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_heart.bin',
+      new Response('bin'),
+    );
+    await expect(browserVoice.isBrowserVoiceCached()).resolves.toBe(true);
   });
 });

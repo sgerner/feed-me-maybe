@@ -13136,7 +13136,11 @@
                   {speechEngine === 'server'
                     ? 'Server voice'
                     : 'Downloaded voice'}
-                  · <a class="underline" href="/settings#read-aloud">Change</a>
+                  {#if !isOfflineReader}
+                    · <a class="underline" href="/settings#read-aloud">
+                      Change
+                    </a>
+                  {/if}
                 </p>
               {/if}
 
