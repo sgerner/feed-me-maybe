@@ -9822,4 +9822,221 @@ describe('previewOpml and selective importOpml', () => {
       }
     });
   });
+
+  it('clears etag and last_modified_header on auth, header, proxy, and unreadable-credential recovery OPML edits while preserving them on metadata-only and no-op imports', async () => {
+    const db = getDb();
+    testDb.reset();
+    const { CREDENTIALS_UNREADABLE_SUSPENDED_REASON, protectFeedSecret } =
+      await import('./feed-auth');
+    const now = Date.now();
+
+    const initialEtag = '"opml-etag-initial"';
+    const initialLastMod = 'Wed, 01 Jan 2026 00:00:00 GMT';
+    const readableSecret = protectFeedSecret(['opml', 'restored'].join('-'));
+
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy,
+        etag, last_modified_header,
+        auth_username, auth_password, cookie_header, custom_headers, user_agent,
+        poll_suspended_reason, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    insertFeed.run(
+      'opml-noop',
+      'https://opml-noop.example/rss.xml',
+      'Noop Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'opml-meta',
+      'https://opml-meta.example/rss.xml',
+      'Old Meta Title',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'opml-ua',
+      'https://opml-ua.example/rss.xml',
+      'UA Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'opml-cookie',
+      'https://opml-cookie.example/rss.xml',
+      'Cookie Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'opml-proxy',
+      'https://opml-proxy.example/rss.xml',
+      'Proxy Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'opml-disabled-proxy',
+      'https://opml-disabled-proxy.example/rss.xml',
+      'Disabled Proxy Feed',
+      'News',
+      0,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'opml-unreadable-recovered',
+      'https://opml-unreadable-recovered.example/rss.xml',
+      'Unreadable Recovered Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      'alice',
+      readableSecret,
+      '',
+      '',
+      '',
+      CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+      now,
+      now,
+    );
+
+    const cookieVal = ['sid', 'opml-cookie'].join('=');
+    const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
+  <body>
+    <outline text="News" title="News">
+      <outline text="Noop Feed" type="rss" xmlUrl="https://opml-noop.example/rss.xml" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+      <outline text="Renamed Meta Title" type="rss" xmlUrl="https://opml-meta.example/rss.xml" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+      <outline text="UA Feed" type="rss" xmlUrl="https://opml-ua.example/rss.xml" frss:CURLOPT_USERAGENT="OpmlBot/2.0" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+      <outline text="Cookie Feed" type="rss" xmlUrl="https://opml-cookie.example/rss.xml" frss:CURLOPT_COOKIE="${cookieVal}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+      <outline text="Proxy Feed" type="rss" xmlUrl="https://opml-proxy.example/rss.xml" fmmEnabled="true" fmmUseProxy="true" fmmFetchFullText="false" fmmCustomTitle="false" />
+      <outline text="Disabled Proxy Feed" type="rss" xmlUrl="https://opml-disabled-proxy.example/rss.xml" fmmEnabled="false" fmmUseProxy="true" fmmFetchFullText="false" fmmCustomTitle="false" />
+      <outline text="Unreadable Recovered Feed" type="rss" xmlUrl="https://opml-unreadable-recovered.example/rss.xml" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" fmmPollSuspendedReason="" />
+    </outline>
+  </body>
+</opml>`;
+
+    const summary = importOpml(opmlXml);
+    expect(summary.errors).toEqual([]);
+
+    const getValidators = (id: string) =>
+      db
+        .prepare(
+          'SELECT etag, last_modified_header, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get(id) as {
+        etag: string | null;
+        last_modified_header: string | null;
+        poll_suspended_reason: string | null;
+      };
+
+    // No-op re-import and metadata-only edits preserve validators
+    expect(getValidators('opml-noop')).toEqual({
+      etag: initialEtag,
+      last_modified_header: initialLastMod,
+      poll_suspended_reason: null,
+    });
+    expect(getValidators('opml-meta')).toEqual({
+      etag: initialEtag,
+      last_modified_header: initialLastMod,
+      poll_suspended_reason: null,
+    });
+
+    // Auth/header, proxy (enabled and disabled), and unreadable-credential recovery clear validators
+    expect(getValidators('opml-ua')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+    expect(getValidators('opml-cookie')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+    expect(getValidators('opml-proxy')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+    expect(getValidators('opml-disabled-proxy')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+    expect(getValidators('opml-unreadable-recovered')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+  });
 });

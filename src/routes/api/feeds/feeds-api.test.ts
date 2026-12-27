@@ -1310,4 +1310,350 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       field: 'open_mode',
     });
   });
+
+  it('clears etag and last_modified_header on auth, header, proxy, and unreadable-credential recovery PATCH edits while preserving them on metadata-only edits', async () => {
+    const { PATCH } = await import('./[id]/+server');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { CREDENTIALS_UNREADABLE_SUSPENDED_REASON, protectFeedSecret } =
+      await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const mockOkFetch = (url: string) => ({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: url,
+      title: 'Validated Feed',
+      format: 'rss' as const,
+      etag: '"live-validation-etag"',
+      lastModified: 'Thu, 02 Jan 2026 00:00:00 GMT',
+      items: [],
+    });
+
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy,
+        etag, last_modified_header,
+        auth_username, auth_password, cookie_header, custom_headers, user_agent,
+        poll_suspended_reason, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    const getValidators = (id: string) =>
+      db
+        .prepare(
+          'SELECT etag, last_modified_header, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get(id) as {
+        etag: string | null;
+        last_modified_header: string | null;
+        poll_suspended_reason: string | null;
+      };
+
+    const patchFeed = (id: string, body: Record<string, unknown>) =>
+      PATCH({
+        locals: { sessionId: 'sess-1' },
+        params: { id },
+        request: new Request(`http://localhost/api/feeds/${id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+      } as Parameters<typeof PATCH>[0]);
+
+    const initialEtag = '"etag-initial"';
+    const initialLastMod = 'Wed, 01 Jan 2026 00:00:00 GMT';
+    const readableSecret = protectFeedSecret(['restored', 'secret'].join('-'));
+
+    insertFeed.run(
+      'feed-meta',
+      'https://meta.example.com/rss.xml',
+      'Meta Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-ua',
+      'https://ua.example.com/rss.xml',
+      'UA Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-auth',
+      'https://auth.example.com/rss.xml',
+      'Auth Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-cookie',
+      'https://cookie.example.com/rss.xml',
+      'Cookie Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-headers',
+      'https://headers.example.com/rss.xml',
+      'Headers Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-proxy',
+      'https://proxy-toggle.example.com/rss.xml',
+      'Proxy Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-disabled-proxy',
+      'https://disabled-proxy.example.com/rss.xml',
+      'Disabled Proxy Feed',
+      'News',
+      0,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-disabled-auth',
+      'https://disabled-auth.example.com/rss.xml',
+      'Disabled Auth Feed',
+      'News',
+      0,
+      0,
+      initialEtag,
+      initialLastMod,
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-unreadable-clear',
+      'https://unreadable-clear.example.com/rss.xml',
+      'Unreadable Clear Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      'alice',
+      'v1:unreadable-ciphertext',
+      '',
+      '',
+      '',
+      CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-unreadable-restored',
+      'https://unreadable-restored.example.com/rss.xml',
+      'Unreadable Restored Feed',
+      'News',
+      1,
+      0,
+      initialEtag,
+      initialLastMod,
+      'alice',
+      readableSecret,
+      '',
+      '',
+      '',
+      CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockImplementation(async (url) => mockOkFetch(url));
+
+    // 1. Metadata-only edit preserves validators
+    const metaRes = await patchFeed('feed-meta', {
+      title: 'Renamed Meta Feed',
+      category: 'Tech',
+    });
+    expect(metaRes.status).toBe(200);
+    expect(getValidators('feed-meta')).toEqual({
+      etag: initialEtag,
+      last_modified_header: initialLastMod,
+      poll_suspended_reason: null,
+    });
+
+    // 2. User-Agent change clears validators
+    const uaRes = await patchFeed('feed-ua', { user_agent: 'CustomBot/2.0' });
+    expect(uaRes.status).toBe(200);
+    expect(getValidators('feed-ua')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+
+    // 3. Basic auth credentials change clears validators
+    const authRes = await patchFeed('feed-auth', {
+      auth_username: 'reader',
+      auth_password: ['updated', 'pw'].join('-'),
+    });
+    expect(authRes.status).toBe(200);
+    expect(getValidators('feed-auth')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+
+    // 4. Cookie header change clears validators
+    const cookieRes = await patchFeed('feed-cookie', {
+      cookie_header: ['sid', 'fresh-cookie'].join('='),
+    });
+    expect(cookieRes.status).toBe(200);
+    expect(getValidators('feed-cookie')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+
+    // 5. Custom headers change clears validators
+    const headersRes = await patchFeed('feed-headers', {
+      custom_headers: { 'X-Feed-Token': ['tok', '123'].join('-') },
+    });
+    expect(headersRes.status).toBe(200);
+    expect(getValidators('feed-headers')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+
+    // 6. Proxy toggle on enabled feed clears validators
+    const proxyRes = await patchFeed('feed-proxy', { use_proxy: true });
+    expect(proxyRes.status).toBe(200);
+    expect(getValidators('feed-proxy')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+
+    // 7. Disabled feed proxy and header edits still clear validators
+    const disabledProxyRes = await patchFeed('feed-disabled-proxy', {
+      use_proxy: true,
+    });
+    expect(disabledProxyRes.status).toBe(200);
+    expect(getValidators('feed-disabled-proxy')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+
+    const disabledAuthRes = await patchFeed('feed-disabled-auth', {
+      user_agent: 'DisabledBot/1.0',
+    });
+    expect(disabledAuthRes.status).toBe(200);
+    expect(getValidators('feed-disabled-auth')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+
+    // 8. Clearing unreadable credentials recovers suspension and clears validators
+    const unreadableClearRes = await patchFeed('feed-unreadable-clear', {
+      clear_auth_password: true,
+    });
+    expect(unreadableClearRes.status).toBe(200);
+    expect(getValidators('feed-unreadable-clear')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+
+    // 9. Recovering unreadable suspension without changing auth/proxy fields still clears validators
+    const unreadableRestoredRes = await patchFeed('feed-unreadable-restored', {
+      title: 'Recovered Title',
+    });
+    expect(unreadableRestoredRes.status).toBe(200);
+    expect(getValidators('feed-unreadable-restored')).toEqual({
+      etag: null,
+      last_modified_header: null,
+      poll_suspended_reason: null,
+    });
+  });
 });

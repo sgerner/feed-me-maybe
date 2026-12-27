@@ -3324,7 +3324,11 @@ export function importOpml(
 
       if (
         !netUrlChanged &&
-        (netWebScrapeConfigChanged || (isEnabled && netFullTextEnabledNow))
+        (netWebScrapeConfigChanged ||
+          (isEnabled && netFullTextEnabledNow) ||
+          netAuthOrHeadersChanged ||
+          netUseProxyChanged ||
+          netRecoveredUnreadableSuspension)
       ) {
         etagResetFeedIds.push(feedId);
       }
