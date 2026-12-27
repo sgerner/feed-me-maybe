@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   cacheArticles: vi.fn(async () => undefined),
   advanceServerStateWatermark: vi.fn(async () => undefined),
   refreshCachedSnapshot: vi.fn(async () => true),
+  updateCachedArticleSnoozedUntil: vi.fn(async () => undefined),
 }));
 
 vi.mock('$app/navigation', () => ({
@@ -28,8 +29,10 @@ vi.mock('#lib/offline/index.ts', () => ({
   cacheArticles: mocks.cacheArticles,
   advanceServerStateWatermark: mocks.advanceServerStateWatermark,
   refreshCachedSnapshot: mocks.refreshCachedSnapshot,
+  updateCachedArticleSnoozedUntil: mocks.updateCachedArticleSnoozedUntil,
 }));
 
+import { clearSessionExpired, isSessionExpired } from '#lib/client/auth.ts';
 import {
   clearOnlineSaves,
   getProtectedOnlineSaveIds,
@@ -51,10 +54,13 @@ import {
   matchesSearchStateFilters,
   MAX_ARTICLE_STATE_BATCH_SIZE,
   OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+  ONLINE_ONLY_CONNECTION_REQUIRED_TOAST_MESSAGE,
   resolveReaderInteraction,
   resolveReaderToggleRead,
+  resolveTriageErrorToastMessage,
   selectPositionalUnreadArticleIds,
   sendArticleToExternalService,
+  SESSION_EXPIRED_RETRY_TOAST_MESSAGE,
   shareArticleLink,
   submitArticleStateMutation,
   submitArticleStateUndo,
@@ -3328,5 +3334,253 @@ describe('executeScopedMarkRead', () => {
 
     expect(onUndo).toHaveBeenCalledWith(['art-1', 'art-2']);
     expect(mocks.addToast).toHaveBeenLastCalledWith('Action undone', 'success');
+  });
+
+  it('blocks false-success offline undo for snooze and unsnooze when undo hits a transient failure', async () => {
+    const futureTs = Date.now() + 2 * 60 * 60 * 1000;
+
+    for (const action of ['snooze', 'unsnooze'] as const) {
+      vi.clearAllMocks();
+      const onUndo = vi.fn();
+      mocks.fetchWithCsrf
+        .mockResolvedValueOnce(
+          Response.json({
+            operationId: `op-${action}-transient-undo`,
+            changes: [
+              {
+                articleId: `art-${action}`,
+                changed: true,
+                before: {
+                  read: false,
+                  saved: false,
+                  hidden: false,
+                  snoozedUntil: action === 'unsnooze' ? futureTs : null,
+                  thumbsUp: false,
+                  thumbsDown: false,
+                },
+                after: {
+                  read: false,
+                  saved: false,
+                  hidden: false,
+                  snoozedUntil: action === 'snooze' ? futureTs : null,
+                  thumbsUp: false,
+                  thumbsDown: false,
+                },
+              },
+            ],
+          }),
+        )
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+      await executeArticleTriage({
+        articleId: `art-${action}`,
+        action,
+        ...(action === 'snooze' ? { snoozedUntil: futureTs } : {}),
+        scope: 'user-1',
+        onUndo,
+      });
+
+      const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+        run: () => Promise<void>;
+      };
+      expect(undoAction).toBeDefined();
+
+      mocks.addToast.mockClear();
+      await undoAction.run();
+
+      expect(onUndo).not.toHaveBeenCalled();
+      expect(mocks.enqueueOfflineMutation).not.toHaveBeenCalled();
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        'Undoing this action requires a connection',
+        'error',
+      );
+      expect(mocks.addToast).not.toHaveBeenCalledWith(
+        'Action queued — will sync when you’re online',
+        'info',
+      );
+    }
+  });
+
+  it('marks session expired and preserves session-expired guidance on HTTP 401 for snooze and unsnooze', async () => {
+    const futureTs = Date.now() + 2 * 60 * 60 * 1000;
+
+    for (const action of ['snooze', 'unsnooze'] as const) {
+      vi.clearAllMocks();
+      clearSessionExpired();
+      mocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+        }),
+      );
+
+      let caughtError: unknown;
+      try {
+        await executeArticleTriage({
+          articleId: `art-401-${action}`,
+          action,
+          ...(action === 'snooze' ? { snoozedUntil: futureTs } : {}),
+          scope: 'user-1',
+        });
+      } catch (error) {
+        caughtError = error;
+      }
+
+      expect(isSessionExpired()).toBe(true);
+      expect(mocks.enqueueOfflineMutation).not.toHaveBeenCalled();
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        SESSION_EXPIRED_RETRY_TOAST_MESSAGE,
+        'warning',
+      );
+      expect(
+        resolveTriageErrorToastMessage(caughtError, `Failed to ${action}`),
+      ).toBe(SESSION_EXPIRED_RETRY_TOAST_MESSAGE);
+    }
+
+    // Offline connection-required error is also preserved by resolveTriageErrorToastMessage
+    vi.clearAllMocks();
+    vi.stubGlobal('navigator', { onLine: false });
+    let offlineError: unknown;
+    try {
+      await executeArticleTriage({
+        articleId: 'art-offline-snooze',
+        action: 'snooze',
+        snoozedUntil: futureTs,
+        scope: 'user-1',
+      });
+    } catch (error) {
+      offlineError = error;
+    }
+    expect(
+      resolveTriageErrorToastMessage(offlineError, 'Failed to snooze article'),
+    ).toBe(ONLINE_ONLY_CONNECTION_REQUIRED_TOAST_MESSAGE);
+    clearSessionExpired();
+  });
+
+  it('patches IndexedDB snoozed_until after online snooze, unsnooze, and online undo of both', async () => {
+    const futureTs = Date.now() + 4 * 60 * 60 * 1000;
+
+    // 1. Online snooze + online undo
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-snooze-cache',
+          changes: [
+            {
+              articleId: 'art-snooze-cache',
+              changed: true,
+              before: {
+                read: false,
+                saved: false,
+                hidden: false,
+                snoozedUntil: null,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+              after: {
+                read: false,
+                saved: false,
+                hidden: false,
+                snoozedUntil: futureTs,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-snooze-cache',
+          restoredArticleIds: ['art-snooze-cache'],
+          conflicts: [],
+        }),
+      );
+
+    await executeArticleTriage({
+      articleId: 'art-snooze-cache',
+      action: 'snooze',
+      snoozedUntil: futureTs,
+      scope: 'user-1',
+      onUndo: vi.fn(),
+    });
+
+    expect(mocks.updateCachedArticleSnoozedUntil).toHaveBeenCalledWith(
+      'user-1',
+      ['art-snooze-cache'],
+      futureTs,
+    );
+
+    const undoSnooze = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoSnooze.run();
+
+    expect(mocks.updateCachedArticleSnoozedUntil).toHaveBeenLastCalledWith(
+      'user-1',
+      ['art-snooze-cache'],
+      null,
+    );
+
+    // 2. Online unsnooze + online undo
+    vi.clearAllMocks();
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-unsnooze-cache',
+          changes: [
+            {
+              articleId: 'art-unsnooze-cache',
+              changed: true,
+              before: {
+                read: false,
+                saved: false,
+                hidden: false,
+                snoozedUntil: futureTs,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+              after: {
+                read: false,
+                saved: false,
+                hidden: false,
+                snoozedUntil: null,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-unsnooze-cache',
+          restoredArticleIds: ['art-unsnooze-cache'],
+          conflicts: [],
+        }),
+      );
+
+    await executeArticleTriage({
+      articleId: 'art-unsnooze-cache',
+      action: 'unsnooze',
+      scope: 'user-1',
+      onUndo: vi.fn(),
+    });
+
+    expect(mocks.updateCachedArticleSnoozedUntil).toHaveBeenCalledWith(
+      'user-1',
+      ['art-unsnooze-cache'],
+      null,
+    );
+
+    const undoUnsnooze = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoUnsnooze.run();
+
+    expect(mocks.updateCachedArticleSnoozedUntil).toHaveBeenLastCalledWith(
+      'user-1',
+      ['art-unsnooze-cache'],
+      futureTs,
+    );
   });
 });

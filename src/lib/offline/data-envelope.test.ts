@@ -460,4 +460,40 @@ describe('offline data-envelope synthesis', () => {
       },
     });
   });
+
+  it('propagates finite snoozed_until, allows /snoozed return paths, and synthesizes /snoozed offline fallback envelopes', () => {
+    const snoozeUntil = 1_750_000_000_000;
+    expect(
+      buildOfflineArticlePayload(
+        makeCachedArticle({ snoozed_until: snoozeUntil }),
+      ).snoozed_until,
+    ).toBe(snoozeUntil);
+    expect(
+      buildOfflineArticlePayload(makeCachedArticle({ snoozed_until: null }))
+        .snoozed_until,
+    ).toBeNull();
+    expect(
+      buildOfflineArticlePayload(makeCachedArticle()).snoozed_until,
+    ).toBeNull();
+    expect(
+      buildOfflineArticlePayload(
+        makeCachedArticle({ snoozed_until: Number.NaN }),
+      ).snoozed_until,
+    ).toBeNull();
+
+    expect(validateOfflineReturnPath('/snoozed')).toBe('/snoozed');
+
+    const snoozedEnvelope = buildOfflineDataEnvelope(
+      new URL('https://reader.example.com/snoozed/__data.json'),
+      { userId: 'reader' },
+    );
+    expect(snoozedEnvelope).not.toBeNull();
+    expect(
+      devalue.unflatten(snoozedEnvelope!.nodes[1]!.data as unknown[]),
+    ).toMatchObject({
+      articles: [],
+      total: 0,
+      offlineFallback: true,
+    });
+  });
 });

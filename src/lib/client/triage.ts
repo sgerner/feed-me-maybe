@@ -61,13 +61,36 @@ import {
 export const OFFLINE_STORAGE_FULL_TOAST_MESSAGE =
   'Device storage is full — action was not saved. Free up browser storage and try again.';
 
+export const SESSION_EXPIRED_RETRY_TOAST_MESSAGE =
+  'Session expired — sign in and retry.';
+
+export const ONLINE_ONLY_CONNECTION_REQUIRED_TOAST_MESSAGE =
+  'This action requires a connection';
+
+function createTriageToastError(message: string): Error {
+  const error = new Error(message) as Error & { triageToastMessage?: string };
+  error.triageToastMessage = message;
+  return error;
+}
+
 export function resolveTriageErrorToastMessage(
   error: unknown,
   fallbackMessage: string,
 ): string {
-  return isQuotaExceededError(error)
-    ? OFFLINE_STORAGE_FULL_TOAST_MESSAGE
-    : fallbackMessage;
+  if (isQuotaExceededError(error)) {
+    return OFFLINE_STORAGE_FULL_TOAST_MESSAGE;
+  }
+  if (
+    error &&
+    typeof error === 'object' &&
+    'triageToastMessage' in error &&
+    typeof (error as { triageToastMessage?: unknown }).triageToastMessage ===
+      'string' &&
+    (error as { triageToastMessage: string }).triageToastMessage.trim()
+  ) {
+    return (error as { triageToastMessage: string }).triageToastMessage;
+  }
+  return fallbackMessage;
 }
 
 export type TriageAction =
@@ -977,7 +1000,9 @@ export async function executeArticleTriage(options: {
     blockedStatus?: number,
   ): Promise<void> => {
     if (!offlineType) {
-      throw new Error('This action requires a connection');
+      throw createTriageToastError(
+        ONLINE_ONLY_CONNECTION_REQUIRED_TOAST_MESSAGE,
+      );
     }
     if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
       await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
@@ -1067,6 +1092,10 @@ export async function executeArticleTriage(options: {
   if (transport.kind === 'unauthorized') {
     markSessionExpired();
     finishOnlineSave?.({ committed: false });
+    if (!offlineType) {
+      addToast(SESSION_EXPIRED_RETRY_TOAST_MESSAGE, 'warning');
+      throw createTriageToastError(SESSION_EXPIRED_RETRY_TOAST_MESSAGE);
+    }
     await enqueueOfflineAction(401);
     addToast('Session expired — action saved. Sign in to sync.', 'warning');
     return { mode: 'offline' };
@@ -1153,6 +1182,28 @@ export async function executeArticleTriage(options: {
         void updatePromise;
       }
     }
+  } else if (action === 'snooze' || action === 'unsnooze') {
+    const nextSnoozedUntil =
+      action === 'snooze'
+        ? typeof after?.snoozedUntil === 'number' &&
+          Number.isFinite(after.snoozedUntil)
+          ? after.snoozedUntil
+          : typeof snoozedUntil === 'number' && Number.isFinite(snoozedUntil)
+            ? snoozedUntil
+            : null
+        : null;
+    if (
+      'updateCachedArticleSnoozedUntil' in offline &&
+      typeof offline.updateCachedArticleSnoozedUntil === 'function'
+    ) {
+      void offline
+        .updateCachedArticleSnoozedUntil(
+          scope,
+          targetArticleIds,
+          nextSnoozedUntil,
+        )
+        .catch(() => undefined);
+    }
   }
   await syncMutationWatermark(scope, result, effectiveWatermark);
 
@@ -1207,6 +1258,10 @@ export async function executeArticleTriage(options: {
     };
 
     const completeQueuedTransientUndo = async (): Promise<void> => {
+      if (compensatingMutations.length === 0) {
+        addToast('Undoing this action requires a connection', 'error');
+        return;
+      }
       await enqueueCompensatingUndo();
       await onUndo();
       invalidateReaderCounts();
@@ -1222,9 +1277,11 @@ export async function executeArticleTriage(options: {
             operationId: result.operationId,
           });
           if (undoTransport.kind === 'unauthorized') {
-            await enqueueCompensatingUndo({ blockedStatus: 401 }).catch(
-              () => undefined,
-            );
+            if (compensatingMutations.length > 0) {
+              await enqueueCompensatingUndo({ blockedStatus: 401 }).catch(
+                () => undefined,
+              );
+            }
             await redirectToLoginOnUnauthorized();
             return;
           }
@@ -1271,6 +1328,25 @@ export async function executeArticleTriage(options: {
                 articleId,
                 'save',
               ).catch(() => undefined);
+            }
+          } else if (action === 'snooze' || action === 'unsnooze') {
+            const restoredSnoozedUntil =
+              beforeState?.snoozedUntil !== undefined
+                ? beforeState.snoozedUntil
+                : action === 'unsnooze'
+                  ? (previousSnapshot?.snoozed_until ?? null)
+                  : null;
+            if (
+              'updateCachedArticleSnoozedUntil' in offline &&
+              typeof offline.updateCachedArticleSnoozedUntil === 'function'
+            ) {
+              void offline
+                .updateCachedArticleSnoozedUntil(
+                  scope,
+                  targetArticleIds,
+                  restoredSnoozedUntil,
+                )
+                .catch(() => undefined);
             }
           } else {
             void applyTriageCacheMutations(

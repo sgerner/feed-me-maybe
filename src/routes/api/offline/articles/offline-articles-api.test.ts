@@ -4534,6 +4534,111 @@ describe('/api/offline/articles', () => {
     ).toBeNull();
   });
 
+  it('excludes active articles.snoozed_until from GET unread/briefing queries and projects snoozed_until on GET and POST', async () => {
+    const { GET, POST } = await import('./+server');
+    const db = testDb.db;
+    const now = Date.now();
+    const futureSnooze = now + 24 * 60 * 60 * 1000;
+    const pastSnooze = now - 60_000;
+
+    const feedId = insertTestFeed(db, {
+      id: 'feed-art-snooze-api',
+      title: 'Article Snooze Feed',
+      enabled: true,
+    });
+
+    insertTestArticle(db, {
+      id: 'art-snooze-future-unread',
+      feedId,
+      title: 'Future Snoozed Unread',
+      url: 'https://example.com/art-snooze-future-unread',
+      read: 0,
+      saved: 0,
+    });
+    insertTestArticle(db, {
+      id: 'art-snooze-expired-unread',
+      feedId,
+      title: 'Expired Snoozed Unread',
+      url: 'https://example.com/art-snooze-expired-unread',
+      read: 0,
+      saved: 0,
+    });
+    insertTestArticle(db, {
+      id: 'art-snooze-future-saved',
+      feedId,
+      title: 'Future Snoozed Saved',
+      url: 'https://example.com/art-snooze-future-saved',
+      read: 0,
+      saved: 1,
+    });
+    insertTestArticle(db, {
+      id: 'art-snooze-active',
+      feedId,
+      title: 'Active Unread',
+      url: 'https://example.com/art-snooze-active',
+      read: 0,
+      saved: 0,
+    });
+
+    db.prepare('UPDATE articles SET snoozed_until = ? WHERE id IN (?, ?)').run(
+      futureSnooze,
+      'art-snooze-future-unread',
+      'art-snooze-future-saved',
+    );
+    db.prepare('UPDATE articles SET snoozed_until = ? WHERE id = ?').run(
+      pastSnooze,
+      'art-snooze-expired-unread',
+    );
+
+    const getRes = await GET({
+      locals: { sessionId: 'sess-art-snooze-get' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      articles: OfflineArticle[];
+      savedArticles: OfflineArticle[];
+    };
+    const getIds = getBody.articles.map((a) => a.id);
+    expect(getIds).not.toContain('art-snooze-future-unread');
+    expect(getIds).not.toContain('art-snooze-future-saved');
+    expect(getIds).toContain('art-snooze-expired-unread');
+    expect(getIds).toContain('art-snooze-active');
+    expect(
+      getBody.savedArticles.find((a) => a.id === 'art-snooze-future-saved')
+        ?.snoozed_until,
+    ).toBe(futureSnooze);
+    expect(
+      getBody.articles.find((a) => a.id === 'art-snooze-expired-unread')
+        ?.snoozed_until,
+    ).toBe(pastSnooze);
+    expect(
+      getBody.articles.find((a) => a.id === 'art-snooze-active')?.snoozed_until,
+    ).toBeNull();
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-art-snooze-post' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: ['art-snooze-future-unread', 'art-snooze-active'],
+        }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    expect(
+      postBody.articles.find((a) => a.id === 'art-snooze-future-unread')
+        ?.snoozed_until,
+    ).toBe(futureSnooze);
+    expect(
+      postBody.articles.find((a) => a.id === 'art-snooze-active')
+        ?.snoozed_until,
+    ).toBeNull();
+  });
+
   it('attaches ordered user_tags across GET and POST /api/offline/articles and invalidates ETag on tag edits', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { addArticleTag, removeArticleTag, replaceArticleTags } =

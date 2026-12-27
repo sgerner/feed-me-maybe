@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { cubicOut } from 'svelte/easing';
   import { fly } from 'svelte/transition';
   import { page } from '$app/state';
@@ -9,6 +10,11 @@
   } from '#lib/client/triage.ts';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import {
+    createFocusGuard,
+    findElementById,
+    runWithFocusHandoff,
+  } from '#lib/utils/focus.ts';
   import { formatReadingTimeMinutes } from '#lib/utils/format.ts';
   import type { SnoozedArticleRow } from './+page.server.ts';
 
@@ -17,8 +23,8 @@
   }: {
     data: {
       articles: SnoozedArticleRow[];
-      total: number;
-      snapshotAt: number;
+      offlineFallback?: boolean;
+      [key: string]: unknown;
     };
   } = $props();
 
@@ -40,13 +46,55 @@
       : 'admin';
   }
 
-  async function unsnooze(article: SnoozedArticleRow) {
+  function findSnoozedElement(attr: string, id: string): HTMLElement | null {
+    if (typeof document === 'undefined') return null;
+    for (const el of document.querySelectorAll(`[${attr}]`)) {
+      if (el.getAttribute(attr) === id && el instanceof HTMLElement) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  async function unsnooze(
+    article: SnoozedArticleRow,
+    trigger?: HTMLButtonElement | null,
+  ) {
     if (pendingIds[article.id]) return;
     const prevIndex = articles.findIndex((item) => item.id === article.id);
     if (prevIndex < 0) return;
 
-    pendingIds = { ...pendingIds, [article.id]: true };
-    articles = articles.filter((item) => item.id !== article.id);
+    const nextArticleId = articles[prevIndex + 1]?.id ?? null;
+    const prevArticleId = articles[prevIndex - 1]?.id ?? null;
+    const focusGuard = createFocusGuard([
+      findSnoozedElement('data-snoozed-article', article.id),
+      trigger ?? (() => findSnoozedElement('data-unsnooze-btn', article.id)),
+    ]);
+
+    await runWithFocusHandoff(
+      () => {
+        pendingIds = { ...pendingIds, [article.id]: true };
+        articles = articles.filter((item) => item.id !== article.id);
+      },
+      [
+        () =>
+          nextArticleId
+            ? findSnoozedElement('data-unsnooze-btn', nextArticleId)
+            : null,
+        () =>
+          prevArticleId
+            ? findSnoozedElement('data-unsnooze-btn', prevArticleId)
+            : null,
+        () =>
+          typeof document !== 'undefined'
+            ? (document.querySelector(
+                '[data-snoozed-empty]',
+              ) as HTMLElement | null)
+            : null,
+        () => findElementById('main-content'),
+      ],
+      { guard: focusGuard, flush: tick },
+    );
 
     try {
       await executeArticleTriage({
@@ -87,10 +135,24 @@
 >
   <StreamHeader title="Snoozed" subtitle={subtitleText} />
 
-  {#if articles.length === 0}
+  {#if data.offlineFallback}
+    <div
+      role="status"
+      data-snoozed-offline-notice
+      class="fmm-callout rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] px-4 py-3 text-sm text-[var(--fmm-ink)]"
+    >
+      <p class="font-semibold text-[var(--fmm-warning-fg)]">
+        Snoozed articles unavailable offline
+      </p>
+      <p class="mt-0.5 text-xs text-[var(--fmm-ink-secondary)]">
+        Reconnect to view or manage snoozed articles, or browse cached views.
+      </p>
+    </div>
+  {:else if articles.length === 0}
     <div
       class="glass-card flex flex-col items-center justify-center gap-3 rounded-none px-6 py-14 text-center"
       data-snoozed-empty
+      tabindex="-1"
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"
@@ -163,7 +225,7 @@
               class="text-base font-semibold leading-snug text-[var(--fmm-ink)]"
             >
               <a
-                href="/articles/{article.id}"
+                href="/articles/{article.id}?from=/snoozed"
                 class="no-underline hover:underline"
               >
                 {article.title}
@@ -182,7 +244,7 @@
               data-unsnooze-btn={article.id}
               aria-label="Unsnooze {article.title}"
               disabled={Boolean(pendingIds[article.id])}
-              onclick={() => void unsnooze(article)}
+              onclick={(event) => void unsnooze(article, event.currentTarget)}
             >
               Unsnooze
             </button>
