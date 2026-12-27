@@ -8,6 +8,7 @@ import {
 } from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
+import { isDedupStrategy } from '#lib/constants/dedup-strategies.ts';
 import {
   cancelActiveFetchLogsForFeeds,
   discoverAndValidateFeedSource,
@@ -127,7 +128,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, hide_globally, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, mark_read_rules, auto_save_rules, auth_username, auth_password, cookie_header, custom_headers, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, hide_globally, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, mark_read_rules, auto_save_rules, auth_username, auth_password, cookie_header, custom_headers, user_agent, dedup_strategy, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -147,6 +148,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         cookie_header: string | null;
         custom_headers: string | null;
         user_agent: string | null;
+        dedup_strategy: string | null;
         remove_selector: string | null;
         block_rules: string | null;
         keep_rules: string | null;
@@ -786,6 +788,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     updates.push('open_mode = ?');
     values.push(body.open_mode);
+  }
+
+  if (body.dedup_strategy !== undefined) {
+    if (!isDedupStrategy(body.dedup_strategy)) {
+      return Response.json(
+        { error: 'Invalid deduplication strategy' },
+        { status: 400 },
+      );
+    }
+    updates.push('dedup_strategy = ?');
+    values.push(body.dedup_strategy);
   }
 
   if (body.poll_interval_mins !== undefined) {

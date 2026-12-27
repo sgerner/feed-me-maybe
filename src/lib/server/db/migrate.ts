@@ -2648,6 +2648,18 @@ const migrations: Migration[] = [
       ensureColumn(db, 'articles', 'note_updated_at', 'TEXT');
     },
   },
+  {
+    version: 257,
+    name: 'feed_dedup_strategy',
+    apply: (db) => {
+      ensureColumn(
+        db,
+        'feeds',
+        'dedup_strategy',
+        "TEXT NOT NULL DEFAULT 'default'",
+      );
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

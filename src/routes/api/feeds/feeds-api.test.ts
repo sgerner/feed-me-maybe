@@ -1656,4 +1656,61 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       poll_suspended_reason: null,
     });
   });
+
+  it('validates and persists dedup_strategy via PATCH /api/feeds/[id] and returns it on GET /api/feeds/[id]', async () => {
+    const { GET: GET_FEED, PATCH } = await import('./[id]/+server');
+    const now = Date.now();
+    testDb.db
+      .prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('feed-dedup-api', 'https://dedup-api.example.com/rss.xml', 'Dedup API Feed', 1, ?, ?)`,
+      )
+      .run(now, now);
+
+    const initialGet = await GET_FEED({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'feed-dedup-api' },
+    } as Parameters<typeof GET_FEED>[0]);
+    expect(initialGet.status).toBe(200);
+    const initialBody = (await initialGet.json()) as {
+      feed: { dedup_strategy: string };
+    };
+    expect(initialBody.feed.dedup_strategy).toBe('default');
+
+    for (const strategy of ['url', 'title', 'url_and_title', 'default']) {
+      const patchRes = await PATCH({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'feed-dedup-api' },
+        request: new Request('http://localhost/api/feeds/feed-dedup-api', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ dedup_strategy: strategy }),
+        }),
+      } as Parameters<typeof PATCH>[0]);
+      expect(patchRes.status).toBe(200);
+
+      const getRes = await GET_FEED({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'feed-dedup-api' },
+      } as Parameters<typeof GET_FEED>[0]);
+      expect(getRes.status).toBe(200);
+      const body = (await getRes.json()) as {
+        feed: { dedup_strategy: string };
+      };
+      expect(body.feed.dedup_strategy).toBe(strategy);
+    }
+
+    for (const invalid of ['invalid', '', null, 123]) {
+      const badRes = await PATCH({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'feed-dedup-api' },
+        request: new Request('http://localhost/api/feeds/feed-dedup-api', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ dedup_strategy: invalid }),
+        }),
+      } as Parameters<typeof PATCH>[0]);
+      expect(badRes.status).toBe(400);
+    }
+  });
 });

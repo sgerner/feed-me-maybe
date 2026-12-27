@@ -1,5 +1,9 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
+  normalizeDedupStrategy,
+  type DedupStrategy,
+} from '#lib/constants/dedup-strategies.ts';
+import {
   hasTrackedPromptSnapshot,
   refreshTrackedPromptSnapshotForEquivalentChurn,
   refreshTrackedPromptSnapshotForIgnoredChurn,
@@ -255,6 +259,7 @@ function isFetchLogStillActive(
     includeRemoveSelector?: boolean;
     includeUseProxy?: boolean;
     includeSourceType?: boolean;
+    includeDedupStrategy?: boolean;
   },
 ):
   | {
@@ -264,6 +269,7 @@ function isFetchLogStillActive(
       removeSelector: string | null;
       useProxy: number | null;
       sourceType: string | null;
+      dedupStrategy: DedupStrategy;
     }
   | { active: false; disabled: boolean; feedExists: boolean } {
   const row = db
@@ -276,6 +282,7 @@ function isFetchLogStillActive(
                ${columnOptions?.includeRemoveSelector ? 'f.remove_selector' : "''"} AS remove_selector,
                ${columnOptions?.includeUseProxy ? 'f.use_proxy' : '0'} AS use_proxy,
                ${columnOptions?.includeSourceType ? 'f.source_type' : "'rss'"} AS source_type,
+               ${columnOptions?.includeDedupStrategy ? 'f.dedup_strategy' : "'default'"} AS dedup_strategy,
                l.status AS log_status,
                CASE
                  WHEN l.rowid IS NOT NULL AND EXISTS (
@@ -298,6 +305,7 @@ function isFetchLogStillActive(
         remove_selector: string | null;
         use_proxy: number | null;
         source_type: string | null;
+        dedup_strategy: string | null;
         log_status: string | null;
         has_newer_log: number;
       }
@@ -324,6 +332,7 @@ function isFetchLogStillActive(
     removeSelector: row.remove_selector ?? null,
     useProxy: row.use_proxy ?? null,
     sourceType: row.source_type ?? null,
+    dedupStrategy: normalizeDedupStrategy(row.dedup_strategy),
   };
 }
 
@@ -423,20 +432,41 @@ function areRedditGuidAliases(guidA: string, guidB: string): boolean {
 }
 
 /**
- * Generates a deterministic article ID. Items with a GUID remain anchored to
- * `(feedId, guid)`; GUID-less titleless items hash their derived headline
- * instead of colliding on `"untitled"`.
+ * Generates a deterministic article ID according to the feed's deduplication
+ * strategy. Under `'default'`, items with a GUID remain anchored to
+ * `(feedId, guid)`; GUID-less items hash `(feedId, normalizedUrl, lowercaseTitle)`.
  */
 export function generateArticleId(
   feedId: string,
   url: string,
   title: string,
   guid?: string,
+  strategy: DedupStrategy = 'default',
 ): string {
-  const normalizedGuid = normalizeGuid(guid);
-  const identity = normalizedGuid
-    ? `${feedId}|guid|${normalizedGuid}`
-    : `${feedId}|url|${normalizeArticleUrl(url)}|title|${title.trim().toLowerCase()}`;
+  const normalizedUrl = normalizeArticleUrl(url);
+  const lowercaseTitle = title.trim().toLowerCase();
+  let identity: string;
+  switch (strategy) {
+    case 'url':
+      identity = `${feedId}|url|${normalizedUrl}`;
+      break;
+    case 'title':
+      identity =
+        lowercaseTitle && lowercaseTitle !== 'untitled'
+          ? `${feedId}|title|${lowercaseTitle}`
+          : `${feedId}|url|${normalizedUrl}`;
+      break;
+    case 'url_and_title':
+      identity = `${feedId}|url|${normalizedUrl}|title|${lowercaseTitle}`;
+      break;
+    default: {
+      const normalizedGuid = normalizeGuid(guid);
+      identity = normalizedGuid
+        ? `${feedId}|guid|${normalizedGuid}`
+        : `${feedId}|url|${normalizedUrl}|title|${lowercaseTitle}`;
+      break;
+    }
+  }
   return crypto
     .createHash('sha256')
     .update(identity)
@@ -1596,6 +1626,7 @@ export function commitFetchedFeedResult(options: {
   const supportsRemoveSelector = hasFeedColumn('remove_selector');
   const supportsUseProxy = hasFeedColumn('use_proxy');
   const supportsSourceType = hasFeedColumn('source_type');
+  const supportsDedupStrategy = hasFeedColumn('dedup_strategy');
   const supportsCommentsUrl = hasArticleColumn('comments_url');
   const supportsArticleLanguage = hasArticleColumn('language');
   const supportsEnclosureUrl = hasArticleColumn('enclosure_url');
@@ -1625,6 +1656,7 @@ export function commitFetchedFeedResult(options: {
     return withBatchedPromptSnapshotWrites(db, batchFetchedAt, () => {
       let queueFullTextCrawl = false;
       let isRedditFeed = false;
+      let dedupStrategy: DedupStrategy = 'default';
       let crawlSettings = normalizeCrawlSettings({});
       let feedRemoveSelector = '';
       if (options.logId) {
@@ -1639,6 +1671,7 @@ export function commitFetchedFeedResult(options: {
             includeRemoveSelector: supportsRemoveSelector,
             includeUseProxy: supportsUseProxy,
             includeSourceType: supportsSourceType,
+            includeDedupStrategy: supportsDedupStrategy,
           },
         );
         if (!state.active) {
@@ -1656,6 +1689,7 @@ export function commitFetchedFeedResult(options: {
           };
         }
         isRedditFeed = state.sourceType === 'reddit';
+        dedupStrategy = state.dedupStrategy;
         crawlSettings = normalizeCrawlSettings({
           cssSelector: state.cssSelector,
           removeSelector: state.removeSelector,
@@ -1673,7 +1707,8 @@ export function commitFetchedFeedResult(options: {
                   ${supportsCssSelector ? 'css_selector' : "'' AS css_selector"},
                   ${supportsRemoveSelector ? 'remove_selector' : "'' AS remove_selector"},
                   ${supportsUseProxy ? 'use_proxy' : '0 AS use_proxy'},
-                  ${supportsSourceType ? 'source_type' : "'rss' AS source_type"}
+                  ${supportsSourceType ? 'source_type' : "'rss' AS source_type"},
+                  ${supportsDedupStrategy ? 'dedup_strategy' : "'default' AS dedup_strategy"}
            FROM feeds WHERE id = ?`,
           )
           .get(feedId) as
@@ -1685,6 +1720,7 @@ export function commitFetchedFeedResult(options: {
               remove_selector: string | null;
               use_proxy: number | null;
               source_type: string | null;
+              dedup_strategy: string | null;
             }
           | undefined;
         if (
@@ -1700,6 +1736,7 @@ export function commitFetchedFeedResult(options: {
           };
         }
         isRedditFeed = feedCrawlConfig.source_type === 'reddit';
+        dedupStrategy = normalizeDedupStrategy(feedCrawlConfig.dedup_strategy);
         crawlSettings = normalizeCrawlSettings({
           cssSelector: feedCrawlConfig.css_selector,
           removeSelector: feedCrawlConfig.remove_selector,
@@ -1893,7 +1930,21 @@ export function commitFetchedFeedResult(options: {
          AND COALESCE(json_extract(payload, '$.force'), 0) NOT IN (1, true)
          AND COALESCE(json_extract(payload, '$.forceOverwrite'), 0) NOT IN (1, true)`,
       );
+      const normalizeTitleKey = (value: string | null | undefined): string =>
+        (value || '').trim().toLowerCase();
+      const titlesMatch = (
+        a: string | null | undefined,
+        b: string | undefined,
+      ) => normalizeTitleKey(a) === normalizeTitleKey(b);
+      const isPlaceholderTitle = (
+        value: string | null | undefined,
+      ): boolean => {
+        const key = normalizeTitleKey(value);
+        return !key || key === 'untitled';
+      };
+
       const existingByUrl = new Map<string, ExistingArticle[]>();
+      const existingByTitle = new Map<string, ExistingArticle[]>();
       const existingByGuid = new Map<string, ExistingArticle>();
       const existingByRedditLegacySuffix = new Map<string, ExistingArticle>();
       const existingCanonicalRedditSuffixes = new Set<string>();
@@ -1918,10 +1969,38 @@ export function commitFetchedFeedResult(options: {
         if (next.length) existingByUrl.set(normalizedUrl, next);
         else existingByUrl.delete(normalizedUrl);
       };
+      const addToTitleIndex = (
+        title: string | null | undefined,
+        row: ExistingArticle,
+      ) => {
+        if (isPlaceholderTitle(title)) return;
+        const titleKey = normalizeTitleKey(title);
+        const list = existingByTitle.get(titleKey);
+        if (list) {
+          if (!list.includes(row)) list.push(row);
+        } else {
+          existingByTitle.set(titleKey, [row]);
+        }
+      };
+      const removeFromTitleIndex = (
+        title: string | null | undefined,
+        row: ExistingArticle,
+      ) => {
+        if (isPlaceholderTitle(title)) return;
+        const titleKey = normalizeTitleKey(title);
+        const list = existingByTitle.get(titleKey);
+        if (!list) return;
+        const next = list.filter((candidate) => candidate !== row);
+        if (next.length) existingByTitle.set(titleKey, next);
+        else existingByTitle.delete(titleKey);
+      };
 
       for (const row of existingRows) {
         existingById.set(row.id, row);
         addToUrlIndex(normalizeArticleUrl(row.url), row);
+        if (dedupStrategy === 'title') {
+          addToTitleIndex(row.title, row);
+        }
         const guid = normalizeGuid(row.guid || undefined);
         if (guid) {
           if (!existingByGuid.has(guid)) existingByGuid.set(guid, row);
@@ -1936,141 +2015,136 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
-      const normalizeTitleKey = (value: string | null | undefined): string =>
-        (value || '').trim().toLowerCase();
-      const titlesMatch = (
-        a: string | null | undefined,
-        b: string | undefined,
-      ) => normalizeTitleKey(a) === normalizeTitleKey(b);
-
-      const guidToUrls = new Map<string, Set<string>>();
-      const guidToTitles = new Map<string, Set<string>>();
-      const urlToItems = new Map<
-        string,
-        Array<{ rawGuid: string; title: string }>
-      >();
-      for (const item of fetchResult.items) {
-        if (!item.url) continue;
-        const rawGuid = normalizeGuid(item.guid);
-        const normalizedUrl = normalizeArticleUrl(item.url);
-        if (!normalizedUrl) continue;
-        let itemsAtUrl = urlToItems.get(normalizedUrl);
-        if (!itemsAtUrl) {
-          itemsAtUrl = [];
-          urlToItems.set(normalizedUrl, itemsAtUrl);
-        }
-        itemsAtUrl.push({ rawGuid, title: item.title || '' });
-        if (!rawGuid) continue;
-        let urls = guidToUrls.get(rawGuid);
-        if (!urls) {
-          urls = new Set();
-          guidToUrls.set(rawGuid, urls);
-        }
-        urls.add(normalizedUrl);
-        let titles = guidToTitles.get(rawGuid);
-        if (!titles) {
-          titles = new Set();
-          guidToTitles.set(rawGuid, titles);
-        }
-        titles.add(normalizeTitleKey(item.title));
-      }
-      const isPermalinkSlugEdit = (
-        existingUrl: string,
-        incomingUrl: string,
-      ): boolean => {
-        try {
-          const parsedExisting = new URL(existingUrl);
-          const parsedIncoming = new URL(incomingUrl);
-          if (parsedExisting.origin !== parsedIncoming.origin) return false;
-          const pathA = parsedExisting.pathname.replace(/\/+$/, '');
-          const pathB = parsedIncoming.pathname.replace(/\/+$/, '');
-          if (!pathA || !pathB || pathA === pathB) return false;
-          const [shorter, longer] =
-            pathA.length < pathB.length ? [pathA, pathB] : [pathB, pathA];
-          if (!longer.startsWith(shorter)) return false;
-          const nextChar = longer[shorter.length];
-          return nextChar === '-' || nextChar === '_';
-        } catch {
-          return false;
-        }
-      };
-
       const nonUniqueGuids = new Set<string>();
-      for (const [candidateGuid, urls] of guidToUrls) {
-        const titles = guidToTitles.get(candidateGuid);
-        if (urls.size > 1 || (titles && titles.size > 1)) {
-          nonUniqueGuids.add(candidateGuid);
-          continue;
+      if (dedupStrategy === 'default') {
+        const guidToUrls = new Map<string, Set<string>>();
+        const guidToTitles = new Map<string, Set<string>>();
+        const urlToItems = new Map<
+          string,
+          Array<{ rawGuid: string; title: string }>
+        >();
+        for (const item of fetchResult.items) {
+          if (!item.url) continue;
+          const rawGuid = normalizeGuid(item.guid);
+          const normalizedUrl = normalizeArticleUrl(item.url);
+          if (!normalizedUrl) continue;
+          let itemsAtUrl = urlToItems.get(normalizedUrl);
+          if (!itemsAtUrl) {
+            itemsAtUrl = [];
+            urlToItems.set(normalizedUrl, itemsAtUrl);
+          }
+          itemsAtUrl.push({ rawGuid, title: item.title || '' });
+          if (!rawGuid) continue;
+          let urls = guidToUrls.get(rawGuid);
+          if (!urls) {
+            urls = new Set();
+            guidToUrls.set(rawGuid, urls);
+          }
+          urls.add(normalizedUrl);
+          let titles = guidToTitles.get(rawGuid);
+          if (!titles) {
+            titles = new Set();
+            guidToTitles.set(rawGuid, titles);
+          }
+          titles.add(normalizeTitleKey(item.title));
         }
-        const existing = existingByGuid.get(candidateGuid);
-        if (!existing) {
-          const demotedByArticleId = existingById.get(
-            generateArticleId(feedId, '', '', candidateGuid),
-          );
-          const demotedByLegacyId = existingById.get(
-            legacyArticleId('', '', candidateGuid),
-          );
+        const isPermalinkSlugEdit = (
+          existingUrl: string,
+          incomingUrl: string,
+        ): boolean => {
+          try {
+            const parsedExisting = new URL(existingUrl);
+            const parsedIncoming = new URL(incomingUrl);
+            if (parsedExisting.origin !== parsedIncoming.origin) return false;
+            const pathA = parsedExisting.pathname.replace(/\/+$/, '');
+            const pathB = parsedIncoming.pathname.replace(/\/+$/, '');
+            if (!pathA || !pathB || pathA === pathB) return false;
+            const [shorter, longer] =
+              pathA.length < pathB.length ? [pathA, pathB] : [pathB, pathA];
+            if (!longer.startsWith(shorter)) return false;
+            const nextChar = longer[shorter.length];
+            return nextChar === '-' || nextChar === '_';
+          } catch {
+            return false;
+          }
+        };
+
+        for (const [candidateGuid, urls] of guidToUrls) {
+          const titles = guidToTitles.get(candidateGuid);
+          if (urls.size > 1 || (titles && titles.size > 1)) {
+            nonUniqueGuids.add(candidateGuid);
+            continue;
+          }
+          const existing = existingByGuid.get(candidateGuid);
+          if (!existing) {
+            const demotedByArticleId = existingById.get(
+              generateArticleId(feedId, '', '', candidateGuid),
+            );
+            const demotedByLegacyId = existingById.get(
+              legacyArticleId('', '', candidateGuid),
+            );
+            if (
+              (demotedByArticleId &&
+                !normalizeGuid(demotedByArticleId.guid || undefined)) ||
+              (demotedByLegacyId &&
+                !normalizeGuid(demotedByLegacyId.guid || undefined))
+            ) {
+              nonUniqueGuids.add(candidateGuid);
+            }
+            continue;
+          }
+          const existingUrl = normalizeArticleUrl(existing.url);
+          const incomingUrl = urls.values().next().value;
+          const incomingTitle = titles?.values().next().value ?? '';
           if (
-            (demotedByArticleId &&
-              !normalizeGuid(demotedByArticleId.guid || undefined)) ||
-            (demotedByLegacyId &&
-              !normalizeGuid(demotedByLegacyId.guid || undefined))
+            incomingUrl &&
+            existingUrl !== incomingUrl &&
+            normalizeTitleKey(existing.title) !== incomingTitle &&
+            !isPermalinkSlugEdit(existingUrl, incomingUrl)
           ) {
-            nonUniqueGuids.add(candidateGuid);
+            const hasRotatingHandoff = Boolean(
+              urlToItems
+                .get(existingUrl)
+                ?.some(
+                  (handoff) =>
+                    handoff.rawGuid !== candidateGuid &&
+                    !titlesMatch(existing.title, handoff.title),
+                ),
+            );
+            if (!hasRotatingHandoff) {
+              nonUniqueGuids.add(candidateGuid);
+            }
           }
-          continue;
         }
-        const existingUrl = normalizeArticleUrl(existing.url);
-        const incomingUrl = urls.values().next().value;
-        const incomingTitle = titles?.values().next().value ?? '';
-        if (
-          incomingUrl &&
-          existingUrl !== incomingUrl &&
-          normalizeTitleKey(existing.title) !== incomingTitle &&
-          !isPermalinkSlugEdit(existingUrl, incomingUrl)
-        ) {
-          const hasRotatingHandoff = Boolean(
-            urlToItems
-              .get(existingUrl)
-              ?.some(
-                (handoff) =>
-                  handoff.rawGuid !== candidateGuid &&
-                  !titlesMatch(existing.title, handoff.title),
-              ),
+        if (nonUniqueGuids.size > 0) {
+          const hasNoguidCollision = db.prepare(
+            "SELECT id FROM articles WHERE feed_id = ? AND url = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND id != ? AND (guid IS NULL OR guid = '') LIMIT 1",
           );
-          if (!hasRotatingHandoff) {
-            nonUniqueGuids.add(candidateGuid);
+          const clearArticleGuid = db.prepare(
+            "UPDATE articles SET guid = '' WHERE id = ?",
+          );
+          for (const row of existingRows) {
+            const rowGuid = normalizeGuid(row.guid || undefined);
+            if (!rowGuid || !nonUniqueGuids.has(rowGuid)) continue;
+            const collision = hasNoguidCollision.get(
+              feedId,
+              row.url,
+              row.title || '',
+              row.id,
+            ) as { id: string } | undefined;
+            if (!collision) {
+              clearArticleGuid.run(row.id);
+              row.guid = '';
+            }
           }
-        }
-      }
-      if (nonUniqueGuids.size > 0) {
-        const hasNoguidCollision = db.prepare(
-          "SELECT id FROM articles WHERE feed_id = ? AND url = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND id != ? AND (guid IS NULL OR guid = '') LIMIT 1",
-        );
-        const clearArticleGuid = db.prepare(
-          "UPDATE articles SET guid = '' WHERE id = ?",
-        );
-        for (const row of existingRows) {
-          const rowGuid = normalizeGuid(row.guid || undefined);
-          if (!rowGuid || !nonUniqueGuids.has(rowGuid)) continue;
-          const collision = hasNoguidCollision.get(
-            feedId,
-            row.url,
-            row.title || '',
-            row.id,
-          ) as { id: string } | undefined;
-          if (!collision) {
-            clearArticleGuid.run(row.id);
-            row.guid = '';
-          }
-        }
-        for (const candidateGuid of nonUniqueGuids) {
-          existingByGuid.delete(candidateGuid);
-          const legacySuffix = getRedditLegacyIdSuffix(candidateGuid);
-          if (legacySuffix) {
-            const mapped = existingByRedditLegacySuffix.get(legacySuffix);
-            if (mapped && !normalizeGuid(mapped.guid || undefined)) {
-              existingByRedditLegacySuffix.delete(legacySuffix);
+          for (const candidateGuid of nonUniqueGuids) {
+            existingByGuid.delete(candidateGuid);
+            const legacySuffix = getRedditLegacyIdSuffix(candidateGuid);
+            if (legacySuffix) {
+              const mapped = existingByRedditLegacySuffix.get(legacySuffix);
+              if (mapped && !normalizeGuid(mapped.guid || undefined)) {
+                existingByRedditLegacySuffix.delete(legacySuffix);
+              }
             }
           }
         }
@@ -2086,6 +2160,7 @@ export function commitFetchedFeedResult(options: {
       };
 
       const seenGuidsInFetch = new Set<string>();
+      const seenBatchKeysInFetch = new Set<string>();
       const preparedItems: PreparedItem[] = [];
       for (
         let itemIndex = 0;
@@ -2096,16 +2171,37 @@ export function commitFetchedFeedResult(options: {
         if (!item.url) continue;
         const normalizedUrl = normalizeArticleUrl(item.url);
         const rawGuid = normalizeGuid(item.guid);
-        const guid = rawGuid && !nonUniqueGuids.has(rawGuid) ? rawGuid : '';
-        if (guid) {
-          if (seenGuidsInFetch.has(guid)) continue;
-          seenGuidsInFetch.add(guid);
+        const guid =
+          dedupStrategy === 'default'
+            ? rawGuid && !nonUniqueGuids.has(rawGuid)
+              ? rawGuid
+              : ''
+            : rawGuid;
+        if (dedupStrategy === 'default') {
+          if (guid) {
+            if (seenGuidsInFetch.has(guid)) continue;
+            seenGuidsInFetch.add(guid);
+          }
+        } else if (dedupStrategy === 'url') {
+          if (seenBatchKeysInFetch.has(normalizedUrl)) continue;
+          seenBatchKeysInFetch.add(normalizedUrl);
+        } else if (dedupStrategy === 'title') {
+          const batchKey = !isPlaceholderTitle(item.title)
+            ? `title:${normalizeTitleKey(item.title)}`
+            : `url:${normalizedUrl}`;
+          if (seenBatchKeysInFetch.has(batchKey)) continue;
+          seenBatchKeysInFetch.add(batchKey);
+        } else if (dedupStrategy === 'url_and_title') {
+          const batchKey = `${normalizedUrl}\0${normalizeTitleKey(item.title)}`;
+          if (seenBatchKeysInFetch.has(batchKey)) continue;
+          seenBatchKeysInFetch.add(batchKey);
         }
         const articleId = generateArticleId(
           feedId,
           normalizedUrl,
           item.title,
           guid,
+          dedupStrategy,
         );
         const legacyId = legacyArticleId(item.url, item.title, guid);
         preparedItems.push({
@@ -2117,13 +2213,6 @@ export function commitFetchedFeedResult(options: {
           legacyId,
         });
       }
-
-      const isPlaceholderTitle = (
-        value: string | null | undefined,
-      ): boolean => {
-        const key = normalizeTitleKey(value);
-        return !key || key === 'untitled';
-      };
 
       const findUrlMatch = (
         normalizedUrl: string,
@@ -2219,26 +2308,84 @@ export function commitFetchedFeedResult(options: {
         return undefined;
       };
 
+      const findStrategyMatch = (
+        prepared: PreparedItem,
+        phase: 'initial' | 'deferred',
+      ): ExistingArticle | undefined => {
+        if (dedupStrategy === 'url') {
+          const candidates = existingByUrl.get(prepared.normalizedUrl);
+          if (candidates?.length) {
+            return (
+              candidates.find((candidate) =>
+                titlesMatch(candidate.title, prepared.item.title),
+              ) || candidates[0]
+            );
+          }
+          return existingById.get(prepared.articleId);
+        }
+        if (dedupStrategy === 'title') {
+          if (!isPlaceholderTitle(prepared.item.title)) {
+            const candidates = existingByTitle.get(
+              normalizeTitleKey(prepared.item.title),
+            );
+            if (candidates?.length) {
+              return (
+                candidates.find(
+                  (candidate) =>
+                    normalizeArticleUrl(candidate.url) ===
+                    prepared.normalizedUrl,
+                ) || candidates[0]
+              );
+            }
+            return existingById.get(prepared.articleId);
+          }
+          const urlCandidates = existingByUrl.get(prepared.normalizedUrl);
+          return urlCandidates?.[0] || existingById.get(prepared.articleId);
+        }
+        if (dedupStrategy === 'url_and_title') {
+          const candidates = existingByUrl.get(prepared.normalizedUrl);
+          return (
+            candidates?.find((candidate) =>
+              titlesMatch(candidate.title, prepared.item.title),
+            ) || existingById.get(prepared.articleId)
+          );
+        }
+        if (phase === 'initial') {
+          return prepared.guid
+            ? findGuidMatch(prepared.guid) ||
+                findExistingByIdForGuidItem(prepared) ||
+                findUrlMatch(
+                  prepared.normalizedUrl,
+                  prepared.item.title,
+                  prepared.guid,
+                )
+            : findUrlMatch(
+                prepared.normalizedUrl,
+                prepared.item.title,
+                prepared.guid,
+              ) ||
+                existingById.get(prepared.articleId) ||
+                existingById.get(prepared.legacyId);
+        }
+        return (
+          findUrlMatch(
+            prepared.normalizedUrl,
+            prepared.item.title,
+            prepared.guid,
+          ) ||
+          (prepared.guid
+            ? findExistingByIdForGuidItem(prepared)
+            : existingById.get(prepared.articleId) ||
+              existingById.get(prepared.legacyId))
+        );
+      };
+
       const matchedPairs: Array<{
         existing: ExistingArticle;
         prepared: PreparedItem;
       }> = [];
       for (const prepared of preparedItems) {
-        const match = prepared.guid
-          ? findGuidMatch(prepared.guid) ||
-            findExistingByIdForGuidItem(prepared) ||
-            findUrlMatch(
-              prepared.normalizedUrl,
-              prepared.item.title,
-              prepared.guid,
-            )
-          : findUrlMatch(
-              prepared.normalizedUrl,
-              prepared.item.title,
-              prepared.guid,
-            ) ||
-            existingById.get(prepared.articleId) ||
-            existingById.get(prepared.legacyId);
+        const match = findStrategyMatch(prepared, 'initial');
         if (match) {
           matchedPairs.push({ existing: match, prepared });
         }
@@ -2476,7 +2623,8 @@ export function commitFetchedFeedResult(options: {
 
         if (
           ((!existing.title || existing.title === 'Untitled') && item.title) ||
-          (isPopulatedGuidMatch &&
+          ((isPopulatedGuidMatch ||
+            (dedupStrategy === 'url' && !isPlaceholderTitle(item.title))) &&
             Boolean(item.title) &&
             item.title !== existing.title)
         ) {
@@ -2489,9 +2637,15 @@ export function commitFetchedFeedResult(options: {
                 .get(feedId, existing.url, item.title, existing.id) as
                 { id: string } | undefined);
           if (!titleCollision) {
+            if (dedupStrategy === 'title') {
+              removeFromTitleIndex(existing.title, existing);
+            }
             articleUpdates.push('title = ?');
             params.push(item.title);
             existing.title = item.title;
+            if (dedupStrategy === 'title') {
+              addToTitleIndex(item.title, existing);
+            }
             needsUpdate = true;
             textOrMetaMutated = true;
           }
@@ -3442,7 +3596,7 @@ export function commitFetchedFeedResult(options: {
 
       const deferredItems: PreparedItem[] = [];
       for (const prepared of preparedItems) {
-        if (!prepared.guid) {
+        if (dedupStrategy !== 'default' || !prepared.guid) {
           deferredItems.push(prepared);
           continue;
         }
@@ -3515,13 +3669,8 @@ export function commitFetchedFeedResult(options: {
       };
 
       for (const prepared of deferredItems) {
-        const { item, itemIndex, normalizedUrl, guid, articleId, legacyId } =
-          prepared;
-        const existing =
-          findUrlMatch(normalizedUrl, item.title, guid) ||
-          (guid
-            ? findExistingByIdForGuidItem(prepared)
-            : existingById.get(articleId) || existingById.get(legacyId));
+        const { item, itemIndex, normalizedUrl, guid, articleId } = prepared;
+        const existing = findStrategyMatch(prepared, 'deferred');
         if (existing) {
           flushPendingInserts();
           reconcileExisting(existing, prepared);
@@ -3685,6 +3834,9 @@ export function commitFetchedFeedResult(options: {
         };
         existingById.set(articleId, inserted);
         addToUrlIndex(normalizedUrl, inserted);
+        if (dedupStrategy === 'title') {
+          addToTitleIndex(item.title, inserted);
+        }
         if (guid) {
           existingByGuid.set(guid, inserted);
           const canonicalSuffix = getRedditCanonicalIdSuffix(guid);

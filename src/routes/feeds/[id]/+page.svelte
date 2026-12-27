@@ -44,6 +44,11 @@
     syncFeed,
   } from '#lib/feeds.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
+  import {
+    DEDUP_STRATEGIES,
+    normalizeDedupStrategy,
+    type DedupStrategy,
+  } from '#lib/constants/dedup-strategies.ts';
   import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
@@ -125,6 +130,7 @@
     last_fetch_at?: number | null;
     last_error?: string | null;
     open_mode?: string | null;
+    dedup_strategy?: string | null;
     poll_interval_mins?: number | null;
     auto_mark_read_days?: number | null;
     hide_globally?: boolean | number | null;
@@ -247,6 +253,7 @@
     enabled: boolean;
     hideGlobally: boolean;
     openMode: string;
+    dedupStrategy: DedupStrategy;
     pollInterval: string;
     autoMarkReadDays: string;
     useProxy: boolean;
@@ -279,6 +286,7 @@
       enabled: Boolean(sourceFeed?.enabled),
       hideGlobally: Boolean(sourceFeed?.hide_globally),
       openMode: sourceFeed?.open_mode ?? '',
+      dedupStrategy: normalizeDedupStrategy(sourceFeed?.dedup_strategy),
       pollInterval:
         sourceFeed?.poll_interval_mins == null
           ? ''
@@ -459,6 +467,11 @@
   );
   const isSnoozed = $derived(isFeedSnoozed(snoozedUntil));
   let openMode = $state(initialBaseline.openMode);
+  let dedupStrategy = $state<DedupStrategy>(initialBaseline.dedupStrategy);
+  const selectedDedupStrategyInfo = $derived(
+    DEDUP_STRATEGIES.find((option) => option.value === dedupStrategy) ??
+      DEDUP_STRATEGIES[0],
+  );
   let pollInterval = $state<string | number | null>(
     initialBaseline.pollInterval,
   );
@@ -608,6 +621,7 @@
   const openModeDirty = $derived(
     (openMode || '') !== (baseline.openMode || ''),
   );
+  const dedupStrategyDirty = $derived(dedupStrategy !== baseline.dedupStrategy);
   const pollIntervalDirty = $derived(
     String(pollInterval ?? '').trim() !== baseline.pollInterval.trim(),
   );
@@ -672,6 +686,7 @@
       feedUrlDirty,
       categoryDirty,
       openModeDirty,
+      dedupStrategyDirty,
       pollIntervalDirty,
       autoMarkReadDaysDirty,
       enabledDirty,
@@ -1462,6 +1477,7 @@
       enabled = nextBaseline.enabled;
       hideGlobally = nextBaseline.hideGlobally;
       openMode = nextBaseline.openMode;
+      dedupStrategy = nextBaseline.dedupStrategy;
       pollInterval = nextBaseline.pollInterval;
       autoMarkReadDays = nextBaseline.autoMarkReadDays;
       useProxy = nextBaseline.useProxy;
@@ -1500,6 +1516,7 @@
         if (!enabledDirty) enabled = nextBaseline.enabled;
         if (!hideGloballyDirty) hideGlobally = nextBaseline.hideGlobally;
         if (!openModeDirty) openMode = nextBaseline.openMode;
+        if (!dedupStrategyDirty) dedupStrategy = nextBaseline.dedupStrategy;
         if (!pollIntervalDirty) pollInterval = nextBaseline.pollInterval;
         if (!autoMarkReadDaysDirty) {
           autoMarkReadDays = nextBaseline.autoMarkReadDays;
@@ -1636,6 +1653,7 @@
     enabled = nextBaseline.enabled;
     hideGlobally = nextBaseline.hideGlobally;
     openMode = nextBaseline.openMode;
+    dedupStrategy = nextBaseline.dedupStrategy;
     pollInterval = nextBaseline.pollInterval;
     autoMarkReadDays = nextBaseline.autoMarkReadDays;
     useProxy = nextBaseline.useProxy;
@@ -2293,6 +2311,7 @@
       const existingEnabled = Boolean(feed.enabled);
       const existingHideGlobally = Boolean(feed.hide_globally);
       const existingOpenMode = feed.open_mode ?? null;
+      const existingDedupStrategy = normalizeDedupStrategy(feed.dedup_strategy);
       const existingPollInterval =
         feed.poll_interval_mins == null
           ? null
@@ -2366,6 +2385,9 @@
       }
       if ((openMode || null) !== existingOpenMode) {
         payload.open_mode = openMode || null;
+      }
+      if (dedupStrategy !== existingDedupStrategy) {
+        payload.dedup_strategy = dedupStrategy;
       }
       if (nextPollInterval !== existingPollInterval) {
         payload.poll_interval_mins = nextPollInterval;
@@ -4482,6 +4504,33 @@
               <option value={option.value}>{option.label}</option>
             {/each}
           </select>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            Deduplication Strategy{@render dirtyBadge(dedupStrategyDirty)}
+          </span>
+          <select
+            class="select glass-input"
+            bind:value={dedupStrategy}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-describedby="feed-dedup-strategy-help"
+            onmousedown={(event) => guardAriaDisabledClick(event, saving)}
+            onclick={(event) => guardAriaDisabledClick(event, saving)}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, saving, {
+                keys: SELECT_ACTIVATION_KEYS,
+              })}
+          >
+            {#each DEDUP_STRATEGIES as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+          <span
+            id="feed-dedup-strategy-help"
+            class="mt-1 block text-xs opacity-70"
+          >
+            {selectedDedupStrategyInfo.description}
+          </span>
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">

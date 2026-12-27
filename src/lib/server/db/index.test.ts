@@ -6686,6 +6686,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         { version: 254, name: 'article_highlights_daily_review' },
         { version: 255, name: 'article_translations' },
         { version: 256, name: 'article_note_columns' },
+        { version: 257, name: 'feed_dedup_strategy' },
       ]);
 
       expect(
@@ -6753,6 +6754,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         { version: 254, name: 'article_highlights_daily_review' },
         { version: 255, name: 'article_translations' },
         { version: 256, name: 'article_note_columns' },
+        { version: 257, name: 'feed_dedup_strategy' },
       ]);
       expect(
         replayedDb
@@ -7228,6 +7230,72 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .prepare('SELECT name FROM schema_migrations WHERE version = 253')
           .get(),
       ).toEqual({ name: 'article_enclosure_chapters' });
+      expect(replayedDb.pragma('integrity_check', { simple: true })).toBe('ok');
+      expect(replayedDb.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      upgradeHandle.cleanup();
+    }
+  });
+
+  it('upgrades a populated v255 database through migration 256 (feed_dedup_strategy) and survives startup replay', async () => {
+    const upgradeHandle = createTestDb('feed-db-v255-dedup-upgrade-');
+    const { closeDb } = await import('./index');
+    try {
+      const legacyDb = upgradeHandle.db;
+      const now = Date.now();
+      legacyDb
+        .prepare(
+          `INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at)
+           VALUES ('v255-feed', 'https://v255.example/rss.xml', 'V255 Feed', 'News', 1, ?, ?)`,
+        )
+        .run(now, now);
+
+      legacyDb.exec(`
+        ALTER TABLE feeds DROP COLUMN dedup_strategy;
+      `);
+      legacyDb
+        .prepare('DELETE FROM schema_migrations WHERE version = 256')
+        .run();
+
+      // First startup upgrade from populated v255 DB
+      closeDb();
+      initializeDatabase();
+      const upgradedDb = getDb();
+
+      const cols = upgradedDb
+        .prepare('PRAGMA table_info(feeds)')
+        .all() as Array<{
+        name: string;
+        type: string;
+        notnull: number;
+        dflt_value: string | null;
+      }>;
+      expect(cols.find((c) => c.name === 'dedup_strategy')).toMatchObject({
+        name: 'dedup_strategy',
+        type: 'TEXT',
+        notnull: 1,
+        dflt_value: "'default'",
+      });
+      expect(
+        upgradedDb
+          .prepare(
+            "SELECT id, dedup_strategy FROM feeds WHERE id = 'v255-feed'",
+          )
+          .get(),
+      ).toEqual({
+        id: 'v255-feed',
+        dedup_strategy: 'default',
+      });
+
+      // Second startup replay on a fresh connection
+      closeDb();
+      initializeDatabase();
+      const replayedDb = getDb();
+      expect(
+        replayedDb
+          .prepare('SELECT name FROM schema_migrations WHERE version = 256')
+          .get(),
+      ).toEqual({ name: 'feed_dedup_strategy' });
       expect(replayedDb.pragma('integrity_check', { simple: true })).toBe('ok');
       expect(replayedDb.pragma('foreign_key_check')).toEqual([]);
     } finally {
