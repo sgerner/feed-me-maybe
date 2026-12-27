@@ -886,28 +886,28 @@ describe('/api/offline/articles', () => {
         }),
       );
       expect(aiSpy).not.toHaveBeenCalled();
-      expect(serverHydrated.totalArticles).toBe(65);
+      expect(serverHydrated.totalArticles).toBe(61);
       expect(serverHydrated.allArticles.map((a) => a.id)).toEqual(
-        generatedIds.slice(0, 60),
+        eligibleGeneratedIds.slice(0, 60),
       );
       expect(historicalSnapshot.allArticles.map((a) => a.id)).toEqual(
         eligibleGeneratedIds,
       );
       expect(
         serverHydrated.briefing.topSignal.map((s) => s.article.id),
-      ).toEqual(expectedTopSignalIds);
+      ).toEqual(filteredTopSignalIds);
       expect(
         historicalSnapshot.briefing.topSignal.map((s) => s.article.id),
       ).toEqual(filteredTopSignalIds);
       expect(
         serverHydrated.briefing.worthYourTime.map((s) => s.article.id),
-      ).toEqual(expectedWorthIds);
+      ).toEqual(filteredWorthIds);
       expect(
         historicalSnapshot.briefing.worthYourTime.map((s) => s.article.id),
       ).toEqual(filteredWorthIds);
       expect(
         serverHydrated.briefing.whatChanged.map((s) => s.article.id),
-      ).toEqual(expectedChangedIds);
+      ).toEqual(filteredChangedIds);
       expect(
         historicalSnapshot.briefing.whatChanged.map((s) => s.article.id),
       ).toEqual(filteredChangedIds);
@@ -937,35 +937,29 @@ describe('/api/offline/articles', () => {
       };
 
       expect(payload.signature).toBe(generatedIssue.signature);
-      expect(payload.totalArticles).toBe(65);
-      // Bounded IndexedDB cache retains the exact first 60 generatedIds in generation order (never inserting late-arrival-unprompted!)
+      expect(payload.totalArticles).toBe(61);
+      // Bounded IndexedDB cache retains the first 60 eligible generatedIds in generation order (excluding paused/cleared/disliked/manual-hidden and never inserting late-arrival-unprompted!)
       expect(payload.allArticles.map((a) => a.id)).toEqual(
-        generatedIds.slice(0, 60),
+        eligibleGeneratedIds.slice(0, 60),
       );
       expect(payload.briefing.topSignal.map((s) => s.article.id)).toEqual(
-        expectedTopSignalIds,
+        filteredTopSignalIds,
       );
       expect(payload.briefing.worthYourTime.map((s) => s.article.id)).toEqual(
-        expectedWorthIds,
+        filteredWorthIds,
       );
       expect(payload.briefing.whatChanged.map((s) => s.article.id)).toEqual(
-        expectedChangedIds,
+        filteredChangedIds,
       );
       expect(payload.allArticles[0]).toMatchObject({
-        id: 'orig-lead',
+        id: 'orig-05',
         read: 1,
         saved: 1,
         hidden: 1,
       });
-      expect(payload.allArticles[1]?.id).toBe('orig-second-paused-feed');
-      expect(payload.allArticles[2]).toMatchObject({
-        id: 'orig-third-aged',
-        thumbs_down: 1,
-      });
-      expect(payload.allArticles[3]).toMatchObject({
-        id: 'orig-fourth-cleared-rejected',
-        thumbs_up: 1,
-      });
+      for (const excludedId of excludedSnapshotIds) {
+        expect(payload.allArticles.map((a) => a.id)).not.toContain(excludedId);
+      }
 
       const cachedAfterHydration = await getCachedArticles('reader');
       expect(
@@ -1031,10 +1025,10 @@ describe('/api/offline/articles', () => {
       expect(snapshotPayload.signature).toBe(generatedIssue.signature);
       expect(snapshotPayload.isHistorical).toBe(true);
       expect(snapshotPayload.allArticles.map((a) => a.id)).toEqual(
-        generatedIds.slice(0, 60),
+        eligibleGeneratedIds.slice(0, 60),
       );
       expect(snapshotPayload.allArticles[0]).toMatchObject({
-        id: 'orig-lead',
+        id: 'orig-05',
         read: 1,
         saved: 1,
       });
