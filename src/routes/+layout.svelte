@@ -79,11 +79,15 @@
   import {
     cancelReaderSpeech,
     configureReaderSpeech,
+    getActiveSpeechEngine,
     getReaderSpeech,
     getSpeechChunkOptions,
     isReaderSpeechSupported,
     prepareReaderSpeech,
+    readStoredEnhancedVoice,
+    type ReaderUtterance,
   } from '#lib/client/reader-speech.ts';
+  import { findSpeechVoice, type SpeechEngine } from '#lib/speech-engine.ts';
   import {
     notifyPlaybackStarted,
     registerPlaybackSource,
@@ -818,6 +822,9 @@
   let cachedOutlineHeadings = $state<ReaderHeading[]>([]);
   let cachedOutlineOpen = $state(false);
   let cachedSpeechState = $state<SpeechPlaybackState>('idle');
+  let cachedSpeechLoading = $state(false);
+  let cachedSpeechFallbackShown = false;
+  let cachedSpeechEngine = $state<SpeechEngine>('device');
   let cachedSpeechBlocks = $state<ReaderSpeechBlock[]>([]);
   let cachedSpeechBlockIndex = $state(0);
   let cachedReaderTypography = $state<ReaderTypographyPreferences>({
@@ -866,6 +873,23 @@
   const cachedFormattedSpeechRate = $derived(
     formatSpeechRate(cachedSpeechRate),
   );
+  const cachedEnhancedVoiceLabel = $derived.by(() => {
+    if (cachedSpeechEngine === 'browser') {
+      const voice =
+        findSpeechVoice('kokoro', readStoredEnhancedVoice())?.name ??
+        findSpeechVoice('kokoro', 'af_heart')?.name ??
+        'Heart';
+      return `Downloaded voice (${voice})`;
+    }
+    if (cachedSpeechEngine === 'server') {
+      const voice = findSpeechVoice(
+        data.speech?.model ?? '',
+        readStoredEnhancedVoice(),
+      )?.name;
+      return voice ? `Server voice (${voice})` : 'Server voice';
+    }
+    return '';
+  });
   let cachedHeroBroken = $state(false);
   let cachedPreviewImage = $state<CachedImagePreview | null>(null);
   let cachedPreviewUseFallback = $state(false);
@@ -995,6 +1019,8 @@
     cancelReaderSpeech();
     const wasActive = cachedSpeechState !== 'idle';
     cachedSpeechState = 'idle';
+    cachedSpeechLoading = false;
+    cachedSpeechFallbackShown = false;
     cachedSpeechBlocks = [];
     cachedSpeechBlockIndex = 0;
     clearCachedSpeechHighlight();
@@ -1072,6 +1098,8 @@
     const prevEl = cachedActiveSpeechEl;
     cachedSpeechBlockIndex = index;
     cachedSpeechState = 'speaking';
+    cachedSpeechLoading = false;
+    cachedSpeechEngine = getActiveSpeechEngine();
 
     highlightCachedSpeechBlock(
       index,
@@ -1090,8 +1118,20 @@
       cachedSpeechVoices = voices;
     }
 
+    const readerUtterance: ReaderUtterance = utterance;
+    readerUtterance.onloading = () => {
+      if (token === cachedSpeechSessionToken) cachedSpeechLoading = true;
+    };
+    readerUtterance.onfallback = () => {
+      if (token !== cachedSpeechSessionToken) return;
+      cachedSpeechLoading = false;
+      if (cachedSpeechFallbackShown) return;
+      cachedSpeechFallbackShown = true;
+      addToast('Enhanced voice unavailable. Using the device voice.', 'info');
+    };
     utterance.onstart = () => {
       if (token !== cachedSpeechSessionToken) return;
+      cachedSpeechLoading = false;
       cachedSpeechState = 'speaking';
     };
     utterance.onpause = () => {
@@ -3199,6 +3239,9 @@
 
   $effect.pre(() => {
     configureReaderSpeech(data.speech);
+    void cachedArticle;
+    void browserOffline;
+    cachedSpeechEngine = getActiveSpeechEngine();
   });
 
   // Activate the account-scoped offline store in $effect.pre so user switches
@@ -5888,7 +5931,11 @@
                   role="status"
                   aria-live="polite"
                 >
-                  {cachedFormattedSpeechRate}
+                  {#if cachedSpeechLoading}
+                    Loading…
+                  {:else}
+                    {cachedFormattedSpeechRate}
+                  {/if}
                 </span>
                 <button
                   type="button"
@@ -5912,48 +5959,61 @@
                 </button>
               </div>
               <div class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
-                <label
-                  class="flex items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
-                >
-                  <span class="shrink-0 font-medium">Voice</span>
-                  <select
-                    data-cached-reader-speech-voice
-                    class="select glass-input min-h-11 flex-1 text-xs"
-                    use:syncSelectElementValue={{
-                      value: cachedSelectedVoiceValue,
-                      count: cachedSpeechVoices.length,
-                    }}
-                    onchange={handleCachedVoiceChange}
+                {#if cachedSpeechEngine === 'device'}
+                  <label
+                    class="flex items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
                   >
-                    <option value="" selected={cachedSelectedVoiceValue === ''}>
-                      Automatic (article language)
-                    </option>
-                    {#if cachedPreferredVoiceURI && cachedSpeechVoices.length === 0}
+                    <span class="shrink-0 font-medium">Voice</span>
+                    <select
+                      data-cached-reader-speech-voice
+                      class="select glass-input min-h-11 flex-1 text-xs"
+                      use:syncSelectElementValue={{
+                        value: cachedSelectedVoiceValue,
+                        count: cachedSpeechVoices.length,
+                      }}
+                      onchange={handleCachedVoiceChange}
+                    >
                       <option
-                        value={cachedPreferredVoiceURI}
-                        selected={cachedSelectedVoiceValue ===
-                          cachedPreferredVoiceURI}
+                        value=""
+                        selected={cachedSelectedVoiceValue === ''}
                       >
-                        Saved voice ({cachedPreferredVoiceURI})
+                        Automatic (article language)
                       </option>
-                    {/if}
-                    {#each cachedGroupedSpeechVoices as group (group.lang)}
-                      <optgroup label={group.label}>
-                        {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
-                          {@const voiceOptionValue =
-                            voice.voiceURI || voice.name}
-                          <option
-                            value={voiceOptionValue}
-                            selected={cachedSelectedVoiceValue ===
-                              voiceOptionValue}
-                          >
-                            {voice.name}{voice.default ? ' · Default' : ''}
-                          </option>
-                        {/each}
-                      </optgroup>
-                    {/each}
-                  </select>
-                </label>
+                      {#if cachedPreferredVoiceURI && cachedSpeechVoices.length === 0}
+                        <option
+                          value={cachedPreferredVoiceURI}
+                          selected={cachedSelectedVoiceValue ===
+                            cachedPreferredVoiceURI}
+                        >
+                          Saved voice ({cachedPreferredVoiceURI})
+                        </option>
+                      {/if}
+                      {#each cachedGroupedSpeechVoices as group (group.lang)}
+                        <optgroup label={group.label}>
+                          {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
+                            {@const voiceOptionValue =
+                              voice.voiceURI || voice.name}
+                            <option
+                              value={voiceOptionValue}
+                              selected={cachedSelectedVoiceValue ===
+                                voiceOptionValue}
+                            >
+                              {voice.name}{voice.default ? ' · Default' : ''}
+                            </option>
+                          {/each}
+                        </optgroup>
+                      {/each}
+                    </select>
+                  </label>
+                {:else}
+                  <p
+                    data-cached-reader-speech-voice-label
+                    class="flex min-h-11 items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
+                  >
+                    <span class="shrink-0 font-medium">Voice</span>
+                    <span>{cachedEnhancedVoiceLabel}</span>
+                  </p>
+                {/if}
                 <ToggleButton
                   data-cached-reader-speech-auto-advance
                   pressed={cachedSpeechAutoAdvance}

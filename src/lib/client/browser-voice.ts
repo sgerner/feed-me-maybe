@@ -1,8 +1,11 @@
 import type { KokoroRequest, KokoroResponse } from './kokoro-worker.ts';
 
 const READY_KEY = 'feed-me-maybe:browser-voice';
+const KOKORO_VOICES_CACHE = 'kokoro-voices';
+const KOKORO_VOICE_BASE_URL =
+  'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/';
 // Cache names used by kokoro-js and its model loader.
-const CACHE_NAMES = ['transformers-cache', 'kokoro-voices'];
+const CACHE_NAMES = ['transformers-cache', KOKORO_VOICES_CACHE];
 const DEFAULT_VOICE = 'af_heart';
 const SPEED_TEST_TEXT =
   'This short sample checks how quickly your device can read articles aloud.';
@@ -75,6 +78,26 @@ export function isBrowserVoiceReady(): boolean {
   return readBackend() !== null;
 }
 
+export async function isBrowserVoiceCached(voice = ''): Promise<boolean> {
+  if (typeof caches === 'undefined') return false;
+  const selectedVoice = voice || DEFAULT_VOICE;
+  try {
+    if (
+      typeof caches.has === 'function' &&
+      !(await caches.has(KOKORO_VOICES_CACHE))
+    ) {
+      return false;
+    }
+    const cache = await caches.open(KOKORO_VOICES_CACHE);
+    const match = await cache.match(
+      `${KOKORO_VOICE_BASE_URL}${selectedVoice}.bin`,
+    );
+    return Boolean(match);
+  } catch {
+    return false;
+  }
+}
+
 export async function detectBrowserVoiceBackend(): Promise<Backend> {
   const gpu = (
     navigator as { gpu?: { requestAdapter: () => Promise<unknown> } }
@@ -107,15 +130,17 @@ async function loadVoice(
 export async function downloadBrowserVoice(
   backend: Backend,
   onProgress: (fraction: number) => void,
+  voice = '',
 ): Promise<number> {
+  const selectedVoice = voice || DEFAULT_VOICE;
   await loadVoice(backend, onProgress);
   // The first run includes one-off setup, so time the second.
-  await send({ type: 'generate', text: 'Ready.', voice: DEFAULT_VOICE });
+  await send({ type: 'generate', text: 'Ready.', voice: selectedVoice });
   const startedAt = performance.now();
   const { seconds = 0 } = await send({
     type: 'generate',
     text: SPEED_TEST_TEXT,
-    voice: DEFAULT_VOICE,
+    voice: selectedVoice,
   });
   const elapsed = (performance.now() - startedAt) / 1000;
   localStorage.setItem(READY_KEY, backend);
