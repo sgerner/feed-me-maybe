@@ -27,7 +27,6 @@ describe('PWA selective precache manifest transforms', () => {
   it('filters precache entries to the offline shell, /offline fallback, and header icons', () => {
     expect(OFFLINE_SHELL_ROUTES).toEqual([
       '/',
-      '/inbox',
       '/saved',
       '/search',
       '/history',
@@ -58,7 +57,6 @@ export const dictionary = {
   "/feeds": [~6],
   "/feeds/[id]": [~7],
   "/history": [~11],
-  "/inbox": [~8],
   "/login": [~9],
   "/onboarding": [~10],
   "/recovery": [15],
@@ -273,7 +271,6 @@ export const dictionary = {
       '_app/immutable/nodes/5.abc.js',
       '_app/immutable/nodes/6.abc.js',
       '_app/immutable/nodes/7.abc.js',
-      '_app/immutable/nodes/8.abc.js',
       '_app/immutable/nodes/11.abc.js',
       '_app/immutable/nodes/12.abc.js',
       '_app/immutable/nodes/13.abc.js',

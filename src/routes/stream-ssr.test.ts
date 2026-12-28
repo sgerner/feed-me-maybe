@@ -1,6 +1,5 @@
 import { render } from 'svelte/server';
 import { describe, expect, it, vi } from 'vitest';
-import InboxPage from './inbox/+page.svelte';
 import RootPage from './+page.svelte';
 
 vi.mock('$app/state', () => ({
@@ -26,11 +25,8 @@ const data = {
 };
 
 describe('stream page server rendering', () => {
-  it.each([
-    ['/', RootPage],
-    ['/inbox', InboxPage],
-  ])('includes the loaded stories in %s', (_path, Page) => {
-    const { body } = render(Page as typeof RootPage, { props: { data } });
+  it('includes the loaded stories in /', () => {
+    const { body } = render(RootPage, { props: { data } });
 
     expect(body).toContain('Server rendered story');
   });

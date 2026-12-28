@@ -761,7 +761,6 @@ describe('feed settings, refresh, and batch APIs', () => {
     const { POST } = await import('./batch/+server');
     const { load: layoutLoad } = await import('../../+layout.server');
     const { load: homeLoad } = await import('../../+page.server');
-    const { load: inboxLoad } = await import('../../inbox/+page.server');
     const db = getDb();
     const now = Date.now();
 
@@ -813,15 +812,6 @@ describe('feed settings, refresh, and batch APIs', () => {
       url: new URL(`http://localhost/?category=${encodedLegacyCategory}`),
     } as never)) as { articles: Array<{ id: string }> };
     expect(homeBeforeRename.articles.map((row) => row.id)).toEqual([
-      'art-legacy-active',
-    ]);
-
-    const inboxBeforeRename = (await inboxLoad({
-      locals: { sessionId: 'session-1' },
-      url: new URL(`http://localhost/inbox?category=${encodedLegacyCategory}`),
-    } as never)) as { articles: Array<{ id: string }>; totalArticles: number };
-    expect(inboxBeforeRename.totalArticles).toBe(1);
-    expect(inboxBeforeRename.articles.map((row) => row.id)).toEqual([
       'art-legacy-active',
     ]);
 

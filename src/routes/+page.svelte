@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { goto, refreshAll } from '$app/navigation';
+  import { refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -26,10 +26,7 @@
     shouldIgnoreStaleOfflineFallback,
   } from '#lib/offline/index.ts';
   import { buildTokensSettingsHref } from '#lib/syndication.ts';
-  import {
-    buildCategorySearchHref,
-    buildCategoryStreamHref,
-  } from '#lib/utils/sidebar-state.ts';
+  import { buildCategorySearchHref } from '#lib/utils/sidebar-state.ts';
 
   type Article = {
     id: string;
@@ -175,19 +172,6 @@
     }),
   );
 
-  function setCategoryUnreadMode(unreadOnly: boolean) {
-    if (!activeCategory || !unreadOnly) return;
-    const target = buildCategoryStreamHref(
-      activeCategory,
-      true,
-      currentSort,
-      defaultArticleSort,
-    );
-    void goto(target, {
-      replace: true,
-      reset: false,
-    });
-  }
   function handleSync() {
     return syncFeedsAndRefresh({
       isSyncing: () => syncing,
@@ -247,35 +231,10 @@
     showQuickJump={false}
   />
   <FeedToolbar bind:this={toolbarRef} markAllRead={markAllReadConfig}>
-    {#if activeCategory}
-      <div
-        class="feed-sort-tabs"
-        role="group"
-        aria-label="Filter category articles"
-      >
-        <button
-          type="button"
-          class="feed-sort-tab feed-sort-tab-active"
-          aria-pressed={true}
-          onclick={() => setCategoryUnreadMode(false)}
-        >
-          All
-        </button>
-        <button
-          type="button"
-          class="feed-sort-tab"
-          aria-pressed={false}
-          onclick={() => setCategoryUnreadMode(true)}
-        >
-          Unread
-        </button>
-      </div>
-    {/if}
     {#snippet sort()}
       <ArticleSortPills
         sort={currentSort}
         defaultSort={defaultArticleSort}
-        feedFilter={activeCategory ? 'all' : undefined}
         ariaLabel="Sort articles"
         replace
         enableSaveDefault

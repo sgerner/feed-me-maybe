@@ -224,7 +224,7 @@ describe('sidebar-state utilities', () => {
   });
 
   it('preserves sort parameters on sidebar and category stream links and toggles All/Unread', () => {
-    const sortedUrl = new URL('http://localhost/inbox?category=AI&sort=newest');
+    const sortedUrl = new URL('http://localhost/?category=AI&sort=newest');
     expect(withPreservedArticleSort('/?category=AI', sortedUrl)).toBe(
       '/?category=AI&sort=newest',
     );
@@ -237,13 +237,13 @@ describe('sidebar-state utilities', () => {
       '/?category=AI&sort=newest',
     );
     expect(buildCategoryStreamHref('AI', true, 'newest')).toBe(
-      '/inbox?category=AI&sort=newest',
+      '/?category=AI&sort=newest',
     );
 
-    expect(getUnreadToggleHref(sortedUrl)).toBe('/?category=AI&sort=newest');
+    expect(getUnreadToggleHref(sortedUrl)).toBeNull();
     expect(
       getUnreadToggleHref(new URL('http://localhost/?category=AI&sort=oldest')),
-    ).toBe('/inbox?category=AI&sort=oldest');
+    ).toBeNull();
     expect(
       getUnreadToggleHref(
         new URL('http://localhost/feeds/f1?sort=newest&page=2'),
@@ -481,8 +481,8 @@ describe('sidebar-state utilities', () => {
     expect(resolveFeedUnreadOnly(null, 'unread')).toBe(true);
     expect(resolveFeedUnreadOnly('0', 'unread')).toBe(false);
 
-    // Visit /inbox?sort=newest and verify session sort is captured
-    const streamUrl = new URL('http://localhost/inbox?sort=newest');
+    // Visit /?sort=newest and verify session sort is captured
+    const streamUrl = new URL('http://localhost/?sort=newest');
     expect(getActiveArticleSort(streamUrl, { defaultSort: 'ranked' })).toBe(
       'newest',
     );
@@ -495,7 +495,7 @@ describe('sidebar-state utilities', () => {
       'http://localhost/digest',
       'http://localhost/feeds',
       'http://localhost/settings',
-      'http://localhost/articles/art-42?from=%2Finbox%3Fsort%3Dnewest',
+      'http://localhost/articles/art-42?from=%2F%3Fsort%3Dnewest',
     ];
 
     for (const rawRoute of nonStreamRoutes) {
@@ -504,10 +504,6 @@ describe('sidebar-state utilities', () => {
       expect(
         withPreservedArticleSort('/', routeUrl, { defaultSort: 'ranked' }),
       ).toBe('/?sort=newest');
-      // g u & Unread nav -> /inbox?sort=newest
-      expect(
-        withPreservedArticleSort('/inbox', routeUrl, { defaultSort: 'ranked' }),
-      ).toBe('/inbox?sort=newest');
       // Feed link preserves sort
       expect(
         buildFeedStreamHref('f1', routeUrl, {
@@ -523,10 +519,10 @@ describe('sidebar-state utilities', () => {
       getActiveArticleSort(rankedOverrideUrl, { defaultSort: 'newest' }),
     ).toBe('ranked');
     expect(
-      withPreservedArticleSort('/inbox', new URL('http://localhost/settings'), {
+      withPreservedArticleSort('/', new URL('http://localhost/settings'), {
         defaultSort: 'newest',
       }),
-    ).toBe('/inbox?sort=ranked');
+    ).toBe('/?sort=ranked');
 
     // Feed links open in Unread mode when sidebarUnreadOnly, /inbox context, or global unread default is active
     expect(
@@ -570,14 +566,6 @@ describe('sidebar-state utilities', () => {
     expect(
       buildScopedSearchHref(new URL('http://localhost/?category=Engineering')),
     ).toBe('/search?q=category%3A%22Engineering%22');
-    expect(buildScopedSearchHref(new URL('http://localhost/inbox'))).toBe(
-      '/search?q=is%3Aunread',
-    );
-    expect(
-      buildScopedSearchHref(
-        new URL('http://localhost/inbox?category=Engineering'),
-      ),
-    ).toBe('/search?q=category%3A%22Engineering%22+is%3Aunread');
     expect(buildScopedSearchHref(new URL('http://localhost/saved'))).toBe(
       '/search?q=is%3Asaved',
     );

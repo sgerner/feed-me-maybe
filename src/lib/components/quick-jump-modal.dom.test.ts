@@ -470,7 +470,7 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
     await unmount(mounted);
     mounted = null;
 
-    // 2. Same-route selection (/inbox -> Unread /inbox) skips goto() and focuses #main-content
+    // 2. Same-route selection (/ -> All /) skips goto() and focuses #main-content
     mobileMore.focus();
     mounted = mount(QuickJumpModal, {
       target: env.container,
@@ -479,7 +479,7 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
         feeds: sampleFeeds,
         feedCategories: ['AI'],
         savedSearches: sampleSearches,
-        currentUrl: new URL('http://localhost/inbox'),
+        currentUrl: new URL('http://localhost/'),
         mainContentEl: mainContent,
       },
     });
@@ -487,7 +487,7 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
     env.flushRaf();
 
     const sameRouteBtn = env.document.getElementById(
-      'quick-jump-opt-view%3Ainbox',
+      'quick-jump-opt-view%3Aall',
     ) as HTMLButtonElement;
     expect(sameRouteBtn).toBeTruthy();
     sameRouteBtn.click();

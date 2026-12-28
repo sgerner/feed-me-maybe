@@ -1341,7 +1341,6 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
     const { getFeedArticles } = await import('#lib/server/feed/articles.ts');
     const { load: loadHome } = await import('../../routes/+page.server');
-    const { load: loadInbox } = await import('../../routes/inbox/+page.server');
     const { load: loadMemory } =
       await import('../../routes/settings/memory/+page.server');
     const now = Date.now();
@@ -1539,19 +1538,14 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
           .get('rf-hide-sibling'),
       ).toEqual({ hidden: 0 });
 
-      // Both siblings surface in /, /inbox, and /feeds/[id]
+      // Both siblings surface in / and /feeds/[id]
       const homeData = (await loadHome({
         locals: authLocals,
         url: new URL('http://localhost/'),
       } as never)) as { articles: Array<{ id: string }> };
-      const inboxData = (await loadInbox({
-        locals: authLocals,
-        url: new URL('http://localhost/inbox'),
-      } as never)) as { articles: Array<{ id: string }> };
       const feedData = getFeedArticles({ feedId: 'reset-fence-feed' });
       for (const streamIds of [
         homeData.articles.map((a) => a.id),
-        inboxData.articles.map((a) => a.id),
         feedData.articles.map((a) => a.id),
       ]) {
         expect(streamIds).toContain('rf-sibling');
@@ -1809,7 +1803,6 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
       await import('#lib/server/preferences.ts');
     const { getFeedArticles } = await import('#lib/server/feed/articles.ts');
     const { load: loadHome } = await import('../../routes/+page.server');
-    const { load: loadInbox } = await import('../../routes/inbox/+page.server');
     const now = Date.now();
 
     vi.useFakeTimers();
@@ -1983,15 +1976,10 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
         locals: authLocals,
         url: new URL('http://localhost/'),
       } as never)) as { articles: Array<{ id: string }> };
-      const inboxAfterDelete = (await loadInbox({
-        locals: authLocals,
-        url: new URL('http://localhost/inbox'),
-      } as never)) as { articles: Array<{ id: string }> };
       const feedAfterDelete = getFeedArticles({ feedId: 'open-undo-feed' });
 
       for (const streamIds of [
         homeAfterDelete.articles.map((a) => a.id),
-        inboxAfterDelete.articles.map((a) => a.id),
         feedAfterDelete.articles.map((a) => a.id),
       ]) {
         expect(streamIds).toContain('ou-target');

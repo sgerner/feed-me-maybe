@@ -4426,7 +4426,6 @@
   const recoveryReasons = document.getElementById('recovery-reasons');
   /** @type {Record<string, string | undefined>} */
   const titles = {
-    '/inbox': 'Offline inbox',
     '/saved': 'Saved articles',
     '/history': 'Reading history',
     '/digest': 'Offline digest',
@@ -4477,7 +4476,6 @@
     /** @type {Array<[string, string]>} */
     const cachedViews = [
       ['/', 'Stream'],
-      ['/inbox', 'Inbox'],
       ['/saved', 'Saved'],
       ['/digest', 'Briefing'],
       ['/history', 'History'],
@@ -11138,8 +11136,7 @@
         };
 
         const initialSearchParams = new URLSearchParams(location.search);
-        const isStreamPath =
-          path === '/' || path === '/inbox' || path.startsWith('/feeds/');
+        const isStreamPath = path === '/' || path.startsWith('/feeds/');
         /**
          * @param {string | null} rawSort
          * @returns {string | null}
@@ -11730,8 +11727,7 @@
               isVisibleInFeed(article, allowHiddenGlobally),
             );
             if (heading && rawCategory) {
-              heading.textContent =
-                path === '/inbox' ? rawCategory + ' inbox' : rawCategory;
+              heading.textContent = rawCategory;
             }
             const categoryVisible = categoryFilter
               ? visible.filter(
@@ -11741,11 +11737,7 @@
                       .toLowerCase() === categoryFilter,
                 )
               : visible;
-            renderRouteArticles(
-              path === '/inbox'
-                ? categoryVisible.filter((article) => !article.read)
-                : categoryVisible,
-            );
+            renderRouteArticles(categoryVisible);
           }
         };
 

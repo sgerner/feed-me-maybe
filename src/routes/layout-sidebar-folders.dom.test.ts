@@ -104,7 +104,6 @@ vi.mock('#lib/components/ArticleList.svelte', () => ({
 
 import Layout from './+layout.svelte';
 import HomePage from './+page.svelte';
-import InboxPage from './inbox/+page.svelte';
 
 const sampleShellFeeds = [
   {
@@ -262,7 +261,6 @@ describe('sidebar split folder rows, active category navigation, and Manage feed
     const pills = Array.from(pillGroup.querySelectorAll('a.nav-folder-pill'));
     expect(pills.map((p) => p.textContent?.trim())).toEqual([
       'All',
-      'Unread',
       'Briefing',
     ]);
 
@@ -297,38 +295,6 @@ describe('sidebar split folder rows, active category navigation, and Manage feed
     expect(activeMobileLinks).toHaveLength(1);
     expect(activeMobileLinks[0]?.textContent?.trim()).toBe('All');
     expect(activeMobileLinks[0]?.getAttribute('aria-current')).toBe('page');
-
-    // Unmount and check /inbox?category=Systems+%26+Engineering
-    await unmount(mounted!);
-    mounted = null;
-
-    const inboxTarget = mountShell(
-      'http://localhost/inbox?category=Systems+%26+Engineering',
-    );
-    await tick();
-    flushSync();
-
-    const inboxSidebar = inboxTarget.querySelector(
-      '#app-sidebar',
-    ) as HTMLElement;
-    const inboxActiveDesktop = Array.from(
-      inboxSidebar.querySelectorAll('.nav-item-active'),
-    );
-    expect(inboxActiveDesktop).toHaveLength(1);
-    expect(inboxActiveDesktop[0]?.textContent).toContain(
-      'Systems & Engineering',
-    );
-
-    const inboxMobileNav = inboxTarget.querySelector(
-      '.mobile-core-nav',
-    ) as HTMLElement;
-    const inboxActiveMobile = Array.from(
-      inboxMobileNav.querySelectorAll('a.mobile-core-nav-link-active'),
-    );
-    expect(inboxActiveMobile).toHaveLength(1);
-    expect(inboxActiveMobile[0]?.textContent).toContain('Unread');
-    expect(inboxActiveMobile[0]?.getAttribute('aria-label')).toBeNull();
-    expect(inboxActiveMobile[0]?.getAttribute('aria-current')).toBe('page');
   });
 
   it('renders Manage feeds link to /feeds on / and /inbox category streams', async () => {
@@ -365,42 +331,5 @@ describe('sidebar split folder rows, active category navigation, and Manage feed
     ) as HTMLAnchorElement;
     expect(homeManageLink).not.toBeNull();
     expect(homeManageLink.textContent?.trim()).toBe('Manage feeds');
-    await unmount(mounted);
-    mounted = null;
-
-    pageState.page.url = new URL(
-      'http://localhost/inbox?category=Systems+%26+Engineering',
-    );
-    const inboxTarget = domEnv.document.createElement('div');
-    domEnv.document.body.appendChild(inboxTarget);
-    mounted = mount(InboxPage, {
-      target: inboxTarget,
-      props: {
-        data: {
-          articles: [],
-          unreadCount: 3,
-          totalPages: 1,
-          initialHasMore: false,
-          nextCursor: null,
-          page: 1,
-          sort: 'ranked',
-          category: 'Systems & Engineering',
-          userId: 'admin',
-          sessionId: 'sess-live',
-          feeds: sampleShellFeeds,
-          totalFeeds: 3,
-          pausedFeeds: 0,
-          feedCategories: ['AI', 'Systems & Engineering'],
-          pinnedSearches: [],
-          globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
-        } as never,
-      },
-    });
-    flushSync();
-    const inboxManageLink = inboxTarget.querySelector(
-      'a[href="/feeds"]',
-    ) as HTMLAnchorElement;
-    expect(inboxManageLink).not.toBeNull();
-    expect(inboxManageLink.textContent?.trim()).toBe('Manage feeds');
   });
 });

@@ -16,7 +16,6 @@ import {
 } from 'vitest';
 import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import HomeHostComponent from '../../routes/+page.svelte';
-import InboxHostComponent from '../../routes/inbox/+page.svelte';
 import SavedHostComponent from '../../routes/saved/+page.svelte';
 
 const harness = vi.hoisted(() => {
@@ -967,57 +966,7 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
     mounted.pop();
     target.innerHTML = '';
 
-    // 2. /inbox: retains recovered Tech entries when stale same-view fallback settles, and updates when user switches category to News
-    const techInboxFallback = await decodeSyntheticFallback(
-      'https://reader.example.com/inbox/__data.json?category=Tech&x-sveltekit-invalidated=11',
-    );
-    appStateClient.setPageState({
-      data: techInboxFallback.layoutData!,
-      url: 'https://reader.example.com/inbox?category=Tech',
-    });
-    const inboxHost = svelteClient.mount(InboxHostComponent, {
-      target,
-      props: { initialData: techInboxFallback.pageData! },
-    }) as HostHandle<Record<string, unknown>>;
-    mounted.push(inboxHost);
-    await settleUi();
-
-    expect(renderedArticleIds()).toEqual(['hydrated-tech-unread']);
-
-    // Same-view stale fallback arrives on /inbox?category=Tech -> must keep recovered entry
-    const staleTechFallback = await decodeSyntheticFallback(
-      'https://reader.example.com/inbox/__data.json?category=Tech&x-sveltekit-invalidated=11',
-    );
-    inboxHost.setData(staleTechFallback.pageData!);
-    await settleUi();
-    expect(renderedArticleIds()).toEqual(['hydrated-tech-unread']);
-
-    // Intentional offline category transition (/inbox?category=News) -> hydrates News shelf
-    navigatorMock.onLine = false;
-    const newsInboxFallback = await decodeSyntheticFallback(
-      'https://reader.example.com/inbox/__data.json?category=News&x-sveltekit-invalidated=11',
-    );
-    appStateClient.setPageState({
-      data: newsInboxFallback.layoutData!,
-      url: 'https://reader.example.com/inbox?category=News',
-    });
-    inboxHost.setData(newsInboxFallback.pageData!);
-    await settleUi();
-    expect(renderedArticleIds()).toEqual(['hydrated-news-unread']);
-
-    // Out-of-order synthetic fallback from the earlier Tech category settles late while viewing News -> must be ignored!
-    const outOfOrderTechFallback = await decodeSyntheticFallback(
-      'https://reader.example.com/inbox/__data.json?category=Tech&x-sveltekit-invalidated=01',
-    );
-    inboxHost.setData(outOfOrderTechFallback.pageData!);
-    await settleUi();
-    expect(renderedArticleIds()).toEqual(['hydrated-news-unread']);
-
-    await svelteClient.unmount(inboxHost);
-    mounted.pop();
-    target.innerHTML = '';
-
-    // 3. Home (/): slow IndexedDB fallback read started before a live snapshot arrives must not overwrite the live snapshot
+    // 2. Home (/): slow IndexedDB fallback read started before a live snapshot arrives must not overwrite the live snapshot
     let releaseIdbRead!: () => void;
     harness.setDelayGetAllArticles(
       () =>

@@ -40,7 +40,8 @@ describe('quick-jump utilities', () => {
       feeds,
       feedCategories: ['AI', 'Tech', 'PausedOnly'],
       savedSearches,
-      currentUrl: new URL('http://localhost/inbox?sort=newest'),
+      currentUrl: new URL('http://localhost/?sort=newest'),
+      sidebarUnreadOnly: true,
     });
 
     const aiCat = items.find((item) => item.id === 'category:AI');
@@ -48,7 +49,7 @@ describe('quick-jump utilities', () => {
       kind: 'category',
       label: 'AI',
       badge: '5 unread',
-      href: '/inbox?category=AI&sort=newest',
+      href: '/?category=AI&sort=newest',
     });
 
     const pausedCat = items.find((item) => item.id === 'category:PausedOnly');
@@ -97,7 +98,7 @@ describe('quick-jump utilities', () => {
       '/feeds/f-ai?unread=1&sort=oldest',
     );
     expect(findHref(sidebarUnreadItems, 'category:AI')).toBe(
-      '/inbox?category=AI&sort=oldest',
+      '/?category=AI&sort=oldest',
     );
 
     const globalDefaultItems = buildQuickJumpItems({
@@ -113,7 +114,7 @@ describe('quick-jump utilities', () => {
     const rankedOverrideItems = buildQuickJumpItems({
       feeds,
       feedCategories: ['AI', 'Tech'],
-      currentUrl: new URL('http://localhost/inbox?sort=ranked'),
+      currentUrl: new URL('http://localhost/?sort=ranked'),
       sidebarUnreadOnly: false,
       defaultSort: 'newest',
       defaultFeedFilter: 'unread',
@@ -121,9 +122,7 @@ describe('quick-jump utilities', () => {
     expect(findHref(rankedOverrideItems, 'feed:f-ai')).toBe(
       '/feeds/f-ai?sort=ranked',
     );
-    expect(findHref(rankedOverrideItems, 'view:inbox')).toBe(
-      '/inbox?sort=ranked',
-    );
+    expect(findHref(rankedOverrideItems, 'view:all')).toBe('/?sort=ranked');
   });
 
   it('ranks exact and prefix matches ahead of substring matches across zero-unread feeds', () => {
@@ -243,7 +242,6 @@ describe('quick-jump utilities', () => {
     ];
     const supportedViewIds = [
       'view:all',
-      'view:inbox',
       'view:search',
       'view:saved',
       'view:history',
@@ -256,7 +254,7 @@ describe('quick-jump utilities', () => {
       feeds,
       feedCategories: ['AI'],
       savedSearches,
-      currentUrl: new URL('http://localhost/inbox'),
+      currentUrl: new URL('http://localhost/'),
       offline: true,
     });
 
@@ -281,7 +279,7 @@ describe('quick-jump utilities', () => {
       feeds,
       feedCategories: ['AI'],
       savedSearches,
-      currentUrl: new URL('http://localhost/inbox'),
+      currentUrl: new URL('http://localhost/'),
       offline: false,
     });
 

@@ -629,8 +629,7 @@ describe('offline searchCachedArticles parity with server scopes, DSL, and ranki
 });
 
 describe('unread, history, and triage removal rules across streams', () => {
-  it('derives unread-only mode from unreadOnly prop, feed unread params, or /inbox while excluding mixed, saved, and boost views', () => {
-    expect(isUnreadOnlyStream({ pathname: '/inbox' })).toBe(true);
+  it('derives unread-only mode from unreadOnly prop or feed unread params while excluding mixed, saved, and boost views', () => {
     expect(
       isUnreadOnlyStream({
         pathname: '/feeds/feed-1',

@@ -11,7 +11,6 @@ const bundledPackages = createBundledPackagesPlugins();
 
 export const OFFLINE_SHELL_ROUTES = [
   '/',
-  '/inbox',
   '/saved',
   '/search',
   '/history',

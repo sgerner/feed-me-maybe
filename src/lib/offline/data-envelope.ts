@@ -33,7 +33,6 @@ export interface OfflineDataEnvelope {
 
 const ALLOWED_RETURN_STREAM_PATHS = new Set([
   '/',
-  '/inbox',
   '/saved',
   '/history',
   '/search',
@@ -229,7 +228,6 @@ function buildOfflineReadingCheckpoint(
 
 const OFFLINE_CAPABLE_STATIC_PATHS = new Set([
   '/',
-  '/inbox',
   '/saved',
   '/history',
   '/search',
@@ -260,8 +258,7 @@ export function buildOfflineDataEnvelope(
   }
   const feedDetailMatch = /^\/feeds\/([^/]+)$/.exec(routePath);
   const articleDetailMatch = /^\/articles\/([^/]+)$/.exec(routePath);
-  const isStreamRoute =
-    routePath === '/' || routePath === '/inbox' || routePath === '/saved';
+  const isStreamRoute = routePath === '/' || routePath === '/saved';
   const isHistoryRoute = routePath === '/history';
   const isSearchRoute = routePath === '/search';
   const isFeedsListRoute = routePath === '/feeds';
@@ -304,8 +301,7 @@ export function buildOfflineDataEnvelope(
   const defaultFeedFilter = rawDefaultFilter === 'unread' ? 'unread' : 'all';
   const hasStreamDefaults =
     rawDefaultSort !== undefined || rawDefaultFilter !== undefined;
-  const isGlobalStreamRoute =
-    routePath === '/' || routePath === '/inbox' || Boolean(feedDetailMatch);
+  const isGlobalStreamRoute = routePath === '/' || Boolean(feedDetailMatch);
 
   const category = url.searchParams.get('category')?.trim() || '';
   const rawSort = url.searchParams.get('sort');

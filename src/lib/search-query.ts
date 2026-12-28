@@ -1595,9 +1595,7 @@ export function isUnreadOnlyStream(options: {
     return false;
   }
   return Boolean(
-    options.unreadOnly ||
-    options.loadMoreSearchParams?.unread === '1' ||
-    options.pathname === '/inbox',
+    options.unreadOnly || options.loadMoreSearchParams?.unread === '1',
   );
 }
 

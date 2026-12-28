@@ -2438,14 +2438,14 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(document.activeElement).toBe(closeBtn);
   });
 
-  it('opens Browse sources feed links in Unread mode on /inbox and preserves active sort across g a, g u, and brand link', async () => {
+  it('preserves active sort on Browse sources feed links, g a, and brand link', async () => {
     const Layout = (await import('./+layout.svelte')).default;
     const children = createRawSnippet(() => ({
       render: () => '<div data-testid="child">Stream</div>',
     }));
 
-    pageState.page.url = new URL('http://localhost/inbox?sort=newest');
-    pageState.page.route = { id: '/inbox' };
+    pageState.page.url = new URL('http://localhost/?sort=newest');
+    pageState.page.route = { id: '/' };
     pageState.page.data = {
       userId: 'admin',
       feedCategories: ['Tech'],
@@ -2498,7 +2498,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     ).find((a) => a.textContent?.includes('Tech Dispatch'));
     expect(feedAnchor).toBeTruthy();
     expect(feedAnchor?.getAttribute('href')).toBe(
-      '/feeds/feed-tech?unread=1&sort=newest',
+      '/feeds/feed-tech?sort=newest',
     );
 
     const brandAnchor = Array.from(
@@ -2508,7 +2508,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     );
     expect(brandAnchor?.getAttribute('href')).toBe('/?sort=newest');
 
-    // Switch to non-stream /saved route and verify g -> a and g -> u preserve active session sort
+    // Switch to non-stream /saved route and verify g -> a preserves active session sort
     pageState.page.url = new URL('http://localhost/saved');
     pageState.page.route = { id: '/saved' };
 
@@ -2519,14 +2519,6 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       new env.window.KeyboardEvent('keydown', { key: 'a', bubbles: true }),
     );
     expect(navMocks.goto).toHaveBeenLastCalledWith('/?sort=newest');
-
-    env.document.body.dispatchEvent(
-      new env.window.KeyboardEvent('keydown', { key: 'g', bubbles: true }),
-    );
-    env.document.body.dispatchEvent(
-      new env.window.KeyboardEvent('keydown', { key: 'u', bubbles: true }),
-    );
-    expect(navMocks.goto).toHaveBeenLastCalledWith('/inbox?sort=newest');
   });
 
   it('keeps /onboarding chromeless across both setup steps even after setupComplete flips true and reconciles addedFeeds reactively', async () => {
