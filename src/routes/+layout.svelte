@@ -3763,7 +3763,7 @@
   ];
 
   const mobileCoreItems = navItems.filter((item) =>
-    ['/', '/search', '/saved'].includes(item.href),
+    ['/', '/search', '/saved', '/snoozed'].includes(item.href),
   );
   const isArticleView = $derived(isActiveArticleReaderPage(page));
   const desktopSidebarCollapsed = $derived(

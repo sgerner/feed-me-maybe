@@ -775,11 +775,11 @@ describe('+layout.svelte logout resilience in DOM', () => {
     flushSync();
     await tick();
 
-    // 1. Four-tab .mobile-core-nav bar has 4 primary nav items (All, Search, Saved, More)
+    // 1. Five-tab .mobile-core-nav bar has 5 primary nav items (All, Search, Saved, Snoozed, More)
     const mobileNavItems = domEnv.container.querySelectorAll(
       '.mobile-core-nav a, .mobile-core-nav button',
     );
-    expect(mobileNavItems).toHaveLength(4);
+    expect(mobileNavItems).toHaveLength(5);
 
     // 2. Sidebar unread badge counts only active feeds (3, NOT 3 + 7 = 10)
     const sidebarText =
