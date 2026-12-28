@@ -457,6 +457,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 257, name: 'feed_dedup_strategy' },
         { version: 258, name: 'feed_auto_tag_rules' },
         { version: 259, name: 'article_feed_snoozed_index' },
+        { version: 260, name: 'feed_default_sort' },
       ]);
       expect(readCoveringIndexState(firstConn)).toEqual([
         'idx_articles_feed_stats',
@@ -535,6 +536,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 257, name: 'feed_dedup_strategy' },
         { version: 258, name: 'feed_auto_tag_rules' },
         { version: 259, name: 'article_feed_snoozed_index' },
+        { version: 260, name: 'feed_default_sort' },
       ]);
       expect(readCoveringIndexState(secondConn)).toEqual([
         'idx_articles_feed_stats',

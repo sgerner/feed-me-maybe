@@ -21,7 +21,7 @@ describe('global stream sort and unread defaults', () => {
     testDb.cleanup();
   });
 
-  it('seeds default_article_sort and default_feed_filter in app_settings with zero schema changes to feeds', async () => {
+  it('seeds default_article_sort and default_feed_filter in app_settings while keeping global default columns off feeds', async () => {
     const db = testDb.db;
     const { getGlobalStreamDefaults } = await import('#lib/server/settings.ts');
 
@@ -42,7 +42,7 @@ describe('global stream sort and unread defaults', () => {
     const feedColumns = (
       db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
     ).map((col) => col.name);
-    expect(feedColumns).not.toContain('default_sort');
+    expect(feedColumns).toContain('default_sort');
     expect(feedColumns).not.toContain('default_article_sort');
     expect(feedColumns).not.toContain('default_feed_filter');
   });
