@@ -1031,7 +1031,11 @@
           <circle cx="5" cy="18" r="1" />
         </svg>
         <span>
-          {currentInProgressOnly ? 'All saved feed URL' : 'Get feed URL'}
+          {currentInProgressOnly
+            ? currentTag
+              ? `Saved #${currentTag} feed URL`
+              : 'All saved feed URL'
+            : 'Get feed URL'}
         </span>
       </a>
       {#if savedFeedUrl}

@@ -87,9 +87,14 @@ function buildSyndicationPath(options: SyndicationUrlOptions): string {
     }
     case 'tag': {
       const tag = options.tag?.trim();
-      basePath = tag
-        ? `/syndication/tag/${encodeURIComponent(tag)}.${format}`
-        : `/syndication/tag.${format}`;
+      if (tag && !/[\\/]/.test(tag)) {
+        basePath = `/syndication/tag/${encodeURIComponent(tag)}.${format}`;
+      } else {
+        basePath = `/syndication/tag.${format}`;
+        if (tag) {
+          params.set('tag', tag);
+        }
+      }
       if (options.unread) {
         params.set('unread', '1');
       }

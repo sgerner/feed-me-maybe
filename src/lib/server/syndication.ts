@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { validateArticleTag } from '#lib/article-tags.ts';
 import { normalizeCategory } from '#lib/category.ts';
+import { quoteSearchTokenIfNeeded } from '#lib/search-query.ts';
 import {
   normalizeSyndicationFormat,
   SYNDICATION_MIME_TYPES,
@@ -325,13 +326,6 @@ function mapRowsToSyndicationEntries(
   });
 }
 
-function formatTagSearchQuery(tag: string): string {
-  if (/[\s"\\]/.test(tag)) {
-    return `tag:"${tag.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-  }
-  return `tag:${tag}`;
-}
-
 function fetchArticlesByIdsPreservingOrder(
   ids: string[],
 ): ArticleEnrichmentRow[] {
@@ -405,7 +399,7 @@ export function parseSyndicationRoute(
     .map((part) => part.trim())
     .filter(Boolean);
 
-  if (rawSegments.length === 0 || rawSegments.length > 2) {
+  if (rawSegments.length === 0) {
     throw new SyndicationRequestError('Unknown syndication stream', 404);
   }
 
@@ -430,7 +424,17 @@ export function parseSyndicationRoute(
     head = stripped.stem;
     extFormat = stripped.format;
   } else {
-    const strippedTarget = stripFormatSuffix(rawSegments[1]!, true);
+    const headPreview = head.toLowerCase();
+    if (
+      rawSegments.length > 2 &&
+      headPreview !== 'tag' &&
+      headPreview !== 'tags'
+    ) {
+      throw new SyndicationRequestError('Unknown syndication stream', 404);
+    }
+    const targetSegment =
+      rawSegments.length > 2 ? rawSegments.slice(1).join('/') : rawSegments[1]!;
+    const strippedTarget = stripFormatSuffix(targetSegment, true);
     pathTarget = strippedTarget.stem;
     extFormat = strippedTarget.format;
   }
@@ -554,9 +558,9 @@ export async function resolveSyndicationFeed(
     const sort = rawSort ? parseArticleSort(rawSort) : 'newest';
     const unreadOnly = url.searchParams.get('unread') === '1';
 
-    const where = unreadOnly
-      ? 'at.normalized_tag = ? AND +a.read = 0'
-      : 'at.normalized_tag = ?';
+    const { whereClause, params } = buildGlobalStreamFilter({
+      unreadOnly,
+    });
     const orderBy =
       sort === 'ranked'
         ? `${rankingScoreExpression('a')} DESC, ${chronologicalOrderByClause('newest', 'a')}`
@@ -573,15 +577,15 @@ export async function resolveSyndicationFeed(
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_ai_metadata am
            ON am.article_id = a.id AND am.analysis_status = 'ready'
-         WHERE ${where}
+         WHERE at.normalized_tag = ? AND f.enabled = 1 AND (${whereClause})
          ORDER BY ${orderBy}
          LIMIT ?`,
       )
-      .all(tagKey, limit) as ArticleEnrichmentRow[];
+      .all(tagKey, ...params, limit) as ArticleEnrichmentRow[];
 
     const items = mapRowsToSyndicationEntries(rows, origin, db);
     const homeParams = new URLSearchParams({
-      q: formatTagSearchQuery(tagLabel),
+      q: `tag:${quoteSearchTokenIfNeeded(tagLabel)}`,
     });
     return {
       streamKey: `tag:${tagKey}:sort:${sort}:unread:${unreadOnly ? 1 : 0}`,

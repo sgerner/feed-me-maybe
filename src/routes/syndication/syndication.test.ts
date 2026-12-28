@@ -952,4 +952,293 @@ describe('outbound syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1) and cond
     expect(afterRemoveRes.status).toBe(200);
     expect(afterRemoveRes.headers.get('ETag')).toBe(savedTagEtag);
   });
+
+  it('excludes hidden, rejected, thumbs-down, cleared, snoozed, and disabled-feed articles from /syndication/tag/*', async () => {
+    const { createReadToken } = await import('#lib/server/auth/tokens.ts');
+    const { addArticleTag } = await import('#lib/server/article-tags.ts');
+
+    const now = Date.now();
+    const enabledFeed = insertTestFeed(testDb.db, {
+      id: 'feed-tag-visible',
+      title: 'Visible Feed',
+      enabled: 1,
+      now,
+    });
+    const disabledFeed = insertTestFeed(testDb.db, {
+      id: 'feed-tag-disabled',
+      title: 'Disabled Feed',
+      enabled: 0,
+      now,
+    });
+
+    insertTestArticle(testDb.db, {
+      id: 'art-tag-visible',
+      feedId: enabledFeed,
+      title: 'Visible Tagged Story',
+      publishedAt: now - 1_000,
+      fetchedAt: now - 1_000,
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-tag-expired-snooze',
+      feedId: enabledFeed,
+      title: 'Expired Snooze Tagged Story',
+      publishedAt: now - 2_000,
+      fetchedAt: now - 2_000,
+      now,
+    });
+    testDb.db
+      .prepare('UPDATE articles SET snoozed_until = ? WHERE id = ?')
+      .run(now - 60_000, 'art-tag-expired-snooze');
+
+    insertTestArticle(testDb.db, {
+      id: 'art-tag-hidden',
+      feedId: enabledFeed,
+      title: 'Hidden Tagged Story',
+      hidden: 1,
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-tag-rejected',
+      feedId: enabledFeed,
+      title: 'Rejected Tagged Story',
+      rejected: 1,
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-tag-thumbs-down',
+      feedId: enabledFeed,
+      title: 'Thumbs Down Tagged Story',
+      thumbsDown: 1,
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-tag-cleared',
+      feedId: enabledFeed,
+      title: 'Cleared Tagged Story',
+      clearedAt: now - 5_000,
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-tag-snoozed',
+      feedId: enabledFeed,
+      title: 'Snoozed Tagged Story',
+      now,
+    });
+    testDb.db
+      .prepare('UPDATE articles SET snoozed_until = ? WHERE id = ?')
+      .run(now + 3_600_000, 'art-tag-snoozed');
+
+    insertTestArticle(testDb.db, {
+      id: 'art-tag-disabled-feed',
+      feedId: disabledFeed,
+      title: 'Disabled Feed Tagged Story',
+      now,
+    });
+
+    for (const id of [
+      'art-tag-visible',
+      'art-tag-expired-snooze',
+      'art-tag-hidden',
+      'art-tag-rejected',
+      'art-tag-thumbs-down',
+      'art-tag-cleared',
+      'art-tag-snoozed',
+      'art-tag-disabled-feed',
+    ]) {
+      addArticleTag(id, 'curated', testDb.db, now);
+    }
+
+    const { secret } = createReadToken({
+      name: 'Tag Visibility Reader',
+      scope: 'feeds',
+    });
+
+    for (const querySuffix of ['', '&sort=ranked', '&unread=1']) {
+      const res = await requestSyndication(
+        `/syndication/tag/curated.json?token=${encodeURIComponent(secret)}${querySuffix}`,
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        items: Array<{ id: string }>;
+      };
+      expect(body.items.map((item) => item.id)).toEqual([
+        'art-tag-visible',
+        'art-tag-expired-snooze',
+      ]);
+    }
+  });
+
+  it('round-trips slash tags through buildSyndicationUrl and resolveSyndicationFeed, and escapes quoted/special tags for parseSearchQuery and XML', async () => {
+    const { createReadToken } = await import('#lib/server/auth/tokens.ts');
+    const { addArticleTag } = await import('#lib/server/article-tags.ts');
+    const { buildSyndicationUrl } = await import('#lib/syndication.ts');
+    const { parseSyndicationRoute, resolveSyndicationFeed } =
+      await import('#lib/server/syndication.ts');
+    const { parseSearchQuery } = await import('#lib/search-query.ts');
+
+    const now = Date.now();
+    const feedId = insertTestFeed(testDb.db, {
+      id: 'feed-special-tags',
+      title: 'Special Tags Feed',
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-slash-tag',
+      feedId,
+      title: 'AI/ML Systems Paper',
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-quoted-tag',
+      feedId,
+      title: 'Quoted Tag Story',
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-backslash-tag',
+      feedId,
+      title: 'Backslash Tag Story',
+      now,
+    });
+
+    const slashTag = 'ai/ml';
+    const quotedTag = 'deep "dive" & <xml>';
+    const backslashTag = 'ops\\note';
+    addArticleTag('art-slash-tag', slashTag, testDb.db, now);
+    addArticleTag('art-quoted-tag', quotedTag, testDb.db, now);
+    addArticleTag('art-backslash-tag', backslashTag, testDb.db, now);
+
+    const { secret } = createReadToken({
+      name: 'Special Tag Reader',
+      scope: 'feeds',
+    });
+
+    // Slash tags use query-string form so reverse proxies and path routing never 404
+    const slashUrlStr = buildSyndicationUrl('http://localhost', {
+      stream: 'tag',
+      format: 'json',
+      tag: slashTag,
+      token: secret,
+    });
+    expect(slashUrlStr).toBe(
+      `http://localhost/syndication/tag.json?tag=ai%2Fml&token=${encodeURIComponent(secret)}`,
+    );
+
+    const slashUrl = new URL(slashUrlStr);
+    const parsedSlashRoute = parseSyndicationRoute(
+      decodeURIComponent(slashUrl.pathname.slice('/syndication/'.length)),
+      slashUrl,
+    );
+    const slashFeed = await resolveSyndicationFeed(parsedSlashRoute, slashUrl);
+    expect(slashFeed.title).toBe('Feed Me Maybe · #ai/ml');
+    expect(slashFeed.items.map((item) => item.id)).toEqual(['art-slash-tag']);
+
+    const slashHttpRes = await requestSyndication(
+      `${slashUrl.pathname}${slashUrl.search}`,
+    );
+    expect(slashHttpRes.status).toBe(200);
+    const slashHttpJson = (await slashHttpRes.json()) as {
+      items: Array<{ id: string }>;
+    };
+    expect(slashHttpJson.items.map((item) => item.id)).toEqual([
+      'art-slash-tag',
+    ]);
+
+    // Backslash tags also use query-string form and parse back cleanly
+    const backslashUrlStr = buildSyndicationUrl('http://localhost', {
+      stream: 'tag',
+      format: 'json',
+      tag: backslashTag,
+      token: secret,
+    });
+    expect(backslashUrlStr).toBe(
+      `http://localhost/syndication/tag.json?tag=ops%5Cnote&token=${encodeURIComponent(secret)}`,
+    );
+    const backslashUrl = new URL(backslashUrlStr);
+    const backslashFeed = await resolveSyndicationFeed(
+      parseSyndicationRoute(
+        decodeURIComponent(backslashUrl.pathname.slice('/syndication/'.length)),
+        backslashUrl,
+      ),
+      backslashUrl,
+    );
+    expect(backslashFeed.items.map((item) => item.id)).toEqual([
+      'art-backslash-tag',
+    ]);
+    const backslashHomeQ = new URL(backslashFeed.homePageUrl).searchParams.get(
+      'q',
+    );
+    expect(backslashHomeQ).toBeTruthy();
+    expect(parseSearchQuery(backslashHomeQ!).filters.tags).toEqual([
+      backslashTag,
+    ]);
+
+    // Tags with quotes and XML characters round-trip through parseSearchQuery and XML escaping
+    const quotedUrlStr = buildSyndicationUrl('http://localhost', {
+      stream: 'tag',
+      format: 'rss',
+      tag: quotedTag,
+      token: secret,
+    });
+    const quotedUrl = new URL(quotedUrlStr);
+    const quotedFeed = await resolveSyndicationFeed(
+      parseSyndicationRoute(
+        decodeURIComponent(quotedUrl.pathname.slice('/syndication/'.length)),
+        quotedUrl,
+      ),
+      quotedUrl,
+    );
+    expect(quotedFeed.items.map((item) => item.id)).toEqual(['art-quoted-tag']);
+    const quotedHomeQ = new URL(quotedFeed.homePageUrl).searchParams.get('q');
+    expect(quotedHomeQ).toBe('tag:"deep ""dive"" & <xml>"');
+    expect(parseSearchQuery(quotedHomeQ!).filters.tags).toEqual([quotedTag]);
+
+    const quotedRssRes = await requestSyndication(
+      `${quotedUrl.pathname}${quotedUrl.search}`,
+    );
+    expect(quotedRssRes.status).toBe(200);
+    const quotedRssXml = await quotedRssRes.text();
+    expect(quotedRssXml).toContain(
+      '<category>deep &quot;dive&quot; &amp; &lt;xml&gt;</category>',
+    );
+    const quotedRssDoc = new DOMParser().parseFromString(
+      quotedRssXml,
+      'text/xml',
+    );
+    const rssCategories = Array.from(
+      quotedRssDoc.querySelectorAll('channel > item > category') as Iterable<{
+        textContent: string | null;
+      }>,
+    ).map((el) => el.textContent);
+    expect(rssCategories).toContain(quotedTag);
+
+    const quotedAtomUrl = new URL(
+      buildSyndicationUrl('http://localhost', {
+        stream: 'tag',
+        format: 'atom',
+        tag: quotedTag,
+        token: secret,
+      }),
+    );
+    const quotedAtomRes = await requestSyndication(
+      `${quotedAtomUrl.pathname}${quotedAtomUrl.search}`,
+    );
+    expect(quotedAtomRes.status).toBe(200);
+    const quotedAtomXml = await quotedAtomRes.text();
+    expect(quotedAtomXml).toContain(
+      '<category term="deep &quot;dive&quot; &amp; &lt;xml&gt;" />',
+    );
+    const quotedAtomDoc = new DOMParser().parseFromString(
+      quotedAtomXml,
+      'text/xml',
+    );
+    const atomCategories = Array.from(
+      quotedAtomDoc.querySelectorAll('feed > entry > category') as Iterable<{
+        getAttribute(name: string): string | null;
+      }>,
+    );
+    expect(atomCategories).toHaveLength(2);
+    expect(atomCategories[0]?.getAttribute('term')).toContain('deep "dive"');
+  });
 });

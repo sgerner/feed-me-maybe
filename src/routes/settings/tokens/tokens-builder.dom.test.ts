@@ -1,6 +1,7 @@
 import { mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
+import { MAX_ARTICLE_TAG_LENGTH } from '#lib/article-tags.ts';
 import { clearReaderSessionState } from '#lib/reader-queue.ts';
 import { SESSION_FEED_TOKEN_STORAGE_KEY } from '#lib/syndication.ts';
 
@@ -253,6 +254,9 @@ describe('Feed URL Builder interactive token minting, copy guard, and sessionSto
     )!;
     expect(streamSelect.value).toBe('tag');
     expect(tagInput.value).toBe('systems');
+    expect(tagInput.getAttribute('maxlength')).toBe(
+      String(MAX_ARTICLE_TAG_LENGTH),
+    );
     expect(urlInput.value).toBe(
       `http://localhost/syndication/tag/systems.atom?unread=1&sort=oldest&token=${cachedSecret}`,
     );
@@ -286,6 +290,9 @@ describe('Feed URL Builder interactive token minting, copy guard, and sessionSto
       '[data-builder-feed-url]',
     )!;
     expect(savedTagInput.value).toBe('read-later');
+    expect(savedTagInput.getAttribute('maxlength')).toBe(
+      String(MAX_ARTICLE_TAG_LENGTH),
+    );
     expect(savedUrlInput.value).toBe(
       `http://localhost/syndication/saved.rss?tag=read-later&token=${cachedSecret}`,
     );

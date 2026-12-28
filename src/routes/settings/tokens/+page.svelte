@@ -3,7 +3,10 @@
   import { page } from '$app/state';
   import { tick, untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import type { UserTagSummary } from '#lib/article-tags.ts';
+  import {
+    MAX_ARTICLE_TAG_LENGTH,
+    type UserTagSummary,
+  } from '#lib/article-tags.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     clearSessionFeedToken,
@@ -1152,6 +1155,7 @@
               id="builder-saved-tag"
               type="text"
               list="builder-tag-options"
+              maxlength={MAX_ARTICLE_TAG_LENGTH}
               bind:value={builderSavedTag}
               placeholder="All tags"
               class="input glass-input text-sm"
@@ -1208,6 +1212,7 @@
               id="builder-tag"
               type="text"
               list="builder-tag-options"
+              maxlength={MAX_ARTICLE_TAG_LENGTH}
               bind:value={builderTag}
               placeholder="e.g. systems or read-later"
               class="input glass-input text-sm"
