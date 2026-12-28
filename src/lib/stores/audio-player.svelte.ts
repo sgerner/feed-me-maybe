@@ -632,7 +632,6 @@ export function enqueueAudioTrack(
 export async function playNextQueuedAudio(): Promise<void> {
   if (state.queue.length === 0) return;
   if (isBrowserOffline()) {
-    state.isPlaying = false;
     state.error = formatPlaybackErrorMessage(true);
     syncAudioMediaSession();
     return;
@@ -646,7 +645,6 @@ export async function playNextQueuedAudio(): Promise<void> {
 export async function playQueuedAudioTrack(track: AudioTrack): Promise<void> {
   if (!getTrackKey(track)) return;
   if (isBrowserOffline()) {
-    state.isPlaying = false;
     state.error = formatPlaybackErrorMessage(true);
     syncAudioMediaSession();
     return;

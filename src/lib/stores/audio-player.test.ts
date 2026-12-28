@@ -1131,6 +1131,26 @@ describe('audio-player store', () => {
     ]);
   });
 
+  it('leaves buffered playback running when next is pressed while offline', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioPlayEvent();
+    enqueueAudioTrack(EPISODE_2, 'last');
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: true,
+    });
+
+    await playNextQueuedAudio();
+    await playQueuedAudioTrack(EPISODE_2);
+
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-1');
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+    ]);
+  });
+
   it('keeps persisting the resume position when a finished episode is replayed', async () => {
     await loadAndPlayAudio(EPISODE_1);
     handleAudioLoadedMetadata();
