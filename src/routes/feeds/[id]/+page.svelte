@@ -20,6 +20,7 @@
     type FeedPreviewResponse,
   } from '#lib/feed-preview.ts';
   import { parseWebScrapeSelectorsFromMetadata } from '#lib/web-scrape.ts';
+  import { validateUrlRewriteRule } from '#lib/url-rewrite.ts';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar, {
     type FeedToolbarMarkAllReadConfig,
@@ -153,6 +154,7 @@
     custom_header_names?: string[];
     user_agent?: string | null;
     remove_selector?: string | null;
+    url_rewrite_rules?: string | null;
     block_rules?: string | null;
     keep_rules?: string | null;
     mark_read_rules?: string | null;
@@ -267,6 +269,7 @@
     fetchFullText: boolean;
     cssSelector: string;
     removeSelector: string;
+    urlRewriteRules: string;
     blockRules: string;
     keepRules: string;
     markReadRules: string;
@@ -310,6 +313,7 @@
       fetchFullText: Boolean(sourceFeed?.fetch_full_text),
       cssSelector: String(sourceFeed?.css_selector ?? ''),
       removeSelector: String(sourceFeed?.remove_selector ?? ''),
+      urlRewriteRules: String(sourceFeed?.url_rewrite_rules ?? ''),
       blockRules: String(sourceFeed?.block_rules ?? ''),
       keepRules: String(sourceFeed?.keep_rules ?? ''),
       markReadRules: String(sourceFeed?.mark_read_rules ?? ''),
@@ -449,6 +453,7 @@
     | 'user_agent'
     | 'default_sort'
     | 'remove_selector'
+    | 'url_rewrite_rules'
     | 'block_rules'
     | 'keep_rules'
     | 'mark_read_rules'
@@ -542,6 +547,7 @@
   let testConnectionButtonEl = $state<HTMLButtonElement | null>(null);
 
   let removeSelector = $state(initialBaseline.removeSelector);
+  let urlRewriteRules = $state(initialBaseline.urlRewriteRules);
   let blockRules = $state(initialBaseline.blockRules);
   let keepRules = $state(initialBaseline.keepRules);
   let markReadRules = $state(initialBaseline.markReadRules);
@@ -657,6 +663,15 @@
   const removeSelectorDirty = $derived(
     removeSelector.trim() !== baseline.removeSelector.trim(),
   );
+  const urlRewriteRulesDirty = $derived(
+    urlRewriteRules.trim() !== baseline.urlRewriteRules.trim(),
+  );
+  const urlRewriteRulesValidation = $derived(
+    validateUrlRewriteRule(urlRewriteRules),
+  );
+  const urlRewriteRulesInlineError = $derived(
+    urlRewriteRulesValidation.valid ? '' : urlRewriteRulesValidation.error,
+  );
   const blockRulesDirty = $derived(
     blockRules.trim() !== baseline.blockRules.trim(),
   );
@@ -718,6 +733,7 @@
       fetchFullTextDirty,
       cssSelectorDirty,
       removeSelectorDirty,
+      urlRewriteRulesDirty,
       blockRulesDirty,
       keepRulesDirty,
       markReadRulesDirty,
@@ -1109,6 +1125,7 @@
       explicitField === 'custom_headers' ||
       explicitField === 'user_agent' ||
       explicitField === 'remove_selector' ||
+      explicitField === 'url_rewrite_rules' ||
       explicitField === 'block_rules' ||
       explicitField === 'keep_rules' ||
       explicitField === 'mark_read_rules' ||
@@ -1149,6 +1166,9 @@
     }
     if (lower.includes('block_rules') || lower.includes('block rule')) {
       return 'block_rules';
+    }
+    if (lower.includes('url_rewrite_rules') || lower.includes('url rewrite')) {
+      return 'url_rewrite_rules';
     }
     if (lower.includes('remove')) {
       return 'remove_selector';
@@ -1538,6 +1558,7 @@
       fetchFullText = nextBaseline.fetchFullText;
       cssSelector = nextBaseline.cssSelector;
       removeSelector = nextBaseline.removeSelector;
+      urlRewriteRules = nextBaseline.urlRewriteRules;
       blockRules = nextBaseline.blockRules;
       keepRules = nextBaseline.keepRules;
       markReadRules = nextBaseline.markReadRules;
@@ -1581,6 +1602,9 @@
         if (!fetchFullTextDirty) fetchFullText = nextBaseline.fetchFullText;
         if (!cssSelectorDirty) cssSelector = nextBaseline.cssSelector;
         if (!removeSelectorDirty) removeSelector = nextBaseline.removeSelector;
+        if (!urlRewriteRulesDirty) {
+          urlRewriteRules = nextBaseline.urlRewriteRules;
+        }
         if (!blockRulesDirty) blockRules = nextBaseline.blockRules;
         if (!keepRulesDirty) keepRules = nextBaseline.keepRules;
         if (!markReadRulesDirty) markReadRules = nextBaseline.markReadRules;
@@ -1726,6 +1750,7 @@
     customHeaders = '';
     clearCustomHeaders = false;
     removeSelector = nextBaseline.removeSelector;
+    urlRewriteRules = nextBaseline.urlRewriteRules;
     blockRules = nextBaseline.blockRules;
     keepRules = nextBaseline.keepRules;
     markReadRules = nextBaseline.markReadRules;
@@ -2386,6 +2411,9 @@
       const existingFetchFullText = Boolean(feed.fetch_full_text);
       const existingCssSelector = String(feed.css_selector ?? '').trim();
       const existingRemoveSelector = String(feed.remove_selector ?? '').trim();
+      const existingUrlRewriteRules = String(
+        feed.url_rewrite_rules ?? '',
+      ).trim();
       const existingBlockRules = String(feed.block_rules ?? '').trim();
       const existingKeepRules = String(feed.keep_rules ?? '').trim();
       const existingMarkReadRules = String(feed.mark_read_rules ?? '').trim();
@@ -2472,6 +2500,14 @@
       }
       if (removeSelector.trim() !== existingRemoveSelector) {
         payload.remove_selector = removeSelector.trim();
+      }
+      if (urlRewriteRules.trim() !== existingUrlRewriteRules) {
+        const rewriteValidation = validateUrlRewriteRule(urlRewriteRules);
+        if (!rewriteValidation.valid) {
+          saveErrorField = 'url_rewrite_rules';
+          throw new Error(rewriteValidation.error);
+        }
+        payload.url_rewrite_rules = rewriteValidation.normalized;
       }
       if (blockRules.trim() !== existingBlockRules) {
         payload.block_rules = blockRules.trim();
@@ -2902,6 +2938,10 @@
           fetch_full_text: fetchFullText,
           css_selector: cssSelector.trim(),
           remove_selector: removeSelector.trim(),
+          ...(urlRewriteRules.trim() !== '' ||
+          baseline.urlRewriteRules.trim() !== ''
+            ? { url_rewrite_rules: urlRewriteRules.trim() }
+            : {}),
           reload_articles: true,
         }),
       });
@@ -2924,15 +2964,18 @@
         const nextFetchFullText = Boolean(data.feed.fetch_full_text);
         const nextCssSelector = String(data.feed.css_selector ?? '');
         const nextRemoveSelector = String(data.feed.remove_selector ?? '');
+        const nextUrlRewriteRules = String(data.feed.url_rewrite_rules ?? '');
         feed = data.feed;
         fetchFullText = nextFetchFullText;
         cssSelector = nextCssSelector;
         removeSelector = nextRemoveSelector;
+        urlRewriteRules = nextUrlRewriteRules;
         baseline = {
           ...baseline,
           fetchFullText: nextFetchFullText,
           cssSelector: nextCssSelector,
           removeSelector: nextRemoveSelector,
+          urlRewriteRules: nextUrlRewriteRules,
         };
       }
       const queued = Number(data?.queuedCrawls || 0);
@@ -2969,7 +3012,8 @@
     previewError = '';
     if (
       saveErrorField === 'css_selector' ||
-      saveErrorField === 'remove_selector'
+      saveErrorField === 'remove_selector' ||
+      saveErrorField === 'url_rewrite_rules'
     ) {
       saveError = '';
       saveErrorField = null;
@@ -2981,6 +3025,10 @@
         body: JSON.stringify({
           css_selector: cssSelector.trim(),
           remove_selector: removeSelector.trim(),
+          ...(urlRewriteRules.trim() !== '' ||
+          baseline.urlRewriteRules.trim() !== ''
+            ? { url_rewrite_rules: urlRewriteRules.trim() }
+            : {}),
         }),
       });
       const data = (await res.json().catch(() => null)) as {
@@ -3009,14 +3057,17 @@
       }
       const nextCssSelector = String(data.feed.css_selector ?? '');
       const nextRemoveSelector = String(data.feed.remove_selector ?? '');
+      const nextUrlRewriteRules = String(data.feed.url_rewrite_rules ?? '');
       if (!unmounted) {
         feed = data.feed;
         cssSelector = nextCssSelector;
         removeSelector = nextRemoveSelector;
+        urlRewriteRules = nextUrlRewriteRules;
         baseline = {
           ...baseline,
           cssSelector: nextCssSelector,
           removeSelector: nextRemoveSelector,
+          urlRewriteRules: nextUrlRewriteRules,
         };
       }
       const queued = Number(data.queuedCrawls || 0);
@@ -3081,6 +3132,10 @@
               : {}),
             css_selector: cssSelector.trim(),
             remove_selector: removeSelector.trim(),
+            ...(urlRewriteRules.trim() !== '' ||
+            baseline.urlRewriteRules.trim() !== ''
+              ? { url_rewrite_rules: urlRewriteRules.trim() }
+              : {}),
             use_proxy: useProxy,
             ...(draftFeedUrl ? { feed_url: draftFeedUrl } : {}),
             auth_username: authUsername.trim(),
@@ -5631,6 +5686,56 @@
             Readability modes.
           </span>
         </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            URL Rewrite Rule (optional){@render dirtyBadge(
+              urlRewriteRulesDirty,
+            )}
+          </span>
+          <input
+            class="input glass-input font-mono text-sm"
+            type="text"
+            bind:value={urlRewriteRules}
+            oninput={() => {
+              if (saveErrorField === 'url_rewrite_rules') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="rewrite(&quot;^https://www\\.npr\\.org/(.+)$&quot;|&quot;https://text.npr.org/$1&quot;)"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'url_rewrite_rules' ||
+            Boolean(urlRewriteRulesInlineError)
+              ? 'true'
+              : undefined}
+            aria-describedby={urlRewriteRulesInlineError
+              ? 'feed-url-rewrite-rules-inline-error feed-url-rewrite-rules-help'
+              : saveErrorField === 'url_rewrite_rules' &&
+                  saveError &&
+                  !showPreviewDrawer
+                ? 'feed-url-rewrite-rules-help feed-settings-error'
+                : 'feed-url-rewrite-rules-help'}
+          />
+          {#if urlRewriteRulesInlineError}
+            <span
+              id="feed-url-rewrite-rules-inline-error"
+              role="alert"
+              class="mt-1 block text-xs text-error-500"
+            >
+              {urlRewriteRulesInlineError}
+            </span>
+          {/if}
+          <span
+            id="feed-url-rewrite-rules-help"
+            class="mt-1 block text-xs"
+            style="color: var(--fmm-ink-muted);"
+          >
+            Miniflux syntax: <code>rewrite("pattern"|"replacement")</code>.
+            Rewrites the fetched URL during full-text crawling and preview
+            without changing stored article links.
+          </span>
+        </label>
         <div
           class="flex flex-col gap-3 rounded-none border p-4 md:col-span-2 md:flex-row md:items-end md:justify-between"
           style="border-color: var(--fmm-rule); background: var(--fmm-surface);"
@@ -6380,6 +6485,45 @@
                 ? 'selector-preview-save-error'
                 : undefined}
             />
+          </label>
+          <label class="label block sm:col-span-2">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              URL Rewrite Rule (optional)
+            </span>
+            <input
+              class="input glass-input font-mono text-xs"
+              type="text"
+              bind:value={urlRewriteRules}
+              oninput={() => {
+                if (saveErrorField === 'url_rewrite_rules') {
+                  saveError = '';
+                  saveErrorField = null;
+                }
+              }}
+              placeholder="rewrite(&quot;^https://www\\.npr\\.org/(.+)$&quot;|&quot;https://text.npr.org/$1&quot;)"
+              readonly={previewLoading || saving}
+              aria-disabled={previewLoading || saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'url_rewrite_rules' ||
+              Boolean(urlRewriteRulesInlineError)
+                ? 'true'
+                : undefined}
+              aria-describedby={urlRewriteRulesInlineError
+                ? 'selector-preview-url-rewrite-error'
+                : saveErrorField === 'url_rewrite_rules' && saveError
+                  ? 'selector-preview-save-error'
+                  : undefined}
+            />
+            {#if urlRewriteRulesInlineError}
+              <span
+                id="selector-preview-url-rewrite-error"
+                role="alert"
+                class="mt-1 block text-xs text-error-500"
+              >
+                {urlRewriteRulesInlineError}
+              </span>
+            {/if}
           </label>
         </div>
 

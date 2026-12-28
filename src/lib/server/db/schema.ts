@@ -76,6 +76,7 @@ export const feeds = sqliteTable('feeds', {
   userAgent: text('user_agent').default(''),
   customHeaders: text('custom_headers').default(''),
   removeSelector: text('remove_selector').default(''),
+  urlRewriteRules: text('url_rewrite_rules').default(''),
   blockRules: text('block_rules').default(''),
   keepRules: text('keep_rules').default(''),
   markReadRules: text('mark_read_rules').default(''),
