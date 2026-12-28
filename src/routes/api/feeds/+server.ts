@@ -4,6 +4,7 @@ import {
   type ArticleOpenMode,
 } from '#lib/constants/article-open-modes.ts';
 import { normalizeCategory } from '#lib/category.ts';
+import { snoozedUnreadCountSql } from '#lib/server/snoozed-unread.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
@@ -246,7 +247,7 @@ export const GET: RequestHandler = async ({ locals }) => {
               f.auth_username, f.user_agent, f.auth_password, f.cookie_header, f.custom_headers,
               f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at, f.last_error,
               f.source_type, f.source_metadata, f.created_at, f.updated_at,
-              COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
+              COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) - ${snoozedUnreadCountSql('f.id')} AS unread_count,
               (SELECT COUNT(*) FROM articles INDEXED BY idx_articles_saved_order
                WHERE saved = 1 AND feed_id = f.id) AS saved_count,
               COUNT(CASE WHEN COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS visible_count,
@@ -258,7 +259,7 @@ export const GET: RequestHandler = async ({ locals }) => {
        GROUP BY f.id
        ORDER BY f.title ASC`,
     )
-    .all() as Array<{
+    .all(Date.now()) as Array<{
     id: string;
     enabled: number;
     auth_password: string | null;

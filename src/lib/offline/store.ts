@@ -41,6 +41,7 @@ import {
   resolveOfflineHideReason,
   supersedesMutationType,
   type OfflineVisibilityFilter,
+  type OfflineVisibilityOptions,
   createOfflineId,
 } from './state';
 import { clearReaderSessionState } from '#lib/reader-queue.ts';
@@ -3614,7 +3615,7 @@ export async function reconcileArticlesWithOfflineState<
     preserveReadIds?: readonly string[];
     inProgressOnly?: boolean;
     visibleOnly?: boolean;
-    visibility?: OfflineVisibilityFilter;
+    visibility?: OfflineVisibilityFilter | OfflineVisibilityOptions;
     includeRetainedSaved?: boolean;
     isFullSavedSnapshot?: boolean;
     savedArticleIds?: readonly string[];
@@ -3631,7 +3632,7 @@ export async function reconcileArticlesWithOfflineState<
           ),
         )
       : null;
-  const visibilityFilter: OfflineVisibilityFilter | undefined =
+  const visibilityFilter: typeof options.visibility =
     options.visibility ?? (options.visibleOnly ? 'visible' : undefined);
   const { hideOnOpen: defaultHideOnOpen } =
     await getOfflineGlobalSettingsInternal(scope);

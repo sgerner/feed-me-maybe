@@ -1,5 +1,6 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
+import { snoozedUnreadCountSql } from '#lib/server/snoozed-unread.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { redactFeedSecrets } from '#lib/server/feed-auth.ts';
 import { getAllFeedHealth } from '#lib/server/feed-management.ts';
@@ -26,7 +27,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
              f.auth_password, f.cookie_header, f.custom_headers,
              f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at,
              f.last_error,
-             COUNT(CASE WHEN a.id IS NOT NULL AND COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
+             COUNT(CASE WHEN a.id IS NOT NULL AND COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) - ${snoozedUnreadCountSql('f.id')} AS unread_count,
              (SELECT COUNT(*) FROM articles INDEXED BY idx_articles_saved_order
                WHERE saved = 1 AND feed_id = f.id) AS saved_count,
              COUNT(CASE WHEN a.id IS NOT NULL AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS visible_count,
@@ -45,7 +46,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
                COALESCE(NULLIF(f.title, ''), f.url) COLLATE NOCASE
     `,
     )
-    .all(cutoff30d, cutoff30d, cutoff30d, cutoff30d) as Array<{
+    .all(snapshotAt, cutoff30d, cutoff30d, cutoff30d, cutoff30d) as Array<{
     id: string;
     url: string;
     title: string | null;

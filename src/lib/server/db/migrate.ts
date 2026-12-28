@@ -2667,6 +2667,18 @@ const migrations: Migration[] = [
       ensureColumn(db, 'feeds', 'auto_tag_rules', "TEXT DEFAULT ''");
     },
   },
+  {
+    version: 259,
+    name: 'article_feed_snoozed_index',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_feed_snoozed
+          ON articles(feed_id, snoozed_until, read, hidden, rejected,
+                      thumbs_down, cleared_at)
+          WHERE snoozed_until IS NOT NULL;
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

@@ -751,6 +751,48 @@ describe('offline article cache', () => {
     finishSave({ committed: true, serverRevision: 20 });
   });
 
+  it('keeps articles from snoozed, paused, and globally hidden feeds when reconciling a scoped stream', async () => {
+    const make = (id: string, extra: Record<string, unknown> = {}) => ({
+      id,
+      feed_id: 'feed-scoped',
+      feed_category: 'Tech',
+      url: `https://example.com/${id}`,
+      title: id,
+      ...extra,
+    });
+    const later = Date.now() + 86_400_000;
+    await cacheArticles('reader', [
+      make('scoped-feed-snoozed', { feed_snoozed_until: later, saved: true }),
+      make('scoped-feed-hidden', { feed_hide_globally: true, saved: true }),
+      make('scoped-feed-paused', { feed_enabled: false, saved: true }),
+      make('scoped-article-snoozed', { snoozed_until: later, saved: true }),
+    ]);
+    // Server stream rows do not carry the feed flags; the cached copies add them.
+    const rows = [
+      make('scoped-feed-snoozed'),
+      make('scoped-feed-hidden'),
+      make('scoped-feed-paused'),
+      make('scoped-article-snoozed', { snoozed_until: later }),
+    ];
+    const reconcile = async (scope: { feedId?: string; category?: string }) =>
+      (
+        await reconcileArticlesWithOfflineState('reader', rows, {
+          visibility: { filter: 'visible', ...scope },
+        })
+      ).map((article) => article.id);
+
+    expect(await reconcile({ feedId: 'feed-scoped' })).toEqual([
+      'scoped-feed-snoozed',
+      'scoped-feed-hidden',
+      'scoped-feed-paused',
+    ]);
+    expect(await reconcile({ category: 'Tech' })).toEqual([
+      'scoped-feed-snoozed',
+      'scoped-feed-hidden',
+    ]);
+    expect(await reconcile({})).toEqual([]);
+  });
+
   it('preserves in-flight and settled online saves in reconcileArticlesWithOfflineState when incoming rows have saved: 0', async () => {
     const savedAt = 1_700_000_002_000;
     await cacheArticles('reader', [

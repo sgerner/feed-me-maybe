@@ -370,6 +370,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
 
       // Reconstruct a v249 database without articles.snoozed_until before inserting data.
       legacyDb.exec(`
+        DROP INDEX IF EXISTS idx_articles_feed_snoozed;
         ALTER TABLE articles DROP COLUMN snoozed_until;
         DROP TABLE opml_subscriptions;
         DELETE FROM schema_migrations WHERE version > 249;
@@ -455,6 +456,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 256, name: 'article_note_columns' },
         { version: 257, name: 'feed_dedup_strategy' },
         { version: 258, name: 'feed_auto_tag_rules' },
+        { version: 259, name: 'article_feed_snoozed_index' },
       ]);
       expect(readCoveringIndexState(firstConn)).toEqual([
         'idx_articles_feed_stats',
@@ -532,6 +534,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 256, name: 'article_note_columns' },
         { version: 257, name: 'feed_dedup_strategy' },
         { version: 258, name: 'feed_auto_tag_rules' },
+        { version: 259, name: 'article_feed_snoozed_index' },
       ]);
       expect(readCoveringIndexState(secondConn)).toEqual([
         'idx_articles_feed_stats',
