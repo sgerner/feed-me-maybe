@@ -9793,6 +9793,244 @@ describe('feed ingester identity and duplicate handling', () => {
     );
   });
 
+  it('upgrades placeholder-titled stubs matched by URL across polls under title dedup', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, dedup_strategy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'title', ?, ?)`,
+    ).run(
+      'feed-dedup-title-stub-cross-poll',
+      'https://title-stub.example/rss.xml',
+      'Title Stub Feed',
+      now,
+      now,
+    );
+
+    const first = commitFetchedFeedResult({
+      feedId: 'feed-dedup-title-stub-cross-poll',
+      now: () => now + 1000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: '',
+            url: 'https://title-stub.example/story-1',
+            title: 'Untitled',
+            summary: 'Initial stub 1',
+            categories: [],
+          },
+          {
+            guid: '',
+            url: 'https://title-stub.example/story-2',
+            title: '  untitled  ',
+            summary: 'Initial stub 2',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(first.articlesNew).toBe(2);
+
+    const second = commitFetchedFeedResult({
+      feedId: 'feed-dedup-title-stub-cross-poll',
+      now: () => now + 2000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: '',
+            url: 'https://title-stub.example/story-1',
+            title: 'Breaking Story Title',
+            summary: 'Initial stub 1',
+            categories: [],
+          },
+          {
+            guid: '',
+            url: 'https://title-stub.example/story-2',
+            title: 'Second Story Title',
+            summary: 'Initial stub 2',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(second.articlesNew).toBe(0);
+
+    const third = commitFetchedFeedResult({
+      feedId: 'feed-dedup-title-stub-cross-poll',
+      now: () => now + 3000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: '',
+            url: 'https://title-stub.example/r/token-next',
+            title: 'Breaking Story Title',
+            summary: 'Initial stub 1',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(third.articlesNew).toBe(0);
+
+    const rows = db
+      .prepare(
+        'SELECT url, title FROM articles WHERE feed_id = ? ORDER BY title',
+      )
+      .all('feed-dedup-title-stub-cross-poll') as Array<{
+      url: string;
+      title: string;
+    }>;
+    expect(rows).toEqual([
+      {
+        url: 'https://title-stub.example/r/token-next',
+        title: 'Breaking Story Title',
+      },
+      {
+        url: 'https://title-stub.example/story-2',
+        title: 'Second Story Title',
+      },
+    ]);
+  });
+
+  it('upgrades a same-batch placeholder stub and deduplicates subsequent title matches under title dedup', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, dedup_strategy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'title', ?, ?)`,
+    ).run(
+      'feed-dedup-title-stub-same-batch',
+      'https://title-batch-stub.example/rss.xml',
+      'Title Batch Stub Feed',
+      now,
+      now,
+    );
+
+    const result = commitFetchedFeedResult({
+      feedId: 'feed-dedup-title-stub-same-batch',
+      now: () => now + 1000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: '',
+            url: 'https://title-batch-stub.example/story-1',
+            title: 'Untitled',
+            summary: 'Placeholder summary',
+            categories: [],
+          },
+          {
+            guid: '',
+            url: 'https://title-batch-stub.example/story-1',
+            title: 'Breaking Story Title',
+            summary: 'Resolved summary',
+            categories: [],
+          },
+          {
+            guid: '',
+            url: 'https://title-batch-stub.example/r/redirect',
+            title: '  breaking story title  ',
+            summary: 'Duplicate headline in same batch',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(result.articlesNew).toBe(1);
+
+    const rows = db
+      .prepare('SELECT url, title FROM articles WHERE feed_id = ?')
+      .all('feed-dedup-title-stub-same-batch') as Array<{
+      url: string;
+      title: string;
+    }>;
+    expect(rows).toEqual([
+      {
+        url: 'https://title-batch-stub.example/story-1',
+        title: 'Breaking Story Title',
+      },
+    ]);
+  });
+
+  it('does not collapse distinct titled items sharing a URL under title dedup', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, dedup_strategy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'title', ?, ?)`,
+    ).run(
+      'feed-dedup-title-shared-url',
+      'https://title-shared-url.example/rss.xml',
+      'Title Shared URL Feed',
+      now,
+      now,
+    );
+
+    const first = commitFetchedFeedResult({
+      feedId: 'feed-dedup-title-shared-url',
+      now: () => now + 1000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: '',
+            url: 'https://title-shared-url.example/live',
+            title: 'First Headline',
+            summary: 'Summary 1',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(first.articlesNew).toBe(1);
+
+    const second = commitFetchedFeedResult({
+      feedId: 'feed-dedup-title-shared-url',
+      now: () => now + 2000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: '',
+            url: 'https://title-shared-url.example/live',
+            title: 'Second Headline',
+            summary: 'Summary 2',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(second.articlesNew).toBe(1);
+
+    const rows = db
+      .prepare(
+        'SELECT url, title FROM articles WHERE feed_id = ? ORDER BY title',
+      )
+      .all('feed-dedup-title-shared-url') as Array<{
+      url: string;
+      title: string;
+    }>;
+    expect(rows).toEqual([
+      {
+        url: 'https://title-shared-url.example/live',
+        title: 'First Headline',
+      },
+      {
+        url: 'https://title-shared-url.example/live',
+        title: 'Second Headline',
+      },
+    ]);
+  });
+
   it('deduplicates by URL + title and ignores unstable GUIDs when feed dedup_strategy is url_and_title', async () => {
     const { commitFetchedFeedResult } = await import('./ingester');
     const { getDb } = await import('#lib/server/db/index.ts');

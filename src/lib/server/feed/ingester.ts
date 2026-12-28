@@ -2337,7 +2337,12 @@ export function commitFetchedFeedResult(options: {
                 ) || candidates[0]
               );
             }
-            return existingById.get(prepared.articleId);
+            return (
+              existingById.get(prepared.articleId) ||
+              existingByUrl
+                .get(prepared.normalizedUrl)
+                ?.find((candidate) => isPlaceholderTitle(candidate.title))
+            );
           }
           const urlCandidates = existingByUrl.get(prepared.normalizedUrl);
           return urlCandidates?.[0] || existingById.get(prepared.articleId);
@@ -2622,11 +2627,11 @@ export function commitFetchedFeedResult(options: {
           isPopulatedGuidMatch && !isRedditFeed && !isRedditCanonicalGuid;
 
         if (
-          ((!existing.title || existing.title === 'Untitled') && item.title) ||
-          ((isPopulatedGuidMatch ||
-            (dedupStrategy === 'url' && !isPlaceholderTitle(item.title))) &&
-            Boolean(item.title) &&
-            item.title !== existing.title)
+          Boolean(item.title) &&
+          item.title !== existing.title &&
+          (isPlaceholderTitle(existing.title) ||
+            isPopulatedGuidMatch ||
+            (dedupStrategy === 'url' && !isPlaceholderTitle(item.title)))
         ) {
           const titleCollision = effectiveGuid
             ? undefined
