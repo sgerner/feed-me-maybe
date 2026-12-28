@@ -3290,6 +3290,9 @@
   const canExportArticleMarkdown = $derived(
     Boolean(displayArticleTitle?.trim() || exportableArticleHtml.trim()),
   );
+  const canPrintArticle = $derived(
+    !isEmbeddedMode && Boolean(exportableArticleHtml.trim()),
+  );
   const showHero = $derived(
     shouldShowArticleHero({
       articleUrl: primaryExternalHref,
@@ -5395,6 +5398,14 @@
       if (typeof URL.revokeObjectURL === 'function') {
         URL.revokeObjectURL(objectUrl);
       }
+    }
+  }
+
+  function printArticle(): void {
+    if (!canPrintArticle) return;
+    closeReaderMore({ focusSummary: false });
+    if (typeof window !== 'undefined' && typeof window.print === 'function') {
+      window.print();
     }
   }
 
@@ -9594,6 +9605,7 @@
     >
       {#if swipeHintLabel}
         <div
+          data-reader-swipe-hint
           class="pointer-events-none sticky top-3 z-30 mx-4 mt-3 flex justify-center"
           aria-live="polite"
           transition:fade={{ duration: 140 }}
@@ -10441,7 +10453,12 @@
               {/if}
             </h1>
           {/key}
-          <div class="mt-3" data-no-reader-swipe data-tts-ignore>
+          <div
+            class="mt-3"
+            data-reader-tag-editor
+            data-no-reader-swipe
+            data-tts-ignore
+          >
             <ArticleTagEditor
               articleId={article.id}
               tags={readerUserTags}
@@ -10486,7 +10503,12 @@
               }}
             />
           </div>
-          <div class="mt-2.5" data-no-reader-swipe data-tts-ignore>
+          <div
+            class="mt-2.5"
+            data-reader-note-editor
+            data-no-reader-swipe
+            data-tts-ignore
+          >
             <ArticleNoteEditor
               bind:this={noteEditor}
               articleId={article.id}
@@ -12112,6 +12134,7 @@
   <!-- Floating Action Bar -->
   {#if isReaderMode}
     <div
+      data-reader-progress-bar
       class="pointer-events-none fixed left-0 right-0 top-0 z-[60] h-1 bg-[var(--fmm-surface)]"
       aria-hidden="true"
     >
@@ -13790,6 +13813,41 @@
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
               <span class="ml-1.5">Download .md</span>
+            </button>
+            <button
+              type="button"
+              data-reader-print
+              class="action-btn min-h-11 w-full rounded-none px-3"
+              aria-disabled={!canPrintArticle}
+              onclick={(event) =>
+                runGuardedButtonClick(event, !canPrintArticle, () => {
+                  printArticle();
+                })}
+              onkeydown={(event) => {
+                guardAriaDisabledKeydown(event, !canPrintArticle);
+              }}
+              aria-label="Print / Save as PDF"
+              title="Print article or save as PDF"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path
+                  d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"
+                />
+                <path d="M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6" />
+                <rect x="6" y="14" width="12" height="8" rx="1" />
+              </svg>
+              <span class="ml-1.5">Print / Save as PDF</span>
             </button>
           </div>
 
