@@ -495,4 +495,28 @@ describe('offline data-envelope synthesis', () => {
       offlineFallback: true,
     });
   });
+
+  it('maps note and note_updated_at in buildOfflineArticlePayload and omits them when undefined', () => {
+    const withNote = buildOfflineArticlePayload(
+      makeCachedArticle({
+        note: 'Offline takeaway',
+        note_updated_at: '2026-05-10T12:00:00.000Z',
+      }),
+    );
+    expect(withNote.note).toBe('Offline takeaway');
+    expect(withNote.note_updated_at).toBe('2026-05-10T12:00:00.000Z');
+
+    const withClearedNote = buildOfflineArticlePayload(
+      makeCachedArticle({
+        note: '',
+        note_updated_at: null,
+      }),
+    );
+    expect(withClearedNote.note).toBe('');
+    expect(withClearedNote.note_updated_at).toBeNull();
+
+    const legacyWithoutNote = buildOfflineArticlePayload(makeCachedArticle());
+    expect('note' in legacyWithoutNote).toBe(false);
+    expect('note_updated_at' in legacyWithoutNote).toBe(false);
+  });
 });

@@ -113,7 +113,7 @@ vi.mock('../../../lib/offline/db', async (importOriginal) => {
     withQuotaRecovery: actual.withQuotaRecovery,
   });
 });
-import { GET } from './+server';
+import { GET, POST } from './+server';
 
 describe('/api/offline/articles', () => {
   let testDb: TestDbHandle;
@@ -4819,5 +4819,120 @@ describe('/api/offline/articles', () => {
     expect(
       postBody.articles.find((a) => a.id === 'art-tags-empty')?.user_tags,
     ).toEqual([]);
+  });
+
+  it('includes note and note_updated_at in GET and POST offline snapshots and invalidates ETag when a note changes', async () => {
+    const db = testDb.db;
+    const feedId = insertTestFeed(db, {
+      id: 'feed-notes',
+      title: 'Notes Feed',
+      url: 'https://notes.example.com/feed.xml',
+    });
+    insertTestArticle(db, {
+      id: 'art-note-saved',
+      feedId,
+      title: 'Saved With Note',
+      url: 'https://notes.example.com/1',
+      saved: true,
+      read: false,
+      content: '<p>Saved article body</p>',
+    });
+    insertTestArticle(db, {
+      id: 'art-note-unread',
+      feedId,
+      title: 'Unread Without Note',
+      url: 'https://notes.example.com/2',
+      saved: false,
+      read: false,
+      content: '<p>Unread article body</p>',
+    });
+
+    db.prepare(
+      `UPDATE articles SET note = ?, note_updated_at = ? WHERE id = ?`,
+    ).run('First saved takeaway', '2026-05-10T12:00:00.000Z', 'art-note-saved');
+
+    const firstGet = await GET({
+      locals: { sessionId: 'sess-notes' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(firstGet.status).toBe(200);
+    const firstEtag = firstGet.headers.get('ETag');
+    expect(firstEtag).toBeTruthy();
+
+    const firstBody = (await firstGet.json()) as {
+      articles: OfflineArticle[];
+      savedArticles: OfflineArticle[];
+    };
+    const savedRow = firstBody.savedArticles.find(
+      (a) => a.id === 'art-note-saved',
+    );
+    expect(savedRow?.note).toBe('First saved takeaway');
+    expect(savedRow?.note_updated_at).toBe('2026-05-10T12:00:00.000Z');
+    const unreadRow = firstBody.articles.find(
+      (a) => a.id === 'art-note-unread',
+    );
+    expect(unreadRow?.note).toBe('');
+    expect(unreadRow?.note_updated_at).toBeNull();
+
+    // Unchanged note returns 304 for matching ETag.
+    const notModified = await GET({
+      locals: { sessionId: 'sess-notes' },
+      request: new Request('http://localhost/api/offline/articles', {
+        headers: { 'If-None-Match': firstEtag! },
+      }),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(notModified.status).toBe(304);
+
+    // Editing the note invalidates the ETag and returns the updated fields.
+    db.prepare(
+      `UPDATE articles SET note = ?, note_updated_at = ? WHERE id = ?`,
+    ).run(
+      'Updated takeaway after edit',
+      '2026-05-10T13:30:00.000Z',
+      'art-note-saved',
+    );
+    const secondGet = await GET({
+      locals: { sessionId: 'sess-notes' },
+      request: new Request('http://localhost/api/offline/articles', {
+        headers: { 'If-None-Match': firstEtag! },
+      }),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(secondGet.status).toBe(200);
+    const secondEtag = secondGet.headers.get('ETag');
+    expect(secondEtag).toBeTruthy();
+    expect(secondEtag).not.toBe(firstEtag);
+    const secondBody = (await secondGet.json()) as {
+      savedArticles: OfflineArticle[];
+    };
+    expect(
+      secondBody.savedArticles.find((a) => a.id === 'art-note-saved'),
+    ).toMatchObject({
+      note: 'Updated takeaway after edit',
+      note_updated_at: '2026-05-10T13:30:00.000Z',
+    });
+
+    // POST /api/offline/articles also returns note and note_updated_at.
+    const postRes = await POST({
+      locals: { sessionId: 'sess-notes' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ['art-note-saved', 'art-note-unread'] }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    expect(
+      postBody.articles.find((a) => a.id === 'art-note-saved'),
+    ).toMatchObject({
+      note: 'Updated takeaway after edit',
+      note_updated_at: '2026-05-10T13:30:00.000Z',
+    });
+    expect(
+      postBody.articles.find((a) => a.id === 'art-note-unread')?.note,
+    ).toBe('');
   });
 });

@@ -10401,6 +10401,91 @@ describe('offline article cache', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('detects note-only and note_updated_at-only changes when caching articles', async () => {
+    const baseNow = 1_750_000_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+    try {
+      const baseArticle = {
+        id: 'art-note-change',
+        url: 'https://example.com/note-change',
+        title: 'Article with mutable note',
+        summary: 'Summary',
+        content: '<p>Body</p>',
+        read: false,
+        saved: true,
+        hidden: false,
+      };
+
+      // Legacy record without note fields.
+      await cacheArticles('reader', [baseArticle]);
+      const initial = await getCachedArticleById('reader', 'art-note-change');
+      expect(initial?.note).toBeUndefined();
+      expect(initial?.updatedAt).toBe(baseNow);
+
+      // Adding a note updates the cached record and updatedAt.
+      nowSpy.mockReturnValue(baseNow + 1_000);
+      await cacheArticles('reader', [
+        {
+          ...baseArticle,
+          note: 'First note',
+          note_updated_at: '2026-05-10T10:00:00.000Z',
+        },
+      ]);
+      const withNote = await getCachedArticleById('reader', 'art-note-change');
+      expect(withNote?.note).toBe('First note');
+      expect(withNote?.note_updated_at).toBe('2026-05-10T10:00:00.000Z');
+      expect(withNote?.updatedAt).toBe(baseNow + 1_000);
+
+      // Re-caching identical note fields does not rewrite updatedAt.
+      nowSpy.mockReturnValue(baseNow + 2_000);
+      await cacheArticles('reader', [
+        {
+          ...baseArticle,
+          note: 'First note',
+          note_updated_at: '2026-05-10T10:00:00.000Z',
+        },
+      ]);
+      const unchanged = await getCachedArticleById('reader', 'art-note-change');
+      expect(unchanged?.updatedAt).toBe(baseNow + 1_000);
+
+      // Changing only note_updated_at marks the cached article as changed.
+      nowSpy.mockReturnValue(baseNow + 3_000);
+      await cacheArticles('reader', [
+        {
+          ...baseArticle,
+          note: 'First note',
+          note_updated_at: '2026-05-10T11:00:00.000Z',
+        },
+      ]);
+      const timestampChanged = await getCachedArticleById(
+        'reader',
+        'art-note-change',
+      );
+      expect(timestampChanged?.note_updated_at).toBe(
+        '2026-05-10T11:00:00.000Z',
+      );
+      expect(timestampChanged?.updatedAt).toBe(baseNow + 3_000);
+
+      // Changing only note text marks the cached article as changed.
+      nowSpy.mockReturnValue(baseNow + 4_000);
+      await cacheArticles('reader', [
+        {
+          ...baseArticle,
+          note: 'Edited note',
+          note_updated_at: '2026-05-10T11:00:00.000Z',
+        },
+      ]);
+      const textChanged = await getCachedArticleById(
+        'reader',
+        'art-note-change',
+      );
+      expect(textChanged?.note).toBe('Edited note');
+      expect(textChanged?.updatedAt).toBe(baseNow + 4_000);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });
 
 describe('reader web storage cleanup', () => {

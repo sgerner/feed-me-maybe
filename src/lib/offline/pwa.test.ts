@@ -2303,6 +2303,51 @@ describe('offline PWA contract', () => {
       ).toBe('Panel 2 — Bonus note');
     });
 
+    it('renders non-empty cached article.note safely as read-only text in static/offline.js and omits empty notes', async () => {
+      const withNoteEnv = await bootOfflinePage({
+        pathname: '/articles/offline-note-article',
+        articles: [
+          {
+            id: 'offline-note-article',
+            title: 'Offline Note Story',
+            url: 'https://example.com/offline-note',
+            content: '<p>Cached article body.</p>',
+            note: 'Line 1\n<img src=x onerror=alert(1)>',
+            note_updated_at: '2026-05-10T12:00:00.000Z',
+          },
+        ],
+      });
+
+      const noteSection = withNoteEnv.results.querySelector<HTMLElement>(
+        '[data-offline-article-note="true"]',
+      );
+      expect(noteSection).not.toBeNull();
+      expect(noteSection?.getAttribute('aria-label')).toBe('Article note');
+      expect(noteSection?.querySelector('img')).toBeNull();
+      expect(noteSection?.querySelector('p')?.textContent).toBe(
+        'Line 1\n<img src=x onerror=alert(1)>',
+      );
+
+      const withoutNoteEnv = await bootOfflinePage({
+        pathname: '/articles/offline-empty-note',
+        articles: [
+          {
+            id: 'offline-empty-note',
+            title: 'Offline Empty Note Story',
+            url: 'https://example.com/offline-empty-note',
+            content: '<p>Cached article body.</p>',
+            note: '   ',
+          },
+        ],
+      });
+
+      expect(
+        withoutNoteEnv.results.querySelector(
+          '[data-offline-article-note="true"]',
+        ),
+      ).toBeNull();
+    });
+
     it('prefers cached AI digest records over newer non-AI fallback digests', async () => {
       const env = await bootOfflinePage({
         pathname: '/digest',
