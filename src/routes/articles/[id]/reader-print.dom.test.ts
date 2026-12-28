@@ -112,14 +112,17 @@ describe('reader Print / Save as PDF action', () => {
     domEnv.cleanup();
   });
 
-  it('closes #reader-more-actions without focusing summary and calls window.print()', async () => {
+  it('closes #reader-more-actions before window.print() and restores focus to summary afterward', async () => {
     let menuOpenWhenPrintCalled: boolean | null = null;
+    let summaryFocusedBeforePrint = false;
+    let summaryFocusSpy: ReturnType<typeof vi.spyOn> | null = null;
     const printMock = vi.fn(() => {
       const moreEl =
         domEnv.container.querySelector<HTMLDetailsElement>(
           '[data-reader-more]',
         );
       menuOpenWhenPrintCalled = moreEl?.open ?? null;
+      summaryFocusedBeforePrint = (summaryFocusSpy?.mock.calls.length ?? 0) > 0;
     });
     vi.stubGlobal('print', printMock);
     (domEnv.window as unknown as { print: typeof printMock }).print = printMock;
@@ -131,12 +134,20 @@ describe('reader Print / Save as PDF action', () => {
     flushSync();
     await tick();
 
+    expect(
+      domEnv.container.querySelector('[data-reader-container]'),
+    ).not.toBeNull();
+    expect(
+      domEnv.container.querySelector('[data-reader-toolbar]'),
+    ).not.toBeNull();
+    expect(domEnv.container.querySelector('[data-reader-body]')).not.toBeNull();
+
     const moreDetails =
       domEnv.container.querySelector<HTMLDetailsElement>('[data-reader-more]');
     expect(moreDetails).not.toBeNull();
     const summaryEl = moreDetails!.querySelector('summary');
     expect(summaryEl).not.toBeNull();
-    const summaryFocusSpy = vi.spyOn(summaryEl!, 'focus');
+    summaryFocusSpy = vi.spyOn(summaryEl!, 'focus');
 
     moreDetails!.open = true;
 
@@ -152,8 +163,10 @@ describe('reader Print / Save as PDF action', () => {
 
     expect(printMock).toHaveBeenCalledTimes(1);
     expect(menuOpenWhenPrintCalled).toBe(false);
+    expect(summaryFocusedBeforePrint).toBe(false);
     expect(moreDetails!.open).toBe(false);
-    expect(summaryFocusSpy).not.toHaveBeenCalled();
+    expect(summaryFocusSpy).toHaveBeenCalledWith({ preventScroll: true });
+    expect(domEnv.document.activeElement).toBe(summaryEl);
   });
 
   it('enables print when falling back to article.summary without body content', async () => {
@@ -288,10 +301,15 @@ describe('global print stylesheet in src/app.css', () => {
       '.audio-mini-player',
       '.reader-action-bar',
       '.app-toasts',
+      '.skip-link',
+      '[data-pwa-banner]',
+      '[data-reader-toolbar]',
       '[data-search-match-bar]',
       '[data-reader-return-pill]',
       '[data-reader-swipe-hint]',
       '.reader-code-header',
+      '.reader-highlight-actions',
+      '.reader-highlight-editor-inline',
     ];
     for (const selector of hiddenSelectors) {
       expect(printBlock).toContain(selector);
@@ -309,14 +327,64 @@ describe('global print stylesheet in src/app.css', () => {
     expect(printBlock).toContain("data-reader-surface-theme='high-contrast'");
     expect(printBlock).toMatch(/background-color:\s*#ffffff\s*!important/);
     expect(printBlock).toMatch(/color:\s*#000000\s*!important/);
+
+    const surfaceThemeRuleMatch = printBlock.match(
+      /\.reader-article\.glass-card,\s*\.reader-article\.glass-card\[data-reader-surface-theme\][\s\S]*?\{([\s\S]*?)\}/,
+    );
+    expect(surfaceThemeRuleMatch).not.toBeNull();
+    const surfaceThemeBody = surfaceThemeRuleMatch![1];
+    for (const token of [
+      '--fmm-accent-secondary: #111111;',
+      '--color-surface-50: #000000;',
+      '--color-surface-950: #ffffff;',
+      '--color-primary-200: #111111;',
+      '--color-primary-500: #111111;',
+    ]) {
+      expect(surfaceThemeBody).toContain(token);
+    }
   });
 
-  it('configures pagination, code wrapping, media bounds, and legible reader highlights', () => {
+  it('configures layout unlock, tables, pagination, code blocks, active highlights, and TTS print resets', () => {
+    expect(printBlock).toMatch(
+      /\[data-reader-container\]\s*\{[^}]*max-width:\s*none\s*!important;[^}]*width:\s*100%\s*!important;[^}]*margin:\s*0\s*!important;/,
+    );
+    expect(printBlock).toMatch(
+      /\.reader-article\s*>\s*\[data-reader-body\]\s*\{[^}]*padding:\s*0\s*!important;/,
+    );
+
+    expect(printBlock).toMatch(
+      /\.prose-glass\s+table\s*\{[^}]*display:\s*table\s*!important;[^}]*width:\s*100%\s*!important;[^}]*overflow:\s*visible\s*!important;/,
+    );
+    expect(printBlock).toMatch(
+      /\.prose-glass\s+thead\s*\{[^}]*display:\s*table-header-group;/,
+    );
+
     expect(printBlock).toMatch(/break-after:\s*avoid/);
-    expect(printBlock).toMatch(/break-inside:\s*avoid/);
+    const breakInsideMatch = printBlock.match(
+      /([^{}]+)\{\s*break-inside:\s*avoid;\s*page-break-inside:\s*avoid;\s*\}/,
+    );
+    expect(breakInsideMatch).not.toBeNull();
+    const breakInsideSelectors = breakInsideMatch![1];
+    expect(breakInsideSelectors).toContain('figure');
+    expect(breakInsideSelectors).toContain('img');
+    expect(breakInsideSelectors).toContain('.prose-glass tr');
+    expect(breakInsideSelectors).not.toContain('pre');
+    expect(breakInsideSelectors).not.toContain('blockquote');
+    expect(breakInsideSelectors).not.toContain('.reader-code-block');
+
+    expect(printBlock).toMatch(
+      /:is\(\[data-reader-surface-theme\]\s+\.prose-glass,\s*\.prose-glass\)\s+\.reader-code-block\s+pre\s*\{[^}]*background:\s*transparent\s*!important;[^}]*border:\s*0\s*!important;/,
+    );
     expect(printBlock).toMatch(/white-space:\s*pre-wrap\s*!important/);
     expect(printBlock).toMatch(/max-width:\s*100%\s*!important/);
     expect(printBlock).toContain('mark.reader-highlight');
     expect(printBlock).toMatch(/print-color-adjust:\s*exact\s*!important/);
+
+    expect(printBlock).toMatch(
+      /mark\[data-reader-highlight='true'\][\s\S]*?mark\[data-reader-highlight-active='true'\][^{]*\{[^}]*color:\s*#000000\s*!important;[^}]*background:\s*transparent\s*!important;[^}]*box-shadow:\s*none\s*!important;[^}]*outline:\s*none\s*!important;/,
+    );
+    expect(printBlock).toMatch(
+      /\[data-tts-active='true'\][^{]*\{[^}]*background:\s*transparent\s*!important;[^}]*box-shadow:\s*none\s*!important;[^}]*padding-inline:\s*0\s*!important;[^}]*color:\s*#000000\s*!important;/,
+    );
   });
 });

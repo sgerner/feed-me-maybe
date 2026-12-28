@@ -4456,6 +4456,7 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
     --fmm-accent: #000000;
     --fmm-accent-fg: #000000;
     --fmm-accent-border: #999999;
+    --fmm-accent-secondary: #111111;
     --color-surface-50: #000000;
     --color-surface-100: #111111;
     --color-surface-200: #222222;
@@ -4508,6 +4509,9 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   .audio-mini-player,
   .reader-action-bar,
   .app-toasts,
+  .skip-link,
+  [data-pwa-banner],
+  [data-reader-toolbar],
   [data-search-match-bar],
   [data-reader-return-pill],
   [data-reader-swipe-hint],
@@ -4527,6 +4531,8 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   .reader-code-header,
   .reader-footnote-popover,
   .reader-selection-popover,
+  .reader-highlight-actions,
+  .reader-highlight-editor-inline,
   .reader-article > .sticky,
   nav[aria-label='Table of contents'],
   #reader-enclosure-player,
@@ -4559,6 +4565,19 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
     --fmm-rule-strong: #999999;
     --fmm-accent: #000000;
     --fmm-accent-fg: #000000;
+    --fmm-accent-secondary: #111111;
+    --color-surface-50: #000000;
+    --color-surface-100: #111111;
+    --color-surface-200: #222222;
+    --color-surface-300: #444444;
+    --color-surface-400: #555555;
+    --color-surface-800: #e5e5e5;
+    --color-surface-900: #f5f5f5;
+    --color-surface-950: #ffffff;
+    --color-primary-200: #111111;
+    --color-primary-300: #111111;
+    --color-primary-400: #111111;
+    --color-primary-500: #111111;
     background: #ffffff !important;
     background-color: #ffffff !important;
     color: #000000 !important;
@@ -4569,11 +4588,21 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
     -webkit-backdrop-filter: none !important;
   }
 
+  [data-reader-container] {
+    max-width: none !important;
+    width: 100% !important;
+    margin: 0 !important;
+  }
+
   .reader-article.glass-card {
     margin: 0 !important;
     padding: 0 !important;
     max-width: none !important;
     width: 100% !important;
+  }
+
+  .reader-article > [data-reader-body] {
+    padding: 0 !important;
   }
 
   .reader-article h1,
@@ -4622,6 +4651,13 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
     color: #000000 !important;
   }
 
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass)
+    .reader-code-block
+    pre {
+    background: transparent !important;
+    border: 0 !important;
+  }
+
   :is([data-reader-surface-theme] .prose-glass, .prose-glass) code {
     color: #000000 !important;
     background: #f5f5f5 !important;
@@ -4644,7 +4680,17 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
     border-color: #cccccc !important;
   }
 
-  /* Pagination, code wrapping, and media width constraints */
+  /* Pagination, tables, code wrapping, and media width constraints */
+  .prose-glass table {
+    display: table !important;
+    width: 100% !important;
+    overflow: visible !important;
+  }
+
+  .prose-glass thead {
+    display: table-header-group;
+  }
+
   .prose-glass p,
   .prose-glass li,
   .prose-glass blockquote {
@@ -4652,15 +4698,11 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
     widows: 3;
   }
 
-  .reader-article pre,
-  .reader-article blockquote,
   .reader-article figure,
   .reader-article img,
-  .prose-glass pre,
-  .prose-glass blockquote,
   .prose-glass figure,
   .prose-glass img,
-  .prose-glass .reader-code-block {
+  .prose-glass tr {
     break-inside: avoid;
     page-break-inside: avoid;
   }
@@ -4705,5 +4747,29 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   .prose-glass[data-reader-surface-theme]
     mark.reader-highlight[data-highlight-has-note='true'] {
     border-bottom: 1.5pt solid #ca8a04 !important;
+  }
+
+  /* Clear transient search-match and TTS paragraph styling in print */
+  mark[data-reader-highlight='true'],
+  mark[data-reader-highlight-active='true'],
+  [data-reader-surface-theme] mark[data-reader-highlight='true'],
+  [data-reader-surface-theme] mark[data-reader-highlight-active='true'],
+  .prose-glass mark[data-reader-highlight='true'],
+  .prose-glass mark[data-reader-highlight-active='true'] {
+    color: #000000 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    outline: none !important;
+  }
+
+  [data-tts-active='true'],
+  .reader-article [data-tts-active='true'],
+  .prose-glass [data-tts-active='true'],
+  [data-reader-surface-theme] [data-tts-active='true'],
+  .prose-glass[data-reader-surface-theme] [data-tts-active='true'] {
+    background: transparent !important;
+    box-shadow: none !important;
+    padding-inline: 0 !important;
+    color: #000000 !important;
   }
 }

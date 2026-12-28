@@ -5404,8 +5404,12 @@
   function printArticle(): void {
     if (!canPrintArticle) return;
     closeReaderMore({ focusSummary: false });
-    if (typeof window !== 'undefined' && typeof window.print === 'function') {
-      window.print();
+    try {
+      if (typeof window !== 'undefined' && typeof window.print === 'function') {
+        window.print();
+      }
+    } finally {
+      readerMoreSummaryEl?.focus({ preventScroll: true });
     }
   }
 
@@ -9489,6 +9493,7 @@
 
 <div
   data-embedded-container={isEmbeddedMode ? '' : undefined}
+  data-reader-container={isEmbeddedMode ? undefined : ''}
   class={isEmbeddedMode
     ? 'absolute inset-x-0 top-[env(safe-area-inset-top)] bottom-[calc(var(--fmm-reader-bar-height)+env(safe-area-inset-bottom))] z-0 flex flex-col bg-[var(--fmm-surface)] md:bottom-0'
     : 'mx-auto w-full max-w-[var(--reader-max-width,56rem)]'}
@@ -9677,7 +9682,10 @@
         </div>
       {/if}
 
-      <div class="flex flex-col gap-3 px-4 pt-4 md:px-8 md:pt-6">
+      <div
+        data-reader-toolbar
+        class="flex flex-col gap-3 px-4 pt-4 md:px-8 md:pt-6"
+      >
         <div class="flex flex-wrap items-center justify-between gap-3">
           {#if showSourceSwitcher}
             <div
@@ -10152,6 +10160,7 @@
 
       <div
         bind:this={readerArticleEl}
+        data-reader-body
         lang={effectiveArticleLang}
         dir={effectiveArticleDir}
         class="px-4 pt-4 pb-8 md:p-8 md:pb-24"

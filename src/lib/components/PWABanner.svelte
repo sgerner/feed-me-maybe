@@ -227,6 +227,7 @@
 {#if isVisible}
   <div
     bind:this={bannerEl}
+    data-pwa-banner
     role="region"
     aria-label="Install Feed Me Maybe"
     inert={inert || undefined}
