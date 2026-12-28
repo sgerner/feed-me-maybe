@@ -3744,7 +3744,7 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
 }
 
 .audio-mini-player-queue-wrap {
-  position: relative;
+  position: static;
   flex-shrink: 0;
 }
 
@@ -3768,10 +3768,13 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
 
 .audio-mini-player-queue-popover {
   position: absolute;
-  right: 0;
+  left: 0.75rem;
+  right: 0.75rem;
   bottom: calc(100% + 0.5rem);
   z-index: 40;
-  width: min(22rem, calc(100vw - 1.5rem));
+  width: auto;
+  max-width: 22rem;
+  margin-inline-start: auto;
   max-height: 20rem;
   display: flex;
   flex-direction: column;
@@ -3903,6 +3906,32 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   outline-offset: 1px;
 }
 
+@media (pointer: coarse) {
+  .audio-mini-player-queue-action-btn,
+  .audio-mini-player-queue-clear {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+
+  .audio-mini-player-queue-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .audio-mini-player-queue-item {
+    flex-wrap: wrap;
+  }
+
+  .audio-mini-player-queue-item-meta {
+    flex: 1 1 10rem;
+  }
+
+  .audio-mini-player-queue-item-actions {
+    margin-inline-start: auto;
+  }
+}
+
 @media (min-width: 768px) {
   :root {
     --fmm-mini-player-height: 4.25rem;
@@ -3945,6 +3974,16 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
     flex: 1 1 auto;
     order: 0;
     gap: 0.5rem;
+  }
+
+  .audio-mini-player-queue-wrap {
+    position: relative;
+  }
+
+  .audio-mini-player-queue-popover {
+    left: auto;
+    right: 0;
+    width: min(22rem, calc(100vw - 1.5rem));
   }
 
   body:has(.audio-mini-player) #main-content {
