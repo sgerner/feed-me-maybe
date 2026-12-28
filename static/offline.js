@@ -4559,6 +4559,19 @@
 
   /**
    * @param {CachedArticle} article
+   * @param {number} now
+   * @returns {boolean}
+   */
+  function isArticleSnoozed(article, now) {
+    return (
+      typeof article.snoozed_until === 'number' &&
+      Number.isFinite(article.snoozed_until) &&
+      article.snoozed_until > now
+    );
+  }
+
+  /**
+   * @param {CachedArticle} article
    * @param {boolean} [allowHiddenGlobally]
    * @returns {boolean}
    */
@@ -4567,12 +4580,7 @@
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
     const now = Date.now();
-    if (
-      typeof article.snoozed_until === 'number' &&
-      Number.isFinite(article.snoozed_until) &&
-      article.snoozed_until > now
-    )
-      return false;
+    if (isArticleSnoozed(article, now)) return false;
     if (
       allowHiddenGlobally !== true &&
       (article.feed_hide_globally ||
@@ -11668,9 +11676,11 @@
                   ? false
                   : defaultFeedFilter === 'unread';
             const showHidden = liveParams.get('showHidden') === '1';
+            const now = Date.now();
             renderRouteArticles(
               orderedStream.filter((article) => {
                 if (article.cleared_at != null && !article.saved) return false;
+                if (isArticleSnoozed(article, now)) return false;
                 if (
                   typeof article.feed_id !== 'string' ||
                   article.feed_id.length === 0 ||

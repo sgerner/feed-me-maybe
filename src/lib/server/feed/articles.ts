@@ -211,8 +211,15 @@ export function getFeedArticles(
         ? options.snapshotRevision
         : getServerStateRevision(db));
 
-    const hiddenWhere = ['a.feed_id = ?', buildAutoHiddenWhereClause('a')];
-    const hiddenParams: Array<string | number> = [options.feedId];
+    const hiddenWhere = [
+      'a.feed_id = ?',
+      '(a.snoozed_until IS NULL OR a.snoozed_until <= ?)',
+      buildAutoHiddenWhereClause('a'),
+    ];
+    const hiddenParams: Array<string | number> = [
+      options.feedId,
+      cursorSnapshotAt,
+    ];
     if (options.unreadOnly) {
       hiddenWhere.push('a.read = 0');
     }
@@ -476,9 +483,13 @@ export function getFeedArticles(
     'a.thumbs_down = 0',
     'COALESCE(a.rejected, 0) = 0',
     'a.cleared_at IS NULL',
+    '(a.snoozed_until IS NULL OR a.snoozed_until <= ?)',
     'a.feed_id = ?',
   ];
-  const filterParams: Array<string | number> = [options.feedId];
+  const filterParams: Array<string | number> = [
+    cursorSnapshotAt,
+    options.feedId,
+  ];
   if (options.unreadOnly) {
     filterWhere.push('a.read = 0');
   }
@@ -595,8 +606,12 @@ export function getFeedArticles(
         rankedPreWhere.push(snapshotUnread.sql);
         rankedPreParams.push(...snapshotUnread.params);
       }
-      rankedPreWhere.push('a.feed_id = ?', 'a.fetched_at <= ?');
-      rankedPreParams.push(options.feedId, cursorSnapshotAt);
+      rankedPreWhere.push(
+        'a.feed_id = ?',
+        '(a.snoozed_until IS NULL OR a.snoozed_until <= ?)',
+        'a.fetched_at <= ?',
+      );
+      rankedPreParams.push(options.feedId, cursorSnapshotAt, cursorSnapshotAt);
     } else {
       rankedPreWhere.push(...filterWhere);
       rankedPreParams.push(...filterParams);
