@@ -80,13 +80,6 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
     keywords: ['home', 'all articles', 'stream', 'every'],
   },
   {
-    id: 'view:inbox',
-    label: 'Unread',
-    href: '/inbox',
-    subtitle: 'View · Unread reading queue',
-    keywords: ['inbox', 'unread stories', 'queue'],
-  },
-  {
     id: 'view:search',
     label: 'Search',
     href: '/search',

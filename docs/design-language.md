@@ -86,7 +86,7 @@ Ink and accent tokens cap OKLCH lightness (`min(l, …)` light, `max(l, …)` da
 ## 4. App-Wide Route Architecture
 
 - **Application Shell (`+layout.svelte`)**: Hairline-ruled left rail on desktop, crisp bottom core nav on mobile with top `3px` active accent bar, and quick **Light / Dark mode toggle** (`data-color-mode-toggle`) available in both desktop sidebar header and mobile drawer header.
-- **Primary Route (`/`) & Streams (`/inbox`, `/saved`, `/snoozed`, `/history`, `/search`)**:
+- **Primary Route (`/`) & Streams (`/saved`, `/snoozed`, `/history`, `/search`)**:
   - Content-first entry on `/` (`srOnly` heading; zero redundant pre-headings or subtitles).
   - **Single-Column Full-Bleed Editorial Stream (`ArticleList`)**: Single-column stack across all viewports (`1px solid --fmm-rule` hairlines) so dismissing or swiping away an article glides the next story straight up into the exact same slot with zero column-jumping.
   - **Reading Width & Card Spacing**: Stream pages cap at `max-w-4xl` (`56rem`). Touch and small screens keep the tight swipe stack; mouse-first screens (`min-width: 768px`, `hover: hover`, `pointer: fine`) separate cards with a `1.25rem` gap and a full hairline border. Compact rows stay flush.

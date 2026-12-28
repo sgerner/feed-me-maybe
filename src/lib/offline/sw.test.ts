@@ -253,7 +253,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
   it('marks pageNode and invalidated layoutNode with offlineFallback and preserves cached feed counts', async () => {
     const response = buildOfflineSvelteKitDataResponse(
       new URL(
-        'https://reader.example.com/inbox/__data.json?category=Tech&sort=newest&x-sveltekit-invalidated=11',
+        'https://reader.example.com/__data.json?category=Tech&sort=newest&x-sveltekit-invalidated=11',
       ),
       {
         scope: 'admin',
@@ -601,10 +601,10 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     );
     const fallback = await runDataHandler({
       request: new Request(
-        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
       ),
       url: new URL(
-        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
       ),
     });
     expect(fallback.status).toBe(200);
@@ -626,8 +626,8 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
   it('mirrors saved stream defaults in offline __data.json envelopes and honors explicit ?sort=ranked and ?unread=0', async () => {
     const dataRoute = workerMocks.routes.find((entry) =>
       entry.match({
-        request: new Request('https://reader.example.com/inbox/__data.json'),
-        url: new URL('https://reader.example.com/inbox/__data.json'),
+        request: new Request('https://reader.example.com/__data.json'),
+        url: new URL('https://reader.example.com/__data.json'),
       }),
     );
     const runDataHandler = dataRoute!.handler as (ctx: {
@@ -661,10 +661,10 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
 
     const bareInboxRes = await runDataHandler({
       request: new Request(
-        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
       ),
       url: new URL(
-        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
       ),
     });
     const bareInboxJson = (await bareInboxRes.json()) as {
@@ -1103,7 +1103,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     };
     expect(devalue.unflatten(cachedJson.nodes[1].data!)).toMatchObject({
       effectiveMode: 'app',
-      returnPath: '/inbox',
+      returnPath: '/',
       offlineFallback: true,
     });
 
@@ -1368,7 +1368,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       request: Request;
       url: URL;
     }) => Promise<Response> {
-      const url = new URL('https://reader.example.com/inbox');
+      const url = new URL('https://reader.example.com/');
       const request = createNavigateRequest(url);
       const navRoute = workerMocks.routes.find((route) =>
         route.match({ request, url }),
@@ -1384,7 +1384,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       request: Request;
       url: URL;
     }) => Promise<Response> {
-      const url = new URL('https://reader.example.com/inbox/__data.json');
+      const url = new URL('https://reader.example.com/__data.json');
       const dataRoute = workerMocks.routes.find((route) =>
         route.match({ request: new Request(url), url }),
       );
@@ -1398,7 +1398,6 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     it('matches the 10 offline-capable route paths and rejects online-only routes', () => {
       for (const path of [
         '/',
-        '/inbox',
         '/saved',
         '/history',
         '/search',
@@ -1408,7 +1407,6 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
         '/feeds/feed-123',
         '/articles/art-456',
         '/__data.json',
-        '/inbox/__data.json',
         '/articles/art-456/__data.json',
       ]) {
         expect(isOfflineCapableRoutePath(path), path).toBe(true);
@@ -1441,7 +1439,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
             }),
         );
 
-        const url = new URL('https://reader.example.com/inbox');
+        const url = new URL('https://reader.example.com/');
         const request = createNavigateRequest(url);
         let settled = false;
         const responsePromise = runNavigate({ request, url }).then((res) => {
@@ -1480,7 +1478,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
           new Response('<html>ok</html>', { status: 200 }),
         );
 
-        const url = new URL('https://reader.example.com/inbox');
+        const url = new URL('https://reader.example.com/');
         const response = await runNavigate({
           request: createNavigateRequest(url),
           url,
@@ -1500,7 +1498,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
         new TypeError('Failed to fetch'),
       );
 
-      const url = new URL('https://reader.example.com/inbox');
+      const url = new URL('https://reader.example.com/');
       const response = await runNavigate({
         request: createNavigateRequest(url),
         url,
@@ -1513,7 +1511,6 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       const runNavigate = getNavigateHandler();
       const routes = [
         '/',
-        '/inbox',
         '/saved',
         '/digest',
         '/articles/art-1',
@@ -1543,7 +1540,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
         new Response('Bad Gateway', { status: 502 }),
       );
-      const url = new URL('https://reader.example.com/inbox');
+      const url = new URL('https://reader.example.com/');
       const passthrough = await runNavigate({
         request: createNavigateRequest(url),
         url,
@@ -1582,7 +1579,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
           new Response(`Status ${status}`, { status }),
         );
 
-        const url = new URL('https://reader.example.com/inbox');
+        const url = new URL('https://reader.example.com/');
         const response = await runNavigate({
           request: createNavigateRequest(url),
           url,
@@ -1602,7 +1599,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
           new Response(`Server error ${status}`, { status }),
         );
         const url = new URL(
-          'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+          'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
         );
         const response = await runDataHandler({
           request: new Request(url),
@@ -1655,7 +1652,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
         new Response('Service Unavailable', { status: 503 }),
       );
-      const url = new URL('https://reader.example.com/inbox/__data.json');
+      const url = new URL('https://reader.example.com/__data.json');
       const noScopeResponse = await runDataHandler({
         request: new Request(url),
         url,
@@ -1670,7 +1667,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
         new Response('Unauthorized', { status: 401 }),
       );
-      const url = new URL('https://reader.example.com/inbox/__data.json');
+      const url = new URL('https://reader.example.com/__data.json');
       const response = await runDataHandler({
         request: new Request(url),
         url,

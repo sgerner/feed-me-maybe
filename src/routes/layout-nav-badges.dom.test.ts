@@ -149,7 +149,7 @@ describe('primary navigation unread and saved count badges', () => {
   beforeEach(() => {
     resetSidebarSessionStateForTests();
     domEnv = setupDomTestEnv();
-    pageState.page.url = new URL('http://localhost/inbox');
+    pageState.page.url = new URL('http://localhost/');
   });
 
   afterEach(async () => {
@@ -234,26 +234,20 @@ describe('primary navigation unread and saved count badges', () => {
     expect(desktopNav).not.toBeNull();
     expect(mobileNav).not.toBeNull();
 
-    const desktopUnreadLink = desktopNav!.querySelector('a[href="/inbox"]');
     const desktopSavedLink = desktopNav!.querySelector('a[href="/saved"]');
     const desktopAllLink = desktopNav!.querySelector('a[href="/"]');
 
-    expect(desktopUnreadLink?.getAttribute('aria-label')).toBeNull();
+    expect(desktopNav!.querySelector('a[href="/inbox"]')).toBeNull();
     expect(desktopSavedLink?.getAttribute('aria-label')).toBeNull();
     expect(desktopAllLink?.getAttribute('aria-label')).toBeNull();
 
-    expect(desktopNav!.querySelector('[data-nav-badge="/inbox"]')).toBeNull();
     expect(desktopNav!.querySelector('[data-nav-badge="/saved"]')).toBeNull();
 
-    const mobileUnreadLink = mobileNav!.querySelector('a[href="/inbox"]');
     const mobileSavedLink = mobileNav!.querySelector('a[href="/saved"]');
 
-    expect(mobileUnreadLink?.getAttribute('aria-label')).toBeNull();
+    expect(mobileNav!.querySelector('a[href="/inbox"]')).toBeNull();
     expect(mobileSavedLink?.getAttribute('aria-label')).toBeNull();
 
-    expect(
-      mobileNav!.querySelector('[data-mobile-nav-badge="/inbox"]'),
-    ).toBeNull();
     expect(
       mobileNav!.querySelector('[data-mobile-nav-badge="/saved"]'),
     ).toBeNull();

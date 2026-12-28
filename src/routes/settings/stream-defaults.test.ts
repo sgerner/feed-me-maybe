@@ -177,7 +177,6 @@ describe('global stream sort and unread defaults', () => {
     const { applySettingsMutation, getGlobalStreamDefaults } =
       await import('#lib/server/settings.ts');
     const { load: rootLoad } = await import('../+page.server');
-    const { load: inboxLoad } = await import('../inbox/+page.server');
     const { load: feedLoad } = await import('../feeds/[id]/+page.server');
 
     const now = 1_700_000_000_000;
@@ -242,16 +241,6 @@ describe('global stream sort and unread defaults', () => {
       'art-older-high-rank',
     ]);
 
-    const bareInbox = (await inboxLoad({
-      locals: { sessionId: 'sess-1' },
-      url: new URL('http://localhost/inbox'),
-    } as never)) as { sort: string; articles: Array<{ id: string }> };
-    expect(bareInbox.sort).toBe('newest');
-    expect(bareInbox.articles.map((a) => a.id)).toEqual([
-      'art-newer-low-rank',
-      'art-older-high-rank',
-    ]);
-
     const bareFeed = (await feedLoad({
       locals: { sessionId: 'sess-1' },
       params: { id: feedId },
@@ -269,16 +258,6 @@ describe('global stream sort and unread defaults', () => {
     ]);
 
     // Explicit ?sort=ranked and ?unread=0 override saved defaults for that visit without mutating app_settings
-    const rankedInbox = (await inboxLoad({
-      locals: { sessionId: 'sess-1' },
-      url: new URL('http://localhost/inbox?sort=ranked'),
-    } as never)) as { sort: string; articles: Array<{ id: string }> };
-    expect(rankedInbox.sort).toBe('ranked');
-    expect(rankedInbox.articles.map((a) => a.id)).toEqual([
-      'art-older-high-rank',
-      'art-newer-low-rank',
-    ]);
-
     const allFeedRanked = (await feedLoad({
       locals: { sessionId: 'sess-1' },
       params: { id: feedId },

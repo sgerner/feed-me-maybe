@@ -109,11 +109,11 @@ describe('stream-aware reader server neighbors', () => {
     setAiScore('inbox-2', 0.5);
     setAiScore('inbox-3', 0.05);
 
-    // First open of `inbox-2` from `/inbox`: neighbors skip `inbox-read` and span feeds A and B
+    // First open of `inbox-2` from `/`: neighbors include `inbox-read` and span feeds A and B
     const firstLoad = (await load({
       params: { id: 'inbox-2' },
       locals: { sessionId: 'sess' },
-      url: new URL('http://localhost/articles/inbox-2?mode=app&from=%2Finbox'),
+      url: new URL('http://localhost/articles/inbox-2?mode=app&from=%2F'),
     } as never)) as {
       article: { read: number };
       neighbors: { previous: string | null; next: string | null };
@@ -121,29 +121,29 @@ describe('stream-aware reader server neighbors', () => {
     };
 
     expect(firstLoad.article.read).toBe(1);
-    expect(firstLoad.returnPath).toBe('/inbox');
+    expect(firstLoad.returnPath).toBe('/');
     expect(firstLoad.neighbors).toEqual({
-      previous: 'inbox-1',
+      previous: 'inbox-read',
       next: 'inbox-3',
     });
 
-    // Reloading `inbox-2` while it is now already `read = 1` still keeps its `/inbox` neighbors
+    // Reloading `inbox-2` while it is now already `read = 1` still keeps its `/` neighbors
     const reloaded = (await load({
       params: { id: 'inbox-2' },
       locals: { sessionId: 'sess' },
-      url: new URL('http://localhost/articles/inbox-2?mode=app&from=%2Finbox'),
+      url: new URL('http://localhost/articles/inbox-2?mode=app&from=%2F'),
     } as never)) as {
       neighbors: { previous: string | null; next: string | null };
       returnPath: string;
     };
 
-    expect(reloaded.returnPath).toBe('/inbox');
+    expect(reloaded.returnPath).toBe('/');
     expect(reloaded.neighbors).toEqual({
-      previous: 'inbox-1',
+      previous: 'inbox-read',
       next: 'inbox-3',
     });
 
-    // With `hide_on_open = true`, opening `inbox-1` resolves `next: 'inbox-3'` BEFORE hiding `inbox-1`
+    // With `hide_on_open = true`, opening `inbox-1` resolves `next: 'inbox-read'` BEFORE hiding `inbox-1`
     db.prepare(
       'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
     ).run('hide_on_open', 'true', now);
@@ -151,7 +151,7 @@ describe('stream-aware reader server neighbors', () => {
     const hiddenOnOpenLoad = (await load({
       params: { id: 'inbox-1' },
       locals: { sessionId: 'sess' },
-      url: new URL('http://localhost/articles/inbox-1?mode=app&from=%2Finbox'),
+      url: new URL('http://localhost/articles/inbox-1?mode=app&from=%2F'),
     } as never)) as {
       article: { hidden: number; read: number };
       neighbors: { previous: string | null; next: string | null };
@@ -161,7 +161,7 @@ describe('stream-aware reader server neighbors', () => {
     expect(hiddenOnOpenLoad.article.hidden).toBe(1);
     expect(hiddenOnOpenLoad.neighbors).toEqual({
       previous: null,
-      next: 'inbox-3',
+      next: 'inbox-read',
     });
   });
 
@@ -2001,8 +2001,6 @@ describe('stream-aware reader server neighbors', () => {
     });
 
     for (const unreadOrigin of [
-      '/inbox?sort=newest',
-      '/inbox',
       `/feeds/${feedId}?unread=1&sort=newest`,
       `/feeds/${feedId}?unread=1`,
       '/search?q=is%3Aunread+unread&sort=recent',
@@ -2039,8 +2037,6 @@ describe('stream-aware reader server neighbors', () => {
     expect(undoUnread.restoredArticleIds).toEqual(['pre-read-undo']);
 
     for (const unreadOrigin of [
-      '/inbox?sort=newest',
-      '/inbox',
       `/feeds/${feedId}?unread=1&sort=newest`,
       `/feeds/${feedId}?unread=1`,
       '/search?q=is%3Aunread&sort=recent',
@@ -2827,12 +2823,12 @@ describe('stream-aware reader server neighbors', () => {
         }
       }
 
-      // 1. Initial SSR open of `rel-mid` from `/inbox`: resolves neighbors BEFORE marking read (+2 bonus)
+      // 1. Initial SSR open of `rel-mid` from `/`: resolves neighbors BEFORE marking read (+2 bonus)
       const initialInboxOpen = (await load({
         params: { id: 'rel-mid' },
         locals: { sessionId: 'sess' },
         isDataRequest: false,
-        url: new URL('http://localhost/articles/rel-mid?from=%2Finbox'),
+        url: new URL('http://localhost/articles/rel-mid?from=%2F'),
       } as never)) as {
         neighbors: { previous: string | null; next: string | null };
       };
@@ -2857,11 +2853,11 @@ describe('stream-aware reader server neighbors', () => {
           .get(),
       ).toBeNull();
 
-      // 2. Reloads & mode switches (`?mode=iframe`, `?mode=app`) across `/inbox`, `/`, and `/today`
+      // 2. Reloads & mode switches (`?mode=iframe`, `?mode=app`) across `/` and `/today`
       //    all preserve `{ previous: 'rel-prev', next: 'rel-next' }` without pointing `next` backward to `rel-prev`!
       for (const reloadUrl of [
-        'http://localhost/articles/rel-mid?from=%2Finbox',
-        'http://localhost/articles/rel-mid?mode=iframe&from=%2Finbox',
+        'http://localhost/articles/rel-mid?from=%2F',
+        'http://localhost/articles/rel-mid?mode=iframe&from=%2F',
         'http://localhost/articles/rel-mid?mode=app&from=%2F',
         'http://localhost/articles/rel-mid?mode=iframe&from=%2Ftoday',
       ]) {

@@ -49,7 +49,6 @@ import TokensPage from '../../settings/tokens/+page.svelte';
 import SavedPage from '../../saved/+page.svelte';
 import SearchPage from '../../search/+page.svelte';
 import HomePage from '../../+page.svelte';
-import InboxPage from '../../inbox/+page.svelte';
 import DigestPage from '../../digest/+page.svelte';
 
 function renderDom(component: any, props: Record<string, unknown> = {}) {
@@ -398,30 +397,6 @@ describe('/api/tokens CRUD, /settings/tokens server load, and UI syndication vie
         .querySelector('[data-get-category-feed-url]')
         ?.getAttribute('href'),
     ).toBe('/settings/tokens?stream=category&category=Systems&sort=oldest');
-
-    mockPage.url = new URL(
-      'http://localhost/inbox?category=Systems&sort=ranked',
-    );
-    const inboxCategoryDoc = renderDom(InboxPage, {
-      data: {
-        category: 'Systems',
-        sort: 'ranked',
-        articles: [],
-        totalPages: 1,
-        totalArticles: 0,
-        initialHasMore: false,
-        nextCursor: null,
-        snapshotAt: 1_710_000_000_000,
-      },
-    });
-    assertAllVisibleLabelsMatchAccessibleNames(inboxCategoryDoc);
-    expect(
-      inboxCategoryDoc
-        .querySelector('[data-get-category-feed-url]')
-        ?.getAttribute('href'),
-    ).toBe(
-      '/settings/tokens?stream=category&category=Systems&unread=1&sort=ranked',
-    );
 
     // Briefing (/digest) renders Get feed URL link carrying days and category
     mockPage.url = new URL('http://localhost/digest?days=14&category=Systems');

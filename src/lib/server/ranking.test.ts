@@ -104,7 +104,6 @@ describe('ranking recency boost for undated articles', () => {
     } = await import('./ranking');
     const { ARTICLE_SORT_OPTIONS, parseArticleSort } =
       await import('#lib/constants/article-sort.ts');
-    const { load: loadInbox } = await import('../../routes/inbox/+page.server');
     const { GET: getOfflineArticles } =
       await import('../../routes/api/offline/articles/+server');
 
@@ -174,12 +173,6 @@ describe('ranking recency boost for undated articles', () => {
       'ranked',
     ) as Array<{ id: string }>;
     expect(byIds.map((row) => row.id)).toEqual(expectedOrder);
-
-    const inboxData = (await loadInbox({
-      locals: { sessionId: 'sess' },
-      url: new URL('http://localhost/inbox?category=Tech'),
-    } as never)) as { articles: Array<{ id: string }> };
-    expect(inboxData.articles.map((row) => row.id)).toEqual(expectedOrder);
 
     const offlineRes = await getOfflineArticles({
       locals: { sessionId: 'sess' },

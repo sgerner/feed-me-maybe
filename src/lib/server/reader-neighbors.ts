@@ -1276,7 +1276,7 @@ export function resolveStreamNeighbors(
   const fromUrl = new URL(validFrom, INTERNAL_ORIGIN);
   const pathname = fromUrl.pathname;
 
-  if (pathname === '/' || pathname === '/today' || pathname === '/inbox') {
+  if (pathname === '/' || pathname === '/today') {
     const rawSort = fromUrl.searchParams.get('sort');
     const fallbackSort =
       rawSort === null
@@ -1287,7 +1287,7 @@ export function resolveStreamNeighbors(
       neighbors: queryGlobalStreamNeighbors(db, article.id, {
         category: normalizeCategory(fromUrl.searchParams.get('category')),
         sort: parseArticleSort(rawSort, fallbackSort),
-        unreadOnly: pathname === '/inbox',
+        unreadOnly: false,
       }),
     };
   }

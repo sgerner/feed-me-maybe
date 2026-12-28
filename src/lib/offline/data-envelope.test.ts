@@ -44,9 +44,8 @@ function makeCachedArticle(
 describe('offline data-envelope synthesis', () => {
   it('validates offline return paths and rejects unsafe or disallowed destinations', () => {
     expect(validateOfflineReturnPath(null)).toBe('/');
-    expect(validateOfflineReturnPath('/inbox?sort=newest')).toBe(
-      '/inbox?sort=newest',
-    );
+    expect(validateOfflineReturnPath('/?sort=newest')).toBe('/?sort=newest');
+    expect(validateOfflineReturnPath('/inbox?sort=newest')).toBe('/');
     expect(validateOfflineReturnPath('/feeds/feed%20alpha?unread=1')).toBe(
       '/feeds/feed%20alpha?unread=1',
     );
@@ -224,7 +223,7 @@ describe('offline data-envelope synthesis', () => {
 
     const streamDefaultsEnvelope = buildOfflineDataEnvelope(
       new URL(
-        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
       ),
       {
         userId: 'reader',
@@ -393,7 +392,7 @@ describe('offline data-envelope synthesis', () => {
 
     const articleEnvelope = buildOfflineDataEnvelope(
       new URL(
-        'https://reader.example.com/articles/art-1/__data.json?from=%2Finbox%3Fsort%3Dnewest&mode=archive',
+        'https://reader.example.com/articles/art-1/__data.json?from=%2F%3Fsort%3Dnewest&mode=archive',
       ),
       { cachedArticle: makeCachedArticle({ id: 'art-1' }) },
     );
@@ -403,7 +402,7 @@ describe('offline data-envelope synthesis', () => {
     ).toMatchObject({
       effectiveMode: 'app',
       neighbors: { previous: null, next: null },
-      returnPath: '/inbox?sort=newest',
+      returnPath: '/?sort=newest',
       archiveFailed: true,
       markedReadOnOpen: false,
       crawlStatus: 'idle',

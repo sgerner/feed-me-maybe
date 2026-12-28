@@ -3578,7 +3578,6 @@
 
   const G_CHORD_ACTIONS: Record<string, GChordAction> = {
     a: { type: 'route', href: '/' },
-    u: { type: 'route', href: '/inbox' },
     b: { type: 'route', href: '/saved' },
     h: { type: 'route', href: '/history' },
     d: { type: 'route', href: '/digest' },
@@ -3754,7 +3753,6 @@
 
   const navItems = [
     { href: '/', label: 'All' },
-    { href: '/inbox', label: 'Unread' },
     { href: '/search', label: 'Search' },
     { href: '/saved', label: 'Saved' },
     { href: '/snoozed', label: 'Snoozed' },
@@ -3765,7 +3763,7 @@
   ];
 
   const mobileCoreItems = navItems.filter((item) =>
-    ['/', '/inbox', '/search', '/saved'].includes(item.href),
+    ['/', '/search', '/saved'].includes(item.href),
   );
   const isArticleView = $derived(isActiveArticleReaderPage(page));
   const desktopSidebarCollapsed = $derived(
@@ -3884,7 +3882,7 @@
   ): boolean {
     const path = page.url.pathname;
     if (
-      (href === '/' || href === '/inbox') &&
+      href === '/' &&
       !options.allowCategoryScope &&
       page.url.searchParams.has('category')
     ) {
@@ -4498,22 +4496,6 @@
         d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"
       />
     </svg>
-  {:else if href === '/inbox'}
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      width="18"
-      height="18"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="2"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-    >
-      <path d="M4 4h16v14H4z" /><path d="M4 14h4l2 3h4l2-3h4" /><path
-        d="M8 8h8"
-      />
-    </svg>
   {:else if href === '/search'}
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -4988,7 +4970,6 @@
                       {@const folderPanelId = `sidebar-folder-panel-${groupIndex}`}
                       {@const isCategoryStreamActive =
                         (page.url.pathname === '/' ||
-                          page.url.pathname === '/inbox' ||
                           page.url.pathname === '/digest') &&
                         activeCategoryParam === group.category}
                       <div
@@ -5039,7 +5020,7 @@
                                 : '')}
                             href={buildCategoryStreamHref(
                               group.category,
-                              page.url.pathname === '/inbox',
+                              false,
                               activeArticleSort,
                               defaultArticleSort,
                             )}
@@ -5088,28 +5069,6 @@
                                   : undefined}
                               >
                                 All
-                              </a>
-                              <a
-                                class={'nav-folder-pill' +
-                                  (isFolderOpen &&
-                                  page.url.pathname === '/inbox' &&
-                                  activeCategoryParam === group.category
-                                    ? ' nav-folder-pill-active'
-                                    : '')}
-                                href={buildCategoryStreamHref(
-                                  group.category,
-                                  true,
-                                  activeArticleSort,
-                                  defaultArticleSort,
-                                )}
-                                data-sveltekit-preload-data
-                                aria-current={isFolderOpen &&
-                                page.url.pathname === '/inbox' &&
-                                activeCategoryParam === group.category
-                                  ? 'page'
-                                  : undefined}
-                              >
-                                Unread
                               </a>
                               <a
                                 class={'nav-folder-pill' +

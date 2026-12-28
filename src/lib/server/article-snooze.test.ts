@@ -229,8 +229,6 @@ describe('per-article preset snooze (articles.snoozed_until)', () => {
 
   it('hides snoozed articles from / and /inbox, keeps /saved and /articles/[id] accessible, resurfaces on expiry, and sorts /snoozed', async () => {
     const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
-    const { load: loadInbox } =
-      await import('../../routes/inbox/+page.server.ts');
     const { load: loadSaved } =
       await import('../../routes/saved/+page.server.ts');
     const { load: loadSnoozed } =
@@ -311,18 +309,7 @@ describe('per-article preset snooze (articles.snoozed_until)', () => {
     expect(globalIds).not.toContain(snoozedSoonId);
     expect(globalIds).not.toContain(snoozedLaterId);
 
-    // 2. /inbox excludes active snoozes and includes expired snoozes
-    const inboxData = (await loadInbox({
-      locals: { sessionId: 'sess-test' },
-      url: new URL('http://localhost/inbox'),
-    } as never)) as { articles: Array<{ id: string }> };
-    const inboxIds = inboxData.articles.map((a) => a.id);
-    expect(inboxIds).toContain(activeId);
-    expect(inboxIds).toContain(expiredId);
-    expect(inboxIds).not.toContain(snoozedSoonId);
-    expect(inboxIds).not.toContain(snoozedLaterId);
-
-    // 3. /saved still shows saved articles even while snoozed
+    // 2. /saved still shows saved articles even while snoozed
     const savedData = (await loadSaved({
       locals: { sessionId: 'sess-test' },
       url: new URL('http://localhost/saved'),

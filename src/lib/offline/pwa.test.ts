@@ -197,7 +197,7 @@ describe('offline PWA contract', () => {
     expect(offlinePage).toContain('<script src="/offline.js"></script>');
     expect(offlinePage).not.toContain('openDatabase');
     expect(offlinePage).toContain('<a href="/">All</a>');
-    expect(offlinePage).toContain('<a href="/inbox">Unread</a>');
+    expect(offlinePage).not.toContain('<a href="/inbox">Unread</a>');
     expect(offlinePage).toContain('<a href="/history">History</a>');
     expect(offlinePage).toContain('<a href="/search">Search</a>');
     expect(offlinePage).toContain('<a href="/saved">Saved</a>');
@@ -1238,14 +1238,30 @@ describe('offline PWA contract', () => {
       expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
     });
 
-    it('restores neighbor link or empty-state focus when filtering removes stories on /inbox, /saved, and /recovery', async () => {
-      // 1. /inbox: first-card removal -> next card link, last-card removal -> preceding card link, final card -> empty <p tabindex="-1">
+    it('restores neighbor link or empty-state focus when filtering removes stories on /feeds/[id]?unread=1, /saved, and /recovery', async () => {
+      // 1. /feeds/feed-1?unread=1: first-card removal -> next card link, last-card removal -> preceding card link, final card -> empty <p tabindex="-1">
       const inboxEnv = await bootOfflinePage({
-        pathname: '/inbox',
+        pathname: '/feeds/feed-1',
+        search: '?unread=1',
         articles: [
-          { id: 'in-1', title: 'Inbox First', offline_rank_score: 30 },
-          { id: 'in-2', title: 'Inbox Middle', offline_rank_score: 20 },
-          { id: 'in-3', title: 'Inbox Last', offline_rank_score: 10 },
+          {
+            id: 'in-1',
+            feed_id: 'feed-1',
+            title: 'Inbox First',
+            offline_rank_score: 30,
+          },
+          {
+            id: 'in-2',
+            feed_id: 'feed-1',
+            title: 'Inbox Middle',
+            offline_rank_score: 20,
+          },
+          {
+            id: 'in-3',
+            feed_id: 'feed-1',
+            title: 'Inbox Last',
+            offline_rank_score: 10,
+          },
         ],
       });
 
@@ -3996,8 +4012,8 @@ describe('offline PWA contract', () => {
       expect(postedBodies).toHaveLength(3);
     });
     it('updates category headings, respects sort=newest/oldest, and filters /feeds/[id]?unread=1 in static/offline.js', async () => {
-      const catInboxEnv = await bootOfflinePage({
-        pathname: '/inbox',
+      const catEnv = await bootOfflinePage({
+        pathname: '/',
         search: '?category=Systems&sort=newest',
         articles: [
           {
@@ -4026,12 +4042,12 @@ describe('offline PWA contract', () => {
           },
         ],
       });
-      expect(catInboxEnv.heading.textContent).toBe('Systems inbox');
+      expect(catEnv.heading.textContent).toBe('Systems');
       expect(
-        Array.from(catInboxEnv.results.querySelectorAll('article')).map((el) =>
+        Array.from(catEnv.results.querySelectorAll('article')).map((el) =>
           el.getAttribute('data-article-id'),
         ),
-      ).toEqual(['sys-newer', 'sys-older']);
+      ).toEqual(['sys-read', 'sys-newer', 'sys-older']);
 
       const feedUnreadEnv = await bootOfflinePage({
         pathname: '/feeds/feed-1',
@@ -4114,17 +4130,6 @@ describe('offline PWA contract', () => {
         ),
       ).toEqual(['vis-unread']);
 
-      // Unscoped /inbox excludes globally hidden feeds
-      const unscopedInbox = await bootOfflinePage({
-        pathname: '/inbox',
-        articles: sharedArticles,
-      });
-      expect(
-        Array.from(unscopedInbox.results.querySelectorAll('article')).map(
-          (el) => el.getAttribute('data-article-id'),
-        ),
-      ).toEqual(['vis-unread']);
-
       // Category-scoped /?category=Systems shows globally hidden feeds and sorts unread before read
       const categoryAll = await bootOfflinePage({
         pathname: '/',
@@ -4136,18 +4141,6 @@ describe('offline PWA contract', () => {
           el.getAttribute('data-article-id'),
         ),
       ).toEqual(['hg-unread', 'vis-unread', 'hg-numeric-read']);
-
-      // Category-scoped /inbox?category=Systems includes unread from globally hidden feeds
-      const categoryInbox = await bootOfflinePage({
-        pathname: '/inbox',
-        search: '?category=Systems',
-        articles: sharedArticles,
-      });
-      expect(
-        Array.from(categoryInbox.results.querySelectorAll('article')).map(
-          (el) => el.getAttribute('data-article-id'),
-        ),
-      ).toEqual(['hg-unread', 'vis-unread']);
 
       // Unscoped reader neighbor pool excludes globally hidden feeds
       const readerEnv = await bootOfflinePage({
@@ -4192,7 +4185,7 @@ describe('offline PWA contract', () => {
         Array.from(notice?.querySelectorAll('a') ?? []).map((a) =>
           a.getAttribute('href'),
         ),
-      ).toEqual(['/', '/inbox', '/saved', '/digest', '/history']);
+      ).toEqual(['/', '/saved', '/digest', '/history']);
 
       const xssSearch =
         '?share_url=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E&share_title=Untrusted';
@@ -4239,7 +4232,7 @@ describe('offline PWA contract', () => {
         Array.from(notice?.querySelectorAll('a') ?? []).map((a) =>
           a.getAttribute('href'),
         ),
-      ).toEqual(['/', '/inbox', '/saved', '/digest', '/history']);
+      ).toEqual(['/', '/saved', '/digest', '/history']);
     });
 
     it('renders an offline notice card on /snoozed instead of falling through to the main stream and excludes actively snoozed articles from offline streams', async () => {
@@ -4270,7 +4263,7 @@ describe('offline PWA contract', () => {
         Array.from(notice?.querySelectorAll('a') ?? []).map((a) =>
           a.getAttribute('href'),
         ),
-      ).toEqual(['/', '/inbox', '/saved', '/digest', '/history']);
+      ).toEqual(['/', '/saved', '/digest', '/history']);
 
       const streamEnv = await bootOfflinePage({
         pathname: '/',
@@ -4621,7 +4614,7 @@ describe('offline PWA contract', () => {
 
       expect(swSource).toContain("matchPrecache('/offline')");
       expect(viteConfig).toMatch(
-        /export const OFFLINE_SHELL_ROUTES = \[\s*'\/',\s*'\/inbox',\s*'\/saved',\s*'\/search',\s*'\/history',\s*'\/digest',\s*'\/recovery',\s*'\/feeds',\s*'\/feeds\/\[id\]',\s*'\/articles\/\[id\]',\s*\] as const;/,
+        /export const OFFLINE_SHELL_ROUTES = \[\s*'\/',\s*'\/saved',\s*'\/search',\s*'\/history',\s*'\/digest',\s*'\/recovery',\s*'\/feeds',\s*'\/feeds\/\[id\]',\s*'\/articles\/\[id\]',\s*\] as const;/,
       );
       expect(viteConfig).toMatch(
         /const OFFLINE_STATIC_URLS = \[\s*'offline',\s*'offline\.js',\s*'brand-mark\.svg',\s*'favicon-32x32\.png',\s*'favicon-16x16\.png',\s*'favicon\.ico',\s*\] as const;/,
@@ -9614,23 +9607,23 @@ describe('offline PWA contract', () => {
       const buildFallback = (url: URL, scope: string) =>
         buildOfflineDataEnvelope(url, { scope });
 
-      const inboxJson = buildFallback(
+      const homeJson = buildFallback(
         new URL(
-          'http://localhost/inbox/__data.json?category=Systems&sort=newest&x-sveltekit-invalidated=11',
+          'http://localhost/__data.json?category=Systems&sort=newest&x-sveltekit-invalidated=11',
         ),
         'user-42',
       );
-      expect(inboxJson).not.toBeNull();
-      const inboxLayout = unflatten(
-        inboxJson!.nodes[0]!.data as unknown[],
+      expect(homeJson).not.toBeNull();
+      const homeLayout = unflatten(
+        homeJson!.nodes[0]!.data as unknown[],
       ) as Record<string, unknown>;
-      expect(inboxLayout).toMatchObject({
+      expect(homeLayout).toMatchObject({
         offlineFallback: true,
         userId: 'user-42',
         feeds: [],
       });
-      expect('sessionId' in inboxLayout).toBe(false);
-      expect(unflatten(inboxJson!.nodes[1]!.data as unknown[])).toEqual({
+      expect('sessionId' in homeLayout).toBe(false);
+      expect(unflatten(homeJson!.nodes[1]!.data as unknown[])).toEqual({
         category: 'Systems',
         sort: 'newest',
         articles: [],
@@ -9909,10 +9902,6 @@ describe('offline PWA contract', () => {
         { key: 'default-feed-filter:admin', value: 'unread' },
       ];
 
-      expect(await runOfflineView('/inbox', '', savedMeta)).toEqual([
-        'Newer Chronological Story',
-        'Older High Ranked Story',
-      ]);
       expect(await runOfflineView('/feeds/feed-1', '', savedMeta)).toEqual([
         'Newer Chronological Story',
         'Older High Ranked Story',

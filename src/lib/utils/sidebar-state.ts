@@ -299,9 +299,7 @@ function isFeedStreamPathname(pathname: string): boolean {
 }
 
 export function isArticleStreamPathname(pathname: string): boolean {
-  return (
-    pathname === '/' || pathname === '/inbox' || isFeedStreamPathname(pathname)
-  );
+  return pathname === '/' || isFeedStreamPathname(pathname);
 }
 
 export function getReaderFocusMode(): boolean {
@@ -481,8 +479,6 @@ export function withPreservedArticleSort(
   const isStreamTarget =
     baseHref === '/' ||
     baseHref.startsWith('/?') ||
-    baseHref === '/inbox' ||
-    baseHref.startsWith('/inbox?') ||
     baseHref.startsWith('/feeds/');
   if (!isStreamTarget) return baseHref;
 
@@ -502,7 +498,6 @@ export function isUnreadStreamContext(
   url: Pick<UrlLike, 'pathname' | 'searchParams'>,
   defaultFeedFilter: FeedStreamFilter = 'all',
 ): boolean {
-  if (url.pathname === '/inbox') return true;
   if (isFeedStreamPathname(url.pathname)) {
     return resolveFeedUnreadOnly(
       url.searchParams.get('unread'),
@@ -552,7 +547,7 @@ export function buildFeedStreamHref(
 
 export function buildCategoryStreamHref(
   category: string,
-  unreadOnly: boolean,
+  _unreadOnly = false,
   sort: ArticleStreamSort = 'ranked',
   defaultSort: ArticleStreamSort = 'ranked',
 ): string {
@@ -566,9 +561,8 @@ export function buildCategoryStreamHref(
   if (normalizedSort !== normalizedDefault) {
     params.set('sort', normalizedSort);
   }
-  const pathname = unreadOnly ? '/inbox' : '/';
   const query = params.toString();
-  return query ? `${pathname}?${query}` : pathname;
+  return query ? `/?${query}` : '/';
 }
 
 export function getUnreadToggleHref(
@@ -578,21 +572,7 @@ export function getUnreadToggleHref(
     defaultFeedFilter?: FeedStreamFilter;
   } = {},
 ): string | null {
-  const defaultSort = isArticleSort(options.defaultSort)
-    ? options.defaultSort
-    : 'ranked';
   const defaultFeedFilter = parseFeedFilter(options.defaultFeedFilter, 'all');
-
-  if (url.pathname === '/' || url.pathname === '/inbox') {
-    const category = normalizeCategory(url.searchParams.get('category'));
-    const sort = getActiveArticleSort(url, { defaultSort });
-    return buildCategoryStreamHref(
-      category,
-      url.pathname !== '/inbox',
-      sort,
-      defaultSort,
-    );
-  }
 
   const isSaved = url.pathname === '/saved';
   if (isSaved || isFeedStreamPathname(url.pathname)) {
@@ -715,11 +695,6 @@ export function buildScopedSearchHref(
     return '/search';
   }
 
-  if (pathname === '/inbox') {
-    const category = normalizeCategory(url.searchParams.get('category') || '');
-    return buildCategorySearchHref(category, true);
-  }
-
   if (pathname === '/saved') {
     const q = hasExplicitUnread ? 'is:saved is:unread' : 'is:saved';
     const params = new URLSearchParams({ q });
@@ -765,11 +740,6 @@ export function describeSearchReturnTarget(
   if (pathname === '/') {
     const category = normalizeCategory(url.searchParams.get('category') || '');
     return { href, label: category || 'All Articles' };
-  }
-
-  if (pathname === '/inbox') {
-    const category = normalizeCategory(url.searchParams.get('category') || '');
-    return { href, label: category ? `${category} inbox` : 'Inbox' };
   }
 
   if (pathname === '/saved') {
