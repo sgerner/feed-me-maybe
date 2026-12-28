@@ -97,4 +97,66 @@ describe('ArticleSortPills 401 session-expiry recovery', () => {
     expect(toasts.some((t) => t.message === 'Unauthorized')).toBe(false);
     expect(navMocks.refreshAll).not.toHaveBeenCalled();
   });
+
+  it('invokes custom onSaveDefault without calling /api/settings, hides Save as default, and handles 401', async () => {
+    const onSaveDefault = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      message: 'Session expired — sign in to save feed default sort.',
+    });
+
+    mounted = mount(ArticleSortPills, {
+      target: env.container,
+      props: {
+        sort: 'oldest',
+        defaultSort: 'ranked',
+        enableSaveDefault: true,
+        onSaveDefault,
+      },
+    });
+    flushSync();
+
+    const saveBtn = env.container.querySelector<HTMLButtonElement>(
+      '[data-save-stream-default]',
+    );
+    expect(saveBtn).not.toBeNull();
+
+    saveBtn!.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(isSessionExpired()).toBe(true);
+    });
+    await tick();
+
+    expect(onSaveDefault).toHaveBeenCalledWith('oldest');
+    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(navMocks.refreshAll).not.toHaveBeenCalled();
+    expect(getToasts().some((t) => t.message.includes('Session expired'))).toBe(
+      true,
+    );
+
+    // Clear session expired and succeed on retry
+    clearSessionExpired();
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+    onSaveDefault.mockResolvedValueOnce({
+      ok: true,
+      defaultSort: 'oldest',
+    });
+
+    saveBtn!.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelector('[data-save-stream-default]'),
+      ).toBeNull();
+    });
+
+    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(getToasts().some((t) => t.message === 'Saved as default')).toBe(
+      true,
+    );
+  });
 });

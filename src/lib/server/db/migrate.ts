@@ -2679,6 +2679,13 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 260,
+    name: 'feed_default_sort',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'default_sort', 'TEXT');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

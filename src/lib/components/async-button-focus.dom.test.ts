@@ -4971,6 +4971,50 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       expect(document.activeElement).not.toBe(document.body);
     });
 
+    it('preserves focus during per-feed onSaveDefault save and hands off focus to active sort pill on success', async () => {
+      const saveDeferred = createDeferred<{
+        ok: boolean;
+        defaultSort?: 'oldest';
+      }>();
+      const onSaveDefault = vi.fn().mockReturnValueOnce(saveDeferred.promise);
+
+      const target = mountComponent(ArticleSortPillsClient, {
+        sort: 'oldest',
+        defaultSort: 'ranked',
+        enableSaveDefault: true,
+        onSaveDefault,
+      });
+      await flushUi();
+
+      const saveBtn = target.querySelector(
+        '[data-save-stream-default]',
+      ) as HTMLButtonElement;
+      const activeSortPill = target.querySelector(
+        'button[aria-pressed="true"]',
+      ) as HTMLButtonElement;
+      expect(saveBtn).not.toBeNull();
+      expect(activeSortPill).not.toBeNull();
+
+      saveBtn.focus();
+      expect(document.activeElement).toBe(saveBtn);
+
+      saveBtn.click();
+      await flushUi();
+
+      expect(onSaveDefault).toHaveBeenCalledWith('oldest');
+      expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(saveBtn);
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(saveBtn.getAttribute('aria-busy')).toBe('true');
+
+      saveDeferred.resolve({ ok: true, defaultSort: 'oldest' });
+      await flushUi();
+
+      expect(saveBtn.isConnected).toBe(false);
+      expect(document.activeElement).toBe(activeSortPill);
+      expect(document.activeElement).not.toBe(document.body);
+    });
+
     it('moves interim focus to summarizeArticleButtonEl when activating Retry or Regenerate in the article reader', async () => {
       mocks.page.url = new URL('http://localhost/articles/art-focus-1');
       const target = mountComponent(ArticleReaderPageClient, {

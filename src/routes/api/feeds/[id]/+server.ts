@@ -8,6 +8,7 @@ import {
 } from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
+import { isArticleSort } from '#lib/constants/article-sort.ts';
 import { isDedupStrategy } from '#lib/constants/dedup-strategies.ts';
 import {
   cancelActiveFetchLogsForFeeds,
@@ -797,6 +798,21 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     updates.push('open_mode = ?');
     values.push(body.open_mode);
+  }
+
+  if (body.default_sort !== undefined) {
+    if (body.default_sort === null || body.default_sort === '') {
+      updates.push('default_sort = ?');
+      values.push(null);
+    } else if (!isArticleSort(body.default_sort)) {
+      return Response.json(
+        { error: 'Invalid default sort', field: 'default_sort' },
+        { status: 400 },
+      );
+    } else {
+      updates.push('default_sort = ?');
+      values.push(body.default_sort);
+    }
   }
 
   if (body.dedup_strategy !== undefined) {
