@@ -172,10 +172,12 @@ const NON_MASTODON_HANDLE_HOSTS = new Set([
   'codeberg.org',
   'github.com',
   'gitlab.com',
+  'hnrss.org',
   'lobste.rs',
   'medium.com',
   'news.ycombinator.com',
   'npmjs.com',
+  'podcasts.apple.com',
   'reddit.com',
   'substack.com',
   'threads.net',
@@ -417,6 +419,43 @@ function extractLobstersUserSlug(segment: string): string | null {
   return decoded;
 }
 
+function extractLobstersTildeUserSlug(segment: string): string | null {
+  const decoded = safeDecodePathSegment(segment);
+  if (!decoded || !decoded.startsWith('~')) return null;
+  const user = decoded.slice(1);
+  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(user)) {
+    return null;
+  }
+  return user;
+}
+
+function extractLemmyActorSlug(segment: string): string | null {
+  const decoded = safeDecodePathSegment(segment);
+  if (!decoded) return null;
+  const parts = decoded.split('@');
+  if (parts.length > 2) return null;
+  const [localName, rawDomain] = parts;
+  if (
+    localName === '.' ||
+    localName === '..' ||
+    !/^[a-z0-9_][a-z0-9_.-]*$/i.test(localName)
+  ) {
+    return null;
+  }
+  if (rawDomain === undefined) {
+    return localName;
+  }
+  const domain = rawDomain.toLowerCase();
+  if (
+    !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(
+      domain,
+    )
+  ) {
+    return null;
+  }
+  return `${localName}@${domain}`;
+}
+
 function safeDecodePathSegment(segment: string): string | null {
   try {
     const decoded = decodeURIComponent(segment).trim();
@@ -646,7 +685,6 @@ export function inferStreamLabelFromFeedUrl(url: string): string | undefined {
       const first = segments[0].toLowerCase();
       if (first === 'rss') return 'Front page';
       if (first === 'newest.rss') return 'Newest';
-      if (first === 'active.rss') return 'Active';
     }
     if (segments.length === 2 && segments[1].toLowerCase().endsWith('.rss')) {
       const prefix = segments[0].toLowerCase();
@@ -657,8 +695,10 @@ export function inferStreamLabelFromFeedUrl(url: string): string | undefined {
       if (prefix === 'domains' && extractLobstersDomainSlug(rawSlug) !== null) {
         return 'Domain';
       }
-      if (prefix === 'u' && extractLobstersUserSlug(rawSlug) !== null) {
-        return 'User';
+      if (extractLobstersTildeUserSlug(segments[0]) !== null) {
+        const leaf = segments[1].toLowerCase();
+        if (leaf === 'stories.rss') return 'User stories';
+        if (leaf === 'comments.rss') return 'User comments';
       }
     }
     return undefined;
@@ -685,19 +725,18 @@ export function inferStreamLabelFromFeedUrl(url: string): string | undefined {
   }
 
   if (!isNonLemmyHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
     if (
-      /^\/feeds\/c\/[a-z0-9_][a-z0-9_.-]*(?:@[a-z0-9.-]+)?\.xml$/i.test(
-        parsed.pathname,
-      )
+      segments.length === 3 &&
+      segments[0].toLowerCase() === 'feeds' &&
+      segments[2].toLowerCase().endsWith('.xml')
     ) {
-      return 'Community';
-    }
-    if (
-      /^\/feeds\/u\/[a-z0-9_][a-z0-9_.-]*(?:@[a-z0-9.-]+)?\.xml$/i.test(
-        parsed.pathname,
-      )
-    ) {
-      return 'User';
+      const kind = segments[1].toLowerCase();
+      const rawActor = segments[2].slice(0, -4);
+      if (extractLemmyActorSlug(rawActor) !== null) {
+        if (kind === 'c') return 'Community';
+        if (kind === 'u') return 'User';
+      }
     }
   }
 
@@ -1666,9 +1705,31 @@ function buildArxivSpecs(parsed: URL): SynthesizedSpec[] | null {
   ];
 }
 
+function buildLobstersUserSpecs(
+  user: string,
+  preferComments = false,
+): SynthesizedSpec[] {
+  const encodedUser = encodeURIComponent(user);
+  const storiesSpec: SynthesizedSpec = {
+    url: `https://lobste.rs/~${encodedUser}/stories.rss`,
+    streamLabel: 'User stories',
+    mimeType: 'application/rss+xml',
+    formatHint: 'rss',
+  };
+  const commentsSpec: SynthesizedSpec = {
+    url: `https://lobste.rs/~${encodedUser}/comments.rss`,
+    streamLabel: 'User comments',
+    mimeType: 'application/rss+xml',
+    formatHint: 'rss',
+  };
+  return preferComments
+    ? [commentsSpec, storiesSpec]
+    : [storiesSpec, commentsSpec];
+}
+
 function buildLobstersSpecs(parsed: URL): SynthesizedSpec[] | null {
   if (!isLobstersHost(parsed.hostname)) return null;
-  if (/\.(?:rss|atom|xml|json)$/i.test(parsed.pathname)) return null;
+  if (/\.(?:rss|atom|xml|json)\/?$/i.test(parsed.pathname)) return null;
 
   const segments = parsed.pathname.split('/').filter(Boolean);
   if (segments.length === 0) {
@@ -1694,15 +1755,9 @@ function buildLobstersSpecs(parsed: URL): SynthesizedSpec[] | null {
         },
       ];
     }
-    if (first === 'active') {
-      return [
-        {
-          url: 'https://lobste.rs/active.rss',
-          streamLabel: 'Active',
-          mimeType: 'application/rss+xml',
-          formatHint: 'rss',
-        },
-      ];
+    const tildeUser = extractLobstersTildeUserSlug(segments[0]);
+    if (tildeUser) {
+      return buildLobstersUserSpecs(tildeUser);
     }
     return null;
   }
@@ -1736,14 +1791,17 @@ function buildLobstersSpecs(parsed: URL): SynthesizedSpec[] | null {
     if (prefix === 'u') {
       const user = extractLobstersUserSlug(segments[1]);
       if (!user) return null;
-      return [
-        {
-          url: `https://lobste.rs/u/${encodeURIComponent(user)}.rss`,
-          streamLabel: 'User',
-          mimeType: 'application/rss+xml',
-          formatHint: 'rss',
-        },
-      ];
+      return buildLobstersUserSpecs(user);
+    }
+    const tildeUser = extractLobstersTildeUserSlug(segments[0]);
+    if (tildeUser) {
+      const sub = segments[1].toLowerCase();
+      if (sub === 'stories') {
+        return buildLobstersUserSpecs(tildeUser, false);
+      }
+      if (sub === 'comments') {
+        return buildLobstersUserSpecs(tildeUser, true);
+      }
     }
   }
 
@@ -1752,7 +1810,7 @@ function buildLobstersSpecs(parsed: URL): SynthesizedSpec[] | null {
 
 function buildHackerNewsSpecs(parsed: URL): SynthesizedSpec[] | null {
   if (!isHackerNewsHost(parsed.hostname)) return null;
-  if (/\.(?:rss|atom|xml|json)$/i.test(parsed.pathname)) return null;
+  if (/\.(?:rss|atom|xml|json)\/?$/i.test(parsed.pathname)) return null;
 
   const segments = parsed.pathname.split('/').filter(Boolean);
   if (segments.length > 1) return null;
@@ -1816,14 +1874,19 @@ function buildHackerNewsSpecs(parsed: URL): SynthesizedSpec[] | null {
 
 function buildLemmySpecs(parsed: URL): SynthesizedSpec[] | null {
   if (isNonLemmyHost(parsed.hostname)) return null;
-  if (/\.(?:rss|atom|xml|json)$/i.test(parsed.pathname)) return null;
+  if (/\.(?:rss|atom|xml|json)\/?$/i.test(parsed.pathname)) return null;
 
-  const communityMatch =
-    /^\/c\/([a-z0-9_][a-z0-9_.-]*(?:@[a-z0-9.-]+)?)\/?$/i.exec(parsed.pathname);
-  if (communityMatch) {
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length !== 2) return null;
+
+  const prefix = segments[0].toLowerCase();
+  const actor = extractLemmyActorSlug(segments[1]);
+  if (!actor) return null;
+
+  if (prefix === 'c') {
     return [
       {
-        url: `${parsed.origin}/feeds/c/${communityMatch[1]}.xml?sort=Active`,
+        url: `${parsed.origin}/feeds/c/${actor}.xml?sort=Active`,
         streamLabel: 'Community',
         mimeType: 'application/rss+xml',
         formatHint: 'rss',
@@ -1831,13 +1894,10 @@ function buildLemmySpecs(parsed: URL): SynthesizedSpec[] | null {
     ];
   }
 
-  const userMatch = /^\/u\/([a-z0-9_][a-z0-9_.-]*(?:@[a-z0-9.-]+)?)\/?$/i.exec(
-    parsed.pathname,
-  );
-  if (userMatch) {
+  if (prefix === 'u') {
     return [
       {
-        url: `${parsed.origin}/feeds/u/${userMatch[1]}.xml`,
+        url: `${parsed.origin}/feeds/u/${actor}.xml`,
         streamLabel: 'User',
         mimeType: 'application/rss+xml',
         formatHint: 'rss',

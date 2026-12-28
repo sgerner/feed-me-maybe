@@ -1928,13 +1928,16 @@ describe('arXiv platform discovery and stream labels', () => {
         customHeaders: { 'X-Api-Key': 'custom-secret' },
       });
       expect(result.handled).toBe(true);
-      if (result.handled && result.ok) {
-        expect(
-          result.discoveredFeeds.map((f) => [f.streamLabel, f.url]),
-        ).toEqual([
-          ['RSS 2.0', `https://rss.arxiv.org/rss/${testCase.category}`],
-          ['Atom', `https://rss.arxiv.org/atom/${testCase.category}`],
-        ]);
+      if (result.handled) {
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(
+            result.discoveredFeeds.map((f) => [f.streamLabel, f.url]),
+          ).toEqual([
+            ['RSS 2.0', `https://rss.arxiv.org/rss/${testCase.category}`],
+            ['Atom', `https://rss.arxiv.org/atom/${testCase.category}`],
+          ]);
+        }
       }
     }
 
@@ -2012,9 +2015,6 @@ describe('Lobste.rs platform discovery and stream labels', () => {
     expect(inferStreamLabelFromFeedUrl('https://lobste.rs/newest.rss')).toBe(
       'Newest',
     );
-    expect(inferStreamLabelFromFeedUrl('https://lobste.rs/active.rss')).toBe(
-      'Active',
-    );
     expect(inferStreamLabelFromFeedUrl('https://lobste.rs/t/rust.rss')).toBe(
       'Tag',
     );
@@ -2024,16 +2024,28 @@ describe('Lobste.rs platform discovery and stream labels', () => {
     expect(
       inferStreamLabelFromFeedUrl('https://lobste.rs/domains/example.com.rss'),
     ).toBe('Domain');
-    expect(inferStreamLabelFromFeedUrl('https://lobste.rs/u/alice.rss')).toBe(
-      'User',
-    );
+    expect(
+      inferStreamLabelFromFeedUrl('https://lobste.rs/~alice/stories.rss'),
+    ).toBe('User stories');
+    expect(
+      inferStreamLabelFromFeedUrl('https://lobste.rs/~alice/comments.rss'),
+    ).toBe('User comments');
 
     expect(inferStreamLabelFromFeedUrl('https://lobste.rs/')).toBeUndefined();
+    expect(
+      inferStreamLabelFromFeedUrl('https://lobste.rs/active.rss'),
+    ).toBeUndefined();
+    expect(
+      inferStreamLabelFromFeedUrl('https://lobste.rs/u/alice.rss'),
+    ).toBeUndefined();
     expect(
       inferStreamLabelFromFeedUrl('https://lobste.rs/t/rust'),
     ).toBeUndefined();
     expect(
       inferStreamLabelFromFeedUrl('https://lobste.rs/u/alice'),
+    ).toBeUndefined();
+    expect(
+      inferStreamLabelFromFeedUrl('https://lobste.rs/~alice'),
     ).toBeUndefined();
     expect(
       inferStreamLabelFromFeedUrl('https://lobste.rs/@alice.rss'),
@@ -2060,7 +2072,7 @@ describe('Lobste.rs platform discovery and stream labels', () => {
       }),
     );
 
-    const cases = [
+    const singleFeedCases = [
       {
         inputUrl: 'https://lobste.rs/',
         expectedUrl: 'https://lobste.rs/rss',
@@ -2072,11 +2084,6 @@ describe('Lobste.rs platform discovery and stream labels', () => {
         expectedLabel: 'Newest',
       },
       {
-        inputUrl: 'https://lobste.rs/active',
-        expectedUrl: 'https://lobste.rs/active.rss',
-        expectedLabel: 'Active',
-      },
-      {
         inputUrl: 'https://lobste.rs/t/rust',
         expectedUrl: 'https://lobste.rs/t/rust.rss',
         expectedLabel: 'Tag',
@@ -2086,14 +2093,9 @@ describe('Lobste.rs platform discovery and stream labels', () => {
         expectedUrl: 'https://lobste.rs/domains/example.com.rss',
         expectedLabel: 'Domain',
       },
-      {
-        inputUrl: 'https://lobste.rs/u/alice',
-        expectedUrl: 'https://lobste.rs/u/alice.rss',
-        expectedLabel: 'User',
-      },
     ];
 
-    for (const testCase of cases) {
+    for (const testCase of singleFeedCases) {
       const result = await tryDiscoverPlatformSource({
         url: testCase.inputUrl,
         discover: true,
@@ -2102,22 +2104,81 @@ describe('Lobste.rs platform discovery and stream labels', () => {
         canFallbackToProxy: false,
       });
       expect(result.handled).toBe(true);
-      if (result.handled && result.ok) {
-        expect(result.discoveredFeeds).toHaveLength(1);
-        expect(result.discoveredFeeds[0]?.url).toBe(testCase.expectedUrl);
-        expect(result.discoveredFeeds[0]?.streamLabel).toBe(
-          testCase.expectedLabel,
-        );
+      if (result.handled) {
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(result.discoveredFeeds).toHaveLength(1);
+          expect(result.discoveredFeeds[0]?.url).toBe(testCase.expectedUrl);
+          expect(result.discoveredFeeds[0]?.streamLabel).toBe(
+            testCase.expectedLabel,
+          );
+        }
+      }
+    }
+
+    const userCases = [
+      {
+        inputUrl: 'https://lobste.rs/~alice',
+        expectedFeeds: [
+          ['User stories', 'https://lobste.rs/~alice/stories.rss'],
+          ['User comments', 'https://lobste.rs/~alice/comments.rss'],
+        ],
+      },
+      {
+        inputUrl: 'https://lobste.rs/~alice/stories',
+        expectedFeeds: [
+          ['User stories', 'https://lobste.rs/~alice/stories.rss'],
+          ['User comments', 'https://lobste.rs/~alice/comments.rss'],
+        ],
+      },
+      {
+        inputUrl: 'https://lobste.rs/~alice/comments',
+        expectedFeeds: [
+          ['User comments', 'https://lobste.rs/~alice/comments.rss'],
+          ['User stories', 'https://lobste.rs/~alice/stories.rss'],
+        ],
+      },
+      {
+        inputUrl: 'https://lobste.rs/u/alice',
+        expectedFeeds: [
+          ['User stories', 'https://lobste.rs/~alice/stories.rss'],
+          ['User comments', 'https://lobste.rs/~alice/comments.rss'],
+        ],
+      },
+    ];
+
+    for (const testCase of userCases) {
+      const result = await tryDiscoverPlatformSource({
+        url: testCase.inputUrl,
+        discover: true,
+        overallDeadline: AbortSignal.timeout(10_000),
+        requestedUseProxy: false,
+        canFallbackToProxy: false,
+      });
+      expect(result.handled).toBe(true);
+      if (result.handled) {
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(
+            result.discoveredFeeds.map((f) => [f.streamLabel, f.url]),
+          ).toEqual(testCase.expectedFeeds);
+        }
       }
     }
 
     expect(requestedUrls).toEqual([
       'https://lobste.rs/rss',
       'https://lobste.rs/newest.rss',
-      'https://lobste.rs/active.rss',
       'https://lobste.rs/t/rust.rss',
       'https://lobste.rs/domains/example.com.rss',
-      'https://lobste.rs/u/alice.rss',
+      'https://lobste.rs/~alice/stories.rss',
+      'https://lobste.rs/~alice/comments.rss',
+      'https://lobste.rs/~alice/stories.rss',
+      'https://lobste.rs/~alice/comments.rss',
+      'https://lobste.rs/~alice/comments.rss',
+      'https://lobste.rs/~alice/stories.rss',
+      'https://lobste.rs/~alice/stories.rss',
+      'https://lobste.rs/~alice/comments.rss',
     ]);
   });
 
@@ -2134,9 +2195,17 @@ describe('Lobste.rs platform discovery and stream labels', () => {
     for (const skippedUrl of [
       'https://lobste.rs/rss',
       'https://lobste.rs/newest.rss',
+      'https://lobste.rs/active',
+      'https://lobste.rs/active.rss',
       'https://lobste.rs/t/rust.rss',
+      'https://lobste.rs/t/rust.rss/',
       'https://lobste.rs/t/rust.atom',
       'https://lobste.rs/t/rust.xml',
+      'https://lobste.rs/domains/example.com.rss/',
+      'https://lobste.rs/~alice/stories.rss',
+      'https://lobste.rs/~alice/stories.rss/',
+      'https://lobste.rs/~alice/comments.rss',
+      'https://lobste.rs/u/alice.rss',
       'https://lobste.rs/hottest.json',
       'https://lobste.rs/s/abc123/some-story',
       'https://lobste.rs/@alice',
@@ -2160,7 +2229,7 @@ describe('Lobste.rs platform discovery and stream labels', () => {
       canFallbackToProxy: false,
     });
     expect(failedProbe).toEqual({ handled: false });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -2242,10 +2311,13 @@ describe('Hacker News platform discovery and stream labels', () => {
         canFallbackToProxy: false,
       });
       expect(result.handled).toBe(true);
-      if (result.handled && result.ok) {
-        expect(
-          result.discoveredFeeds.map((f) => [f.streamLabel, f.url]),
-        ).toEqual([['Front page', 'https://news.ycombinator.com/rss']]);
+      if (result.handled) {
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(
+            result.discoveredFeeds.map((f) => [f.streamLabel, f.url]),
+          ).toEqual([['Front page', 'https://news.ycombinator.com/rss']]);
+        }
       }
     }
 
@@ -2281,13 +2353,16 @@ describe('Hacker News platform discovery and stream labels', () => {
         customHeaders: { 'X-Custom-Token': 'secret-val' },
       });
       expect(result.handled).toBe(true);
-      if (result.handled && result.ok) {
-        expect(
-          result.discoveredFeeds.map((f) => [f.streamLabel, f.url]),
-        ).toEqual([
-          ['Front page', 'https://news.ycombinator.com/rss'],
-          [testCase.expectedLabel, testCase.expectedHnrssUrl],
-        ]);
+      if (result.handled) {
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(
+            result.discoveredFeeds.map((f) => [f.streamLabel, f.url]),
+          ).toEqual([
+            ['Front page', 'https://news.ycombinator.com/rss'],
+            [testCase.expectedLabel, testCase.expectedHnrssUrl],
+          ]);
+        }
       }
     }
 
@@ -2324,9 +2399,13 @@ describe('Hacker News platform discovery and stream labels', () => {
 
     for (const skippedUrl of [
       'https://news.ycombinator.com/rss',
+      'https://news.ycombinator.com/rss/',
+      'https://news.ycombinator.com/newest.xml/',
       'https://news.ycombinator.com/item?id=12345',
       'https://news.ycombinator.com/user?id=pg',
       'https://news.ycombinator.com/@alice',
+      'https://hnrss.org/@alice',
+      'https://podcasts.apple.com/@alice',
     ]) {
       const res = await tryDiscoverPlatformSource({
         url: skippedUrl,
@@ -2359,6 +2438,11 @@ describe('Lemmy platform discovery and stream labels', () => {
       ),
     ).toBe('Community');
     expect(
+      inferStreamLabelFromFeedUrl(
+        'https://lemmy.ml/feeds/c/selfhosted%40lemmy.world.xml?sort=Active',
+      ),
+    ).toBe('Community');
+    expect(
       inferStreamLabelFromFeedUrl('https://lemmy.ml/feeds/u/alice.xml'),
     ).toBe('User');
 
@@ -2367,6 +2451,19 @@ describe('Lemmy platform discovery and stream labels', () => {
     ).toBeUndefined();
     expect(
       inferStreamLabelFromFeedUrl('https://lemmy.ml/u/alice'),
+    ).toBeUndefined();
+    expect(
+      inferStreamLabelFromFeedUrl('https://lemmy.ml/feeds/c/selfhosted@..xml'),
+    ).toBeUndefined();
+    expect(
+      inferStreamLabelFromFeedUrl(
+        'https://lemmy.ml/feeds/c/selfhosted@localhost.xml',
+      ),
+    ).toBeUndefined();
+    expect(
+      inferStreamLabelFromFeedUrl(
+        'https://lemmy.ml/feeds/c/selfhosted@-.-.xml',
+      ),
     ).toBeUndefined();
     expect(
       inferStreamLabelFromFeedUrl(
@@ -2411,6 +2508,12 @@ describe('Lemmy platform discovery and stream labels', () => {
         expectedLabel: 'Community',
       },
       {
+        inputUrl: 'https://lemmy.ml/c/selfhosted%40lemmy.world',
+        expectedUrl:
+          'https://lemmy.ml/feeds/c/selfhosted@lemmy.world.xml?sort=Active',
+        expectedLabel: 'Community',
+      },
+      {
         inputUrl: 'https://lemmy.ml/u/alice',
         expectedUrl: 'https://lemmy.ml/feeds/u/alice.xml',
         expectedLabel: 'User',
@@ -2426,23 +2529,27 @@ describe('Lemmy platform discovery and stream labels', () => {
         canFallbackToProxy: false,
       });
       expect(result.handled).toBe(true);
-      if (result.handled && result.ok) {
-        expect(result.discoveredFeeds).toHaveLength(1);
-        expect(result.discoveredFeeds[0]?.url).toBe(testCase.expectedUrl);
-        expect(result.discoveredFeeds[0]?.streamLabel).toBe(
-          testCase.expectedLabel,
-        );
+      if (result.handled) {
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(result.discoveredFeeds).toHaveLength(1);
+          expect(result.discoveredFeeds[0]?.url).toBe(testCase.expectedUrl);
+          expect(result.discoveredFeeds[0]?.streamLabel).toBe(
+            testCase.expectedLabel,
+          );
+        }
       }
     }
 
     expect(requestedUrls).toEqual([
       'https://lemmy.world/feeds/c/selfhosted.xml?sort=Active',
       'https://lemmy.ml/feeds/c/selfhosted@lemmy.world.xml?sort=Active',
+      'https://lemmy.ml/feeds/c/selfhosted@lemmy.world.xml?sort=Active',
       'https://lemmy.ml/feeds/u/alice.xml',
     ]);
   });
 
-  it('skips excluded non-Lemmy hosts and direct XML feeds without probing, and falls back cleanly on non-Lemmy /c/ and /u/ pages', async () => {
+  it('skips excluded non-Lemmy hosts, malformed handles, trailing-slash XML URLs, and private/loopback URLs without probing, and falls back cleanly on non-Lemmy /c/ and /u/ pages', async () => {
     vi.spyOn(dns, 'lookup').mockResolvedValue([
       { address: '93.184.216.34', family: 4 },
     ] as never);
@@ -2463,7 +2570,7 @@ describe('Lemmy platform discovery and stream labels', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    // Excluded known non-Lemmy hosts make zero Lemmy probe requests
+    // Excluded known non-Lemmy hosts, malformed slugs, trailing-slash direct feeds, and loopback URLs make zero probe requests
     for (const excludedUrl of [
       'https://www.reddit.com/u/alice',
       'https://reddit.com/c/something',
@@ -2475,6 +2582,14 @@ describe('Lemmy platform discovery and stream labels', () => {
       'https://news.ycombinator.com/u/alice',
       'https://lemmy.world/feeds/c/selfhosted.xml?sort=Active',
       'https://lemmy.ml/feeds/u/alice.xml',
+      'https://lemmy.world/c/selfhosted.xml/',
+      'https://lemmy.world/u/alice.rss/',
+      'https://lemmy.world/c/selfhosted@.',
+      'https://lemmy.world/c/selfhosted@..',
+      'https://lemmy.world/c/selfhosted@-.-',
+      'https://lemmy.world/c/selfhosted@localhost',
+      'https://lemmy.world/c/selfhosted@a@lemmy.world',
+      'http://127.0.0.1/c/selfhosted',
     ]) {
       const res = await tryDiscoverPlatformSource({
         url: excludedUrl,
