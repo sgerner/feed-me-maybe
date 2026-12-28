@@ -2113,7 +2113,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const previewInputs = Array.from(
       dialog.querySelectorAll('input[type="text"]'),
     ) as HTMLInputElement[];
-    expect(previewInputs).toHaveLength(2);
+    expect(previewInputs).toHaveLength(3);
     setInputValue(previewInputs[0], 'article .preview-live-edit');
     setInputValue(previewInputs[1], '.preview-promo');
     previewInputs[0].focus();
@@ -4502,5 +4502,104 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(modalAlert?.textContent?.trim()).toBe(
       'Session expired — sign in to save selector rules.',
     );
+  });
+
+  it('renders URL Rewrite Rule input with inline validation and sends url_rewrite_rules on preview and save', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/rss.xml',
+        title: 'Alpha Feed',
+        category: 'Engineering',
+        enabled: 1,
+        error_count: 0,
+        css_selector: 'article .body',
+        fetch_full_text: 1,
+        url_rewrite_rules: '',
+      },
+      articles: [
+        {
+          id: 'art-1',
+          title: 'Sample article',
+          url: 'https://alpha.example.com/post-1',
+          published_at: Date.now() - 60_000,
+          is_read: false,
+          is_saved: false,
+          content: '<p>Hello</p>',
+          summary: 'Hello',
+        },
+      ],
+    });
+    await flushUi();
+
+    const settingsToggle = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Settings'),
+    )!;
+    settingsToggle.click();
+    await flushUi();
+
+    const rewriteInput = Array.from(target.querySelectorAll('input')).find(
+      (el) => (el.placeholder ?? '').includes('text.npr.org'),
+    ) as HTMLInputElement | undefined;
+    expect(rewriteInput).toBeTruthy();
+
+    // Entering an invalid rule shows inline validation feedback immediately
+    rewriteInput!.value = 'bad-rule';
+    rewriteInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    const inlineAlert = document.getElementById(
+      'feed-url-rewrite-rules-inline-error',
+    );
+    expect(inlineAlert?.textContent).toContain(
+      'rewrite("pattern"|"replacement")',
+    );
+
+    // Entering a valid rule clears the inline alert and sends it in preview-selector
+    const validRule =
+      'rewrite("^https://alpha\\\\.example\\\\.com/(.+)$"|"https://text.example.com/$1")';
+    rewriteInput!.value = validRule;
+    rewriteInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    expect(
+      document.getElementById('feed-url-rewrite-rules-inline-error'),
+    ).toBeNull();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          article: {
+            id: 'art-1',
+            title: 'Sample article',
+            url: 'https://text.example.com/post-1',
+          },
+          title: 'Sample article',
+          content: '<p>Rewritten preview body</p>',
+          plainTextLength: 22,
+          selectorMatches: 0,
+          removedMatches: 0,
+          matchCounts: { selector: 0, removed: 0 },
+          mode: 'readability',
+          usedFallback: false,
+          finalUrl: 'https://text.example.com/post-1',
+        },
+        { status: 200 },
+      ),
+    );
+    const previewBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Preview Selector'),
+    )!;
+    previewBtn.click();
+    await flushUi();
+
+    const previewCall = mocks.fetchWithCsrf.mock.calls.find(
+      ([url]) => typeof url === 'string' && url.includes('/preview-selector'),
+    );
+    expect(previewCall).toBeTruthy();
+    const previewBody = JSON.parse(String(previewCall?.[1]?.body ?? '{}')) as {
+      url_rewrite_rules?: string;
+    };
+    expect(previewBody.url_rewrite_rules).toBe(validRule);
   });
 });

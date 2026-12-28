@@ -10639,4 +10639,60 @@ describe('previewOpml and selective importOpml', () => {
     expect(result.warnings?.join()).toContain('Combined filter rules');
     expect(db.prepare('SELECT block_rules FROM feeds').pluck().get()).toBe('');
   });
+
+  it('imports Miniflux url_rewrite_rules on new and existing feeds and round-trips OPML export', () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    const feedUrl = 'https://www.npr.org/rss/rss.php';
+    const rule =
+      'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"https://text.npr.org/$1")';
+    const xmlRule = rule.replaceAll('"', '&quot;');
+    const getRule = () =>
+      db
+        .prepare('SELECT url_rewrite_rules FROM feeds WHERE url = ?')
+        .pluck()
+        .get(feedUrl);
+
+    // Import Miniflux OPML with url_rewrite_rules on a new feed
+    const imported = importOpml(
+      `<opml version="2.0"><body><outline text="NPR" xmlUrl="${feedUrl}" crawler="true" url_rewrite_rules="${xmlRule}"/></body></opml>`,
+    );
+    expect(imported.added).toBe(1);
+    expect(getRule()).toBe(rule);
+
+    // Export OPML emits both fmmUrlRewriteRules and url_rewrite_rules
+    const exported = exportOpml();
+    expect(exported).toContain(`fmmUrlRewriteRules="${xmlRule}"`);
+    expect(exported).toContain(`url_rewrite_rules="${xmlRule}"`);
+
+    // Round-trip onto fresh DB
+    db.prepare('DELETE FROM feeds').run();
+    expect(importOpml(exported).added).toBe(1);
+    expect(getRule()).toBe(rule);
+    expect(importOpml(exported).unchanged).toBe(1);
+
+    // Update existing feed from Miniflux url_rewrite_rules
+    db.prepare("UPDATE feeds SET url_rewrite_rules = ''").run();
+    const updated = importOpml(
+      `<opml version="2.0"><body><outline text="NPR" xmlUrl="${feedUrl}" url_rewrite_rules="${xmlRule}"/></body></opml>`,
+    );
+    expect(updated.updated).toBe(1);
+    expect(getRule()).toBe(rule);
+
+    // Invalid rule warns and preserves existing rule
+    const badImport = importOpml(
+      `<opml version="2.0"><body><outline text="NPR" xmlUrl="${feedUrl}" url_rewrite_rules="not-a-valid-rule"/></body></opml>`,
+    );
+    expect(badImport.warnings?.join()).toContain(
+      'Ignored invalid URL rewrite rule',
+    );
+    expect(getRule()).toBe(rule);
+
+    // Blank attribute clears existing rule
+    const cleared = importOpml(
+      `<opml version="2.0"><body><outline text="NPR" xmlUrl="${feedUrl}" fmmUrlRewriteRules=""/></body></opml>`,
+    );
+    expect(cleared.updated).toBe(1);
+    expect(getRule()).toBe('');
+  });
 });

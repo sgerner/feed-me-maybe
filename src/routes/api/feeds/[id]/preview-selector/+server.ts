@@ -21,6 +21,10 @@ import {
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
 import { readSchemaTolerantFeedPublisherAuth } from '#lib/server/feed/article-crawl.ts';
+import {
+  applyUrlRewriteRule,
+  parseUrlRewriteRuleField,
+} from '#lib/server/feed/url-rewrite.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -69,7 +73,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const feed = db
     .prepare(
-      `SELECT id, use_proxy, css_selector, remove_selector
+      `SELECT id, use_proxy, css_selector, remove_selector, url_rewrite_rules
        FROM feeds
        WHERE id = ?
          AND ${excludeSavedPagesFeedSql(undefined, db)}`,
@@ -80,6 +84,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
         use_proxy: number;
         css_selector: string | null;
         remove_selector: string | null;
+        url_rewrite_rules: string | null;
       }
     | undefined;
   if (!feed) {
@@ -97,6 +102,17 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     );
   }
   const { cssSelector, removeSelector } = selectorFields;
+
+  const urlRewriteField = parseUrlRewriteRuleField(body, {
+    urlRewriteRules: (feed.url_rewrite_rules ?? '').trim(),
+  });
+  if (!urlRewriteField.valid) {
+    return Response.json(
+      { error: urlRewriteField.error, field: urlRewriteField.field },
+      { status: 400 },
+    );
+  }
+  const { urlRewriteRules } = urlRewriteField;
 
   let useProxy = Boolean(feed.use_proxy);
   if (body.use_proxy !== undefined) {
@@ -401,13 +417,22 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     }
   }
 
-  const targetUrl = (article.external_url || '').trim() || article.url;
-  if (!targetUrl) {
+  const rawTargetUrl = (article.external_url || '').trim() || article.url;
+  if (!rawTargetUrl) {
     return Response.json(
       { error: 'Selected article has no publisher URL.' },
       { status: 422 },
     );
   }
+
+  const rewrittenTarget = applyUrlRewriteRule(rawTargetUrl, urlRewriteRules);
+  if (!rewrittenTarget.ok) {
+    return Response.json(
+      { error: rewrittenTarget.error, field: 'url_rewrite_rules' },
+      { status: 422 },
+    );
+  }
+  const targetUrl = rewrittenTarget.url;
 
   const auth = readSchemaTolerantFeedPublisherAuth(
     db,

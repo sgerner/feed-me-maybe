@@ -1713,4 +1713,78 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       expect(badRes.status).toBe(400);
     }
   });
+
+  it('validates and persists url_rewrite_rules via PATCH /api/feeds/[id] and rejects unsafe patterns', async () => {
+    const { GET: GET_FEED, PATCH } = await import('./[id]/+server');
+    const now = Date.now();
+    testDb.db
+      .prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('feed-rewrite-api', 'https://rewrite-api.example.com/rss.xml', 'Rewrite API Feed', 1, ?, ?)`,
+      )
+      .run(now, now);
+
+    const validRule =
+      'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"https://text.npr.org/$1")';
+    const patchRes = await PATCH({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'feed-rewrite-api' },
+      request: new Request('http://localhost/api/feeds/feed-rewrite-api', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url_rewrite_rules: `  ${validRule}  ` }),
+      }),
+    } as Parameters<typeof PATCH>[0]);
+    expect(patchRes.status).toBe(200);
+
+    const getRes = await GET_FEED({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'feed-rewrite-api' },
+    } as Parameters<typeof GET_FEED>[0]);
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      feed: { url_rewrite_rules: string };
+    };
+    expect(getBody.feed.url_rewrite_rules).toBe(validRule);
+
+    // Rejects malformed syntax, ReDoS nested quantifier, and non-string with HTTP 400 + field
+    for (const invalid of [
+      'not-a-rewrite-rule',
+      'rewrite("(a+)+$"|"https://text.npr.org/$1")',
+      'rewrite("[unclosed"|"https://text.npr.org/$1")',
+      123,
+    ]) {
+      const badRes = await PATCH({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'feed-rewrite-api' },
+        request: new Request('http://localhost/api/feeds/feed-rewrite-api', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url_rewrite_rules: invalid }),
+        }),
+      } as Parameters<typeof PATCH>[0]);
+      expect(badRes.status).toBe(400);
+      const badBody = (await badRes.json()) as {
+        error: string;
+        field?: string;
+      };
+      expect(badBody.field).toBe('url_rewrite_rules');
+    }
+
+    // Clearing with empty string succeeds
+    const clearRes = await PATCH({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'feed-rewrite-api' },
+      request: new Request('http://localhost/api/feeds/feed-rewrite-api', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url_rewrite_rules: '' }),
+      }),
+    } as Parameters<typeof PATCH>[0]);
+    expect(clearRes.status).toBe(200);
+    const clearedBody = (await clearRes.json()) as {
+      feed: { url_rewrite_rules: string };
+    };
+    expect(clearedBody.feed.url_rewrite_rules).toBe('');
+  });
 });

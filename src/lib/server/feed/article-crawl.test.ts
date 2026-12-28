@@ -958,4 +958,86 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
       }),
     ).toBe(false);
   });
+
+  it('rewrites matching publisher URLs during full-text crawling without mutating stored article URLs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const {
+      crawlAndSaveArticleFullText,
+      getArticleCrawlRow,
+      getArticlePublisherTargetUrl,
+    } = await import('./article-crawl');
+    const db = getDb();
+    const now = Date.now();
+    const rewriteRule =
+      'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"https://text.npr.org/$1")';
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, url_rewrite_rules, created_at, updated_at)
+       VALUES ('feed-rewrite', 'https://www.npr.org/rss/rss.php', 'NPR', 1, 1, ?, ?, ?)`,
+    ).run(rewriteRule, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-rewrite-1', 'feed-rewrite', 'g-rewrite-1', 'https://www.npr.org/2026/12/28/story', 'NPR Story', 'Short summary.', '', ?, ?, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const crawlRow = getArticleCrawlRow('art-rewrite-1', db)!;
+    expect(getArticlePublisherTargetUrl(crawlRow)).toBe(
+      'https://text.npr.org/2026/12/28/story',
+    );
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValue({
+      title: 'NPR Story',
+      content: `<p>${'Full text from NPR text edition. '.repeat(20)}</p>`,
+    });
+
+    const outcome = await crawlAndSaveArticleFullText('art-rewrite-1');
+    expect(outcome.status).toBe('upgraded');
+    expect(fetchPublisherArticle).toHaveBeenCalledWith(
+      'https://text.npr.org/2026/12/28/story',
+      undefined,
+      undefined,
+    );
+
+    // Stored article URL remains unchanged
+    const stored = db
+      .prepare('SELECT url, external_url FROM articles WHERE id = ?')
+      .get('art-rewrite-1') as { url: string; external_url: string };
+    expect(stored.url).toBe('https://www.npr.org/2026/12/28/story');
+    expect(stored.external_url).toBe('');
+  });
+
+  it('fails permanently and blocks SSRF when a URL rewrite rule produces a private network or non-HTTP URL', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const {
+      crawlAndSaveArticleFullText,
+      getArticleCrawlRow,
+      getArticlePublisherTargetUrl,
+    } = await import('./article-crawl');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, url_rewrite_rules, created_at, updated_at)
+       VALUES ('feed-rewrite-ssrf', 'https://pub.example.com/rss.xml', 'Pub', 1, 1, ?, ?, ?)`,
+    ).run(
+      'rewrite("^https://pub\\\\.example\\\\.com/(.+)$"|"http://127.0.0.1/$1")',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-rewrite-ssrf', 'feed-rewrite-ssrf', 'g-ssrf', 'https://pub.example.com/secret', 'Secret', 'Short.', '', ?, ?, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const crawlRow = getArticleCrawlRow('art-rewrite-ssrf', db)!;
+    expect(getArticlePublisherTargetUrl(crawlRow)).toBe('');
+
+    const outcome = await crawlAndSaveArticleFullText('art-rewrite-ssrf');
+    expect(outcome.status).toBe('failed');
+    if (outcome.status === 'failed') {
+      expect(outcome.retryable).toBe(false);
+      expect(outcome.ssrfBlocked).toBe(true);
+    }
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+  });
 });

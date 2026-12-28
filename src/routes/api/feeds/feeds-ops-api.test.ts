@@ -7411,4 +7411,124 @@ describe('feed settings, refresh, and batch APIs', () => {
       { article_id: 'art-api-saved', analysis_status: 'pending' },
     ]);
   });
+
+  it('applies draft or stored url_rewrite_rules in POST /api/feeds/[id]/preview-selector and blocks unsafe targets', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: previewPost } =
+      await import('./[id]/preview-selector/+server');
+    const db = getDb();
+    const now = Date.now();
+    const storedRule =
+      'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"https://text.npr.org/$1")';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, url_rewrite_rules, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 1, ?, ?, ?)`,
+    ).run(
+      'feed-preview-rewrite',
+      'https://www.npr.org/rss/rss.php',
+      'NPR Preview',
+      storedRule,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+    ).run(
+      'art-preview-rewrite',
+      'feed-preview-rewrite',
+      'g-pr-1',
+      'https://www.npr.org/2026/12/28/story',
+      'NPR Story',
+      'Summary',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const previewSpy = vi
+      .spyOn(archiveMod, 'previewPublisherArticle')
+      .mockResolvedValue({
+        title: 'NPR Story',
+        content: '<p>Full text preview</p>',
+        plainTextLength: 17,
+        selectorMatches: 0,
+        removedMatches: 0,
+        matchCounts: { selector: 0, removed: 0 },
+        mode: 'readability',
+        usedFallback: false,
+        finalUrl: 'https://text.npr.org/2026/12/28/story',
+      });
+
+    try {
+      // 1. Uses stored url_rewrite_rules when omitted from request
+      const storedRes = await previewPost(
+        requestEvent(
+          'POST',
+          { article_id: 'art-preview-rewrite' },
+          { id: 'feed-preview-rewrite' },
+        ),
+      );
+      expect(storedRes.status).toBe(200);
+      expect(previewSpy).toHaveBeenCalledWith(
+        'https://text.npr.org/2026/12/28/story',
+        expect.any(Object),
+      );
+
+      // 2. Uses draft url_rewrite_rules when provided
+      previewSpy.mockClear();
+      const draftRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-preview-rewrite',
+            url_rewrite_rules: 'rewrite("(.+)"|"$1?seite=all")',
+          },
+          { id: 'feed-preview-rewrite' },
+        ),
+      );
+      expect(draftRes.status).toBe(200);
+      expect(previewSpy).toHaveBeenCalledWith(
+        'https://www.npr.org/2026/12/28/story?seite=all',
+        expect.any(Object),
+      );
+
+      // 3. Rejects invalid draft url_rewrite_rules with 400
+      previewSpy.mockClear();
+      const invalidRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-preview-rewrite',
+            url_rewrite_rules: 'invalid-rule',
+          },
+          { id: 'feed-preview-rewrite' },
+        ),
+      );
+      expect(invalidRes.status).toBe(400);
+      const invalidBody = (await invalidRes.json()) as { field?: string };
+      expect(invalidBody.field).toBe('url_rewrite_rules');
+      expect(previewSpy).not.toHaveBeenCalled();
+
+      // 4. Rejects SSRF private-network rewritten target with 422
+      const ssrfRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-preview-rewrite',
+            url_rewrite_rules:
+              'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"http://127.0.0.1/$1")',
+          },
+          { id: 'feed-preview-rewrite' },
+        ),
+      );
+      expect(ssrfRes.status).toBe(422);
+      expect(previewSpy).not.toHaveBeenCalled();
+    } finally {
+      previewSpy.mockRestore();
+    }
+  });
 });
