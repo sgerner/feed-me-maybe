@@ -119,6 +119,8 @@ export interface OfflineArticle {
   language?: string | null;
   categories?: string | null;
   user_tags?: string[];
+  note?: string | null;
+  note_updated_at?: string | null;
   published_at?: number | null;
   fetched_at?: number | null;
   snoozed_until?: number | null;

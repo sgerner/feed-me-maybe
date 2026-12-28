@@ -7881,6 +7881,21 @@
     }
     if (heroContainer) results.append(heroContainer);
     if (enclosureNotice) results.append(enclosureNotice);
+    const noteText =
+      typeof article.note === 'string' ? article.note.trim() : '';
+    if (noteText) {
+      const box = createEl('section');
+      box.className = 'offline-enclosure';
+      setAttr(box, 'data-offline-article-note', 'true');
+      setAttr(box, ARIA_LABEL, 'Article note');
+      const heading = createEl('strong');
+      heading.textContent = 'Article note';
+      const p = createEl('p');
+      p.style.cssText = 'white-space:pre-wrap;margin-top:.35rem';
+      p.textContent = noteText;
+      box.append(heading, p);
+      results.append(box);
+    }
     results.append(body, actionBar);
     const matchingButton = findByAttribute(
       actionBar,

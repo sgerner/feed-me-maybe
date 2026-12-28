@@ -1240,6 +1240,11 @@ function hasCachedArticleChanged(
     (previous.language ?? null) !== (next.language ?? null) ||
     (previous.categories ?? null) !== (next.categories ?? null) ||
     !areUserTagsEqual(previous.user_tags, next.user_tags) ||
+    (previous.note === undefined) !== (next.note === undefined) ||
+    (previous.note ?? null) !== (next.note ?? null) ||
+    (previous.note_updated_at === undefined) !==
+      (next.note_updated_at === undefined) ||
+    (previous.note_updated_at ?? null) !== (next.note_updated_at ?? null) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
     (previous.fetched_at ?? null) !== (next.fetched_at ?? null) ||
     (previous.updated_at ?? null) !== (next.updated_at ?? null) ||
