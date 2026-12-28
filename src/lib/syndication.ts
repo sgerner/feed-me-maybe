@@ -3,7 +3,7 @@ export type ReadTokenScope = 'feeds' | 'api';
 export type SyndicationFormat = 'rss' | 'atom' | 'json';
 
 export type SyndicationStreamKind =
-  'saved' | 'category' | 'search' | 'briefing';
+  'saved' | 'tag' | 'category' | 'search' | 'briefing';
 
 export const SESSION_FEED_TOKEN_STORAGE_KEY =
   'feed-me-maybe:session-feed-token';
@@ -20,6 +20,7 @@ export type SyndicationUrlOptions = {
   stream: SyndicationStreamKind;
   format?: SyndicationFormat;
   token?: string | null;
+  tag?: string | null;
   category?: string | null;
   searchId?: string | null;
   query?: string | null;
@@ -73,6 +74,22 @@ function buildSyndicationPath(options: SyndicationUrlOptions): string {
       if (options.feedId?.trim()) {
         params.set('feedId', options.feedId.trim());
       }
+      if (options.tag?.trim()) {
+        params.set('tag', options.tag.trim());
+      }
+      if (options.unread) {
+        params.set('unread', '1');
+      }
+      if (options.sort?.trim() && options.sort.trim() !== 'newest') {
+        params.set('sort', options.sort.trim());
+      }
+      break;
+    }
+    case 'tag': {
+      const tag = options.tag?.trim();
+      basePath = tag
+        ? `/syndication/tag/${encodeURIComponent(tag)}.${format}`
+        : `/syndication/tag.${format}`;
       if (options.unread) {
         params.set('unread', '1');
       }
@@ -146,6 +163,7 @@ export function buildSyndicationUrl(
 export function buildTokensSettingsHref(options: {
   stream?: SyndicationStreamKind;
   format?: SyndicationFormat;
+  tag?: string | null;
   category?: string | null;
   searchId?: string | null;
   query?: string | null;
@@ -157,6 +175,7 @@ export function buildTokensSettingsHref(options: {
   const params = new URLSearchParams();
   if (options.stream) params.set('stream', options.stream);
   if (options.format) params.set('format', options.format);
+  if (options.tag?.trim()) params.set('tag', options.tag.trim());
   if (options.category?.trim()) params.set('category', options.category.trim());
   if (options.searchId?.trim()) params.set('searchId', options.searchId.trim());
   if (options.query?.trim()) params.set('q', options.query.trim());

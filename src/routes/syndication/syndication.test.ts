@@ -583,4 +583,373 @@ describe('outbound syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1) and cond
       'art-saved-oldest-unread',
     ]);
   });
+
+  it('publishes /syndication/tag/{tag}.{rss|atom|json} with newest, oldest, ranked, unread, and limit options and returns 400 on invalid tags', async () => {
+    const { createReadToken } = await import('#lib/server/auth/tokens.ts');
+    const { addArticleTag } = await import('#lib/server/article-tags.ts');
+    const { buildSyndicationUrl, buildTokensSettingsHref } =
+      await import('#lib/syndication.ts');
+
+    expect(
+      buildSyndicationUrl('https://x.test', {
+        stream: 'tag',
+        format: 'rss',
+        tag: 'read-later',
+        unread: true,
+        sort: 'oldest',
+        token: 'fmm_sample',
+      }),
+    ).toBe(
+      'https://x.test/syndication/tag/read-later.rss?unread=1&sort=oldest&token=fmm_sample',
+    );
+
+    expect(
+      buildSyndicationUrl('https://x.test', {
+        stream: 'saved',
+        format: 'rss',
+        tag: 'read-later',
+        token: 'fmm_sample',
+      }),
+    ).toBe(
+      'https://x.test/syndication/saved.rss?tag=read-later&token=fmm_sample',
+    );
+
+    expect(
+      buildTokensSettingsHref({
+        stream: 'tag',
+        format: 'json',
+        tag: 'systems',
+        unread: true,
+      }),
+    ).toBe('/settings/tokens?stream=tag&format=json&tag=systems&unread=1');
+
+    const now = 1_730_000_000_000;
+    const feedId = insertTestFeed(testDb.db, {
+      id: 'feed-tag-stream',
+      title: 'Engineering Blog',
+      category: 'Systems',
+      now,
+    });
+
+    insertTestArticle(testDb.db, {
+      id: 'art-tag-old',
+      feedId,
+      url: 'https://example.com/tag-old',
+      title: 'Older Systems Article',
+      read: 0,
+      publishedAt: now - 30_000,
+      fetchedAt: now - 30_000,
+      combinedScore: 0.4,
+      now: now - 30_000,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-tag-mid-read',
+      feedId,
+      url: 'https://example.com/tag-mid',
+      title: 'Middle Read Systems Article',
+      read: 1,
+      publishedAt: now - 20_000,
+      fetchedAt: now - 20_000,
+      combinedScore: 0.99,
+      now: now - 20_000,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-tag-new',
+      feedId,
+      url: 'https://example.com/tag-new',
+      title: 'Newest Systems Article',
+      read: 0,
+      publishedAt: now - 10_000,
+      fetchedAt: now - 10_000,
+      combinedScore: 0.7,
+      now: now - 10_000,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-other-tag',
+      feedId,
+      url: 'https://example.com/other',
+      title: 'Unrelated Tag Article',
+      read: 0,
+      publishedAt: now - 5_000,
+      fetchedAt: now - 5_000,
+      now: now - 5_000,
+    });
+
+    addArticleTag('art-tag-old', 'Systems', testDb.db, now - 30_000);
+    addArticleTag('art-tag-mid-read', 'systems', testDb.db, now - 20_000);
+    addArticleTag('art-tag-new', 'Systems', testDb.db, now - 10_000);
+    addArticleTag('art-other-tag', 'design', testDb.db, now - 5_000);
+
+    const { secret } = createReadToken({
+      name: 'Tag Reader',
+      scope: 'feeds',
+    });
+
+    // RSS, Atom, JSON Feed — default newest first, case-insensitive tag match
+    const tagRssRes = await requestSyndication(
+      `/syndication/tag/systems.rss?token=${encodeURIComponent(secret)}`,
+    );
+    expect(tagRssRes.status).toBe(200);
+    expect(tagRssRes.headers.get('Content-Type')).toBe(
+      'application/rss+xml; charset=utf-8',
+    );
+    expect(tagRssRes.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(tagRssRes.headers.get('Referrer-Policy')).toBe('no-referrer');
+    const tagRssText = await tagRssRes.text();
+    expect(tagRssText).not.toContain(secret);
+    const rssDoc = new DOMParser().parseFromString(tagRssText, 'text/xml');
+    expect(rssDoc.querySelector('channel > title')?.textContent).toBe(
+      'Feed Me Maybe · #systems',
+    );
+    const rssTitles = Array.from(
+      rssDoc.querySelectorAll('channel > item > title') as Iterable<{
+        textContent: string | null;
+      }>,
+    ).map((el) => el.textContent);
+    expect(rssTitles).toEqual([
+      'Newest Systems Article',
+      'Middle Read Systems Article',
+      'Older Systems Article',
+    ]);
+
+    const tagAtomRes = await requestSyndication(
+      `/syndication/tag/Systems.atom?token=${encodeURIComponent(secret)}`,
+    );
+    expect(tagAtomRes.status).toBe(200);
+    const atomDoc = new DOMParser().parseFromString(
+      await tagAtomRes.text(),
+      'text/xml',
+    );
+    expect(atomDoc.querySelector('feed > title')?.textContent).toBe(
+      'Feed Me Maybe · #Systems',
+    );
+    expect(atomDoc.querySelectorAll('feed > entry')).toHaveLength(3);
+
+    const tagJsonRes = await requestSyndication(
+      `/syndication/tag/systems.json?token=${encodeURIComponent(secret)}`,
+    );
+    expect(tagJsonRes.status).toBe(200);
+    const tagJson = (await tagJsonRes.json()) as {
+      title: string;
+      home_page_url: string;
+      feed_url: string;
+      items: Array<{ id: string }>;
+    };
+    expect(tagJson.title).toBe('Feed Me Maybe · #systems');
+    expect(tagJson.home_page_url).toBe(
+      'http://localhost/search?q=tag%3Asystems',
+    );
+    expect(tagJson.feed_url).toBe(
+      'http://localhost/syndication/tag/systems.json',
+    );
+    expect(tagJson.items.map((item) => item.id)).toEqual([
+      'art-tag-new',
+      'art-tag-mid-read',
+      'art-tag-old',
+    ]);
+
+    // Supports /syndication/tag.{format}?tag=... and /syndication/tags/{tag}.{format}
+    const queryTagRes = await requestSyndication(
+      `/syndication/tag.json?tag=systems&unread=1&sort=oldest&token=${encodeURIComponent(secret)}`,
+    );
+    expect(queryTagRes.status).toBe(200);
+    const queryTagJson = (await queryTagRes.json()) as {
+      items: Array<{ id: string }>;
+    };
+    expect(queryTagJson.items.map((item) => item.id)).toEqual([
+      'art-tag-old',
+      'art-tag-new',
+    ]);
+
+    const pluralRankedRes = await requestSyndication(
+      `/syndication/tags/systems.json?sort=ranked&limit=2&token=${encodeURIComponent(secret)}`,
+    );
+    expect(pluralRankedRes.status).toBe(200);
+    const pluralRankedJson = (await pluralRankedRes.json()) as {
+      items: Array<{ id: string }>;
+    };
+    expect(pluralRankedJson.items.map((item) => item.id)).toEqual([
+      'art-tag-mid-read',
+      'art-tag-new',
+    ]);
+
+    // Missing, empty, whitespace-only, or overlong tags return HTTP 400
+    for (const badPath of [
+      `/syndication/tag.rss?token=${encodeURIComponent(secret)}`,
+      `/syndication/tag.json?tag=&token=${encodeURIComponent(secret)}`,
+      `/syndication/tag.json?tag=%20%20&token=${encodeURIComponent(secret)}`,
+      `/syndication/tag/.rss?token=${encodeURIComponent(secret)}`,
+      `/syndication/tag/${'a'.repeat(51)}.rss?token=${encodeURIComponent(secret)}`,
+    ]) {
+      const badRes = await requestSyndication(badPath);
+      expect(badRes.status).toBe(400);
+    }
+  });
+
+  it('filters /syndication/saved.* by ?tag=, exports personal tags across all streams without duplicates, and invalidates ETag on tag edits', async () => {
+    const { createReadToken } = await import('#lib/server/auth/tokens.ts');
+    const { addArticleTag, removeArticleTag } =
+      await import('#lib/server/article-tags.ts');
+
+    const now = Date.now();
+    const feedId = insertTestFeed(testDb.db, {
+      id: 'feed-personal-tags',
+      title: 'Distributed Systems Weekly',
+      category: 'Systems',
+      now,
+    });
+
+    insertTestArticle(testDb.db, {
+      id: 'art-tagged-saved',
+      feedId,
+      url: 'https://example.com/tagged-saved',
+      title: 'Tagged Saved Consensus Deep Dive',
+      summary: 'Detailed consensus notes.',
+      categories: JSON.stringify(['systems', 'Databases']),
+      saved: 1,
+      publishedAt: now - 3_600_000,
+      fetchedAt: now - 1_800_000,
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-untagged-saved',
+      feedId,
+      url: 'https://example.com/untagged-saved',
+      title: 'Untagged Saved Article',
+      summary: 'Another saved bookmark.',
+      saved: 1,
+      publishedAt: now - 7_200_000,
+      fetchedAt: now - 7_200_000,
+      now,
+    });
+
+    // Personal tags include a case-variant of feedCategory/upstream ('Systems' / 'systems')
+    addArticleTag('art-tagged-saved', 'Read-Later', testDb.db, now - 2_000);
+    addArticleTag('art-tagged-saved', 'systems', testDb.db, now - 1_000);
+
+    const { secret } = createReadToken({
+      name: 'Tag Export Reader',
+      scope: 'feeds',
+    });
+
+    // 1. Saved stream filtered by ?tag= returns only matching saved article & updates metadata
+    const savedTagJsonRes = await requestSyndication(
+      `/syndication/saved.json?tag=read-later&token=${encodeURIComponent(secret)}`,
+    );
+    expect(savedTagJsonRes.status).toBe(200);
+    const savedTagEtag = savedTagJsonRes.headers.get('ETag');
+    expect(savedTagEtag).toMatch(/^"[0-9a-f]{32}"$/);
+
+    const savedTagJson = (await savedTagJsonRes.json()) as {
+      title: string;
+      home_page_url: string;
+      items: Array<{ id: string; tags?: string[] }>;
+    };
+    expect(savedTagJson.title).toBe(
+      'Feed Me Maybe · Saved Articles (#read-later)',
+    );
+    expect(savedTagJson.home_page_url).toBe(
+      'http://localhost/saved?tag=read-later',
+    );
+    expect(savedTagJson.items.map((item) => item.id)).toEqual([
+      'art-tagged-saved',
+    ]);
+    // Personal tags come first and deduplicate case-insensitively against feed/upstream categories
+    expect(savedTagJson.items[0]?.tags).toEqual([
+      'Read-Later',
+      'systems',
+      'Databases',
+      'Distributed Systems Weekly',
+    ]);
+
+    // Invalid overlong ?tag= on saved returns 400
+    const badSavedTagRes = await requestSyndication(
+      `/syndication/saved.rss?tag=${'x'.repeat(51)}&token=${encodeURIComponent(secret)}`,
+    );
+    expect(badSavedTagRes.status).toBe(400);
+
+    // 2. RSS <category> and Atom <category term="..."> include personal tags without duplicates
+    const savedTagRssRes = await requestSyndication(
+      `/syndication/saved.rss?tag=read-later&token=${encodeURIComponent(secret)}`,
+    );
+    expect(savedTagRssRes.status).toBe(200);
+    const rssDoc = new DOMParser().parseFromString(
+      await savedTagRssRes.text(),
+      'text/xml',
+    );
+    expect(rssDoc.querySelector('channel > title')?.textContent).toBe(
+      'Feed Me Maybe · Saved Articles (#read-later)',
+    );
+    const rssCategories = Array.from(
+      rssDoc.querySelectorAll('channel > item > category') as Iterable<{
+        textContent: string | null;
+      }>,
+    ).map((el) => el.textContent);
+    expect(rssCategories).toEqual([
+      'Read-Later',
+      'systems',
+      'Databases',
+      'Distributed Systems Weekly',
+    ]);
+
+    const savedTagAtomRes = await requestSyndication(
+      `/syndication/saved.atom?tag=read-later&token=${encodeURIComponent(secret)}`,
+    );
+    expect(savedTagAtomRes.status).toBe(200);
+    const atomDoc = new DOMParser().parseFromString(
+      await savedTagAtomRes.text(),
+      'text/xml',
+    );
+    const atomTerms = Array.from(
+      atomDoc.querySelectorAll('feed > entry > category') as Iterable<{
+        getAttribute(name: string): string | null;
+      }>,
+    ).map((el) => el.getAttribute('term'));
+    expect(atomTerms).toEqual([
+      'Read-Later',
+      'systems',
+      'Databases',
+      'Distributed Systems Weekly',
+    ]);
+
+    // 3. Personal tags also appear on category, search, and briefing streams
+    for (const path of [
+      `/syndication/category.json?category=Systems&token=${encodeURIComponent(secret)}`,
+      `/syndication/search.json?q=Consensus&token=${encodeURIComponent(secret)}`,
+      `/syndication/briefing.json?days=7&token=${encodeURIComponent(secret)}`,
+    ]) {
+      const res = await requestSyndication(path);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        items: Array<{ id: string; tags?: string[] }>;
+      };
+      const target = body.items.find((item) => item.id === 'art-tagged-saved');
+      expect(target).toBeDefined();
+      expect(target?.tags?.slice(0, 2)).toEqual(['Read-Later', 'systems']);
+      const lowerSet = new Set(target?.tags?.map((t) => t.toLowerCase()));
+      expect(lowerSet.size).toBe(target?.tags?.length);
+    }
+
+    // 4. Modifying personal tags invalidates ETag
+    addArticleTag('art-tagged-saved', 'architecture', testDb.db, now);
+    const afterAddRes = await requestSyndication(
+      `/syndication/saved.json?tag=read-later&token=${encodeURIComponent(secret)}`,
+      { headers: { 'If-None-Match': savedTagEtag! } },
+    );
+    expect(afterAddRes.status).toBe(200);
+    const afterAddEtag = afterAddRes.headers.get('ETag');
+    expect(afterAddEtag).not.toBe(savedTagEtag);
+    const afterAddJson = (await afterAddRes.json()) as {
+      items: Array<{ tags?: string[] }>;
+    };
+    expect(afterAddJson.items[0]?.tags).toContain('architecture');
+
+    removeArticleTag('art-tagged-saved', 'architecture', testDb.db);
+    const afterRemoveRes = await requestSyndication(
+      `/syndication/saved.json?tag=read-later&token=${encodeURIComponent(secret)}`,
+      { headers: { 'If-None-Match': afterAddEtag! } },
+    );
+    expect(afterRemoveRes.status).toBe(200);
+    expect(afterRemoveRes.headers.get('ETag')).toBe(savedTagEtag);
+  });
 });

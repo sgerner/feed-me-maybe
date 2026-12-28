@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import { tick, untrack } from 'svelte';
   import { fly } from 'svelte/transition';
+  import type { UserTagSummary } from '#lib/article-tags.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     clearSessionFeedToken,
@@ -54,6 +55,7 @@
       tokens: TokenRecord[];
       categories: string[];
       savedSearches: SavedSearchOption[];
+      tags?: UserTagSummary[];
     };
   } = $props();
 
@@ -90,6 +92,11 @@
       description: 'Your bookmarked stories ordered newest saved first.',
     },
     {
+      value: 'tag',
+      label: 'Tag Stream',
+      description: 'Stories carrying one of your personal article tags.',
+    },
+    {
       value: 'category',
       label: 'Category Stream',
       description: 'Stories from enabled feeds in a specific category.',
@@ -120,6 +127,7 @@
   function parseInitialStream(raw: string | null): SyndicationStreamKind {
     if (
       raw === 'saved' ||
+      raw === 'tag' ||
       raw === 'category' ||
       raw === 'search' ||
       raw === 'briefing'
@@ -140,6 +148,7 @@
   const initialParams = untrack(() => page.url.searchParams);
   const initialCategories = untrack(() => data.categories ?? []);
   const initialSearches = untrack(() => data.savedSearches ?? []);
+  const initialTags = untrack(() => data.tags ?? []);
 
   let tokenName = $state('');
   let tokenScope = $state<ReadTokenScope>('feeds');
@@ -159,6 +168,7 @@
 
   const initialSearchIdParam = initialParams.get('searchId')?.trim() || '';
   const initialQueryParam = initialParams.get('q')?.trim() || '';
+  const initialTagParam = initialParams.get('tag')?.trim() || '';
 
   const initialStream = parseInitialStream(initialParams.get('stream'));
   const initialUnreadParam = initialParams.get('unread') === '1';
@@ -167,12 +177,26 @@
   let builderFormat = $state<SyndicationFormat>(
     normalizeSyndicationFormat(initialParams.get('format')) ?? 'rss',
   );
+  let builderSavedTag = $state(
+    initialStream === 'saved' ? initialTagParam : '',
+  );
   let builderSavedUnread = $state(
     initialStream === 'saved' && initialUnreadParam,
   );
   let builderSavedSort = $state<'newest' | 'ranked' | 'oldest'>(
     initialStream === 'saved'
       ? parseSavedArticleSort(initialParams.get('sort'))
+      : 'newest',
+  );
+  let builderTag = $state(initialTagParam || initialTags[0]?.tag || '');
+  let builderTagUnread = $state(initialStream === 'tag' && initialUnreadParam);
+  let builderTagSort = $state<'newest' | 'ranked' | 'oldest'>(
+    initialStream === 'tag'
+      ? initialParams.get('sort') === 'ranked'
+        ? 'ranked'
+        : initialParams.get('sort') === 'oldest'
+          ? 'oldest'
+          : 'newest'
       : 'newest',
   );
   let builderCategory = $state(
@@ -255,6 +279,7 @@
   const tokens = $derived<TokenRecord[]>(data.tokens ?? []);
   const categories = $derived<string[]>(data.categories ?? []);
   const savedSearches = $derived<SavedSearchOption[]>(data.savedSearches ?? []);
+  const tags = $derived<UserTagSummary[]>(data.tags ?? []);
 
   const currentOrigin = $derived(page.url.origin || 'http://localhost:3000');
 
@@ -263,8 +288,19 @@
       return buildSyndicationUrl(currentOrigin, {
         stream: 'saved',
         format: builderFormat,
+        tag: builderSavedTag.trim() || null,
         unread: builderSavedUnread,
         sort: builderSavedSort === 'newest' ? null : builderSavedSort,
+        token: builderToken,
+      });
+    }
+    if (builderStream === 'tag') {
+      return buildSyndicationUrl(currentOrigin, {
+        stream: 'tag',
+        format: builderFormat,
+        tag: builderTag.trim() || 'systems',
+        unread: builderTagUnread,
+        sort: builderTagSort === 'newest' ? null : builderTagSort,
         token: builderToken,
       });
     }
@@ -308,6 +344,9 @@
   });
 
   const builderValidationHint = $derived.by(() => {
+    if (builderStream === 'tag' && !builderTag.trim()) {
+      return 'Enter or select a tag name (previewing "systems").';
+    }
     if (builderStream === 'category' && !builderCategory.trim()) {
       return 'Enter or select a category name (previewing "Tech").';
     }
@@ -468,6 +507,12 @@
   }
 
   function defaultBuilderTokenName(): string {
+    if (builderStream === 'tag' && builderTag.trim()) {
+      return `RSS Reader (#${builderTag.trim()})`.slice(0, 120);
+    }
+    if (builderStream === 'saved' && builderSavedTag.trim()) {
+      return `RSS Reader (Saved #${builderSavedTag.trim()})`.slice(0, 120);
+    }
     if (builderStream === 'category' && builderCategory.trim()) {
       return `RSS Reader (${builderCategory.trim()})`.slice(0, 120);
     }
@@ -1089,8 +1134,30 @@
         </label>
       </div>
 
+      <datalist id="builder-tag-options">
+        {#each tags as item (item.normalizedTag)}
+          <option value={item.tag}></option>
+        {/each}
+      </datalist>
+
       {#if builderStream === 'saved'}
-        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <label class="label" for="builder-saved-tag">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              Tag Filter (Optional)
+            </span>
+            <input
+              id="builder-saved-tag"
+              type="text"
+              list="builder-tag-options"
+              bind:value={builderSavedTag}
+              placeholder="All tags"
+              class="input glass-input text-sm"
+            />
+          </label>
+
           <label class="label" for="builder-saved-filter">
             <span
               class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
@@ -1126,6 +1193,62 @@
               <option value="newest">Newest saved first</option>
               <option value="ranked">AI ranked</option>
               <option value="oldest">Oldest saved first</option>
+            </select>
+          </label>
+        </div>
+      {:else if builderStream === 'tag'}
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <label class="label" for="builder-tag">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              Tag
+            </span>
+            <input
+              id="builder-tag"
+              type="text"
+              list="builder-tag-options"
+              bind:value={builderTag}
+              placeholder="e.g. systems or read-later"
+              class="input glass-input text-sm"
+            />
+          </label>
+
+          <label class="label" for="builder-tag-filter">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              Filter
+            </span>
+            <select
+              id="builder-tag-filter"
+              bind:value={
+                () => (builderTagUnread ? 'unread' : 'all'),
+                (nextValue) => {
+                  builderTagUnread = nextValue === 'unread';
+                }
+              }
+              class="select glass-input text-sm"
+            >
+              <option value="all">All stories</option>
+              <option value="unread">Unread only</option>
+            </select>
+          </label>
+
+          <label class="label" for="builder-tag-sort">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              Order
+            </span>
+            <select
+              id="builder-tag-sort"
+              bind:value={builderTagSort}
+              class="select glass-input text-sm"
+            >
+              <option value="newest">Newest first</option>
+              <option value="ranked">AI ranked</option>
+              <option value="oldest">Oldest first</option>
             </select>
           </label>
         </div>

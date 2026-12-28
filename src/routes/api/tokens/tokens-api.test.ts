@@ -190,7 +190,12 @@ describe('/api/tokens CRUD, /settings/tokens server load, and UI syndication vie
     const { createSavedSearch } = await import('#lib/server/saved-searches.ts');
 
     const unauth = await load({ locals: {} } as never);
-    expect(unauth).toEqual({ tokens: [], categories: [], savedSearches: [] });
+    expect(unauth).toEqual({
+      tokens: [],
+      categories: [],
+      savedSearches: [],
+      tags: [],
+    });
 
     const now = Date.now();
     insertTestFeed(testDb.db, {
