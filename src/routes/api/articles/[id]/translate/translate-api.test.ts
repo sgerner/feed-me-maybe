@@ -108,7 +108,7 @@ describe('POST /api/articles/[id]/translate', () => {
 
   function mockTranslationResponse(payload: {
     source_lang: string | null;
-    translated_title: string;
+    translated_title?: unknown;
     translated_html: string;
   }) {
     const fetchMock = vi.fn(async () => {
@@ -397,6 +397,85 @@ describe('POST /api/articles/[id]/translate', () => {
     expect(
       db.prepare('SELECT COUNT(*) FROM article_translations').pluck().get(),
     ).toBe(0);
+  });
+
+  it('returns retryable 502 without caching or cooldown when translated_title is omitted or blank', async () => {
+    const { AI_PROCESS_JOB_TYPE, getProviderCooldown } =
+      await import('#lib/server/feed/job-queue.ts');
+
+    const cases = [
+      {
+        label: 'body article with omitted translated_title',
+        seed: {
+          title: 'Strukturierte Nebenläufigkeit in Go',
+          summary: 'Kurze Zusammenfassung.',
+          content: '<p>Inhalt des Artikels.</p>',
+        },
+        response: {
+          source_lang: 'de',
+          translated_html: '<p>Article body.</p>',
+        },
+      },
+      {
+        label: 'body article with blank translated_title',
+        seed: {
+          title: 'Strukturierte Nebenläufigkeit in Go',
+          summary: 'Kurze Zusammenfassung.',
+          content: '<p>Inhalt des Artikels.</p>',
+        },
+        response: {
+          source_lang: 'de',
+          translated_title: '   \n  ',
+          translated_html: '<p>Article body.</p>',
+        },
+      },
+      {
+        label: 'title-only article with omitted translated_title',
+        seed: {
+          title: 'Nur ein Titel',
+          summary: '',
+          content: '',
+        },
+        response: {
+          source_lang: 'de',
+          translated_html: '',
+        },
+      },
+      {
+        label: 'title-only article with blank translated_title',
+        seed: {
+          title: 'Nur ein Titel',
+          summary: '',
+          content: '',
+        },
+        response: {
+          source_lang: 'de',
+          translated_title: '   ',
+          translated_html: '',
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      testDb.reset();
+      const db = await seedProviderAndArticle(testCase.seed);
+      mockTranslationResponse(testCase.response);
+
+      const res = await callTranslate('art-1');
+
+      expect(res.status, testCase.label).toBe(502);
+      expect(await res.json(), testCase.label).toMatchObject({
+        error: 'AI provider did not return a translated title.',
+        retryable: true,
+      });
+      expect(
+        db.prepare('SELECT COUNT(*) FROM article_translations').pluck().get(),
+        testCase.label,
+      ).toBe(0);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db), testCase.label).toBe(
+        0,
+      );
+    }
   });
 
   it('returns a retryable 503 and cools down when the provider catalog is unreachable', async () => {

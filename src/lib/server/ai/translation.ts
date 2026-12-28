@@ -313,11 +313,15 @@ export async function translateArticleWithClient(
         : null,
     ) ?? normalizeBcp47Tag(input.sourceLang);
 
+  const trimmedSourceTitle = input.title.trim();
   const rawTranslatedTitle =
     typeof firstParsed.translated_title === 'string'
       ? firstParsed.translated_title.trim()
       : '';
-  const translatedTitle = (rawTranslatedTitle || input.title).slice(
+  if (trimmedSourceTitle && !rawTranslatedTitle) {
+    throw new Error('AI provider did not return a translated title.');
+  }
+  const translatedTitle = rawTranslatedTitle.slice(
     0,
     MAX_TRANSLATED_TITLE_CHARS,
   );
