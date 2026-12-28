@@ -13,6 +13,10 @@ import {
   resolveCanonicalCredential,
   UNREADABLE_AI_CREDENTIALS_ERROR,
 } from '#lib/server/ai/credentials.ts';
+import {
+  readPersistedCatalogProviderSnapshot,
+  type PersistedCatalogProviderSnapshot,
+} from '#lib/server/ai/catalog-snapshot.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import type { AiProvider } from '#lib/server/ai/types.ts';
@@ -132,6 +136,8 @@ export type ValidatedAiConfigRequest = {
   incomingSecretCandidates: string[];
   isCustomProvider: boolean;
   provider: AiProvider | undefined;
+  persistedSnapshot: PersistedCatalogProviderSnapshot | null;
+  requiredEnvVars: string[];
   catalogUnavailable: boolean;
   validatedBaseUrl: string | null;
   resolvedBaseUrl: string;
@@ -267,6 +273,10 @@ export async function resolveValidatedAiConfigRequest(
       catalogUnavailable = true;
     }
   }
+  const persistedSnapshot =
+    !isCustomProvider && !provider && catalogUnavailable
+      ? readPersistedCatalogProviderSnapshot(providerIdValue, db)
+      : null;
 
   const rawCustomBaseUrl =
     typeof customBaseUrl === 'string' ? customBaseUrl.trim() : '';
@@ -327,7 +337,8 @@ export async function resolveValidatedAiConfigRequest(
     };
   }
 
-  const resolvedBaseUrl = validatedBaseUrl || provider?.baseUrl || '';
+  const resolvedBaseUrl =
+    validatedBaseUrl || provider?.baseUrl || persistedSnapshot?.baseUrl || '';
   if (requireResolvedBaseUrl) {
     if (!resolvedBaseUrl) {
       return {
@@ -367,13 +378,15 @@ export async function resolveValidatedAiConfigRequest(
     };
   }
 
+  const requiredEnvVars =
+    provider?.requiredEnvVars ?? persistedSnapshot?.requiredEnvVars ?? [];
+
   if (
     unreadableCredentialsPolicy === 'all_rows' &&
     hasUnreadableRows &&
     shouldReplaceUnreadable &&
     !isLoopbackUrl(validatedBaseUrl)
   ) {
-    const requiredEnvVars = provider?.requiredEnvVars ?? [];
     const namedCredentialVars = requiredEnvVars.filter((envVar) =>
       isNamedCredentialKey(envVar),
     );
@@ -406,7 +419,7 @@ export async function resolveValidatedAiConfigRequest(
   if (
     unreadableCredentialsPolicy === 'target_without_incoming_credential' &&
     inspectedExisting.isUnreadable &&
-    !resolveCanonicalCredential(safeConfig, provider?.requiredEnvVars ?? [])
+    !resolveCanonicalCredential(safeConfig, requiredEnvVars)
   ) {
     return {
       ok: false,
@@ -429,6 +442,8 @@ export async function resolveValidatedAiConfigRequest(
     incomingSecretCandidates,
     isCustomProvider,
     provider,
+    persistedSnapshot,
+    requiredEnvVars,
     catalogUnavailable,
     validatedBaseUrl,
     resolvedBaseUrl,

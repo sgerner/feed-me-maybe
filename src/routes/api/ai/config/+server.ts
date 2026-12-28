@@ -877,6 +877,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     inspectedExisting,
     existingCredentials,
     provider,
+    requiredEnvVars,
     validatedBaseUrl,
     replaceUnreadableCredentials: allowReplaceUnreadable,
   } = validation;
@@ -898,7 +899,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const credentialsToStore = mergeProviderCredentials(
     existingCredentials,
     safeConfig,
-    provider?.requiredEnvVars ?? [],
+    requiredEnvVars,
   );
   if (
     Object.keys(credentialsToStore).length === 0 &&

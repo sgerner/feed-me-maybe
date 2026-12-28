@@ -41,9 +41,12 @@ function isTimeoutError(err: unknown): boolean {
 function formatProbeError(
   err: unknown,
   secrets: Array<string | undefined>,
+  requestAborted = false,
 ): string {
   let rawMessage: string;
-  if (isTimeoutError(err)) {
+  if (requestAborted) {
+    rawMessage = 'Connection test was cancelled.';
+  } else if (isTimeoutError(err)) {
     rawMessage = 'Connection test timed out after 10s.';
   } else if (
     err instanceof ProviderHttpError ||
@@ -131,6 +134,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     existingCredentials,
     incomingSecretCandidates,
     provider,
+    persistedSnapshot,
+    requiredEnvVars,
     validatedBaseUrl,
     resolvedBaseUrl,
   } = validation;
@@ -138,12 +143,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const mergedCredentials = mergeProviderCredentials(
     existingCredentials,
     safeConfig,
-    provider?.requiredEnvVars ?? [],
+    requiredEnvVars,
   );
-  const apiKey = resolveProviderApiKey(
-    mergedCredentials,
-    provider?.requiredEnvVars ?? [],
-  );
+  const apiKey = resolveProviderApiKey(mergedCredentials, requiredEnvVars);
   const allowLoopback =
     Boolean(validatedBaseUrl) && isLoopbackUrl(validatedBaseUrl);
   if (!apiKey && !allowLoopback) {
@@ -164,7 +166,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     ...incomingSecretCandidates,
     ...Object.values(mergedCredentials),
   ];
-  const modelInfo = provider?.models.find((m) => m.id === modelIdValue);
+  const modelInfo = provider
+    ? provider.models.find((m) => m.id === modelIdValue)
+    : persistedSnapshot?.model?.id === modelIdValue
+      ? persistedSnapshot.model
+      : undefined;
   const client = createAiClient({
     baseUrl: resolvedBaseUrl,
     apiKey,
@@ -179,13 +185,27 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     ? CONNECTION_TEST_REASONING_MAX_TOKENS
     : CONNECTION_TEST_MAX_TOKENS;
 
+  if (request.signal?.aborted) {
+    return Response.json({
+      ok: false,
+      status: null,
+      durationMs: 0,
+      model: null,
+      error: 'Connection test was cancelled.',
+    } satisfies AiConnectionTestResult);
+  }
+
   const startedAt = Date.now();
+  const timeoutSignal = AbortSignal.timeout(CONNECTION_TEST_TIMEOUT_MS);
+  const probeSignal = request.signal
+    ? AbortSignal.any([request.signal, timeoutSignal])
+    : timeoutSignal;
   try {
     const completion = await client.completeChatWithMeta(
       'Reply with OK.',
       'Ping',
       connectionTestMaxTokens,
-      { signal: AbortSignal.timeout(CONNECTION_TEST_TIMEOUT_MS) },
+      { signal: probeSignal },
     );
     const durationMs = Math.max(0, Date.now() - startedAt);
     const resolvedModel = redactBoundedSecrets(
@@ -202,13 +222,15 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     } satisfies AiConnectionTestResult);
   } catch (err: unknown) {
     const durationMs = Math.max(0, Date.now() - startedAt);
-    const status = err instanceof ProviderHttpError ? err.status : null;
+    const requestAborted = Boolean(request.signal?.aborted);
+    const status =
+      !requestAborted && err instanceof ProviderHttpError ? err.status : null;
     return Response.json({
       ok: false,
       status,
       durationMs,
       model: null,
-      error: formatProbeError(err, allSecrets),
+      error: formatProbeError(err, allSecrets, requestAborted),
     } satisfies AiConnectionTestResult);
   }
 };

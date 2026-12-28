@@ -1043,7 +1043,7 @@ describe('AI configuration API', () => {
     expect(row.custom_base_url).toBe('http://localhost:11434/v1');
     expect(
       decryptProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
-    ).toEqual({ apiKey: 'sk-rotated-during-outage' });
+    ).toEqual({ TEST_API_KEY: 'sk-rotated-during-outage' });
   });
 
   it('preserves truncation tombstones across same-model saves and clear+re-save, resets all failed jobs on explicit retryFailed, and resets truncation tombstones when provider or model changes', async () => {
@@ -5094,5 +5094,62 @@ describe('AI configuration API', () => {
       .prepare('SELECT value FROM app_settings WHERE key = ?')
       .get(AI_PROVIDER_CATALOG_SNAPSHOT_SETTING);
     expect(afterClearSnapshot).toBeUndefined();
+  });
+
+  it('preserves named credential keys and existing persisted snapshot when saving during a models.dev outage', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    const { decryptProviderCredentials } =
+      await import('#lib/server/ai/credentials.ts');
+    const { AI_PROVIDER_CATALOG_SNAPSHOT_SETTING } =
+      await import('#lib/server/ai/runtime.ts');
+    const db = getDb();
+
+    // 1. Initial save while models.dev is reachable persists snapshot with requiredEnvVars=['TEST_API_KEY']
+    const initialRes = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-initial-key' },
+    });
+    expect(initialRes.status).toBe(200);
+
+    const snapshotBeforeOutage = db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(AI_PROVIDER_CATALOG_SNAPSHOT_SETTING) as
+      { value: string } | undefined;
+    expect(snapshotBeforeOutage).toBeDefined();
+
+    // 2. Rotate key via generic apiKey during a models.dev outage -> stored under TEST_API_KEY, snapshot preserved
+    vi.mocked(getProvider).mockRejectedValue(
+      new Error('Failed to fetch models.dev: Service Unavailable'),
+    );
+
+    const outageSaveRes = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { apiKey: 'sk-rotated-during-outage' },
+    });
+    expect(outageSaveRes.status).toBe(200);
+
+    const savedRow = db
+      .prepare(
+        'SELECT api_key_encrypted, api_key_nonce FROM provider_configs WHERE provider_id = ? AND enabled = 1',
+      )
+      .get('test-provider') as {
+      api_key_encrypted: string | null;
+      api_key_nonce: string | null;
+    };
+    expect(
+      decryptProviderCredentials(
+        savedRow.api_key_encrypted,
+        savedRow.api_key_nonce,
+      ),
+    ).toEqual({ TEST_API_KEY: 'sk-rotated-during-outage' });
+
+    const snapshotAfterOutage = db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(AI_PROVIDER_CATALOG_SNAPSHOT_SETTING) as
+      { value: string } | undefined;
+    expect(snapshotAfterOutage?.value).toBe(snapshotBeforeOutage?.value);
   });
 });
