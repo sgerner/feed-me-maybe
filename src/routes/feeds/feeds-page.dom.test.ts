@@ -665,11 +665,14 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     vi.unstubAllGlobals();
   });
 
-  function mountFeedsPage(feeds: TestFeed[] = sampleFeeds()) {
+  function mountFeedsPage(
+    feeds: TestFeed[] = sampleFeeds(),
+    extraData: Record<string, unknown> = {},
+  ) {
     const target = document.getElementById('app') as HTMLElement;
     mountedInstance = svelteClient.mount(FeedsPageComponent, {
       target,
-      props: { data: { feeds } },
+      props: { data: { feeds, ...extraData } },
       context: new Map([['openAddFeed', mocks.openAddFeed]]),
     });
     svelteClient.flushSync();
@@ -5019,5 +5022,92 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       },
       { unsnoozed: false },
     );
+  });
+
+  it('blocks all four remote OPML actions while offline with focus preserved and recovers cleanly on HTTP 401', async () => {
+    const sub = {
+      id: 'opml-sub-1',
+      url: 'https://lists.example.org/tech.opml',
+      title: 'Tech Blogroll',
+      enabled: true,
+      last_synced_at: Date.now() - 3_600_000,
+      last_error: null,
+      added_count: 3,
+      feed_count: 5,
+    };
+    const target = mountFeedsPage(sampleFeeds(), {
+      opmlSubscriptions: [sub],
+    });
+    await flushUi();
+
+    const urlInput = document.getElementById(
+      'feeds-remote-opml-url',
+    ) as HTMLInputElement;
+    urlInput.value = 'https://lists.example.org/new.opml';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    const followBtn = findButtonByText(target, 'Follow URL');
+    const syncBtn = findButtonByText(target, 'Sync now');
+    const pauseBtn = findButtonByText(target, 'Pause');
+    const unfollowBtn = findButtonByText(target, 'Unfollow');
+
+    // 1. Offline guards block all four actions before fetchWithCsrf and preserve focus
+    const originalOnLine = navigator.onLine;
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      get: () => false,
+    });
+    try {
+      for (const [btn, expectedToast] of [
+        [
+          followBtn,
+          'Cannot follow remote OPML lists while offline. Reconnect and try again.',
+        ],
+        [
+          syncBtn,
+          'Cannot sync OPML lists while offline. Reconnect and try again.',
+        ],
+        [
+          pauseBtn,
+          'Cannot update OPML lists while offline. Reconnect and try again.',
+        ],
+        [
+          unfollowBtn,
+          'Cannot unfollow OPML lists while offline. Reconnect and try again.',
+        ],
+      ] as const) {
+        mocks.addToast.mockClear();
+        btn.focus();
+        btn.click();
+        await flushUi();
+        expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+        expect(mocks.addToast).toHaveBeenCalledWith(expectedToast, 'error');
+        expect(document.activeElement).toBe(btn);
+      }
+    } finally {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        get: () => originalOnLine,
+      });
+    }
+
+    // 2. HTTP 401 on each of the four handlers shows actionable session-expired feedback without raw Unauthorized text
+    for (const [btn, expectedMessage] of [
+      [followBtn, 'Session expired — sign in to follow remote OPML URLs.'],
+      [syncBtn, 'Session expired — sign in to sync OPML lists.'],
+      [pauseBtn, 'Session expired — sign in to update OPML lists.'],
+      [unfollowBtn, 'Session expired — sign in to unfollow OPML lists.'],
+    ] as const) {
+      mocks.addToast.mockClear();
+      mocks.fetchWithCsrf.mockResolvedValueOnce(
+        Response.json({ error: 'Unauthorized' }, { status: 401 }),
+      );
+      btn.click();
+      await flushUi();
+      expect(mocks.addToast).toHaveBeenCalledWith(expectedMessage, 'error');
+      expect(mocks.addToast).not.toHaveBeenCalledWith('Unauthorized', 'error');
+      expect(target.textContent).toContain('Session expired');
+    }
   });
 });

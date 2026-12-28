@@ -3,6 +3,7 @@
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { markSessionExpired } from '#lib/client/session-auth.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import {
     ARTICLE_SORT_OPTIONS,
@@ -132,6 +133,11 @@
         defaultArticleSort?: ArticleSort;
         defaultFeedFilter?: FeedFilter;
       } | null;
+      if (response.status === 401) {
+        markSessionExpired();
+        addToast('Session expired — sign in to save stream defaults.', 'error');
+        return;
+      }
       if (!response.ok || !result?.success) {
         addToast(
           result?.message || result?.error || 'Could not save stream defaults.',
