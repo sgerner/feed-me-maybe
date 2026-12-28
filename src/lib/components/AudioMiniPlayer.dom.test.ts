@@ -4,6 +4,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AudioMiniPlayer from './AudioMiniPlayer.svelte';
 import {
+  readEnclosureAudioQueue,
   readEnclosureResumePosition,
   writeEnclosureResumePosition,
 } from '#lib/client/enclosure-playback.ts';
@@ -298,6 +299,44 @@ describe('AudioMiniPlayer component', () => {
     );
     expect(baseSpeedIdx).toBeGreaterThan(-1);
     expect(trailingCoarseIdx).toBeGreaterThan(baseSpeedIdx);
+
+    // Mobile (<768px) popover anchors to fixed .audio-mini-player bar within viewport margins
+    expect(css).toMatch(
+      /\.audio-mini-player-queue-wrap\s*\{[^}]*position:\s*static;/,
+    );
+    expect(css).toMatch(
+      /\.audio-mini-player-queue-popover\s*\{[^}]*left:\s*0\.75rem;[^}]*right:\s*0\.75rem;[^}]*width:\s*auto;[^}]*max-width:\s*22rem;[^}]*margin-inline-start:\s*auto;/,
+    );
+
+    // Desktop (>=768px) restores popover anchoring to .audio-mini-player-queue-wrap
+    expect(css).toMatch(
+      /@media\s*\(min-width:\s*768px\)\s*\{[\s\S]*?\.audio-mini-player-queue-wrap\s*\{[^}]*position:\s*relative;[\s\S]*?\.audio-mini-player-queue-popover\s*\{[^}]*left:\s*auto;[^}]*right:\s*0;[^}]*width:\s*min\(22rem,\s*calc\(100vw - 1\.5rem\)\);/,
+    );
+
+    // Cascade-safe coarse-pointer 44px touch targets and wrapping for queue popover controls
+    const baseClearIdx = css.indexOf('.audio-mini-player-queue-clear {');
+    const baseActionIdx = css.indexOf('.audio-mini-player-queue-action-btn {');
+    const queueCoarseIdx = css.indexOf(
+      '@media (pointer: coarse) {\n  .audio-mini-player-queue-action-btn,\n  .audio-mini-player-queue-clear {',
+    );
+    expect(baseClearIdx).toBeGreaterThan(-1);
+    expect(baseActionIdx).toBeGreaterThan(-1);
+    expect(queueCoarseIdx).toBeGreaterThan(baseClearIdx);
+    expect(queueCoarseIdx).toBeGreaterThan(baseActionIdx);
+
+    const queueCoarseMatch = css
+      .slice(queueCoarseIdx)
+      .match(/@media\s*\(pointer:\s*coarse\)\s*\{([\s\S]*?)\n\}/);
+    expect(queueCoarseMatch).not.toBeNull();
+    const queueCoarseBlock = queueCoarseMatch![1];
+    expect(queueCoarseBlock).toContain('min-width: 2.75rem;');
+    expect(queueCoarseBlock).toContain('min-height: 2.75rem;');
+    expect(queueCoarseBlock).toMatch(
+      /\.audio-mini-player-queue-clear\s*\{[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/,
+    );
+    expect(queueCoarseBlock).toMatch(
+      /\.audio-mini-player-queue-item\s*\{[^}]*flex-wrap:\s*wrap;/,
+    );
   });
 
   it('renders Next button and Up Next popover with play, reorder, remove, clear, and Escape dismissal', async () => {
@@ -553,5 +592,38 @@ describe('AudioMiniPlayer component', () => {
     find('#audio-mini-player-queue-toggle')!.click();
     flushSync();
     expect(find('[data-queue-play]')!.disabled).toBe(true);
+  });
+
+  it('preserves queued episode and shows offline error when Play now is clicked before offline prop updates', async () => {
+    enqueueAudioTrack(queued);
+    render(false);
+
+    find('#audio-mini-player-queue-toggle')!.click();
+    flushSync();
+
+    // Browser goes offline before the component offline prop updates.
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: null,
+      offline: true,
+    });
+
+    const playNowBtn = find('[data-queue-play]')!;
+    expect(playNowBtn.disabled).toBe(false);
+    playNowBtn.click();
+    await Promise.resolve();
+    flushSync();
+
+    expect(getAudioPlayerState().track).toBeNull();
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'q-1',
+    ]);
+    expect(readEnclosureAudioQueue(storage).map((t) => t.articleId)).toEqual([
+      'q-1',
+    ]);
+    const errEl = find('#audio-mini-player-error');
+    expect(errEl).not.toBeNull();
+    expect(errEl?.textContent).toContain('while offline');
   });
 });

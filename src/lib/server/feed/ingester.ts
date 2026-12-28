@@ -2308,6 +2308,36 @@ export function commitFetchedFeedResult(options: {
         return undefined;
       };
 
+      const placeholderUrlsInFetch = new Set(
+        preparedItems
+          .filter((prepared) => isPlaceholderTitle(prepared.item.title))
+          .map((prepared) => prepared.normalizedUrl),
+      );
+
+      // From the raw items: same-title duplicates never reach preparedItems.
+      const urlsInFetch = new Set(
+        dedupStrategy === 'title'
+          ? fetchResult.items
+              .filter((item) => item.url)
+              .map((item) => normalizeArticleUrl(item.url))
+          : [],
+      );
+
+      // Title dedup only: without a shared GUID, trust a match just when it is at the same URL,
+      // and never let an untitled item speak for a titled article. Call before reconciling.
+      const isUnverifiedTitleMatch = (
+        existing: ExistingArticle,
+        prepared: PreparedItem,
+      ): boolean =>
+        dedupStrategy === 'title' &&
+        !(
+          prepared.guid &&
+          normalizeGuid(existing.guid || undefined) === prepared.guid
+        ) &&
+        (normalizeArticleUrl(existing.url) !== prepared.normalizedUrl ||
+          (isPlaceholderTitle(prepared.item.title) &&
+            !isPlaceholderTitle(existing.title)));
+
       const findStrategyMatch = (
         prepared: PreparedItem,
         phase: 'initial' | 'deferred',
@@ -2337,10 +2367,23 @@ export function commitFetchedFeedResult(options: {
                 ) || candidates[0]
               );
             }
-            return existingById.get(prepared.articleId);
+            return (
+              existingById.get(prepared.articleId) ||
+              (placeholderUrlsInFetch.has(prepared.normalizedUrl)
+                ? undefined
+                : existingByUrl
+                    .get(prepared.normalizedUrl)
+                    ?.find((candidate) => isPlaceholderTitle(candidate.title)))
+            );
           }
           const urlCandidates = existingByUrl.get(prepared.normalizedUrl);
-          return urlCandidates?.[0] || existingById.get(prepared.articleId);
+          return (
+            urlCandidates?.find((candidate) =>
+              isPlaceholderTitle(candidate.title),
+            ) ||
+            urlCandidates?.[0] ||
+            existingById.get(prepared.articleId)
+          );
         }
         if (dedupStrategy === 'url_and_title') {
           const candidates = existingByUrl.get(prepared.normalizedUrl);
@@ -2473,11 +2516,18 @@ export function commitFetchedFeedResult(options: {
         if (
           hasCandidateContent &&
           !(existing.saved && existing.has_content) &&
-          existing.has_content
+          existing.has_content &&
+          !isUnverifiedTitleMatch(existing, prepared)
         ) {
+          const isPreloadGuidMatch =
+            Boolean(prepared.guid) &&
+            normalizeGuid(existing.guid || undefined) === prepared.guid;
+          const isPreloadRedditCanonicalGuid = Boolean(
+            prepared.guid && getRedditCanonicalIdSuffix(prepared.guid),
+          );
           if (
-            prepared.guid &&
-            normalizeGuid(existing.guid || undefined) === prepared.guid &&
+            (isPreloadGuidMatch || dedupStrategy !== 'default') &&
+            !isPreloadRedditCanonicalGuid &&
             canApplyGuidBodyEdit(existing, prepared.item, rawBodies)
           ) {
             contentPreloadIds.add(existing.id);
@@ -2558,9 +2608,13 @@ export function commitFetchedFeedResult(options: {
           return storedContentById.get(existing.id) ?? null;
         };
 
+        const isUnverified = isUnverifiedTitleMatch(existing, prepared);
+        // The stored article is still in the feed itself, so this item must not take its identity.
+        const keepsIdentity =
+          isUnverified && urlsInFetch.has(normalizeArticleUrl(existing.url));
         const existingGuidBefore = normalizeGuid(existing.guid || undefined);
         const effectiveGuid = existingGuidBefore || guid;
-        if (existing.url !== normalizedUrl) {
+        if (existing.url !== normalizedUrl && !keepsIdentity) {
           const urlCollision = effectiveGuid
             ? undefined
             : (db
@@ -2584,7 +2638,7 @@ export function commitFetchedFeedResult(options: {
           }
         }
 
-        if (!existingGuidBefore && guid) {
+        if (!existingGuidBefore && guid && !keepsIdentity) {
           articleUpdates.push('guid = ?');
           params.push(guid);
           needsUpdate = true;
@@ -2615,18 +2669,21 @@ export function commitFetchedFeedResult(options: {
 
         const isPopulatedGuidMatch =
           Boolean(guid) && normalizeGuid(existing.guid || undefined) === guid;
+        const isAuthoritativeMatch =
+          !isUnverified &&
+          (isPopulatedGuidMatch || dedupStrategy !== 'default');
         const isRedditCanonicalGuid = Boolean(
           guid && getRedditCanonicalIdSuffix(guid),
         );
-        const isNonRedditGuidMatch =
-          isPopulatedGuidMatch && !isRedditFeed && !isRedditCanonicalGuid;
+        const isNonRedditAuthoritativeMatch =
+          isAuthoritativeMatch && !isRedditFeed && !isRedditCanonicalGuid;
 
         if (
-          ((!existing.title || existing.title === 'Untitled') && item.title) ||
-          ((isPopulatedGuidMatch ||
-            (dedupStrategy === 'url' && !isPlaceholderTitle(item.title))) &&
-            Boolean(item.title) &&
-            item.title !== existing.title)
+          Boolean(item.title) &&
+          item.title !== existing.title &&
+          (isPlaceholderTitle(existing.title) ||
+            (isPopulatedGuidMatch && !isUnverified) ||
+            (dedupStrategy !== 'default' && !isPlaceholderTitle(item.title)))
         ) {
           const titleCollision = effectiveGuid
             ? undefined
@@ -2660,7 +2717,7 @@ export function commitFetchedFeedResult(options: {
             : (val || '').trim();
         if (
           (!existing.author && boundedAuthor) ||
-          (isNonRedditGuidMatch &&
+          (isNonRedditAuthoritativeMatch &&
             Boolean(boundedAuthor) &&
             normalizeAuthorComparison(boundedAuthor) !==
               normalizeAuthorComparison(existing.author)) ||
@@ -2696,6 +2753,7 @@ export function commitFetchedFeedResult(options: {
           : Boolean(item.content);
         if (
           hasCandidateContent &&
+          !(isUnverified && (existing.has_content || existing.has_summary)) &&
           (upgradedLegacyRedditGuid ||
             !(existing.saved && existing.has_content))
         ) {
@@ -2703,7 +2761,7 @@ export function commitFetchedFeedResult(options: {
             const newLen = item.content?.length || 0;
             shouldUpgradeContent = newLen > 0;
           } else if (
-            isNonRedditGuidMatch &&
+            isNonRedditAuthoritativeMatch &&
             canApplyGuidBodyEdit(existing, item, rawBodies) &&
             !checkIsCrawledBody()
           ) {
@@ -2829,7 +2887,7 @@ export function commitFetchedFeedResult(options: {
           ) &&
           (!existing.has_summary
             ? Boolean(rawBodies ? rawSummaryCandidate : item.summary)
-            : isPopulatedGuidMatch &&
+            : isAuthoritativeMatch &&
               Boolean(rawBodies ? rawSummaryCandidate : item.summary) &&
               (upgradedLegacyRedditGuid ||
                 !rawBodies ||
@@ -2843,7 +2901,7 @@ export function commitFetchedFeedResult(options: {
           const addsSummary =
             !existing.has_summary && Boolean(sanitizedSummary);
           const updatesGuidSummary =
-            isPopulatedGuidMatch &&
+            isAuthoritativeMatch &&
             Boolean(sanitizedSummary) &&
             sanitizedSummary !== existingSummary;
           if (addsSummary || updatesGuidSummary) {
@@ -2882,7 +2940,7 @@ export function commitFetchedFeedResult(options: {
         if (
           item.categories.length > 0 &&
           (!hasExistingCategories ||
-            ((isNonRedditGuidMatch || upgradedLegacyRedditGuid) &&
+            ((isNonRedditAuthoritativeMatch || upgradedLegacyRedditGuid) &&
               serializedCategories !== (existing.categories || '')))
         ) {
           articleUpdates.push('categories = ?');
@@ -2895,7 +2953,7 @@ export function commitFetchedFeedResult(options: {
         if (
           item.imageUrl &&
           (!existing.image_url ||
-            (isPopulatedGuidMatch &&
+            (isAuthoritativeMatch &&
               !(existing.saved && existing.image_url) &&
               !checkIsCrawledBody() &&
               item.imageUrl !== existing.image_url))
@@ -2913,7 +2971,7 @@ export function commitFetchedFeedResult(options: {
           supportsExternalUrl &&
           normalizedExternalUrl &&
           (!existing.external_url ||
-            (isPopulatedGuidMatch &&
+            (isAuthoritativeMatch &&
               normalizedExternalUrl !== existing.external_url))
         ) {
           articleUpdates.push('external_url = ?');
@@ -2983,7 +3041,7 @@ export function commitFetchedFeedResult(options: {
           const shouldUpdateEnclosureUrl =
             supportsEnclosureUrl &&
             (!existing.enclosure_url ||
-              (isPopulatedGuidMatch &&
+              (isAuthoritativeMatch &&
                 normalizedEnclosureUrl !== existing.enclosure_url));
           if (shouldUpdateEnclosureUrl) {
             articleUpdates.push('enclosure_url = ?');
@@ -3048,7 +3106,7 @@ export function commitFetchedFeedResult(options: {
               (existing.enclosure_chapters_url ?? null) &&
             (normalizedEnclosureChaptersUrl !== null ||
               shouldUpdateEnclosureUrl ||
-              isPopulatedGuidMatch)
+              isAuthoritativeMatch)
           ) {
             articleUpdates.push('enclosure_chapters_url = ?');
             params.push(normalizedEnclosureChaptersUrl);
@@ -3062,7 +3120,7 @@ export function commitFetchedFeedResult(options: {
               (existing.enclosure_chapters_type ?? null) &&
             (normalizedEnclosureChaptersType !== null ||
               shouldUpdateEnclosureUrl ||
-              isPopulatedGuidMatch ||
+              isAuthoritativeMatch ||
               normalizedEnclosureChaptersUrl !== null)
           ) {
             articleUpdates.push('enclosure_chapters_type = ?');
@@ -3079,7 +3137,7 @@ export function commitFetchedFeedResult(options: {
 
         const previouslyCrawled =
           supportsArticleRevisions &&
-          isPopulatedGuidMatch &&
+          isAuthoritativeMatch &&
           (textOrMetaMutated || shouldUpgradeContent) &&
           checkIsCrawledBody();
         let nextContent = prevContent;
@@ -3200,7 +3258,7 @@ export function commitFetchedFeedResult(options: {
         const titleUpdated = existing.title !== prevTitle;
         if (
           supportsArticleRevisions &&
-          isPopulatedGuidMatch &&
+          isAuthoritativeMatch &&
           (titleUpdated || shouldUpgradeContent || summaryMutated)
         ) {
           // Compare snapshots of the Feed tab, never a publisher crawl against RSS.

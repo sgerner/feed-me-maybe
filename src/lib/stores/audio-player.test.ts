@@ -31,6 +31,7 @@ import {
   pauseAudio,
   playAudio,
   playNextQueuedAudio,
+  playQueuedAudioTrack,
   removeQueuedAudioTrack,
   reorderAudioQueue,
   resetAudioPlayerForTests,
@@ -193,6 +194,14 @@ const EPISODE_2: AudioTrack = {
   feedTitle: 'Tech Talk Podcast',
   enclosureUrl: 'https://cdn.example.com/ep2.mp3',
   durationSeconds: 2400,
+};
+
+const EPISODE_3: AudioTrack = {
+  articleId: 'ep-3',
+  articleTitle: 'Episode Three: Wrap Up',
+  feedTitle: 'Tech Talk Podcast',
+  enclosureUrl: 'https://cdn.example.com/ep3.mp3',
+  durationSeconds: 1500,
 };
 
 describe('audio-player store', () => {
@@ -1003,7 +1012,7 @@ describe('audio-player store', () => {
     expect(mockMediaSession.handlers.get('nexttrack')).toBeNull();
   });
 
-  it('allows local queue management while offline and surfaces offline error when advancing playback', async () => {
+  it('allows local queue management while offline and preserves queued episodes when advancing playback', async () => {
     configureAudioPlayerForTests({
       storage,
       mediaSession: mockMediaSession.session,
@@ -1024,9 +1033,119 @@ describe('audio-player store', () => {
     ]);
 
     await playNextQueuedAudio();
+    expect(getAudioPlayerState().track).toBeNull();
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().error).toContain('while offline');
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-1',
+      'ep-2',
+    ]);
+    expect(readEnclosureAudioQueue(storage).map((t) => t.articleId)).toEqual([
+      'ep-1',
+      'ep-2',
+    ]);
+  });
+
+  it('preserves queued episodes in memory and storage on track end, MediaSession nexttrack, and playQueuedAudioTrack while offline', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+    mockAudio.setCurrentTime(300);
+    handleAudioPauseEvent();
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(300);
+
+    enqueueAudioTrack(EPISODE_2, 'last');
+    enqueueAudioTrack(EPISODE_3, 'last');
+    expect(mockMediaSession.handlers.get('nexttrack')).toBeTypeOf('function');
+
+    // Simulate losing connectivity while a loaded episode is active.
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: true,
+    });
+
+    // MediaSession nexttrack while offline preserves queue and current track.
+    mockMediaSession.handlers.get('nexttrack')?.({ action: 'nexttrack' });
+    await vi.runAllTimersAsync();
+
     expect(getAudioPlayerState().track?.articleId).toBe('ep-1');
     expect(getAudioPlayerState().isPlaying).toBe(false);
     expect(getAudioPlayerState().error).toContain('while offline');
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-3',
+    ]);
+    expect(readEnclosureAudioQueue(storage).map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-3',
+    ]);
+    expect(mockMediaSession.handlers.get('nexttrack')).toBeTypeOf('function');
+
+    // Play now on a queued episode while offline preserves queue and current track.
+    await playQueuedAudioTrack(EPISODE_3);
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-1');
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().error).toContain('while offline');
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-3',
+    ]);
+    expect(readEnclosureAudioQueue(storage).map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-3',
+    ]);
+
+    // Track end while offline clears completed track resume but preserves queue.
+    handleAudioEndedEvent();
+    await vi.runAllTimersAsync();
+
+    expect(readEnclosureResumePosition('ep-1', storage)).toBeNull();
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-1');
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().error).toContain('while offline');
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-3',
+    ]);
+    expect(readEnclosureAudioQueue(storage).map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-3',
+    ]);
+
+    // Reconnecting restores normal online dequeue behavior for playQueuedAudioTrack.
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: false,
+    });
+    await playQueuedAudioTrack(EPISODE_3);
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-3');
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().error).toBeNull();
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+    ]);
+    expect(readEnclosureAudioQueue(storage).map((t) => t.articleId)).toEqual([
+      'ep-2',
+    ]);
+  });
+
+  it('leaves buffered playback running when next is pressed while offline', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioPlayEvent();
+    enqueueAudioTrack(EPISODE_2, 'last');
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: true,
+    });
+
+    await playNextQueuedAudio();
+    await playQueuedAudioTrack(EPISODE_2);
+
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-1');
     expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
       'ep-2',
     ]);

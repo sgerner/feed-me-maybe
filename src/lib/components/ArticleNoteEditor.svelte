@@ -53,12 +53,18 @@
     note = undefined,
     noteUpdatedAt = null,
     disabled = false,
+    onNoteChange = undefined,
   }: {
     articleId: string;
     /** `undefined` means the stored note is unknown (offline snapshot). */
     note?: string;
     noteUpdatedAt?: string | null;
     disabled?: boolean;
+    onNoteChange?: (
+      articleId: string,
+      note: string,
+      noteUpdatedAt: string | null,
+    ) => void;
   } = $props();
 
   let known = $state(false);
@@ -284,6 +290,7 @@
     replaced.add(versionKey(base));
     replaced.delete(versionKey(saved));
     savedVersions.set(id, { latest: saved, replaced });
+    onNoteChange?.(id, saved.note, saved.updatedAt);
 
     // A newer draft may have been stashed while this request was running.
     const pending = unsavedDrafts.get(id);
@@ -364,7 +371,7 @@
     class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-[var(--fmm-ink-secondary)] transition-colors hover:bg-[var(--fmm-surface-hover)] hover:text-[var(--fmm-ink)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--fmm-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50"
     onclick={() => void toggleExpanded()}
   >
-    <span class="inline-flex items-center gap-1.5">
+    <span class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
       <svg
         aria-hidden="true"
         viewBox="0 0 16 16"
@@ -377,10 +384,10 @@
       >
         <path d="M6 4l4 4-4 4" />
       </svg>
-      <span class="text-[var(--fmm-ink)]">Article note</span>
+      <span class="shrink-0 text-[var(--fmm-ink)]">Article note</span>
       {#if savedNote.length > 0 && !expanded}
         <span
-          class="max-w-[240px] truncate font-normal text-[var(--fmm-ink-muted)] sm:max-w-[360px]"
+          class="min-w-0 flex-1 truncate font-normal text-[var(--fmm-ink-muted)] sm:max-w-[360px]"
         >
           — {savedNote}
         </span>

@@ -108,7 +108,7 @@ describe('POST /api/articles/[id]/translate', () => {
 
   function mockTranslationResponse(payload: {
     source_lang: string | null;
-    translated_title: string;
+    translated_title?: unknown;
     translated_html: string;
   }) {
     const fetchMock = vi.fn(async () => {
@@ -399,6 +399,85 @@ describe('POST /api/articles/[id]/translate', () => {
     ).toBe(0);
   });
 
+  it('returns retryable 502 without caching or cooldown when translated_title is omitted or blank', async () => {
+    const { AI_PROCESS_JOB_TYPE, getProviderCooldown } =
+      await import('#lib/server/feed/job-queue.ts');
+
+    const cases = [
+      {
+        label: 'body article with omitted translated_title',
+        seed: {
+          title: 'Strukturierte Nebenläufigkeit in Go',
+          summary: 'Kurze Zusammenfassung.',
+          content: '<p>Inhalt des Artikels.</p>',
+        },
+        response: {
+          source_lang: 'de',
+          translated_html: '<p>Article body.</p>',
+        },
+      },
+      {
+        label: 'body article with blank translated_title',
+        seed: {
+          title: 'Strukturierte Nebenläufigkeit in Go',
+          summary: 'Kurze Zusammenfassung.',
+          content: '<p>Inhalt des Artikels.</p>',
+        },
+        response: {
+          source_lang: 'de',
+          translated_title: '   \n  ',
+          translated_html: '<p>Article body.</p>',
+        },
+      },
+      {
+        label: 'title-only article with omitted translated_title',
+        seed: {
+          title: 'Nur ein Titel',
+          summary: '',
+          content: '',
+        },
+        response: {
+          source_lang: 'de',
+          translated_html: '',
+        },
+      },
+      {
+        label: 'title-only article with blank translated_title',
+        seed: {
+          title: 'Nur ein Titel',
+          summary: '',
+          content: '',
+        },
+        response: {
+          source_lang: 'de',
+          translated_title: '   ',
+          translated_html: '',
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      testDb.reset();
+      const db = await seedProviderAndArticle(testCase.seed);
+      mockTranslationResponse(testCase.response);
+
+      const res = await callTranslate('art-1');
+
+      expect(res.status, testCase.label).toBe(502);
+      expect(await res.json(), testCase.label).toMatchObject({
+        error: 'AI provider did not return a translated title.',
+        retryable: true,
+      });
+      expect(
+        db.prepare('SELECT COUNT(*) FROM article_translations').pluck().get(),
+        testCase.label,
+      ).toBe(0);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db), testCase.label).toBe(
+        0,
+      );
+    }
+  });
+
   it('returns a retryable 503 and cools down when the provider catalog is unreachable', async () => {
     const db = await seedProviderAndArticle();
     db.prepare('UPDATE provider_configs SET custom_base_url = NULL').run();
@@ -564,5 +643,55 @@ describe('POST /api/articles/[id]/translate', () => {
       translation: { translated_html: string };
     };
     expect(noBaseData.translation.translated_html).toContain('href="/docs/go"');
+  });
+
+  it('applies AI_BILLING_COOLDOWN_MS (1 hour) on HTTP 402 and blocks queued ai_process jobs past 61 seconds', async () => {
+    const db = await seedProviderAndArticle();
+    const {
+      AI_BILLING_COOLDOWN_MS,
+      AI_PROCESS_JOB_TYPE,
+      claimNextJob,
+      enqueueAiProcess,
+      getProviderCooldown,
+    } = await import('#lib/server/feed/job-queue.ts');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: { message: 'Insufficient credits on provider account' },
+          }),
+          { status: 402, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+
+    const before = Date.now();
+    const res = await callTranslate('art-1');
+
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as {
+      error: string;
+      retryable?: boolean;
+      retryAt?: number;
+    };
+    expect(body.retryable).toBe(false);
+    expect(body.retryAt).toBeGreaterThanOrEqual(
+      before + AI_BILLING_COOLDOWN_MS,
+    );
+
+    const cooldownUntil = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, before);
+    expect(cooldownUntil).toBeGreaterThanOrEqual(
+      before + AI_BILLING_COOLDOWN_MS,
+    );
+
+    const queuedJob = enqueueAiProcess('art-1', {
+      feedId: 'feed-1',
+      now: before,
+    });
+    expect(queuedJob).not.toBeNull();
+    expect(claimNextJob(before + 61_000)).toBeNull();
+    expect(claimNextJob(cooldownUntil + 1)?.id).toBe(queuedJob?.id);
   });
 });

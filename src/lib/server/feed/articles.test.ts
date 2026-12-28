@@ -830,4 +830,202 @@ describe('feed article queries', () => {
 
     expect(seen).toEqual(expectedOrder);
   });
+
+  it('excludes actively snoozed articles, includes expired snoozes, and resurfaces at snapshotAt in live and hidden feed queries', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getFeedArticles } = await import('./articles');
+    const db = getDb();
+    const now = Date.now();
+    const expiredTs = now - 60_000;
+    const soonTs = now + 3_600_000;
+    const laterTs = now + 7_200_000;
+
+    // Paused, globally hidden, and feed-level snoozed feed should still render its direct per-feed stream.
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds
+       (id, url, title, enabled, hide_globally, snoozed_until, created_at, updated_at)
+       VALUES (?, ?, ?, 0, 1, ?, ?, ?)`,
+    ).run(
+      'feed-snooze',
+      'https://example.com/snooze.xml',
+      'Snooze Feed',
+      laterTs,
+      now,
+      now,
+    );
+
+    const insertArticle = (opts: {
+      id: string;
+      hidden: number;
+      snoozedUntil: number | null;
+      score: number;
+      offsetMs: number;
+      autoHidden?: boolean;
+    }) => {
+      const ts = now - opts.offsetMs;
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, hidden, snoozed_until, heuristic_score, combined_score,
+          published_at, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        opts.id,
+        'feed-snooze',
+        `https://example.com/${opts.id}`,
+        opts.id,
+        opts.hidden,
+        opts.snoozedUntil,
+        opts.score,
+        opts.score,
+        ts,
+        ts,
+        now,
+        now,
+      );
+      if (opts.autoHidden) {
+        db.prepare(
+          `INSERT OR REPLACE INTO user_interactions
+           (id, article_id, interaction_type, timestamp, metadata)
+           VALUES (?, ?, 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+        ).run(`i-${opts.id}`, opts.id, ts);
+      }
+    };
+
+    insertArticle({
+      id: 'live-unsnoozed',
+      hidden: 0,
+      snoozedUntil: null,
+      score: 90,
+      offsetMs: 1_000,
+    });
+    insertArticle({
+      id: 'live-expired',
+      hidden: 0,
+      snoozedUntil: expiredTs,
+      score: 80,
+      offsetMs: 2_000,
+    });
+    insertArticle({
+      id: 'live-snoozed-soon',
+      hidden: 0,
+      snoozedUntil: soonTs,
+      score: 95,
+      offsetMs: 500,
+    });
+    insertArticle({
+      id: 'live-snoozed-later',
+      hidden: 0,
+      snoozedUntil: laterTs,
+      score: 85,
+      offsetMs: 1_500,
+    });
+
+    insertArticle({
+      id: 'hidden-unsnoozed',
+      hidden: 1,
+      snoozedUntil: null,
+      score: 70,
+      offsetMs: 3_000,
+      autoHidden: true,
+    });
+    insertArticle({
+      id: 'hidden-expired',
+      hidden: 1,
+      snoozedUntil: expiredTs,
+      score: 60,
+      offsetMs: 4_000,
+      autoHidden: true,
+    });
+    insertArticle({
+      id: 'hidden-snoozed-soon',
+      hidden: 1,
+      snoozedUntil: soonTs,
+      score: 99,
+      offsetMs: 2_500,
+      autoHidden: true,
+    });
+
+    // Live ranked query at `now` excludes active snoozes and includes expired snoozes.
+    const liveRanked = getFeedArticles({
+      feedId: 'feed-snooze',
+      sort: 'ranked',
+      snapshotAt: now,
+    });
+    expect(liveRanked.totalArticles).toBe(2);
+    expect(liveRanked.articles.map((a) => a.id)).toEqual([
+      'live-unsnoozed',
+      'live-expired',
+    ]);
+
+    // Live chronological query at `now` matches live ranked visibility.
+    const liveNewest = getFeedArticles({
+      feedId: 'feed-snooze',
+      sort: 'newest',
+      snapshotAt: now,
+    });
+    expect(liveNewest.totalArticles).toBe(2);
+    expect(liveNewest.articles.map((a) => a.id)).toEqual([
+      'live-unsnoozed',
+      'live-expired',
+    ]);
+
+    // Ranked cursor pagination (useSnapshotRetention path) also excludes active snoozes.
+    const rankedPage1 = getFeedArticles({
+      feedId: 'feed-snooze',
+      sort: 'ranked',
+      limit: 1,
+      snapshotAt: now,
+    });
+    expect(rankedPage1.articles.map((a) => a.id)).toEqual(['live-unsnoozed']);
+    expect(rankedPage1.nextCursor).toBeTruthy();
+
+    const rankedPage2 = getFeedArticles({
+      feedId: 'feed-snooze',
+      sort: 'ranked',
+      limit: 5,
+      cursor: rankedPage1.nextCursor!,
+      snapshotAt: rankedPage1.snapshotAt,
+      snapshotRevision: rankedPage1.snapshotRevision,
+    });
+    expect(rankedPage2.articles.map((a) => a.id)).toEqual(['live-expired']);
+
+    // showHiddenContent mode at `now` excludes actively snoozed auto-hidden articles.
+    const hiddenNow = getFeedArticles({
+      feedId: 'feed-snooze',
+      showHiddenContent: true,
+      sort: 'ranked',
+      snapshotAt: now,
+    });
+    expect(hiddenNow.totalArticles).toBe(2);
+    expect(hiddenNow.articles.map((a) => a.id)).toEqual([
+      'hidden-unsnoozed',
+      'hidden-expired',
+    ]);
+
+    // Automatic resurfacing: once snapshotAt reaches soonTs, soon-snoozed articles reappear while later ones stay hidden.
+    const liveResurfaced = getFeedArticles({
+      feedId: 'feed-snooze',
+      sort: 'ranked',
+      snapshotAt: soonTs,
+    });
+    expect(liveResurfaced.totalArticles).toBe(3);
+    expect(liveResurfaced.articles.map((a) => a.id)).toEqual([
+      'live-snoozed-soon',
+      'live-unsnoozed',
+      'live-expired',
+    ]);
+
+    const hiddenResurfaced = getFeedArticles({
+      feedId: 'feed-snooze',
+      showHiddenContent: true,
+      sort: 'newest',
+      snapshotAt: soonTs,
+    });
+    expect(hiddenResurfaced.totalArticles).toBe(3);
+    expect(hiddenResurfaced.articles.map((a) => a.id)).toEqual([
+      'hidden-snoozed-soon',
+      'hidden-unsnoozed',
+      'hidden-expired',
+    ]);
+  });
 });

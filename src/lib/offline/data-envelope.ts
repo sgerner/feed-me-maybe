@@ -129,6 +129,10 @@ export function buildOfflineArticlePayload(
     author: cached.author ?? null,
     categories: cached.categories ?? null,
     user_tags: Array.isArray(cached.user_tags) ? cached.user_tags : [],
+    ...(cached.note !== undefined ? { note: cached.note } : {}),
+    ...(cached.note_updated_at !== undefined
+      ? { note_updated_at: cached.note_updated_at }
+      : {}),
     summary: cached.summary ?? null,
     content: cached.content ?? null,
     body_origin: cached.body_origin ?? null,

@@ -864,12 +864,22 @@
           error?: string;
         };
       };
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        blogrollFollowError =
+          'Session expired — sign in to follow this blogroll.';
+        addToast(blogrollFollowError, 'error');
+        return;
+      }
       if (!res.ok) {
         blogrollFollowError =
           payload.error || 'Could not follow this blogroll.';
         addToast(blogrollFollowError, 'error');
         return;
       }
+      clearSessionExpired();
+      sessionExpired = false;
       blogrollFollowOverride = true;
       const sync = payload.sync;
       if (sync?.status === 'error') {
@@ -2889,11 +2899,23 @@
         feed?: FeedData;
         queuedCrawls?: number;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        saveErrorField = null;
+        saveError = 'Session expired — sign in to save selector rules.';
+        return;
+      }
       if (!res.ok || !data?.feed) {
         const message = data?.error || 'Failed to save selector rules';
         saveErrorField = inferSaveErrorField(data?.field, message);
         saveError = message;
         return;
+      }
+      clearSessionExpired();
+      sessionExpired = false;
+      if (saveErrorField === null) {
+        saveError = '';
       }
       const nextCssSelector = String(data.feed.css_selector ?? '');
       const nextRemoveSelector = String(data.feed.remove_selector ?? '');

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { parseHTML } from 'linkedom';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -5,6 +7,95 @@ import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import { resetArticleNoteMemory } from '#lib/components/ArticleNoteEditor.svelte';
 import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
+
+const offlineDbMemory = vi.hoisted(() => {
+  const stores = new Map<string, Map<string, unknown>>([
+    ['articles', new Map()],
+    ['digests', new Map()],
+    ['outbox', new Map()],
+  ]);
+  const meta = new Map<string, string | number>();
+  const keyFor = (record: unknown) => {
+    const value = record as { key?: string; id?: string };
+    return value.key ?? value.id ?? '';
+  };
+  return {
+    stores,
+    meta,
+    reset() {
+      for (const store of stores.values()) store.clear();
+      meta.clear();
+    },
+    normalizeOfflineScope: (scope: string) => scope.trim(),
+    scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
+    async getAllRecords(name: string) {
+      return [...(stores.get(name)?.values() ?? [])];
+    },
+    async getMetaValue(key: string) {
+      return meta.get(key);
+    },
+    async getMetaValues(keys: readonly string[]) {
+      return new Map(keys.map((key) => [key, meta.get(key)]));
+    },
+    async putMetaValue(key: string, value: string | number) {
+      meta.set(key, value);
+    },
+    async putMetaValues(
+      entries: ReadonlyArray<readonly [string, string | number]>,
+    ) {
+      for (const [key, value] of entries) meta.set(key, value);
+    },
+    async updateMetaValues<T>(
+      readKeys: readonly string[],
+      compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+        writes?: ReadonlyArray<readonly [string, string | number]>;
+        result: T;
+      },
+    ) {
+      const snapshot = new Map(readKeys.map((key) => [key, meta.get(key)]));
+      const { writes, result } = compute(snapshot);
+      if (writes) {
+        for (const [key, value] of writes) meta.set(key, value);
+      }
+      return result;
+    },
+    async clearOfflineStores() {
+      for (const store of stores.values()) store.clear();
+      meta.clear();
+    },
+    async putRecords(name: string, records: unknown[]) {
+      const store = stores.get(name)!;
+      for (const record of records) store.set(keyFor(record), record);
+    },
+    async replaceRecords(name: string, records: unknown[], removed: string[]) {
+      const store = stores.get(name)!;
+      for (const key of removed) store.delete(key);
+      for (const record of records) store.set(keyFor(record), record);
+    },
+    async commitOutboxBatch(
+      records: unknown[],
+      removed: string[],
+      sequenceKey: string,
+      nextSequence: number,
+    ) {
+      const store = stores.get('outbox')!;
+      for (const key of removed) store.delete(key);
+      for (const record of records) store.set(keyFor(record), record);
+      meta.set(sequenceKey, nextSequence);
+    },
+  };
+});
+
+vi.mock('#lib/offline/db.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/db.ts')>();
+  return Object.assign(offlineDbMemory, {
+    MAX_QUOTA_EVICTION_PASSES: actual.MAX_QUOTA_EVICTION_PASSES,
+    isQuotaExceededError: actual.isQuotaExceededError,
+    withQuotaRecovery: actual.withQuotaRecovery,
+  });
+});
+
+import { cacheArticles, getCachedArticleById } from '#lib/offline/store.ts';
 
 const navMocks = vi.hoisted(() => ({
   afterNavigate: vi.fn(),
@@ -81,6 +172,7 @@ describe('reader document note editor', () => {
 
   beforeEach(() => {
     domEnv = setupDomTestEnv();
+    offlineDbMemory.reset();
     clearAllToasts();
     resetArticleNoteMemory();
     originalDomParser = globalThis.DOMParser;
@@ -302,10 +394,12 @@ describe('reader document note editor', () => {
     expect(textarea?.value).toBe('');
   });
 
-  it('disables the document note editor when isOfflineReader is true', async () => {
+  it('hydrates cached note from IndexedDB offline, keeps toggle enabled read-only, and includes note in offline Markdown export', async () => {
+    const writeText = vi.fn(async (_text: string) => undefined);
     vi.stubGlobal('navigator', {
       ...domEnv.window.navigator,
       onLine: false,
+      clipboard: { writeText },
     });
     vi.stubGlobal(
       'fetch',
@@ -314,17 +408,41 @@ describe('reader document note editor', () => {
       ),
     );
 
+    await cacheArticles('admin', [
+      {
+        id: 'art-note-1',
+        url: 'https://example.com/posts/reader-note',
+        title: 'Reader Note Article',
+        author: 'Grace Hopper',
+        feed_title: 'Engineering Notes',
+        published_at: Date.UTC(2026, 4, 10, 12, 0, 0),
+        summary: 'Fallback summary.',
+        content: '<p>Cached article body paragraph.</p>',
+        note: 'Offline cached takeaway',
+        note_updated_at: '2026-05-10T14:00:00.000Z',
+        saved: true,
+        read: false,
+        hidden: false,
+      },
+    ]);
+
     mounted = mount(ArticlePage, {
       target: domEnv.container,
       props: {
         data: makeArticleData(
-          { note: 'Cached note', note_updated_at: '2026-05-10T14:00:00.000Z' },
-          { isOffline: true },
+          { note: undefined, note_updated_at: undefined },
+          { isOffline: true, offlineFallback: true },
         ) as never,
       },
     });
     flushSync();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    flushSync();
 
+    const toggle = domEnv.container.querySelector(
+      '[data-article-note-toggle]',
+    ) as HTMLButtonElement | null;
     const textarea = domEnv.container.querySelector(
       '[data-article-note-input]',
     ) as HTMLTextAreaElement | null;
@@ -335,9 +453,107 @@ describe('reader document note editor', () => {
       '[data-article-note-clear]',
     ) as HTMLButtonElement | null;
 
+    expect(toggle?.disabled).toBe(false);
+    expect(textarea?.value).toBe('Offline cached takeaway');
     expect(textarea?.disabled).toBe(true);
     expect(saveBtn?.disabled).toBe(true);
     expect(clearBtn?.disabled).toBe(true);
+
+    // Offline Markdown export includes the cached note.
+    const moreDetails =
+      domEnv.container.querySelector<HTMLDetailsElement>('[data-reader-more]');
+    expect(moreDetails).not.toBeNull();
+    moreDetails!.open = true;
+    const copyMdBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '[data-reader-copy-markdown]',
+    );
+    expect(copyMdBtn).not.toBeNull();
+    copyMdBtn?.click();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText.mock.calls[0]?.[0]).toContain(
+      '## Note\n\nOffline cached takeaway',
+    );
+  });
+
+  it('refreshes IndexedDB cache when saving or clearing a note online', async () => {
+    const { requests } = setupDeferred(
+      makeArticleData({ note: '', note_updated_at: null }),
+    );
+    query('[data-article-note-toggle]').click();
+    flushSync();
+
+    type('Fresh online note');
+    query('[data-article-note-save]').click();
+    await requests[0].respond(200);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const afterSave = await getCachedArticleById('admin', 'art-note-1');
+    expect(afterSave?.note).toBe('Fresh online note');
+    expect(afterSave?.note_updated_at).toBe('2026-05-11T00:00:00.000Z');
+
+    query('[data-article-note-clear]').click();
+    await requests[1].respond(200);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const afterClear = await getCachedArticleById('admin', 'art-note-1');
+    expect(afterClear?.note).toBe('');
+    expect(afterClear?.note_updated_at).toBeNull();
+  });
+
+  it('updates the cached note when a save settles after navigating away', async () => {
+    const { requests, show } = setupDeferred(first());
+
+    type('Saved after leaving');
+    query('[data-article-note-save]').click();
+    await show(second());
+    await requests[0].respond(200);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const cached = await getCachedArticleById('admin', 'art-note-1');
+    expect(cached?.note).toBe('Saved after leaving');
+    expect(cached?.note_updated_at).toBe('2026-05-11T00:00:00.000Z');
+    expect(cached?.title).toBe('Reader Note Article');
+    expect(input().value).toBe('Other');
+  });
+
+  it('uses shrinkable narrow-screen layout classes on collapsed toggle and includes all three note buttons in coarse-pointer CSS', () => {
+    setupDeferred(
+      makeArticleData({
+        note: 'A very long saved article note preview that should truncate cleanly on 320px and 375px mobile screens',
+        note_updated_at: '2026-05-10T14:00:00.000Z',
+      }),
+    );
+
+    const toggle = query<HTMLButtonElement>('[data-article-note-toggle]');
+    toggle.click();
+    flushSync();
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+
+    const leftContainer = toggle.children[0] as HTMLElement | undefined;
+    const statusBadge = toggle.children[1] as HTMLElement | undefined;
+    expect(leftContainer?.className).toContain('min-w-0');
+    expect(leftContainer?.className).toContain('flex-1');
+    expect(leftContainer?.className).toContain('overflow-hidden');
+    expect(statusBadge?.className).toContain('shrink-0');
+
+    const previewSpan = leftContainer?.querySelector('.truncate');
+    expect(previewSpan?.className).toContain('min-w-0');
+    expect(previewSpan?.className).toContain('flex-1');
+    expect(previewSpan?.textContent).toContain(
+      'A very long saved article note',
+    );
+
+    const appCss = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+    const coarseMatch = appCss.match(
+      /@media \(pointer: coarse\)\s*\{([\s\S]*?)\n\}/,
+    );
+    expect(coarseMatch?.[1]).toContain('[data-article-note-toggle]');
+    expect(coarseMatch?.[1]).toContain('[data-article-note-clear]');
+    expect(coarseMatch?.[1]).toContain('[data-article-note-save]');
+    expect(coarseMatch?.[1]).toContain('min-height: 2.75rem');
   });
 
   const settle = async () => {

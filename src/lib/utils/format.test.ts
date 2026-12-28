@@ -12,6 +12,7 @@ import LoginPage from '../../routes/login/+page.svelte';
 import {
   MAX_OPEN_TAG_DEPTH,
   countUserContentIds,
+  decodeHtmlBytes,
   decodeHtmlEntities,
   decodeXmlBytes,
   escapeHtmlAttribute,
@@ -1662,6 +1663,187 @@ describe('shared HTML scanner and entity helpers', () => {
     const decodedUtf16Be = decodeXmlBytes(utf16BeBytes);
     expect(decodedUtf16Be).toContain('Ångström Café');
     expect(decodedUtf16Be).not.toContain('\uFFFD');
+  });
+
+  it('decodes HTML bytes using BOM, HTTP Content-Type charset, and HTML meta charset declarations', () => {
+    const encodeWindows1252Bytes = (
+      parts: Array<string | number>,
+    ): Uint8Array => {
+      const bytes: number[] = [];
+      for (const part of parts) {
+        if (typeof part === 'number') {
+          bytes.push(part);
+        } else {
+          for (let i = 0; i < part.length; i += 1) {
+            bytes.push(part.charCodeAt(i));
+          }
+        }
+      }
+      return new Uint8Array(bytes);
+    };
+
+    // 1. <meta charset="windows-1252"> without HTTP header charset
+    const metaCharsetBytes = encodeWindows1252Bytes([
+      '<!doctype html><html><head><meta charset="windows-1252"><title>Caf',
+      0xe9,
+      ' ',
+      0x97,
+      ' ',
+      0x93,
+      'News',
+      0x94,
+      '</title></head><body><p>Price: 5',
+      0x80,
+      '</p></body></html>',
+    ]);
+    const decodedMeta = decodeHtmlBytes(metaCharsetBytes, 'text/html');
+    expect(decodedMeta).toContain('Café — “News”');
+    expect(decodedMeta).toContain('Price: 5€');
+    expect(decodedMeta).not.toContain('\uFFFD');
+
+    // 2. <meta http-equiv="Content-Type" content="..."> in both attribute orders
+    const httpEquivFirstBytes = encodeWindows1252Bytes([
+      '<html><head><meta http-equiv="Content-Type" content="text/html; charset=windows-1252"></head><body><p>M',
+      0xfc,
+      'nchen ',
+      0x97,
+      ' Caf',
+      0xe9,
+      '</p></body></html>',
+    ]);
+    expect(decodeHtmlBytes(httpEquivFirstBytes)).toContain('München — Café');
+
+    const contentFirstBytes = encodeWindows1252Bytes([
+      "<html><head><meta content='text/html; charset=windows-1252' http-equiv='Content-Type' /></head><body><p>",
+      0x93,
+      'R',
+      0xe9,
+      'sum',
+      0xe9,
+      0x94,
+      '</p></body></html>',
+    ]);
+    expect(decodeHtmlBytes(contentFirstBytes)).toContain('“Résumé”');
+
+    // 3. Ignores <meta charset> inside HTML comments and honors the active tag
+    const commentedMetaBytes = encodeWindows1252Bytes([
+      '<!doctype html><html><head><!-- <meta charset="utf-8"> --><meta charset=windows-1252></head><body><p>Caf',
+      0xe9,
+      ' ',
+      0x97,
+      ' ',
+      0x80,
+      '</p></body></html>',
+    ]);
+    const decodedCommented = decodeHtmlBytes(commentedMetaBytes);
+    expect(decodedCommented).toContain('Café — €');
+    expect(decodedCommented).not.toContain('\uFFFD');
+
+    // 4. Detects late <meta charset> within the first 4096 bytes and tolerates high bytes before <meta>
+    const headPadding = `<!-- ${'x'.repeat(2500)} -->`;
+    const lateMetaBytes = encodeWindows1252Bytes([
+      '<!doctype html><html><head><title>50',
+      0xa2,
+      ' ',
+      0xbc,
+      '</title>',
+      headPadding,
+      '<meta charset="windows-1252"></head><body><p>Caf',
+      0xe9,
+      '</p></body></html>',
+    ]);
+    const decodedLate = decodeHtmlBytes(lateMetaBytes);
+    expect(decodedLate).toContain('<title>50¢ ¼</title>');
+    expect(decodedLate).toContain('<p>Café</p>');
+    expect(decodedLate).not.toContain('\uFFFD');
+
+    // 5. HTTP Content-Type charset takes precedence over conflicting <meta charset>
+    const headerPrecedenceBytes = encodeWindows1252Bytes([
+      '<!doctype html><html><head><meta charset="utf-8"></head><body><p>Caf',
+      0xe9,
+      ' ',
+      0x97,
+      ' ',
+      0x80,
+      '</p></body></html>',
+    ]);
+    const decodedHeader = decodeHtmlBytes(
+      headerPrecedenceBytes,
+      'text/html; charset=windows-1252',
+    );
+    expect(decodedHeader).toContain('Café — €');
+    expect(decodedHeader).not.toContain('\uFFFD');
+
+    // 6. BOM takes precedence over conflicting header and meta declarations
+    const utf8BomBytes = new Uint8Array([
+      0xef,
+      0xbb,
+      0xbf,
+      ...new TextEncoder().encode(
+        '<!doctype html><html><head><meta charset="windows-1252"></head><body><p>Café — €</p></body></html>',
+      ),
+    ]);
+    expect(
+      decodeHtmlBytes(utf8BomBytes, 'text/html; charset=windows-1252'),
+    ).toContain('Café — €');
+
+    const utf16Html =
+      '<!doctype html><html><head><meta charset="windows-1252"></head><body><p>Ångström Café</p></body></html>';
+    const utf16LeBytes = new Uint8Array(2 + utf16Html.length * 2);
+    utf16LeBytes[0] = 0xff;
+    utf16LeBytes[1] = 0xfe;
+    for (let i = 0; i < utf16Html.length; i += 1) {
+      const code = utf16Html.charCodeAt(i);
+      utf16LeBytes[2 + i * 2] = code & 0xff;
+      utf16LeBytes[2 + i * 2 + 1] = code >> 8;
+    }
+    expect(decodeHtmlBytes(utf16LeBytes, 'text/html')).toContain(
+      'Ångström Café',
+    );
+
+    const utf16BeBytes = new Uint8Array(2 + utf16Html.length * 2);
+    utf16BeBytes[0] = 0xfe;
+    utf16BeBytes[1] = 0xff;
+    for (let i = 0; i < utf16Html.length; i += 1) {
+      const code = utf16Html.charCodeAt(i);
+      utf16BeBytes[2 + i * 2] = code >> 8;
+      utf16BeBytes[2 + i * 2 + 1] = code & 0xff;
+    }
+    expect(decodeHtmlBytes(utf16BeBytes, 'text/html')).toContain(
+      'Ångström Café',
+    );
+
+    // 7. Unknown charset labels fall back cleanly to UTF-8
+    const unknownCharsetBytes = new TextEncoder().encode(
+      '<!doctype html><html><head><meta charset="x-nonexistent-charset"></head><body><p>Café UTF-8</p></body></html>',
+    );
+    expect(decodeHtmlBytes(unknownCharsetBytes, 'text/html')).toContain(
+      'Café UTF-8',
+    );
+    expect(
+      decodeHtmlBytes(
+        unknownCharsetBytes,
+        'text/html; charset=x-nonexistent-header',
+      ),
+    ).toContain('Café UTF-8');
+  });
+
+  it('treats a UTF-16 label from a <meta> tag as UTF-8', () => {
+    for (const label of [
+      'utf-16',
+      'UTF-16LE',
+      'utf-16be',
+      'unicode',
+      'ucs-2',
+    ]) {
+      for (const meta of [
+        `<meta charset="${label}">`,
+        `<meta http-equiv="Content-Type" content="text/html; charset=${label}">`,
+      ]) {
+        const bytes = new TextEncoder().encode(`<html>${meta}<p>Café — €</p>`);
+        expect(decodeHtmlBytes(bytes, 'text/html')).toContain('Café — €');
+      }
+    }
   });
 
   it('unwraps <noscript> media tags, replaces adjacent placeholder images, promotes lazy .avif attributes, and drops non-media <noscript> text', () => {

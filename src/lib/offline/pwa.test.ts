@@ -2303,6 +2303,51 @@ describe('offline PWA contract', () => {
       ).toBe('Panel 2 — Bonus note');
     });
 
+    it('renders non-empty cached article.note safely as read-only text in static/offline.js and omits empty notes', async () => {
+      const withNoteEnv = await bootOfflinePage({
+        pathname: '/articles/offline-note-article',
+        articles: [
+          {
+            id: 'offline-note-article',
+            title: 'Offline Note Story',
+            url: 'https://example.com/offline-note',
+            content: '<p>Cached article body.</p>',
+            note: 'Line 1\n<img src=x onerror=alert(1)>',
+            note_updated_at: '2026-05-10T12:00:00.000Z',
+          },
+        ],
+      });
+
+      const noteSection = withNoteEnv.results.querySelector<HTMLElement>(
+        '[data-offline-article-note="true"]',
+      );
+      expect(noteSection).not.toBeNull();
+      expect(noteSection?.getAttribute('aria-label')).toBe('Article note');
+      expect(noteSection?.querySelector('img')).toBeNull();
+      expect(noteSection?.querySelector('p')?.textContent).toBe(
+        'Line 1\n<img src=x onerror=alert(1)>',
+      );
+
+      const withoutNoteEnv = await bootOfflinePage({
+        pathname: '/articles/offline-empty-note',
+        articles: [
+          {
+            id: 'offline-empty-note',
+            title: 'Offline Empty Note Story',
+            url: 'https://example.com/offline-empty-note',
+            content: '<p>Cached article body.</p>',
+            note: '   ',
+          },
+        ],
+      });
+
+      expect(
+        withoutNoteEnv.results.querySelector(
+          '[data-offline-article-note="true"]',
+        ),
+      ).toBeNull();
+    });
+
     it('prefers cached AI digest records over newer non-AI fallback digests', async () => {
       const env = await bootOfflinePage({
         pathname: '/digest',
@@ -4298,6 +4343,124 @@ describe('offline PWA contract', () => {
       expect(renderedTitles).not.toContain('Snoozed Until Later');
       expect(renderedTitles).toContain('Expired Snooze Story');
       expect(renderedTitles).toContain('Active Story');
+
+      const feedArticles = [
+        {
+          id: 'feed-snoozed-future',
+          feed_id: 'feed-1',
+          feed_enabled: 0,
+          feed_hide_globally: 1,
+          feed_snoozed_until: futureSnooze,
+          title: 'Feed Snoozed Future',
+          read: false,
+          hidden: false,
+          snoozed_until: futureSnooze,
+          published_at: 5000,
+        },
+        {
+          id: 'feed-snoozed-expired',
+          feed_id: 'feed-1',
+          feed_enabled: 0,
+          feed_hide_globally: 1,
+          feed_snoozed_until: futureSnooze,
+          title: 'Feed Snoozed Expired',
+          read: false,
+          hidden: false,
+          snoozed_until: pastSnooze,
+          published_at: 4000,
+        },
+        {
+          id: 'feed-unsnoozed',
+          feed_id: 'feed-1',
+          feed_enabled: 0,
+          feed_hide_globally: 1,
+          feed_snoozed_until: futureSnooze,
+          title: 'Feed Unsnoozed',
+          read: false,
+          hidden: false,
+          snoozed_until: null,
+          published_at: 3000,
+        },
+        {
+          id: 'feed-nan-snooze',
+          feed_id: 'feed-1',
+          feed_enabled: 0,
+          feed_hide_globally: 1,
+          feed_snoozed_until: futureSnooze,
+          title: 'Feed Non-Finite Snooze',
+          read: false,
+          hidden: false,
+          snoozed_until: Number.NaN,
+          published_at: 2500,
+        },
+        {
+          id: 'feed-hidden-snoozed-future',
+          feed_id: 'feed-1',
+          feed_enabled: 0,
+          feed_hide_globally: 1,
+          feed_snoozed_until: futureSnooze,
+          title: 'Hidden Snoozed Future',
+          read: false,
+          hidden: true,
+          hide_reason: 'preference_model' as const,
+          snoozed_until: futureSnooze,
+          published_at: 2000,
+        },
+        {
+          id: 'feed-hidden-snoozed-expired',
+          feed_id: 'feed-1',
+          feed_enabled: 0,
+          feed_hide_globally: 1,
+          feed_snoozed_until: futureSnooze,
+          title: 'Hidden Snoozed Expired',
+          read: false,
+          hidden: true,
+          hide_reason: 'preference_model' as const,
+          snoozed_until: pastSnooze,
+          published_at: 1500,
+        },
+        {
+          id: 'feed-hidden-unsnoozed',
+          feed_id: 'feed-1',
+          feed_enabled: 0,
+          feed_hide_globally: 1,
+          feed_snoozed_until: futureSnooze,
+          title: 'Hidden Unsnoozed',
+          read: false,
+          hidden: true,
+          hide_reason: 'preference_model' as const,
+          snoozed_until: null,
+          published_at: 1000,
+        },
+      ];
+
+      const feedEnv = await bootOfflinePage({
+        pathname: '/feeds/feed-1',
+        articles: feedArticles,
+      });
+      const feedIds = Array.from(
+        feedEnv.results.querySelectorAll('article'),
+      ).map((el) => el.getAttribute('data-article-id'));
+      expect(feedIds).not.toContain('feed-snoozed-future');
+      expect(feedIds).toContain('feed-snoozed-expired');
+      expect(feedIds).toContain('feed-unsnoozed');
+      expect(feedIds).toContain('feed-nan-snooze');
+      expect(feedIds).not.toContain('feed-hidden-snoozed-future');
+      expect(feedIds).not.toContain('feed-hidden-snoozed-expired');
+      expect(feedIds).not.toContain('feed-hidden-unsnoozed');
+
+      const feedHiddenEnv = await bootOfflinePage({
+        pathname: '/feeds/feed-1',
+        search: '?showHidden=1',
+        articles: feedArticles,
+      });
+      const feedHiddenIds = Array.from(
+        feedHiddenEnv.results.querySelectorAll('article'),
+      ).map((el) => el.getAttribute('data-article-id'));
+      expect(feedHiddenIds).not.toContain('feed-hidden-snoozed-future');
+      expect(feedHiddenIds).toContain('feed-hidden-snoozed-expired');
+      expect(feedHiddenIds).toContain('feed-hidden-unsnoozed');
+      expect(feedHiddenIds).not.toContain('feed-unsnoozed');
     });
     it('filters and sorts /history by feedId, normalized category, preset/custom date range, and sort=oldest in static/offline.js', async () => {
       const now = Date.now();

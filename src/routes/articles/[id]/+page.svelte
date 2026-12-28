@@ -306,6 +306,7 @@
     applyMutationToCachedArticle,
     cacheArticles,
     enqueueOfflineMutation,
+    getCachedArticleById,
     getCachedArticles,
     getOfflineMutations,
     isTransientHttpStatus,
@@ -765,16 +766,36 @@
     untrack(() => (Array.isArray(pageData.allTags) ? pageData.allTags : [])),
   );
   let noteEditor = $state<ReturnType<typeof ArticleNoteEditor>>();
+  let readerNoteOverride = $state<{
+    articleId: string;
+    note: string;
+    updatedAt: string | null;
+  } | null>(null);
+  const effectiveReaderNote = $derived(
+    readerNoteOverride?.articleId === article.id
+      ? readerNoteOverride.note
+      : article.note,
+  );
+  const effectiveReaderNoteUpdatedAt = $derived(
+    readerNoteOverride?.articleId === article.id
+      ? readerNoteOverride.updatedAt
+      : article.note_updated_at,
+  );
   let lastTaggedArticleId = untrack(() => article.id);
 
   $effect(() => {
     const incomingId = article.id;
+    const incomingNote = article.note;
+    const incomingNoteUpdatedAt = article.note_updated_at;
+    void incomingNote;
+    void incomingNoteUpdatedAt;
     if (incomingId !== lastTaggedArticleId) {
       lastTaggedArticleId = incomingId;
       readerUserTags = Array.isArray(article.user_tags)
         ? article.user_tags
         : [];
     }
+    readerNoteOverride = null;
     if (Array.isArray(pageData.allTags)) {
       readerAllTags = pageData.allTags;
     }
@@ -2582,6 +2603,11 @@
       author: source.author ?? fallback?.author ?? null,
       categories: source.categories ?? fallback?.categories ?? null,
       user_tags: source.user_tags ?? fallback?.user_tags ?? [],
+      note: source.note !== undefined ? source.note : fallback?.note,
+      note_updated_at:
+        source.note_updated_at !== undefined
+          ? source.note_updated_at
+          : fallback?.note_updated_at,
       summary: source.summary ?? fallback?.summary ?? null,
       content: source.content ?? fallback?.content ?? null,
       feed_content: fallback?.feed_content ?? null,
@@ -2728,6 +2754,12 @@
           author: incomingArticle.author ?? null,
           categories: incomingArticle.categories ?? null,
           user_tags: incomingArticle.user_tags ?? [],
+          ...(incomingArticle.note !== undefined
+            ? { note: incomingArticle.note }
+            : {}),
+          ...(incomingArticle.note_updated_at !== undefined
+            ? { note_updated_at: incomingArticle.note_updated_at }
+            : {}),
           summary: incomingArticle.summary ?? null,
           content: incomingArticle.content ?? null,
           body_origin: incomingArticle.body_origin ?? null,
@@ -3360,6 +3392,12 @@
       author: article.author,
       categories: article.categories,
       user_tags: [...readerUserTags],
+      ...(effectiveReaderNote !== undefined
+        ? { note: effectiveReaderNote }
+        : {}),
+      ...(effectiveReaderNoteUpdatedAt !== undefined
+        ? { note_updated_at: effectiveReaderNoteUpdatedAt }
+        : {}),
       summary: article.summary ?? '',
       ai_summary: visibleAiSummary ?? null,
       content: String(articleContent || article.content || ''),
@@ -3488,6 +3526,22 @@
       guardAriaDisabledKeydown(event, true);
       notifyOfflineModeUnavailable(option.label);
     }
+  }
+
+  // A save can settle after the reader has moved on, so update the cache by id.
+  // Opening an article already caches it.
+  async function cacheReaderNote(
+    id: string,
+    note: string,
+    noteUpdatedAt: string | null,
+  ): Promise<void> {
+    if (typeof window === 'undefined' || isOfflineReader) return;
+    const scope = offlineScope();
+    const cached = await getCachedArticleById(scope, id);
+    if (!cached) return;
+    await cacheArticles(scope, [
+      { ...cached, note, note_updated_at: noteUpdatedAt },
+    ]);
   }
 
   async function cacheReaderState(
@@ -5272,7 +5326,7 @@
       publishedAt: article.published_at,
       canonicalUrl: primaryExternalHref,
       contentSource: activeExportContentSource,
-      note: noteEditor?.currentNote() ?? article.note ?? '',
+      note: noteEditor?.currentNote() ?? effectiveReaderNote ?? '',
       highlights: orderedHighlightsForExport,
     });
   }
@@ -10439,6 +10493,18 @@
               note={article.note === null ? '' : article.note}
               noteUpdatedAt={article.note_updated_at}
               disabled={isOfflineReader}
+              onNoteChange={(id, nextNote, nextNoteUpdatedAt) => {
+                if (article.id === id) {
+                  readerNoteOverride = {
+                    articleId: id,
+                    note: nextNote,
+                    updatedAt: nextNoteUpdatedAt,
+                  };
+                }
+                void cacheReaderNote(id, nextNote, nextNoteUpdatedAt).catch(
+                  () => undefined,
+                );
+              }}
             />
           </div>
         </div>

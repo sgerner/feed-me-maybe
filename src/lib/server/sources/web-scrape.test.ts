@@ -233,6 +233,151 @@ describe('web-scrape source module', () => {
       expect(result.items[0].url).toBe('https://notes.example/notes/1');
       expect(result.items[0].bodyOrigin).toBe('empty');
     });
+
+    it('resolves relative item and icon links against an absolute head base[href]', () => {
+      const html = `<!doctype html>
+<html>
+  <head>
+    <base href="https://cdn.acme.example/docs/v2/" />
+    <base href="https://ignored.acme.example/other/" />
+    <link rel="icon" href="assets/favicon.png" />
+  </head>
+  <body>
+    <article class="post">
+      <h2><a href="guides/getting-started">Getting Started</a></h2>
+    </article>
+    <article class="post">
+      <h2><a href="https://acme.example/blog/announcement">Announcement</a></h2>
+    </article>
+  </body>
+</html>`;
+
+      const result = extractWebScrapeItems(
+        html,
+        'https://acme.example/changelog',
+        {
+          item_selector: 'article.post',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        },
+      );
+
+      expect(result.imageUrl).toBe(
+        'https://cdn.acme.example/docs/v2/assets/favicon.png',
+      );
+      expect(result.items).toHaveLength(2);
+      expect(result.items[0]).toMatchObject({
+        guid: 'https://cdn.acme.example/docs/v2/guides/getting-started',
+        url: 'https://cdn.acme.example/docs/v2/guides/getting-started',
+        title: 'Getting Started',
+      });
+      expect(result.items[1]).toMatchObject({
+        guid: 'https://acme.example/blog/announcement',
+        url: 'https://acme.example/blog/announcement',
+        title: 'Announcement',
+      });
+    });
+
+    it('resolves relative item and icon links against a relative head base[href]', () => {
+      const html = `<!doctype html>
+<html>
+  <head>
+    <base href="/archive/2026/" />
+    <link rel="apple-touch-icon" href="icons/touch.png" />
+  </head>
+  <body>
+    <article class="post">
+      <h2><a href="june/release-notes">June Release Notes</a></h2>
+    </article>
+  </body>
+</html>`;
+
+      const result = extractWebScrapeItems(
+        html,
+        'https://acme.example/changelog',
+        {
+          item_selector: 'article.post',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        },
+      );
+
+      expect(result.imageUrl).toBe(
+        'https://acme.example/archive/2026/icons/touch.png',
+      );
+      expect(result.items).toHaveLength(1);
+      expect(result.items[0]).toMatchObject({
+        guid: 'https://acme.example/archive/2026/june/release-notes',
+        url: 'https://acme.example/archive/2026/june/release-notes',
+        title: 'June Release Notes',
+      });
+    });
+
+    it('falls back to pageUrl when head base[href] is private or non-HTTP', () => {
+      const privateBaseHtml = `<!doctype html>
+<html>
+  <head>
+    <base href="http://127.0.0.1/internal/" />
+    <link rel="icon" href="favicon.ico" />
+  </head>
+  <body>
+    <article class="post">
+      <h2><a href="releases/v3">Release 3</a></h2>
+    </article>
+  </body>
+</html>`;
+
+      const privateResult = extractWebScrapeItems(
+        privateBaseHtml,
+        'https://acme.example/news/index.html',
+        {
+          item_selector: 'article.post',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        },
+      );
+
+      expect(privateResult.imageUrl).toBe(
+        'https://acme.example/news/favicon.ico',
+      );
+      expect(privateResult.items).toHaveLength(1);
+      expect(privateResult.items[0]).toMatchObject({
+        guid: 'https://acme.example/news/releases/v3',
+        url: 'https://acme.example/news/releases/v3',
+      });
+
+      const nonHttpBaseHtml = `<!doctype html>
+<html>
+  <head>
+    <base href="javascript:alert(1)" />
+    <link rel="icon" href="favicon.ico" />
+  </head>
+  <body>
+    <article class="post">
+      <h2><a href="releases/v4">Release 4</a></h2>
+    </article>
+  </body>
+</html>`;
+
+      const nonHttpResult = extractWebScrapeItems(
+        nonHttpBaseHtml,
+        'https://acme.example/news/index.html',
+        {
+          item_selector: 'article.post',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        },
+      );
+
+      expect(nonHttpResult.imageUrl).toBe(
+        'https://acme.example/news/favicon.ico',
+      );
+      expect(nonHttpResult.items).toHaveLength(1);
+      expect(nonHttpResult.items[0]).toMatchObject({
+        guid: 'https://acme.example/news/releases/v4',
+        url: 'https://acme.example/news/releases/v4',
+      });
+    });
   });
 
   describe('fetchWebScrapeSource', () => {
@@ -484,6 +629,105 @@ describe('web-scrape source module', () => {
       expect(result.permanentRedirectUrl).toBe(
         'https://new.acme.example/changelog',
       );
+    });
+
+    it('decodes windows-1252 HTML pages declared via meta charset and HTTP Content-Type without replacement characters', async () => {
+      const toBytes = (parts: Array<string | number>) => {
+        const out: number[] = [];
+        for (const part of parts) {
+          if (typeof part === 'number') {
+            out.push(part);
+          } else {
+            for (let i = 0; i < part.length; i += 1) {
+              out.push(part.charCodeAt(i));
+            }
+          }
+        }
+        return new Uint8Array(out);
+      };
+
+      const metaDeclaredBytes = toBytes([
+        '<!doctype html><html><head><meta charset="windows-1252"><title>Caf',
+        0xe9,
+        ' Notes</title></head><body><article class="release"><h2><a href="/notes/1">',
+        0x93,
+        'Caf',
+        0xe9,
+        ' ',
+        0x97,
+        ' Edition',
+        0x94,
+        '</a></h2><p class="summary">M',
+        0xfc,
+        'nchen update: 5',
+        0x80,
+        '</p></article></body></html>',
+      ]);
+
+      vi.mocked(fetchSafe).mockResolvedValueOnce({
+        response: new Response(metaDeclaredBytes, {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+        finalUrl: 'https://legacy.example/notes',
+        permanentRedirect: false,
+      });
+
+      const metaResult = await fetchWebScrapeSource(
+        'https://legacy.example/notes',
+        {
+          item_selector: 'article.release',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+          summary_selector: '.summary',
+        },
+      );
+
+      expect(metaResult.success).toBe(true);
+      expect(metaResult.title).toBe('Café Notes');
+      expect(metaResult.items).toHaveLength(1);
+      expect(metaResult.items[0].title).toBe('“Café — Edition”');
+      expect(metaResult.items[0].summary).toBe('München update: 5€');
+      expect(metaResult.items[0].title).not.toContain('\uFFFD');
+      expect(metaResult.items[0].summary).not.toContain('\uFFFD');
+
+      const headerDeclaredBytes = toBytes([
+        '<!doctype html><html><head><title>Caf',
+        0xe9,
+        ' Header</title></head><body><article class="release"><h2><a href="/notes/2">R',
+        0xe9,
+        'sum',
+        0xe9,
+        ' ',
+        0x97,
+        ' Guide</a></h2><p class="summary">Price: 10',
+        0x80,
+        '</p></article></body></html>',
+      ]);
+
+      vi.mocked(fetchSafe).mockResolvedValueOnce({
+        response: new Response(headerDeclaredBytes, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=windows-1252' },
+        }),
+        finalUrl: 'https://legacy.example/header-notes',
+        permanentRedirect: false,
+      });
+
+      const headerResult = await fetchWebScrapeSource(
+        'https://legacy.example/header-notes',
+        {
+          item_selector: 'article.release',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+          summary_selector: '.summary',
+        },
+      );
+
+      expect(headerResult.success).toBe(true);
+      expect(headerResult.title).toBe('Café Header');
+      expect(headerResult.items[0].title).toBe('Résumé — Guide');
+      expect(headerResult.items[0].summary).toBe('Price: 10€');
     });
   });
 });

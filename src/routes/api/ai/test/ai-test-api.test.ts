@@ -77,12 +77,17 @@ describe('POST /api/ai/test', () => {
     else process.env.APP_SECRET = originalAppSecret;
   });
 
-  function postTest(body: unknown, sessionId = 'test-session') {
+  function postTest(
+    body: unknown,
+    sessionId = 'test-session',
+    signal?: AbortSignal,
+  ) {
     return POST({
       request: new Request('http://localhost/api/ai/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
       }),
       locals: sessionId ? { sessionId } : {},
     } as Parameters<typeof POST>[0]);
@@ -571,6 +576,206 @@ describe('POST /api/ai/test', () => {
     expect(blankModelPayload).toMatchObject({
       ok: true,
       model: 'gpt-4o-mini',
+    });
+  });
+
+  it('falls back to persisted catalog snapshot for base URL, named credentials, and model flags during models.dev outages, and rejects without a matching snapshot', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    const { savePersistedCatalogProviderSnapshot } =
+      await import('#lib/server/ai/catalog-snapshot.ts');
+    const db = getDb();
+    const now = Date.now();
+    const storedSecret = 'sk-outage-snapshot-openai-key';
+    const encrypted = encrypt(JSON.stringify({ OPENAI_API_KEY: storedSecret }));
+
+    db.prepare(
+      `INSERT INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('cfg-outage', 'openai', 'o3-mini', ?, ?, NULL, 1, ?, ?)`,
+    ).run(encrypted.encrypted, encrypted.nonce, now, now);
+
+    savePersistedCatalogProviderSnapshot(
+      {
+        id: 'openai',
+        name: 'OpenAI',
+        baseUrl: 'https://api.openai.com/v1',
+        requiredEnvVars: ['OPENAI_API_KEY'],
+        models: [
+          {
+            id: 'o3-mini',
+            name: 'o3-mini',
+            contextWindow: 200_000,
+            inputPrice: 1.1,
+            outputPrice: 4.4,
+            reasoning: true,
+            structuredOutput: true,
+            temperature: false,
+          },
+        ],
+      },
+      'o3-mini',
+      now,
+      db,
+    );
+
+    vi.mocked(getProvider).mockRejectedValue(
+      new Error('Failed to fetch models.dev: Service Unavailable'),
+    );
+
+    let seenUrl = '';
+    let seenAuth = '';
+    let seenBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        seenUrl = url;
+        seenAuth = new Headers(init?.headers).get('authorization') ?? '';
+        seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Response.json({
+          model: 'o3-mini',
+          choices: [{ finish_reason: 'stop', message: { content: 'OK' } }],
+        });
+      }),
+    );
+
+    const okRes = await postTest({
+      providerId: 'openai',
+      modelId: 'o3-mini',
+      config: {},
+      customBaseUrl: '',
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toMatchObject({
+      ok: true,
+      status: 200,
+      model: 'o3-mini',
+      error: null,
+    });
+    expect(seenUrl).toBe('https://api.openai.com/v1/chat/completions');
+    expect(seenAuth).toBe(`Bearer ${storedSecret}`);
+    expect(seenBody).toMatchObject({
+      model: 'o3-mini',
+      max_completion_tokens: 1024,
+      reasoning_effort: 'low',
+    });
+    expect(seenBody).not.toHaveProperty('temperature');
+
+    // Different provider without a matching snapshot is still rejected with HTTP 400
+    const missingSnapshotRes = await postTest({
+      providerId: 'openrouter',
+      modelId: 'openai/gpt-4o-mini',
+      config: { OPENROUTER_API_KEY: 'sk-or-test' },
+      customBaseUrl: '',
+    });
+    expect(missingSnapshotRes.status).toBe(400);
+    expect(await missingSnapshotRes.json()).toMatchObject({
+      ok: false,
+      error:
+        'Model registry is unreachable. Enter a custom base URL to test this connection.',
+    });
+  });
+
+  it('propagates request.signal to abort upstream fetch immediately and distinguishes cancellation from 10s timeout', async () => {
+    const controller = new AbortController();
+    let upstreamSignal: AbortSignal | null | undefined;
+    let markFetchStarted!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      markFetchStarted = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: RequestInit) => {
+        upstreamSignal = init?.signal;
+        markFetchStarted();
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              reject(
+                new DOMException('The operation was aborted.', 'AbortError'),
+              );
+            },
+            { once: true },
+          );
+        });
+      }),
+    );
+
+    const responsePromise = postTest(
+      {
+        providerId: 'custom',
+        modelId: 'llama3.2:latest',
+        customBaseUrl: 'http://127.0.0.1:11434/v1',
+        config: {},
+      },
+      'test-session',
+      controller.signal,
+    );
+
+    await fetchStarted;
+    expect(upstreamSignal?.aborted).toBe(false);
+    controller.abort();
+    expect(upstreamSignal?.aborted).toBe(true);
+
+    const abortedRes = await responsePromise;
+    expect(abortedRes.status).toBe(200);
+    expect(await abortedRes.json()).toMatchObject({
+      ok: false,
+      status: null,
+      model: null,
+      error: 'Connection test was cancelled.',
+    });
+
+    // Pre-aborted request.signal short-circuits without calling upstream fetch
+    const preAbortedController = new AbortController();
+    preAbortedController.abort();
+    const fetchNeverCalled = vi.fn();
+    vi.stubGlobal('fetch', fetchNeverCalled);
+
+    const preAbortedRes = await postTest(
+      {
+        providerId: 'custom',
+        modelId: 'llama3.2:latest',
+        customBaseUrl: 'http://127.0.0.1:11434/v1',
+        config: {},
+      },
+      'test-session',
+      preAbortedController.signal,
+    );
+    expect(preAbortedRes.status).toBe(200);
+    expect(await preAbortedRes.json()).toMatchObject({
+      ok: false,
+      status: null,
+      durationMs: 0,
+      model: null,
+      error: 'Connection test was cancelled.',
+    });
+    expect(fetchNeverCalled).not.toHaveBeenCalled();
+
+    // Non-request-aborted AbortError still reports the 10s timeout message
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockRejectedValueOnce(
+          new DOMException('The operation was aborted.', 'AbortError'),
+        ),
+    );
+    const timeoutAbortRes = await postTest({
+      providerId: 'custom',
+      modelId: 'llama3.2:latest',
+      customBaseUrl: 'http://127.0.0.1:11434/v1',
+      config: {},
+    });
+    expect(timeoutAbortRes.status).toBe(200);
+    expect(await timeoutAbortRes.json()).toMatchObject({
+      ok: false,
+      status: null,
+      model: null,
+      error: 'Connection test timed out after 10s.',
     });
   });
 });

@@ -4,17 +4,25 @@ import {
   FEED_DISCOVERY_TIMEOUT_MS,
   fetchWithCsrf,
 } from './csrf';
+import {
+  clearSessionExpired,
+  isSessionExpired,
+  markSessionExpired,
+  subscribeSessionAuth,
+} from './session-auth';
 
 describe('fetchWithCsrf', () => {
   const fetchMock = vi.fn<typeof fetch>();
 
   beforeEach(() => {
+    clearSessionExpired();
     fetchMock.mockReset();
     fetchMock.mockResolvedValue(new Response(null, { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
   });
 
   afterEach(() => {
+    clearSessionExpired();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -270,5 +278,106 @@ describe('fetchWithCsrf', () => {
     expect(customSignalRes.status).toBe(403);
     expect(timeoutSpy).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls[1]?.[1]?.signal).toBe(callerController.signal);
+  });
+
+  it('marks session expired on HTTP 401 and clears it on a subsequent 2xx response', async () => {
+    const events: boolean[] = [];
+    const unsubscribe = subscribeSessionAuth((expired) => {
+      events.push(expired);
+    });
+
+    try {
+      fetchMock.mockResolvedValueOnce(
+        Response.json({ error: 'Unauthorized' }, { status: 401 }),
+      );
+      const unauthorized = await fetchWithCsrf('/api/settings', {
+        method: 'POST',
+      });
+      expect(unauthorized.status).toBe(401);
+      expect(isSessionExpired()).toBe(true);
+      expect(events).toEqual([true]);
+
+      // Non-2xx, non-401 responses do not clear expiry state
+      fetchMock.mockResolvedValueOnce(
+        Response.json({ error: 'Server error' }, { status: 500 }),
+      );
+      const serverError = await fetchWithCsrf('/api/settings', {
+        method: 'POST',
+      });
+      expect(serverError.status).toBe(500);
+      expect(isSessionExpired()).toBe(true);
+      expect(events).toEqual([true]);
+
+      // Subsequent 2xx response clears expiry state
+      fetchMock.mockResolvedValueOnce(
+        Response.json({ success: true }, { status: 200 }),
+      );
+      const ok = await fetchWithCsrf('/api/settings', { method: 'POST' });
+      expect(ok.status).toBe(200);
+      expect(isSessionExpired()).toBe(false);
+      expect(events).toEqual([true, false]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('suppresses session expiry hooks when skipSessionExpiryHook is true and strips the flag from fetch init', async () => {
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ error: 'Invalid credentials' }, { status: 401 }),
+    );
+    const res = await fetchWithCsrf('/api/login', {
+      method: 'POST',
+      skipSessionExpiryHook: true,
+    });
+    expect(res.status).toBe(401);
+    expect(isSessionExpired()).toBe(false);
+    expect(fetchMock.mock.calls[0]?.[1]).not.toHaveProperty(
+      'skipSessionExpiryHook',
+    );
+
+    // Also does not clear existing expiry state on 2xx when opted out
+    markSessionExpired();
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ ok: true }, { status: 200 }),
+    );
+    await fetchWithCsrf('/api/login', {
+      method: 'POST',
+      skipSessionExpiryHook: true,
+    });
+    expect(isSessionExpired()).toBe(true);
+  });
+
+  it('applies the session expiry hook to the retried response after a 403 CSRF refresh', async () => {
+    const cookieDoc = { cookie: 'feed-me-maybe-csrf=stale-token' };
+    vi.stubGlobal('document', cookieDoc);
+
+    // 403 -> rotated cookie -> 401 marks session expired
+    fetchMock
+      .mockImplementationOnce(async () => {
+        cookieDoc.cookie = 'feed-me-maybe-csrf=rotated-token';
+        return new Response('Forbidden', { status: 403 });
+      })
+      .mockResolvedValueOnce(
+        Response.json({ error: 'Unauthorized' }, { status: 401 }),
+      );
+
+    const retriedUnauthorized = await fetchWithCsrf('/api/settings', {
+      method: 'POST',
+    });
+    expect(retriedUnauthorized.status).toBe(401);
+    expect(isSessionExpired()).toBe(true);
+
+    // 403 -> rotated cookie -> 200 clears session expired
+    cookieDoc.cookie = 'feed-me-maybe-csrf=rotated-token';
+    fetchMock
+      .mockImplementationOnce(async () => {
+        cookieDoc.cookie = 'feed-me-maybe-csrf=fresh-token';
+        return new Response('Forbidden', { status: 403 });
+      })
+      .mockResolvedValueOnce(Response.json({ success: true }, { status: 200 }));
+
+    const retriedOk = await fetchWithCsrf('/api/settings', { method: 'POST' });
+    expect(retriedOk.status).toBe(200);
+    expect(isSessionExpired()).toBe(false);
   });
 });

@@ -213,6 +213,7 @@
   let remoteOpmlUrl = $state('');
   let remoteOpmlInputEl = $state<HTMLInputElement | null>(null);
   let remoteOpmlSubmitEl = $state<HTMLButtonElement | null>(null);
+  let remoteOpmlFollowEl = $state<HTMLButtonElement | null>(null);
   let exportMenuOpen = $state(false);
   let exportMenuStatus = $state<'active' | 'all'>('active');
   let exportMenuContainerEl = $state<HTMLDivElement | null>(null);
@@ -2336,9 +2337,26 @@
       : [subscription, ...current];
   }
 
-  async function handleFollowRemoteOpmlUrl() {
+  async function handleFollowRemoteOpmlUrl(triggerEl?: HTMLElement | null) {
     const trimmed = remoteOpmlUrl.trim();
     if (!trimmed || followingOpmlUrl || importingOpml) return;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? (() => remoteOpmlFollowEl),
+    );
+    if (
+      await blockOfflineFeedMutation(
+        'Cannot follow remote OPML lists while offline. Reconnect and try again.',
+        focusGuard,
+        [
+          triggerEl ?? null,
+          () => remoteOpmlFollowEl,
+          () => remoteOpmlInputEl,
+          () => feedsHeadingEl,
+        ],
+      )
+    ) {
+      return;
+    }
     followingOpmlUrl = true;
     opmlImportError = '';
     try {
@@ -2359,12 +2377,22 @@
           error?: string;
         };
       };
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        const message = 'Session expired — sign in to follow remote OPML URLs.';
+        opmlImportError = message;
+        addToast(message, 'error');
+        return;
+      }
       if (!res.ok || !payload.subscription) {
         const message = payload.error || 'Could not follow remote OPML URL.';
         opmlImportError = message;
         addToast(message, 'error');
         return;
       }
+      clearSessionExpired();
+      sessionExpired = false;
       upsertOpmlSubLocal(payload.subscription);
       remoteOpmlUrl = '';
       const sync = payload.sync;
@@ -2401,8 +2429,21 @@
     }
   }
 
-  async function handleSyncOpmlSubscription(sub: OpmlSubscriptionItem) {
+  async function handleSyncOpmlSubscription(
+    sub: OpmlSubscriptionItem,
+    triggerEl?: HTMLElement | null,
+  ) {
     if (syncingOpmlSubId || deletingOpmlSubId === sub.id) return;
+    const focusGuard = createFocusGuard(triggerEl ?? null);
+    if (
+      await blockOfflineFeedMutation(
+        'Cannot sync OPML lists while offline. Reconnect and try again.',
+        focusGuard,
+        [triggerEl ?? null, () => searchInputEl, () => feedsHeadingEl],
+      )
+    ) {
+      return;
+    }
     syncingOpmlSubId = sub.id;
     try {
       const res = await fetchWithCsrf(
@@ -2418,11 +2459,19 @@
         skippedOverflow?: number;
         error?: string;
       };
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        addToast('Session expired — sign in to sync OPML lists.', 'error');
+        return;
+      }
       if (!res.ok || !payload.subscription) {
         const message = payload.error || 'Failed to sync OPML list.';
         addToast(message, 'error');
         return;
       }
+      clearSessionExpired();
+      sessionExpired = false;
       upsertOpmlSubLocal(payload.subscription);
       if (payload.status === 'error') {
         const message = payload.error || 'Sync failed.';
@@ -2460,8 +2509,21 @@
     }
   }
 
-  async function handleToggleOpmlSubscription(sub: OpmlSubscriptionItem) {
+  async function handleToggleOpmlSubscription(
+    sub: OpmlSubscriptionItem,
+    triggerEl?: HTMLElement | null,
+  ) {
     if (togglingOpmlSubId || deletingOpmlSubId === sub.id) return;
+    const focusGuard = createFocusGuard(triggerEl ?? null);
+    if (
+      await blockOfflineFeedMutation(
+        'Cannot update OPML lists while offline. Reconnect and try again.',
+        focusGuard,
+        [triggerEl ?? null, () => searchInputEl, () => feedsHeadingEl],
+      )
+    ) {
+      return;
+    }
     togglingOpmlSubId = sub.id;
     const nextEnabled = !sub.enabled;
     try {
@@ -2474,10 +2536,18 @@
         subscription?: OpmlSubscriptionItem;
         error?: string;
       };
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        addToast('Session expired — sign in to update OPML lists.', 'error');
+        return;
+      }
       if (!res.ok || !payload.subscription) {
         addToast(payload.error || 'Failed to update OPML list.', 'error');
         return;
       }
+      clearSessionExpired();
+      sessionExpired = false;
       upsertOpmlSubLocal(payload.subscription);
       // Drop the last sync note so a resumed list does not show a stale error.
       delete opmlSubStatusMessages[sub.id];
@@ -2494,8 +2564,21 @@
     }
   }
 
-  async function handleDeleteOpmlSubscription(sub: OpmlSubscriptionItem) {
+  async function handleDeleteOpmlSubscription(
+    sub: OpmlSubscriptionItem,
+    triggerEl?: HTMLElement | null,
+  ) {
     if (deletingOpmlSubId || syncingOpmlSubId === sub.id) return;
+    const focusGuard = createFocusGuard(triggerEl ?? null);
+    if (
+      await blockOfflineFeedMutation(
+        'Cannot unfollow OPML lists while offline. Reconnect and try again.',
+        focusGuard,
+        [triggerEl ?? null, () => searchInputEl, () => feedsHeadingEl],
+      )
+    ) {
+      return;
+    }
     deletingOpmlSubId = sub.id;
     try {
       const res = await fetchWithCsrf(`/api/opml/subscriptions/${sub.id}`, {
@@ -2505,10 +2588,18 @@
         deleted?: boolean;
         error?: string;
       };
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        addToast('Session expired — sign in to unfollow OPML lists.', 'error');
+        return;
+      }
       if (!res.ok) {
         addToast(payload.error || 'Failed to unfollow OPML list.', 'error');
         return;
       }
+      clearSessionExpired();
+      sessionExpired = false;
       opmlSubOverrides = effectiveOpmlSubscriptions.filter(
         (item) => item.id !== sub.id,
       );
@@ -2819,6 +2910,7 @@
           Import URL
         </button>
         <button
+          bind:this={remoteOpmlFollowEl}
           type="button"
           class="btn preset-tonal shrink-0 text-xs {importingOpml ||
           followingOpmlUrl ||
@@ -2838,7 +2930,9 @@
             ) {
               return;
             }
-            void handleFollowRemoteOpmlUrl();
+            void handleFollowRemoteOpmlUrl(
+              event.currentTarget as HTMLElement | null,
+            );
           }}
           onkeydown={(event) =>
             guardAriaDisabledKeydown(
@@ -3149,7 +3243,10 @@
                 aria-busy={isSyncing}
                 onclick={(event) => {
                   if (guardAriaDisabledClick(event, rowBusy)) return;
-                  void handleSyncOpmlSubscription(sub);
+                  void handleSyncOpmlSubscription(
+                    sub,
+                    event.currentTarget as HTMLElement | null,
+                  );
                 }}
                 onkeydown={(event) => guardAriaDisabledKeydown(event, rowBusy)}
               >
@@ -3162,7 +3259,10 @@
                 aria-busy={isToggling}
                 onclick={(event) => {
                   if (guardAriaDisabledClick(event, rowBusy)) return;
-                  void handleToggleOpmlSubscription(sub);
+                  void handleToggleOpmlSubscription(
+                    sub,
+                    event.currentTarget as HTMLElement | null,
+                  );
                 }}
                 onkeydown={(event) => guardAriaDisabledKeydown(event, rowBusy)}
               >
@@ -3175,7 +3275,10 @@
                 aria-busy={isDeleting}
                 onclick={(event) => {
                   if (guardAriaDisabledClick(event, rowBusy)) return;
-                  void handleDeleteOpmlSubscription(sub);
+                  void handleDeleteOpmlSubscription(
+                    sub,
+                    event.currentTarget as HTMLElement | null,
+                  );
                 }}
                 onkeydown={(event) => guardAriaDisabledKeydown(event, rowBusy)}
               >

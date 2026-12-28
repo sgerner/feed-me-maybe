@@ -454,6 +454,171 @@ describe('config-validation', () => {
       expect(withUrl.catalogUnavailable).toBe(true);
       expect(withUrl.resolvedBaseUrl).toBe('https://proxy.example/v1');
     });
+
+    it('falls back to a matching persisted catalog snapshot during outages for resolvedBaseUrl and requiredEnvVars, and ignores mismatched or custom snapshots', async () => {
+      const { savePersistedCatalogProviderSnapshot } =
+        await import('./catalog-snapshot.ts');
+      vi.mocked(getProvider).mockRejectedValue(new Error('models.dev offline'));
+
+      savePersistedCatalogProviderSnapshot(
+        {
+          id: 'openai',
+          name: 'OpenAI',
+          baseUrl: 'https://api.openai.com/v1',
+          requiredEnvVars: ['OPENAI_API_KEY'],
+          models: [
+            {
+              id: 'o3-mini',
+              name: 'o3-mini',
+              contextWindow: 200_000,
+              inputPrice: 1.1,
+              outputPrice: 4.4,
+              temperature: false,
+              structuredOutput: true,
+              reasoning: true,
+            },
+          ],
+        },
+        'o3-mini',
+        Date.now(),
+        testDb.db,
+      );
+
+      // Matching provider uses persisted snapshot in test mode
+      const matchingTest = await resolveValidatedAiConfigRequest(
+        {
+          providerId: 'openai',
+          modelId: 'o3-mini',
+        },
+        {
+          unreadableCredentialsPolicy: 'target_without_incoming_credential',
+          requireResolvedBaseUrl: true,
+          allowCatalogUnavailableWithExisting: false,
+          redactUrlError: true,
+          db: testDb.db,
+        },
+      );
+      expect(matchingTest.ok).toBe(true);
+      if (!matchingTest.ok) return;
+      expect(matchingTest.catalogUnavailable).toBe(true);
+      expect(matchingTest.provider).toBeUndefined();
+      expect(matchingTest.resolvedBaseUrl).toBe('https://api.openai.com/v1');
+      expect(matchingTest.requiredEnvVars).toEqual(['OPENAI_API_KEY']);
+      expect(matchingTest.persistedSnapshot).toMatchObject({
+        provider_id: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        requiredEnvVars: ['OPENAI_API_KEY'],
+        model: {
+          id: 'o3-mini',
+          temperature: false,
+          structuredOutput: true,
+          reasoning: true,
+        },
+      });
+
+      // Mismatched provider does NOT use openai's snapshot and still fails with 400
+      const mismatchedTest = await resolveValidatedAiConfigRequest(
+        {
+          providerId: 'openrouter',
+          modelId: 'openai/gpt-4o-mini',
+        },
+        {
+          unreadableCredentialsPolicy: 'target_without_incoming_credential',
+          requireResolvedBaseUrl: true,
+          allowCatalogUnavailableWithExisting: false,
+          redactUrlError: true,
+          db: testDb.db,
+        },
+      );
+      expect(mismatchedTest).toEqual({
+        ok: false,
+        status: 400,
+        error:
+          'Model registry is unreachable. Enter a custom base URL to test this connection.',
+      });
+
+      // Custom provider never uses a persisted catalog snapshot
+      const customWithoutUrl = await resolveValidatedAiConfigRequest(
+        {
+          providerId: 'custom',
+          modelId: 'llama3.2:latest',
+        },
+        {
+          unreadableCredentialsPolicy: 'target_without_incoming_credential',
+          requireResolvedBaseUrl: true,
+          allowCatalogUnavailableWithExisting: false,
+          redactUrlError: true,
+          db: testDb.db,
+        },
+      );
+      expect(customWithoutUrl).toEqual({
+        ok: false,
+        status: 400,
+        error: 'Enter a custom base URL for the custom provider.',
+      });
+    });
+
+    it('enforces snapshot requiredEnvVars when replacing unreadable credentials during an outage', async () => {
+      const { savePersistedCatalogProviderSnapshot } =
+        await import('./catalog-snapshot.ts');
+      vi.mocked(getProvider).mockRejectedValue(new Error('models.dev offline'));
+
+      savePersistedCatalogProviderSnapshot(
+        {
+          id: 'cloudflare-workers-ai',
+          name: 'Cloudflare Workers AI',
+          baseUrl: 'https://api.cloudflare.com/client/v4/accounts',
+          requiredEnvVars: ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN'],
+          models: [],
+        },
+        '@cf/meta/llama-3.1-8b-instruct',
+        Date.now(),
+        testDb.db,
+      );
+
+      const prevSecret = process.env.APP_SECRET;
+      try {
+        process.env.APP_SECRET = 'a'.repeat(32);
+        const stored = encrypt(
+          JSON.stringify({
+            CLOUDFLARE_ACCOUNT_ID: 'acc-1',
+            CLOUDFLARE_API_TOKEN: 'tok-1',
+          }),
+        );
+        insertProviderRow({
+          id: 'cfg-cf-unreadable',
+          providerId: 'cloudflare-workers-ai',
+          modelId: '@cf/meta/llama-3.1-8b-instruct',
+          encrypted: stored.encrypted,
+          nonce: stored.nonce,
+          enabled: 1,
+        });
+        process.env.APP_SECRET = 'b'.repeat(32);
+
+        const missingAccountId = await resolveValidatedAiConfigRequest(
+          {
+            providerId: 'cloudflare-workers-ai',
+            modelId: '@cf/meta/llama-3.1-8b-instruct',
+            config: { CLOUDFLARE_API_TOKEN: 'tok-new' },
+            replaceUnreadableCredentials: true,
+          },
+          {
+            unreadableCredentialsPolicy: 'all_rows',
+            allowCatalogUnavailableWithExisting: true,
+            db: testDb.db,
+          },
+        );
+        expect(missingAccountId).toEqual({
+          ok: false,
+          status: 400,
+          error:
+            'Enter all required credentials (CLOUDFLARE_ACCOUNT_ID) before replacing unreadable AI settings.',
+        });
+      } finally {
+        if (prevSecret === undefined) delete process.env.APP_SECRET;
+        else process.env.APP_SECRET = prevSecret;
+      }
+    });
   });
 
   describe('HTTP 409 unreadable credential scopes', () => {

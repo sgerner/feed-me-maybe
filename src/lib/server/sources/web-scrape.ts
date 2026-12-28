@@ -16,6 +16,7 @@ import {
   validatePublicUrl,
 } from '#lib/server/network.ts';
 import { truncateSummary } from '#lib/server/normalization.ts';
+import { decodeHtmlBytes } from '#lib/utils/format.ts';
 import {
   WEB_SCRAPE_OPTIONAL_SELECTOR_FIELDS,
   WEB_SCRAPE_REQUIRED_SELECTOR_FIELDS,
@@ -273,6 +274,9 @@ export function extractWebScrapeItems(
   );
   const domHtml = stripDoctypeDeclarations(html);
   const { document } = parseHTML(domHtml || '<html><body></body></html>');
+  const rawBaseHref =
+    document.querySelector('head base[href]')?.getAttribute('href') ?? '';
+  const effectiveBaseUrl = resolvePublicLink(rawBaseHref, pageUrl) ?? pageUrl;
 
   const pageTitle = normalizeWhitespace(
     document.querySelector('title')?.textContent ?? '',
@@ -295,7 +299,7 @@ export function extractWebScrapeItems(
     document.querySelector('link[rel~="icon"]')?.getAttribute('href') ??
     '';
   if (iconHref) {
-    imageUrl = resolvePublicLink(iconHref, pageUrl) ?? undefined;
+    imageUrl = resolvePublicLink(iconHref, effectiveBaseUrl) ?? undefined;
   }
 
   const matchedNodes = Array.from(
@@ -312,7 +316,7 @@ export function extractWebScrapeItems(
 
     const linkEl = findWithinItem(node, selectors.link_selector);
     const rawHref = linkEl?.getAttribute('href') ?? '';
-    const canonicalUrl = resolvePublicLink(rawHref, pageUrl);
+    const canonicalUrl = resolvePublicLink(rawHref, effectiveBaseUrl);
     if (!canonicalUrl) {
       skippedInvalidLinks += 1;
       continue;
@@ -471,7 +475,12 @@ export async function fetchWebScrapeSource(
       };
     }
 
-    const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
+    const responseContentType = response.headers.get('content-type') || '';
+    const html = await readResponseText(
+      response,
+      MAX_HTML_RESPONSE_BYTES,
+      (bytes) => decodeHtmlBytes(bytes, responseContentType),
+    );
     const extracted = extractWebScrapeItems(
       html,
       finalUrl,

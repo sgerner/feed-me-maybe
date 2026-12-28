@@ -4558,6 +4558,15 @@
   }
 
   /**
+   * @param {unknown} until
+   * @param {number} now
+   * @returns {boolean}
+   */
+  function isSnoozed(until, now) {
+    return typeof until === 'number' && Number.isFinite(until) && until > now;
+  }
+
+  /**
    * @param {CachedArticle} article
    * @param {boolean} [allowHiddenGlobally]
    * @returns {boolean}
@@ -4567,18 +4576,10 @@
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
     const now = Date.now();
-    if (
-      typeof article.snoozed_until === 'number' &&
-      Number.isFinite(article.snoozed_until) &&
-      article.snoozed_until > now
-    )
-      return false;
+    if (isSnoozed(article.snoozed_until, now)) return false;
     if (
       allowHiddenGlobally !== true &&
-      (article.feed_hide_globally ||
-        (typeof article.feed_snoozed_until === 'number' &&
-          Number.isFinite(article.feed_snoozed_until) &&
-          article.feed_snoozed_until > now))
+      (article.feed_hide_globally || isSnoozed(article.feed_snoozed_until, now))
     )
       return false;
     return !article.hidden && !article.thumbs_down && !article.rejected;
@@ -7873,6 +7874,21 @@
     }
     if (heroContainer) results.append(heroContainer);
     if (enclosureNotice) results.append(enclosureNotice);
+    const noteText =
+      typeof article.note === 'string' ? article.note.trim() : '';
+    if (noteText) {
+      const box = createEl('section');
+      box.className = 'offline-enclosure';
+      setAttr(box, 'data-offline-article-note', 'true');
+      setAttr(box, ARIA_LABEL, 'Article note');
+      const heading = createEl('strong');
+      heading.textContent = 'Article note';
+      const p = createEl('p');
+      p.style.cssText = 'white-space:pre-wrap;margin-top:.35rem';
+      p.textContent = noteText;
+      box.append(heading, p);
+      results.append(box);
+    }
     results.append(body, actionBar);
     const matchingButton = findByAttribute(
       actionBar,
@@ -11668,9 +11684,11 @@
                   ? false
                   : defaultFeedFilter === 'unread';
             const showHidden = liveParams.get('showHidden') === '1';
+            const now = Date.now();
             renderRouteArticles(
               orderedStream.filter((article) => {
                 if (article.cleared_at != null && !article.saved) return false;
+                if (isSnoozed(article.snoozed_until, now)) return false;
                 if (
                   typeof article.feed_id !== 'string' ||
                   article.feed_id.length === 0 ||
