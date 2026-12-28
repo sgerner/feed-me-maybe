@@ -7,7 +7,9 @@
   import {
     attachAudioElement,
     clearAudioQueue,
+    clearAudioSleepTimer,
     detachAudioElement,
+    extendAudioSleepTimer,
     flushAudioResume,
     formatAudioTime,
     getAudioPlayerState,
@@ -27,6 +29,7 @@
     seekAudioBy,
     seekAudioTo,
     setAudioPlaybackRate,
+    setAudioSleepTimer,
     stopAndDismissAudio,
     toggleAudioPlayPause,
     type AudioTrack,
@@ -42,11 +45,21 @@
     offline?: boolean;
   } = $props();
 
+  const SLEEP_TIMER_PRESETS = [
+    { label: '15m', seconds: 15 * 60 },
+    { label: '30m', seconds: 30 * 60 },
+    { label: '45m', seconds: 45 * 60 },
+    { label: '60m', seconds: 60 * 60 },
+  ] as const;
+
   const audioState = getAudioPlayerState();
   let audioEl = $state<HTMLAudioElement | null>(null);
   let queueOpen = $state(false);
   let queueWrapEl = $state<HTMLDivElement | null>(null);
   let queueToggleBtn = $state<HTMLButtonElement | null>(null);
+  let sleepTimerOpen = $state(false);
+  let sleepTimerWrapEl = $state<HTMLDivElement | null>(null);
+  let sleepTimerToggleBtn = $state<HTMLButtonElement | null>(null);
 
   const effectiveDuration = $derived(
     audioState.duration !== null &&
@@ -62,6 +75,21 @@
   );
   const canSeek = $derived(!offline && audioState.metadataReady);
   const queueCount = $derived(audioState.queue.length);
+  const isSleepTimerActive = $derived(audioState.sleepTimerMode !== 'off');
+  const sleepTimerBadgeText = $derived(
+    audioState.sleepTimerMode === 'duration'
+      ? formatAudioTime(audioState.sleepTimerRemainingSeconds ?? 0)
+      : audioState.sleepTimerMode === 'end_of_episode'
+        ? 'End'
+        : null,
+  );
+  const sleepTimerButtonAriaLabel = $derived(
+    audioState.sleepTimerMode === 'duration'
+      ? `Sleep timer (${formatAudioTime(audioState.sleepTimerRemainingSeconds ?? 0)} remaining)`
+      : audioState.sleepTimerMode === 'end_of_episode'
+        ? 'Sleep timer (End of episode)'
+        : 'Sleep timer',
+  );
   // The server renders an empty queue, so wait for mount before showing a restored one.
   let mounted = $state(false);
   const showPlayer = $derived(
@@ -71,6 +99,12 @@
   $effect(() => {
     if (!showPlayer && queueOpen) {
       queueOpen = false;
+    }
+  });
+
+  $effect(() => {
+    if ((!showPlayer || !audioState.track) && sleepTimerOpen) {
+      sleepTimerOpen = false;
     }
   });
 
@@ -88,6 +122,30 @@
       const target = event.target as Node | null;
       if (queueWrapEl && target && !queueWrapEl.contains(target)) {
         queueOpen = false;
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown, true);
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown, true);
+      document.removeEventListener('pointerdown', handlePointerDown);
+    };
+  });
+
+  $effect(() => {
+    if (!sleepTimerOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // A modal opened above the popover owns Escape.
+      if (isModalTargetOrOpen(event.target, document)) return;
+      event.preventDefault();
+      sleepTimerOpen = false;
+      sleepTimerToggleBtn?.focus();
+    };
+    const handlePointerDown = (event: Event) => {
+      const target = event.target as Node | null;
+      if (sleepTimerWrapEl && target && !sleepTimerWrapEl.contains(target)) {
+        sleepTimerOpen = false;
       }
     };
     document.addEventListener('keydown', handleKeyDown, true);
@@ -323,6 +381,136 @@
               </option>
             {/each}
           </select>
+
+          <div
+            class="audio-mini-player-sleep-wrap"
+            bind:this={sleepTimerWrapEl}
+          >
+            <button
+              id="audio-mini-player-sleep-toggle"
+              bind:this={sleepTimerToggleBtn}
+              type="button"
+              class="audio-mini-player-btn audio-mini-player-sleep-toggle"
+              class:audio-mini-player-sleep-active={isSleepTimerActive}
+              aria-expanded={sleepTimerOpen}
+              aria-controls="audio-mini-player-sleep-popover"
+              aria-label={sleepTimerButtonAriaLabel}
+              onclick={() => {
+                const nextOpen = !sleepTimerOpen;
+                sleepTimerOpen = nextOpen;
+                if (nextOpen) {
+                  queueOpen = false;
+                }
+              }}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+              </svg>
+              {#if sleepTimerBadgeText}
+                <span
+                  id="audio-mini-player-sleep-badge"
+                  class="audio-mini-player-sleep-badge"
+                >
+                  {sleepTimerBadgeText}
+                </span>
+              {/if}
+            </button>
+
+            {#if sleepTimerOpen}
+              <div
+                id="audio-mini-player-sleep-popover"
+                role="region"
+                aria-label="Sleep timer"
+                class="audio-mini-player-sleep-popover"
+              >
+                <div class="audio-mini-player-sleep-header">
+                  <span class="audio-mini-player-sleep-title">Sleep timer</span>
+                  {#if sleepTimerBadgeText}
+                    <span class="audio-mini-player-sleep-status">
+                      {audioState.sleepTimerMode === 'end_of_episode'
+                        ? 'End of episode'
+                        : sleepTimerBadgeText}
+                    </span>
+                  {/if}
+                </div>
+
+                <div class="audio-mini-player-sleep-presets">
+                  {#each SLEEP_TIMER_PRESETS as preset (preset.seconds)}
+                    <button
+                      type="button"
+                      data-sleep-preset={preset.seconds}
+                      class="audio-mini-player-sleep-preset"
+                      onclick={() => {
+                        setAudioSleepTimer({
+                          mode: 'duration',
+                          durationSeconds: preset.seconds,
+                        });
+                        sleepTimerOpen = false;
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  {/each}
+
+                  <button
+                    id="audio-mini-player-sleep-end-of-episode"
+                    type="button"
+                    data-sleep-preset="end_of_episode"
+                    class="audio-mini-player-sleep-preset audio-mini-player-sleep-preset-full"
+                    class:audio-mini-player-sleep-preset-active={audioState.sleepTimerMode ===
+                      'end_of_episode'}
+                    aria-pressed={audioState.sleepTimerMode ===
+                      'end_of_episode'}
+                    onclick={() => {
+                      setAudioSleepTimer({ mode: 'end_of_episode' });
+                      sleepTimerOpen = false;
+                    }}
+                  >
+                    End of episode
+                  </button>
+                </div>
+
+                {#if isSleepTimerActive}
+                  <div class="audio-mini-player-sleep-actions">
+                    {#if audioState.sleepTimerMode === 'duration'}
+                      <button
+                        id="audio-mini-player-sleep-extend"
+                        type="button"
+                        class="audio-mini-player-sleep-action"
+                        aria-label="Add 5 minutes to sleep timer"
+                        onclick={() => extendAudioSleepTimer(300)}
+                      >
+                        +5m
+                      </button>
+                    {/if}
+                    <button
+                      id="audio-mini-player-sleep-cancel"
+                      type="button"
+                      class="audio-mini-player-sleep-action"
+                      aria-label="Cancel sleep timer"
+                      onclick={() => {
+                        clearAudioSleepTimer();
+                        sleepTimerOpen = false;
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
         {/if}
 
         <div class="audio-mini-player-queue-wrap" bind:this={queueWrapEl}>
@@ -335,7 +523,11 @@
             aria-controls="audio-mini-player-queue-popover"
             aria-label={queueCount > 0 ? `Up Next (${queueCount})` : 'Up Next'}
             onclick={() => {
-              queueOpen = !queueOpen;
+              const nextOpen = !queueOpen;
+              queueOpen = nextOpen;
+              if (nextOpen) {
+                sleepTimerOpen = false;
+              }
             }}
           >
             <span>Up Next</span>

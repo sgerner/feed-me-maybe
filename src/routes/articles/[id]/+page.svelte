@@ -11391,39 +11391,56 @@
                 </button>
               </div>
 
-              <label
-                class="inline-flex items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
-              >
-                <span>Speed</span>
-                <select
-                  id="reader-enclosure-speed"
-                  aria-label="Playback speed"
-                  use:syncSelectElementValue={{
-                    value: String(activeEnclosurePlaybackRate),
-                    count: ENCLOSURE_PLAYBACK_RATES.length,
-                  }}
-                  onchange={(event) => {
-                    const parsed = Number(event.currentTarget.value);
-                    const matched = ENCLOSURE_PLAYBACK_RATES.find(
-                      (rate) => rate === parsed,
-                    );
-                    if (matched !== undefined) {
-                      applyEnclosurePlaybackRate(matched);
-                    }
-                  }}
-                  class="reader-enclosure-control min-h-8 rounded-none border bg-[var(--fmm-surface)] px-2 py-1 text-xs font-medium tabular-nums text-[var(--fmm-ink)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
-                  style="border-color: var(--fmm-rule);"
+              <div class="flex flex-wrap items-center gap-2">
+                {#if isCurrentAudioActive && rootAudioState.sleepTimerMode !== 'off'}
+                  <span
+                    id="reader-enclosure-sleep-status"
+                    class="inline-flex min-h-8 items-center gap-1.5 rounded-none border px-2.5 py-1 text-xs font-medium tabular-nums"
+                    style="border-color: var(--fmm-rule); color: var(--fmm-accent-fg); background: var(--fmm-surface-active);"
+                  >
+                    Sleep:
+                    {rootAudioState.sleepTimerMode === 'duration'
+                      ? formatAudioTime(
+                          rootAudioState.sleepTimerRemainingSeconds ?? 0,
+                        )
+                      : 'End of episode'}
+                  </span>
+                {/if}
+
+                <label
+                  class="inline-flex items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
                 >
-                  {#each ENCLOSURE_PLAYBACK_RATES as rate (rate)}
-                    <option
-                      value={String(rate)}
-                      selected={activeEnclosurePlaybackRate === rate}
-                    >
-                      {rate}x
-                    </option>
-                  {/each}
-                </select>
-              </label>
+                  <span>Speed</span>
+                  <select
+                    id="reader-enclosure-speed"
+                    aria-label="Playback speed"
+                    use:syncSelectElementValue={{
+                      value: String(activeEnclosurePlaybackRate),
+                      count: ENCLOSURE_PLAYBACK_RATES.length,
+                    }}
+                    onchange={(event) => {
+                      const parsed = Number(event.currentTarget.value);
+                      const matched = ENCLOSURE_PLAYBACK_RATES.find(
+                        (rate) => rate === parsed,
+                      );
+                      if (matched !== undefined) {
+                        applyEnclosurePlaybackRate(matched);
+                      }
+                    }}
+                    class="reader-enclosure-control min-h-8 rounded-none border bg-[var(--fmm-surface)] px-2 py-1 text-xs font-medium tabular-nums text-[var(--fmm-ink)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                    style="border-color: var(--fmm-rule);"
+                  >
+                    {#each ENCLOSURE_PLAYBACK_RATES as rate (rate)}
+                      <option
+                        value={String(rate)}
+                        selected={activeEnclosurePlaybackRate === rate}
+                      >
+                        {rate}x
+                      </option>
+                    {/each}
+                  </select>
+                </label>
+              </div>
             </div>
 
             {#if isAudioEnclosure && podcastChapters.length > 0}
