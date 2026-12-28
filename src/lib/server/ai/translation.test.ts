@@ -304,6 +304,151 @@ describe('translation server helpers', () => {
     expect(result.translatedHtml).toBe('');
   });
 
+  it('rejects omitted, non-string, or whitespace-only translated_title on title-only, single-chunk, and multi-chunk articles', async () => {
+    const multiChunkBody = `<p>${'Erster Absatz '.repeat(20)}</p><p>${'Zweiter Absatz '.repeat(20)}</p>`;
+    const invalidTitlePayloads: Array<Record<string, unknown>> = [
+      { source_lang: 'de', translated_html: '<p>Translated body</p>' },
+      {
+        source_lang: 'de',
+        translated_title: null,
+        translated_html: '<p>Translated body</p>',
+      },
+      {
+        source_lang: 'de',
+        translated_title: 123,
+        translated_html: '<p>Translated body</p>',
+      },
+      {
+        source_lang: 'de',
+        translated_title: ['Title'],
+        translated_html: '<p>Translated body</p>',
+      },
+      {
+        source_lang: 'de',
+        translated_title: '',
+        translated_html: '<p>Translated body</p>',
+      },
+      {
+        source_lang: 'de',
+        translated_title: '   \n\t  ',
+        translated_html: '<p>Translated body</p>',
+      },
+    ];
+
+    const articleCases = [
+      { label: 'title-only', bodyHtml: '', maxChunkChars: undefined },
+      {
+        label: 'single-chunk',
+        bodyHtml: '<p>Kurzer Inhalt.</p>',
+        maxChunkChars: undefined,
+      },
+      {
+        label: 'multi-chunk',
+        bodyHtml: multiChunkBody,
+        maxChunkChars: 350,
+      },
+    ];
+
+    for (const articleCase of articleCases) {
+      for (const payload of invalidTitlePayloads) {
+        const completeChatWithMeta = vi.fn().mockResolvedValueOnce({
+          text: JSON.stringify(
+            articleCase.label === 'title-only'
+              ? { ...payload, translated_html: '' }
+              : payload,
+          ),
+          model: 'gpt-4o-mini',
+          finishReason: 'stop',
+        });
+
+        await expect(
+          translateArticleWithClient(
+            { completeChatWithMeta },
+            {
+              title: 'Hallo Welt',
+              bodyHtml: articleCase.bodyHtml,
+              targetLang: 'en',
+              maxChunkChars: articleCase.maxChunkChars,
+            },
+          ),
+        ).rejects.toThrow('AI provider did not return a translated title.');
+
+        // Fails fast after the first provider call without fetching continuation chunks.
+        expect(completeChatWithMeta).toHaveBeenCalledTimes(1);
+      }
+    }
+  });
+
+  it('allows omitted or blank translated_title for body-only articles with an empty source title', async () => {
+    for (const sourceTitle of ['', '   ']) {
+      const completeChatWithMeta = vi.fn().mockResolvedValueOnce({
+        text: JSON.stringify({
+          source_lang: 'de',
+          translated_html: '<p>Translated body only</p>',
+        }),
+        model: 'gpt-4o-mini',
+        finishReason: 'stop',
+      });
+
+      const result = await translateArticleWithClient(
+        { completeChatWithMeta },
+        {
+          title: sourceTitle,
+          bodyHtml: '<p>Nur Inhalt</p>',
+          targetLang: 'en',
+        },
+      );
+
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(1);
+      expect(result.translatedTitle).toBe('');
+      expect(result.translatedHtml).toContain('Translated body only');
+    }
+
+    const withReturnedTitle = vi.fn().mockResolvedValueOnce({
+      text: JSON.stringify({
+        source_lang: 'de',
+        translated_title: `  ${'T'.repeat(1200)}  `,
+        translated_html: '<p>Translated body</p>',
+      }),
+      model: 'gpt-4o-mini',
+      finishReason: 'stop',
+    });
+
+    const sliced = await translateArticleWithClient(
+      { completeChatWithMeta: withReturnedTitle },
+      {
+        title: '',
+        bodyHtml: '<p>Nur Inhalt</p>',
+        targetLang: 'en',
+      },
+    );
+    expect(sliced.translatedTitle).toHaveLength(1000);
+  });
+
+  it('accepts a non-empty translated_title that matches the source title', async () => {
+    const completeChatWithMeta = vi.fn().mockResolvedValueOnce({
+      text: JSON.stringify({
+        source_lang: 'de',
+        translated_title: 'SQLite',
+        translated_html: '<p>Database notes</p>',
+      }),
+      model: 'gpt-4o-mini',
+      finishReason: 'stop',
+    });
+
+    const result = await translateArticleWithClient(
+      { completeChatWithMeta },
+      {
+        title: 'SQLite',
+        bodyHtml: '<p>Datenbanknotizen</p>',
+        targetLang: 'en',
+      },
+    );
+
+    expect(result.translatedTitle).toBe('SQLite');
+    expect(result.translatedHtml).toContain('Database notes');
+  });
+
   it('parses repaired provider JSON via parseLlmJsonObject and wraps invalid JSON without leaking SyntaxError', async () => {
     const repairedComplete = vi.fn().mockResolvedValueOnce({
       text: [
