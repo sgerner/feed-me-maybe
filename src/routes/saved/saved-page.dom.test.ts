@@ -511,6 +511,92 @@ describe('/saved page callout dismissal, header feed actions, and offline in-pro
     ).toBe('Get feed URL');
   });
 
+  it('preserves active tag filter in saved feed URL, builder link, and callout text on /saved?tag=read-later', async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    pageState.page.url = new URL('http://localhost/saved?tag=read-later');
+    mounted = mount(SavedPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          unreadOnly: false,
+          inProgressOnly: false,
+          activeTag: 'read-later',
+          savedTags: [
+            { tag: 'read-later', normalizedTag: 'read-later', count: 2 },
+          ],
+          sort: 'newest',
+          snapshotAt: 1_710_000_000_000,
+        },
+      },
+    });
+    flushSync();
+    await flushMicrotasks();
+
+    expect(
+      env.container
+        .querySelector('[data-get-saved-feed-url]')
+        ?.getAttribute('href'),
+    ).toBe('/settings/tokens?stream=saved&format=rss&tag=read-later');
+    const calloutText =
+      env.container.querySelector('[data-saved-feed-token-callout] p')
+        ?.textContent ?? '';
+    expect(calloutText).toContain('#read-later');
+
+    await unmount(mounted);
+    mounted = null;
+    env.container.innerHTML = '';
+    sessionStorageMock.setItem(
+      SESSION_FEED_TOKEN_STORAGE_KEY,
+      'fmm_valid_token_987654',
+    );
+    pageState.page.url = new URL('http://localhost/saved?tag=read-later');
+
+    mounted = mount(SavedPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          unreadOnly: false,
+          inProgressOnly: false,
+          activeTag: 'read-later',
+          savedTags: [
+            { tag: 'read-later', normalizedTag: 'read-later', count: 2 },
+          ],
+          sort: 'newest',
+          snapshotAt: 1_710_000_000_000,
+        },
+      },
+    });
+    flushSync();
+    await flushMicrotasks();
+
+    const copyBtn = env.container.querySelector(
+      '[data-copy-saved-feed]',
+    ) as HTMLButtonElement | null;
+    expect(copyBtn).not.toBeNull();
+    copyBtn?.click();
+    await flushMicrotasks();
+    expect(writeText).toHaveBeenCalledWith(
+      'http://localhost/syndication/saved.rss?tag=read-later&token=fmm_valid_token_987654',
+    );
+  });
+
   it('reconciles and displays a saved article with a queued offline reading_checkpoint on /saved?inProgress=1 before sync completes', async () => {
     await activateOfflineUser('reader');
     const serverInProgress = makeSavedArticle('srv-1', {
