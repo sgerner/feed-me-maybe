@@ -503,6 +503,22 @@ describe('reader document note editor', () => {
     expect(afterClear?.note_updated_at).toBeNull();
   });
 
+  it('updates the cached note when a save settles after navigating away', async () => {
+    const { requests, show } = setupDeferred(first());
+
+    type('Saved after leaving');
+    query('[data-article-note-save]').click();
+    await show(second());
+    await requests[0].respond(200);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const cached = await getCachedArticleById('admin', 'art-note-1');
+    expect(cached?.note).toBe('Saved after leaving');
+    expect(cached?.note_updated_at).toBe('2026-05-11T00:00:00.000Z');
+    expect(cached?.title).toBe('Reader Note Article');
+    expect(input().value).toBe('Other');
+  });
+
   it('uses shrinkable narrow-screen layout classes on collapsed toggle and includes all three note buttons in coarse-pointer CSS', () => {
     setupDeferred(
       makeArticleData({

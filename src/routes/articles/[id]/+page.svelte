@@ -306,6 +306,7 @@
     applyMutationToCachedArticle,
     cacheArticles,
     enqueueOfflineMutation,
+    getCachedArticleById,
     getCachedArticles,
     getOfflineMutations,
     isTransientHttpStatus,
@@ -3525,6 +3526,22 @@
       guardAriaDisabledKeydown(event, true);
       notifyOfflineModeUnavailable(option.label);
     }
+  }
+
+  // A save can settle after the reader has moved on, so update the cache by id.
+  // Opening an article already caches it.
+  async function cacheReaderNote(
+    id: string,
+    note: string,
+    noteUpdatedAt: string | null,
+  ): Promise<void> {
+    if (typeof window === 'undefined' || isOfflineReader) return;
+    const scope = offlineScope();
+    const cached = await getCachedArticleById(scope, id);
+    if (!cached) return;
+    await cacheArticles(scope, [
+      { ...cached, note, note_updated_at: noteUpdatedAt },
+    ]);
   }
 
   async function cacheReaderState(
@@ -10483,26 +10500,10 @@
                     note: nextNote,
                     updatedAt: nextNoteUpdatedAt,
                   };
-                  if (typeof window !== 'undefined' && !isOfflineReader) {
-                    const snapshot = captureArticleSnapshot({
-                      read,
-                      saved,
-                      hidden,
-                      hideReason,
-                      thumbsUp: liked,
-                      boosted,
-                      thumbsDown: disliked,
-                      rejected: disliked,
-                      readAt: read ? (article.read_at ?? null) : null,
-                      explicitlyHidden,
-                    });
-                    snapshot.note = nextNote;
-                    snapshot.note_updated_at = nextNoteUpdatedAt;
-                    void cacheArticles(offlineScope(), [snapshot]).catch(
-                      () => undefined,
-                    );
-                  }
                 }
+                void cacheReaderNote(id, nextNote, nextNoteUpdatedAt).catch(
+                  () => undefined,
+                );
               }}
             />
           </div>
