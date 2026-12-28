@@ -924,6 +924,23 @@ export function buildCaughtFetchErrorResult(
   };
 }
 
+/** Whether a document opens like XML or JSON feed data. Linear: the input is untrusted. */
+function startsWithFeedData(prefix: string): boolean {
+  let rest = prefix.trimStart();
+  for (;;) {
+    const close = rest.startsWith('<?')
+      ? '?>'
+      : rest.startsWith('<!--')
+        ? '-->'
+        : null;
+    if (!close) break;
+    const end = rest.indexOf(close, 2);
+    if (end === -1) return false;
+    rest = rest.slice(end + close.length).trimStart();
+  }
+  return rest.startsWith('{') || /^<(?:rss|feed|rdf:RDF)[\s/>]/.test(rest);
+}
+
 function decodeFeed(bytes: Buffer, contentType: string): string {
   const limit = Math.min(bytes.length, 384);
   let start = 0;
@@ -940,7 +957,11 @@ function decodeFeed(bytes: Buffer, contentType: string): string {
     leadingPrefix += String.fromCharCode(bytes[i]);
   }
 
-  if (/^\s*<\?xml[^>]*encoding\s*=/i.test(leadingPrefix)) {
+  // Servers mislabel feeds as text/html; a <meta> quoted inside one must not pick its charset.
+  if (
+    /^\s*<\?xml[^>]*encoding\s*=/i.test(leadingPrefix) ||
+    startsWithFeedData(bytes.toString('latin1', start, 4096))
+  ) {
     return decodeXmlBytes(bytes, contentType);
   }
 

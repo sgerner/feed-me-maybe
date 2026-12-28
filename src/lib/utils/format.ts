@@ -760,6 +760,17 @@ function decodeBytesWithFallback(bytes: Uint8Array, encoding?: string): string {
   }
 }
 
+// Per the HTML spec, a <meta> tag readable as ASCII cannot really be UTF-16.
+function normalizeMetaCharset(label: string): string {
+  try {
+    return new TextDecoder(label).encoding.startsWith('utf-16')
+      ? 'utf-8'
+      : label;
+  } catch {
+    return label;
+  }
+}
+
 export function decodeXmlBytes(bytes: Uint8Array, contentType = ''): string {
   let encoding =
     detectBomEncoding(bytes) ?? parseContentTypeCharset(contentType);
@@ -781,7 +792,7 @@ export function decodeHtmlBytes(bytes: Uint8Array, contentType = ''): string {
       const attrs = parseOpeningTagAttributes(attrSource);
       const directCharset = attrs.charset?.trim();
       if (directCharset) {
-        encoding = directCharset;
+        encoding = normalizeMetaCharset(directCharset);
         return false;
       }
       if (
@@ -790,7 +801,7 @@ export function decodeHtmlBytes(bytes: Uint8Array, contentType = ''): string {
       ) {
         const metaCharset = parseContentTypeCharset(attrs.content);
         if (metaCharset) {
-          encoding = metaCharset;
+          encoding = normalizeMetaCharset(metaCharset);
           return false;
         }
       }

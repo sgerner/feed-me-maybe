@@ -1828,6 +1828,24 @@ describe('shared HTML scanner and entity helpers', () => {
     ).toContain('Café UTF-8');
   });
 
+  it('treats a UTF-16 label from a <meta> tag as UTF-8', () => {
+    for (const label of [
+      'utf-16',
+      'UTF-16LE',
+      'utf-16be',
+      'unicode',
+      'ucs-2',
+    ]) {
+      for (const meta of [
+        `<meta charset="${label}">`,
+        `<meta http-equiv="Content-Type" content="text/html; charset=${label}">`,
+      ]) {
+        const bytes = new TextEncoder().encode(`<html>${meta}<p>Café — €</p>`);
+        expect(decodeHtmlBytes(bytes, 'text/html')).toContain('Café — €');
+      }
+    }
+  });
+
   it('unwraps <noscript> media tags, replaces adjacent placeholder images, promotes lazy .avif attributes, and drops non-media <noscript> text', () => {
     const baseUrl = 'https://publisher.example.com/stories/deep-dive';
 

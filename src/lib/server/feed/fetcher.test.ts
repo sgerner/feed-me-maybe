@@ -53,6 +53,29 @@ describe('Feed Fetcher', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it('ignores a <meta> charset quoted inside RSS served as text/html', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(
+            '<?xml version="1.0"?>\n<!-- generated -->\n<rss version="2.0"><channel><title>Feed</title>' +
+              '<item><guid>1</guid><link>https://example.com/1</link><title>Café — €</title>' +
+              '<description><![CDATA[<meta charset="windows-1252">]]></description>' +
+              '</item></channel></rss>',
+            { headers: { 'content-type': 'text/html' } },
+          ),
+        ),
+    );
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://example.com/feed');
+    expect(result).toMatchObject({
+      success: true,
+      items: [{ title: 'Café — €' }],
+    });
+  });
+
   it('accepts JSON Feed and preserves plain-text content', async () => {
     vi.stubGlobal(
       'fetch',
