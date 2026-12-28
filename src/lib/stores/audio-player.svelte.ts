@@ -289,6 +289,7 @@ if (
   });
   // Dispatched on logout; queued podcast URLs can contain private tokens.
   window.addEventListener('feed-me-maybe:private-data-cleared', () => {
+    clearAudioSleepTimer();
     state.queue = [];
     if (state.track) {
       syncAudioMediaSession();
@@ -630,15 +631,19 @@ function tickSleepTimer(): void {
   }
   const now = Date.now();
   if (now >= state.sleepTimerEndsAtMs) {
-    clearSleepTimerInterval();
-    pauseAudio();
     clearAudioSleepTimer();
+    pauseAudio();
     return;
   }
   state.sleepTimerRemainingSeconds = computeSleepTimerRemainingSeconds(
     state.sleepTimerEndsAtMs,
     now,
   );
+}
+
+export function syncAudioSleepTimer(): void {
+  if (state.sleepTimerMode !== 'duration') return;
+  tickSleepTimer();
 }
 
 export function clearAudioSleepTimer(): void {
@@ -657,14 +662,17 @@ export function setAudioSleepTimer(config: AudioSleepTimerConfig): void {
     return;
   }
 
-  if (!Number.isFinite(config.durationSeconds) || config.durationSeconds <= 0) {
+  if (!Number.isFinite(config.durationSeconds)) {
+    return;
+  }
+  const roundedSeconds = Math.round(config.durationSeconds);
+  if (roundedSeconds <= 0) {
     return;
   }
 
   clearSleepTimerInterval();
   const now = Date.now();
-  const durationSeconds = Math.round(config.durationSeconds);
-  const endsAtMs = now + durationSeconds * 1000;
+  const endsAtMs = now + roundedSeconds * 1000;
   state.sleepTimerMode = 'duration';
   state.sleepTimerEndsAtMs = endsAtMs;
   state.sleepTimerRemainingSeconds = computeSleepTimerRemainingSeconds(
@@ -684,12 +692,16 @@ export function extendAudioSleepTimer(extraSeconds: number): void {
   ) {
     return;
   }
-  if (!Number.isFinite(extraSeconds) || extraSeconds <= 0) {
+  if (!Number.isFinite(extraSeconds)) {
+    return;
+  }
+  const roundedSeconds = Math.round(extraSeconds);
+  if (roundedSeconds <= 0) {
     return;
   }
   const now = Date.now();
   const baseMs = Math.max(now, state.sleepTimerEndsAtMs);
-  const nextEndsAtMs = baseMs + Math.round(extraSeconds) * 1000;
+  const nextEndsAtMs = baseMs + roundedSeconds * 1000;
   state.sleepTimerEndsAtMs = nextEndsAtMs;
   state.sleepTimerRemainingSeconds = computeSleepTimerRemainingSeconds(
     nextEndsAtMs,

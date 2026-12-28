@@ -31,6 +31,7 @@
     setAudioPlaybackRate,
     setAudioSleepTimer,
     stopAndDismissAudio,
+    syncAudioSleepTimer,
     toggleAudioPlayPause,
     type AudioTrack,
   } from '#lib/stores/audio-player.svelte.ts';
@@ -109,6 +110,13 @@
   });
 
   $effect(() => {
+    if (inert) {
+      if (queueOpen) queueOpen = false;
+      if (sleepTimerOpen) sleepTimerOpen = false;
+    }
+  });
+
+  $effect(() => {
     if (!queueOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
@@ -173,6 +181,8 @@
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         flushAudioResume(true);
+      } else if (document.visibilityState === 'visible') {
+        syncAudioSleepTimer();
       }
     };
     window.addEventListener('pagehide', handlePageHide);
@@ -180,6 +190,7 @@
     return () => {
       window.removeEventListener('pagehide', handlePageHide);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      clearAudioSleepTimer();
       if (audioState.isPlaying) {
         pauseAudio();
       } else {
@@ -420,6 +431,7 @@
               {#if sleepTimerBadgeText}
                 <span
                   id="audio-mini-player-sleep-badge"
+                  aria-hidden="true"
                   class="audio-mini-player-sleep-badge"
                 >
                   {sleepTimerBadgeText}
@@ -450,6 +462,7 @@
                     <button
                       type="button"
                       data-sleep-preset={preset.seconds}
+                      aria-label={`${preset.seconds / 60} minutes`}
                       class="audio-mini-player-sleep-preset"
                       onclick={() => {
                         setAudioSleepTimer({
@@ -457,6 +470,7 @@
                           durationSeconds: preset.seconds,
                         });
                         sleepTimerOpen = false;
+                        sleepTimerToggleBtn?.focus();
                       }}
                     >
                       {preset.label}
@@ -475,6 +489,7 @@
                     onclick={() => {
                       setAudioSleepTimer({ mode: 'end_of_episode' });
                       sleepTimerOpen = false;
+                      sleepTimerToggleBtn?.focus();
                     }}
                   >
                     End of episode
@@ -502,6 +517,7 @@
                       onclick={() => {
                         clearAudioSleepTimer();
                         sleepTimerOpen = false;
+                        sleepTimerToggleBtn?.focus();
                       }}
                     >
                       Cancel
