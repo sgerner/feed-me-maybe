@@ -1,3 +1,5 @@
+import { clearSessionExpired, markSessionExpired } from './session-auth.ts';
+
 const CSRF_COOKIE_NAME = 'feed-me-maybe-csrf';
 const CSRF_HEADER_NAME = 'x-csrf-token';
 
@@ -38,6 +40,7 @@ export const FEED_DISCOVERY_TIMEOUT_MS = 30_000;
 
 export type CsrfRequestInit = RequestInit & {
   timeoutMs?: number | null;
+  skipSessionExpiryHook?: boolean;
 };
 
 export async function fetchWithCsrf(
@@ -46,7 +49,17 @@ export async function fetchWithCsrf(
   fetchImpl?: typeof fetch,
 ): Promise<Response> {
   const effectiveFetch = fetchImpl ?? fetch;
-  const { timeoutMs, ...requestInit } = init;
+  const { timeoutMs, skipSessionExpiryHook = false, ...requestInit } = init;
+  const notifySessionAuth = (res: Response): Response => {
+    if (!skipSessionExpiryHook) {
+      if (res.status === 401) {
+        markSessionExpired();
+      } else if (res.ok) {
+        clearSessionExpired();
+      }
+    }
+    return res;
+  };
   const canRetryBody = !(
     typeof ReadableStream !== 'undefined' &&
     requestInit.body instanceof ReadableStream
@@ -94,7 +107,7 @@ export async function fetchWithCsrf(
   const sentToken = firstHeaders.get(CSRF_HEADER_NAME);
   const response = await effectiveFetch(input, createAttemptInit(firstHeaders));
   if (response.status !== 403 || !canRetryBody || requestInit.signal?.aborted) {
-    return response;
+    return notifySessionAuth(response);
   }
 
   let refreshedToken = getCsrfToken();
@@ -115,8 +128,9 @@ export async function fetchWithCsrf(
     return response;
   }
 
-  return effectiveFetch(
+  const retryResponse = await effectiveFetch(
     retryInput,
     createAttemptInit(csrfHeaders(baseHeaders)),
   );
+  return notifySessionAuth(retryResponse);
 }

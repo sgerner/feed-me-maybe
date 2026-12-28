@@ -1,6 +1,10 @@
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  clearSessionExpired,
+  isSessionExpired,
+} from '#lib/client/session-auth.ts';
+import {
   setInputValue,
   setupDomTestEnv,
   type DomTestEnv,
@@ -1679,5 +1683,147 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     await vi.waitFor(() => {
       expect(saveButton.getAttribute('aria-disabled')).toBe('true');
     });
+  });
+
+  it('marks session expired with actionable messages on HTTP 401 and safely handles non-JSON errors in global filter rules and ranking provider', async () => {
+    clearSessionExpired();
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 15,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: true },
+          globalBlockRules: '',
+          globalKeepRules: '',
+          globalMarkReadRules: '',
+          globalAutoSaveRules: '',
+          globalAutoTagRules: '',
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+
+    // 1. runGlobalFilterRulesPreview 401
+    const autoTagTextarea = domEnv.container.querySelector<HTMLTextAreaElement>(
+      '#global-auto-tag-rules',
+    )!;
+    autoTagTextarea.value = 'must-read <= author:Jane Doe';
+    autoTagTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    const previewBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#test-global-filter-rules-trigger',
+    )!;
+    const saveRulesBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#save-global-filter-rules-trigger',
+    )!;
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Unauthorized' }, { status: 401 }),
+    );
+    previewBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(isSessionExpired()).toBe(true);
+    });
+    expect(domEnv.container.textContent).toContain(
+      'Session expired — sign in to preview global filter rules.',
+    );
+
+    // 2. saveGlobalFilterRules 401
+    clearSessionExpired();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Unauthorized' }, { status: 401 }),
+    );
+    saveRulesBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(isSessionExpired()).toBe(true);
+    });
+    expect(domEnv.container.textContent).toContain(
+      'Session expired — sign in to save global filter rules.',
+    );
+
+    // 3. saveGlobalFilterRules non-JSON 502 error handled cleanly
+    clearSessionExpired();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response('<html>Bad Gateway</html>', {
+        status: 502,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+    );
+    saveRulesBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(domEnv.container.textContent).toContain(
+        'Could not save global filter rules.',
+      );
+    });
+
+    // 4. saveRankingProvider 401
+    clearSessionExpired();
+    const providerSelect = domEnv.container.querySelector<HTMLSelectElement>(
+      'select[aria-describedby="ranking-provider-status"]',
+    )!;
+    const subqOption = providerSelect.querySelector<HTMLOptionElement>(
+      'option[value="subq"]',
+    )!;
+    subqOption.selected = true;
+    providerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+
+    const saveProviderTrigger =
+      domEnv.container.querySelector<HTMLButtonElement>(
+        '#save-ranking-provider-trigger',
+      )!;
+    saveProviderTrigger.click();
+    flushSync();
+    await tick();
+
+    const confirmProviderBtn =
+      domEnv.container.querySelector<HTMLButtonElement>(
+        '#confirm-ranking-provider-switch',
+      )!;
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Unauthorized' }, { status: 401 }),
+    );
+    confirmProviderBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(isSessionExpired()).toBe(true);
+    });
+    expect(domEnv.container.textContent).toContain(
+      'Session expired — sign in to save ranking provider.',
+    );
+
+    // 5. saveRankingProvider non-JSON 502 error handled cleanly
+    clearSessionExpired();
+    saveProviderTrigger.click();
+    flushSync();
+    await tick();
+    const confirmProviderBtn2 =
+      domEnv.container.querySelector<HTMLButtonElement>(
+        '#confirm-ranking-provider-switch',
+      )!;
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response('<html>Bad Gateway</html>', {
+        status: 502,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+    );
+    confirmProviderBtn2.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(domEnv.container.textContent).toContain(
+        'Could not save ranking provider.',
+      );
+    });
+    clearSessionExpired();
   });
 });

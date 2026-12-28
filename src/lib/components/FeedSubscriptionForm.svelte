@@ -347,6 +347,10 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: previewBlogrollUrl, syncNow: true }),
       });
+      if (res.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
       const payload = (await res.json().catch(() => ({}))) as {
         created?: boolean;
         error?: string;

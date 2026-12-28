@@ -4416,4 +4416,91 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       dedup_strategy: 'url',
     });
   });
+
+  it('marks session expired with actionable feedback on HTTP 401 in handleFollowBlogroll and saveSelectorRules', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/rss.xml',
+        title: 'Alpha Feed',
+        category: 'Engineering',
+        enabled: 1,
+        error_count: 0,
+        blogroll_url: 'https://alpha.example.com/blogroll.opml',
+        css_selector: 'article .body',
+        fetch_full_text: 1,
+      },
+      articles: [
+        {
+          id: 'art-1',
+          title: 'Sample article',
+          url: 'https://alpha.example.com/post-1',
+          published_at: Date.now() - 60_000,
+          is_read: false,
+          is_saved: false,
+          content: '<p>Hello</p>',
+          summary: 'Hello',
+        },
+      ],
+    });
+    await flushUi();
+
+    const settingsToggle = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Settings'),
+    )!;
+    settingsToggle.click();
+    await flushUi();
+
+    // 1. handleFollowBlogroll HTTP 401
+    const followBlogrollBtn = findButtonByText(target, 'Follow blogroll');
+    mocks.addToast.mockClear();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Unauthorized' }, { status: 401 }),
+    );
+    followBlogrollBtn.click();
+    await flushUi();
+
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Session expired — sign in to follow this blogroll.',
+      'error',
+    );
+    expect(mocks.addToast).not.toHaveBeenCalledWith('Unauthorized', 'error');
+    expect(target.textContent).toContain('Session expired');
+
+    // 2. saveSelectorRules HTTP 401 inside selector preview drawer
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          ok: true,
+          mode: 'selector',
+          articleTitle: 'Sample article',
+          articleUrl: 'https://alpha.example.com/post-1',
+          extractedHtml: '<p>Extracted</p>',
+          extractedText: 'Extracted',
+          wordCount: 1,
+          selectorMatches: 1,
+          removedMatches: 0,
+          matchCounts: { selector: 1, removed: 0 },
+        },
+        { status: 200 },
+      ),
+    );
+    const previewBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Preview Selector'),
+    )!;
+    previewBtn.click();
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Unauthorized' }, { status: 401 }),
+    );
+    const saveRulesBtn = findButtonByText(target, 'Save Rules');
+    saveRulesBtn.click();
+    await flushUi();
+
+    const modalAlert = document.getElementById('selector-preview-save-error');
+    expect(modalAlert?.textContent?.trim()).toBe(
+      'Session expired — sign in to save selector rules.',
+    );
+  });
 });

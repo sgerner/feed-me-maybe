@@ -15,6 +15,7 @@
   } from '#lib/constants/article-sort.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { markSessionExpired } from '#lib/client/session-auth.ts';
   import {
     createOpmlImportController,
     type OpmlImportPreviewState,
@@ -171,22 +172,38 @@
           }),
         }),
       });
-      const result = await response.json();
-      if (!response.ok || !result.success) {
+      const result = (await response.json().catch(() => null)) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+        field?: string;
+        globalBlockRules?: string;
+        globalKeepRules?: string;
+        globalMarkReadRules?: string;
+        globalAutoSaveRules?: string;
+        globalAutoTagRules?: string;
+      } | null;
+      if (response.status === 401) {
+        markSessionExpired();
         globalFilterRulesError =
-          result.message ||
-          result.error ||
+          'Session expired — sign in to save global filter rules.';
+        return;
+      }
+      if (!response.ok || !result?.success) {
+        globalFilterRulesError =
+          result?.message ||
+          result?.error ||
           'Could not save global filter rules.';
         globalFilterRulesErrorField =
-          result.field === 'global_keep_rules'
+          result?.field === 'global_keep_rules'
             ? 'global_keep_rules'
-            : result.field === 'global_mark_read_rules'
+            : result?.field === 'global_mark_read_rules'
               ? 'global_mark_read_rules'
-              : result.field === 'global_auto_save_rules'
+              : result?.field === 'global_auto_save_rules'
                 ? 'global_auto_save_rules'
-                : result.field === 'global_auto_tag_rules'
+                : result?.field === 'global_auto_tag_rules'
                   ? 'global_auto_tag_rules'
-                  : result.field === 'global_block_rules'
+                  : result?.field === 'global_block_rules'
                     ? 'global_block_rules'
                     : null;
         return;
@@ -257,6 +274,13 @@
       });
       const result = (await response.json().catch(() => null)) as
         (FilterRulePreviewResponse & { error?: string; field?: string }) | null;
+      if (response.status === 401) {
+        markSessionExpired();
+        globalFilterPreviewResult = null;
+        globalFilterPreviewError =
+          'Session expired — sign in to preview global filter rules.';
+        return;
+      }
       if (
         !response.ok ||
         !result ||
@@ -328,10 +352,24 @@
           value: targetProvider,
         }),
       });
-      const result = await response.json();
-      if (!response.ok || !result.success) {
+      const result = (await response.json().catch(() => null)) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+        provider?: 'jev' | 'subq';
+        configured?: boolean;
+      } | null;
+      if (response.status === 401) {
+        markSessionExpired();
         rankingProviderMessage =
-          result.message || result.error || 'Could not save ranking provider.';
+          'Session expired — sign in to save ranking provider.';
+        return;
+      }
+      if (!response.ok || !result?.success) {
+        rankingProviderMessage =
+          result?.message ||
+          result?.error ||
+          'Could not save ranking provider.';
         return;
       }
       savedRankingProvider = result.provider || targetProvider;

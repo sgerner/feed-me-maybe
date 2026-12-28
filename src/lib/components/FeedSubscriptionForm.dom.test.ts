@@ -12,11 +12,23 @@ const csrfMocks = vi.hoisted(() => ({
   fetchWithCsrf: vi.fn(),
 }));
 
+const authMocks = vi.hoisted(() => ({
+  redirectToLoginOnUnauthorized: vi.fn(async () => undefined),
+}));
+
 vi.mock('#lib/client/csrf.ts', () => ({
   FEED_DISCOVERY_TIMEOUT_MS: 30_000,
   DEFAULT_CSRF_FETCH_TIMEOUT_MS: 15_000,
   fetchWithCsrf: csrfMocks.fetchWithCsrf,
 }));
+
+vi.mock('#lib/client/auth.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/client/auth.ts')>();
+  return {
+    ...actual,
+    redirectToLoginOnUnauthorized: authMocks.redirectToLoginOnUnauthorized,
+  };
+});
 
 import FeedSubscriptionForm from './FeedSubscriptionForm.svelte';
 
@@ -47,6 +59,7 @@ describe('FeedSubscriptionForm DOM behavior', () => {
 
   beforeEach(() => {
     csrfMocks.fetchWithCsrf.mockReset();
+    authMocks.redirectToLoginOnUnauthorized.mockReset();
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }
@@ -1773,5 +1786,62 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     });
     expect(requests[2].url).toBe('/api/feeds');
     expect(requests[2].body.custom_headers).toBe('X-API-Key: demo-key-alpha');
+  });
+
+  it('redirects to login on HTTP 401 when following a discovered blogroll', async () => {
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://blog.example.com/rss.xml',
+              title: 'Blog Example',
+              blogrollUrl: 'https://blog.example.com/blogroll.opml',
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ error: 'Unauthorized' }, { status: 401 }),
+      );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'blogroll-401',
+        compact: false,
+      },
+    });
+    flushSync();
+
+    const urlInput = env.document.getElementById(
+      'blogroll-401-url',
+    ) as HTMLInputElement;
+    setInputValue(urlInput, 'https://blog.example.com');
+    flushSync();
+
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.document.getElementById('blogroll-401-follow-blogroll'),
+      ).not.toBeNull();
+    });
+
+    const followBtn = env.document.getElementById(
+      'blogroll-401-follow-blogroll',
+    ) as HTMLButtonElement;
+    followBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(authMocks.redirectToLoginOnUnauthorized).toHaveBeenCalledTimes(1);
+    });
+    await tick();
+
+    const toasts = getToasts();
+    expect(toasts.some((t) => t.message === 'Unauthorized')).toBe(false);
   });
 });
