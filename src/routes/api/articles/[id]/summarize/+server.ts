@@ -13,7 +13,7 @@ import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import {
   extractProviderHttpError,
   isPermanentAiError,
-  MAX_RETRY_DELAY_MS,
+  resolveAiProviderCooldownRetryAt,
 } from '#lib/server/ai/provider-error.ts';
 import { redactBoundedSecrets } from '#lib/server/ai/redact.ts';
 import {
@@ -103,18 +103,17 @@ async function runSummarizeFlight(
 
     const providerError = extractProviderHttpError(error);
     const failedAt = Date.now();
+    const cooldownRetryAt = resolveAiProviderCooldownRetryAt(
+      providerError,
+      failedAt,
+    );
     let retryAt: number | undefined;
 
     if (
-      providerError &&
-      ([400, 401, 402, 403, 404, 429].includes(providerError.status) ||
-        providerError.activateCooldown) &&
+      cooldownRetryAt !== null &&
       getAiConfigRevision(db) === requestStartedRevision
     ) {
-      retryAt = Math.min(
-        Math.max(failedAt + 60_000, providerError.retryAt ?? 0),
-        failedAt + MAX_RETRY_DELAY_MS,
-      );
+      retryAt = cooldownRetryAt;
       setProviderCooldown(AI_PROCESS_JOB_TYPE, retryAt, failedAt);
     }
 

@@ -1230,8 +1230,14 @@ describe('weekly digest', () => {
       expect(fallbackOnCatalogError.aiEnabled).toBe(true);
       expect(fallbackOnCatalogError.aiGenerated).toBe(false);
       expect(fallbackOnCatalogError.totalArticles).toBe(1);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now + 10_000)).toBe(
+        now + 10_000 + 60_000,
+      );
 
-      // Verify aborting while getConfiguredAiClient is pending rejects promptly with AbortError
+      // Clear cooldown before verifying aborting while getConfiguredAiClient is pending rejects promptly with AbortError
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+      ).run();
       let rejectPendingLookup!: (reason?: unknown) => void;
       mocks.getProvider.mockImplementationOnce(
         () =>
@@ -7898,5 +7904,156 @@ describe('weekly digest', () => {
         .get(liveScopedSnoozed.signature)
         ?.allArticles.map((article) => article.id),
     ).toEqual(['vis-snoozed-feed']);
+  });
+
+  it('applies AI_BILLING_COOLDOWN_MS on HTTP 402 synthesis errors and activates cooldown on cold-start catalog 503 outages', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const {
+      AI_BILLING_COOLDOWN_MS,
+      AI_PROCESS_JOB_TYPE,
+      claimNextJob,
+      enqueueAiProcess,
+      getProviderCooldown,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    try {
+      const db = getDb();
+      const now = Date.now();
+      const creds = encrypt(JSON.stringify({ apiKey: 'digest-402-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'digest-402-cfg',
+        'openai',
+        'gpt-4o-mini',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'feed-402',
+        'https://example.com/402.xml',
+        'Billing Feed',
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT OR REPLACE INTO articles (id, feed_id, url, title, summary, hidden, read, saved, published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?, 80, 80, ?, ?, ?)',
+      ).run(
+        'art-402',
+        'feed-402',
+        'https://example.com/art-402',
+        'Billing Cooldown Story',
+        'Sufficient readable summary content for AI digest synthesis and job queueing.',
+        now - 1000,
+        now - 1000,
+        '["news"]',
+        now,
+        now,
+      );
+
+      // 1. HTTP 402 during digest synthesis sets 1-hour cooldown and blocks queued ai_process jobs past 61 seconds
+      const clientSpy = vi
+        .spyOn(aiRuntime, 'getConfiguredAiClient')
+        .mockResolvedValueOnce({
+          completeChatWithMeta: vi
+            .fn()
+            .mockRejectedValueOnce(
+              new ProviderHttpError('Insufficient credits', 402),
+            ),
+        } as unknown as Awaited<
+          ReturnType<typeof aiRuntime.getConfiguredAiClient>
+        >);
+      try {
+        const billingFallback = await getWeeklyDigestArticles({
+          now,
+          forceRefresh: true,
+        });
+        expect(billingFallback.aiGenerated).toBe(false);
+      } finally {
+        clientSpy.mockRestore();
+      }
+
+      const billingCooldownUntil = getProviderCooldown(
+        AI_PROCESS_JOB_TYPE,
+        db,
+        now,
+      );
+      expect(billingCooldownUntil).toBe(now + AI_BILLING_COOLDOWN_MS);
+
+      const queuedJob = enqueueAiProcess('art-402', {
+        feedId: 'feed-402',
+        now,
+      });
+      expect(queuedJob).not.toBeNull();
+      expect(claimNextJob(now + 61_000)).toBeNull();
+      expect(claimNextJob(billingCooldownUntil + 1)?.id).toBe(queuedJob?.id);
+
+      // 2. Cold-start models.dev outage during digest client lookup activates provider_cooldown_ai_process
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key = 'provider_cooldown_ai_process'",
+      ).run();
+      mocks.getProvider.mockClear();
+      mocks.getProvider.mockRejectedValue(
+        new Error('Failed to fetch models.dev: Service Unavailable'),
+      );
+
+      const outageNow = now + 10_000;
+      const firstOutage = await getWeeklyDigestArticles({
+        now: outageNow,
+        forceRefresh: true,
+      });
+      expect(firstOutage.aiGenerated).toBe(false);
+      expect(mocks.getProvider).toHaveBeenCalledTimes(1);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, outageNow)).toBe(
+        outageNow + 60_000,
+      );
+
+      // Repeated digest refresh during the active cooldown does not hammer models.dev again
+      const secondOutage = await getWeeklyDigestArticles({
+        now: outageNow + 5_000,
+        forceRefresh: true,
+      });
+      expect(secondOutage.aiGenerated).toBe(false);
+      expect(mocks.getProvider).toHaveBeenCalledTimes(1);
+
+      // 3. Stale in-flight catalog outage after an AI config revision bump must not write cooldown
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key = 'provider_cooldown_ai_process'",
+      ).run();
+      mocks.getProvider.mockReset();
+      let rejectStaleLookup!: (reason?: unknown) => void;
+      mocks.getProvider.mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectStaleLookup = reject;
+          }),
+      );
+      const staleNow = outageNow + 120_000;
+      const staleFlight = getWeeklyDigestArticles({
+        now: staleNow,
+        forceRefresh: true,
+      });
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_config_revision', '99', ?)",
+      ).run(staleNow + 1);
+      rejectStaleLookup(new Error('models.dev unreachable'));
+      const staleResult = await staleFlight;
+      expect(staleResult.aiGenerated).toBe(false);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, staleNow)).toBe(0);
+    } finally {
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
   });
 });
