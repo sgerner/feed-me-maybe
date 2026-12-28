@@ -4558,16 +4558,12 @@
   }
 
   /**
-   * @param {CachedArticle} article
+   * @param {unknown} until
    * @param {number} now
    * @returns {boolean}
    */
-  function isArticleSnoozed(article, now) {
-    return (
-      typeof article.snoozed_until === 'number' &&
-      Number.isFinite(article.snoozed_until) &&
-      article.snoozed_until > now
-    );
+  function isSnoozed(until, now) {
+    return typeof until === 'number' && Number.isFinite(until) && until > now;
   }
 
   /**
@@ -4580,13 +4576,10 @@
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
     const now = Date.now();
-    if (isArticleSnoozed(article, now)) return false;
+    if (isSnoozed(article.snoozed_until, now)) return false;
     if (
       allowHiddenGlobally !== true &&
-      (article.feed_hide_globally ||
-        (typeof article.feed_snoozed_until === 'number' &&
-          Number.isFinite(article.feed_snoozed_until) &&
-          article.feed_snoozed_until > now))
+      (article.feed_hide_globally || isSnoozed(article.feed_snoozed_until, now))
     )
       return false;
     return !article.hidden && !article.thumbs_down && !article.rejected;
@@ -11695,7 +11688,7 @@
             renderRouteArticles(
               orderedStream.filter((article) => {
                 if (article.cleared_at != null && !article.saved) return false;
-                if (isArticleSnoozed(article, now)) return false;
+                if (isSnoozed(article.snoozed_until, now)) return false;
                 if (
                   typeof article.feed_id !== 'string' ||
                   article.feed_id.length === 0 ||
