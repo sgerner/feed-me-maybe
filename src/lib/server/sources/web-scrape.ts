@@ -273,6 +273,9 @@ export function extractWebScrapeItems(
   );
   const domHtml = stripDoctypeDeclarations(html);
   const { document } = parseHTML(domHtml || '<html><body></body></html>');
+  const rawBaseHref =
+    document.querySelector('head base[href]')?.getAttribute('href') ?? '';
+  const effectiveBaseUrl = resolvePublicLink(rawBaseHref, pageUrl) ?? pageUrl;
 
   const pageTitle = normalizeWhitespace(
     document.querySelector('title')?.textContent ?? '',
@@ -295,7 +298,7 @@ export function extractWebScrapeItems(
     document.querySelector('link[rel~="icon"]')?.getAttribute('href') ??
     '';
   if (iconHref) {
-    imageUrl = resolvePublicLink(iconHref, pageUrl) ?? undefined;
+    imageUrl = resolvePublicLink(iconHref, effectiveBaseUrl) ?? undefined;
   }
 
   const matchedNodes = Array.from(
@@ -312,7 +315,7 @@ export function extractWebScrapeItems(
 
     const linkEl = findWithinItem(node, selectors.link_selector);
     const rawHref = linkEl?.getAttribute('href') ?? '';
-    const canonicalUrl = resolvePublicLink(rawHref, pageUrl);
+    const canonicalUrl = resolvePublicLink(rawHref, effectiveBaseUrl);
     if (!canonicalUrl) {
       skippedInvalidLinks += 1;
       continue;

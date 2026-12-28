@@ -233,6 +233,151 @@ describe('web-scrape source module', () => {
       expect(result.items[0].url).toBe('https://notes.example/notes/1');
       expect(result.items[0].bodyOrigin).toBe('empty');
     });
+
+    it('resolves relative item and icon links against an absolute head base[href]', () => {
+      const html = `<!doctype html>
+<html>
+  <head>
+    <base href="https://cdn.acme.example/docs/v2/" />
+    <base href="https://ignored.acme.example/other/" />
+    <link rel="icon" href="assets/favicon.png" />
+  </head>
+  <body>
+    <article class="post">
+      <h2><a href="guides/getting-started">Getting Started</a></h2>
+    </article>
+    <article class="post">
+      <h2><a href="https://acme.example/blog/announcement">Announcement</a></h2>
+    </article>
+  </body>
+</html>`;
+
+      const result = extractWebScrapeItems(
+        html,
+        'https://acme.example/changelog',
+        {
+          item_selector: 'article.post',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        },
+      );
+
+      expect(result.imageUrl).toBe(
+        'https://cdn.acme.example/docs/v2/assets/favicon.png',
+      );
+      expect(result.items).toHaveLength(2);
+      expect(result.items[0]).toMatchObject({
+        guid: 'https://cdn.acme.example/docs/v2/guides/getting-started',
+        url: 'https://cdn.acme.example/docs/v2/guides/getting-started',
+        title: 'Getting Started',
+      });
+      expect(result.items[1]).toMatchObject({
+        guid: 'https://acme.example/blog/announcement',
+        url: 'https://acme.example/blog/announcement',
+        title: 'Announcement',
+      });
+    });
+
+    it('resolves relative item and icon links against a relative head base[href]', () => {
+      const html = `<!doctype html>
+<html>
+  <head>
+    <base href="/archive/2026/" />
+    <link rel="apple-touch-icon" href="icons/touch.png" />
+  </head>
+  <body>
+    <article class="post">
+      <h2><a href="june/release-notes">June Release Notes</a></h2>
+    </article>
+  </body>
+</html>`;
+
+      const result = extractWebScrapeItems(
+        html,
+        'https://acme.example/changelog',
+        {
+          item_selector: 'article.post',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        },
+      );
+
+      expect(result.imageUrl).toBe(
+        'https://acme.example/archive/2026/icons/touch.png',
+      );
+      expect(result.items).toHaveLength(1);
+      expect(result.items[0]).toMatchObject({
+        guid: 'https://acme.example/archive/2026/june/release-notes',
+        url: 'https://acme.example/archive/2026/june/release-notes',
+        title: 'June Release Notes',
+      });
+    });
+
+    it('falls back to pageUrl when head base[href] is private or non-HTTP', () => {
+      const privateBaseHtml = `<!doctype html>
+<html>
+  <head>
+    <base href="http://127.0.0.1/internal/" />
+    <link rel="icon" href="favicon.ico" />
+  </head>
+  <body>
+    <article class="post">
+      <h2><a href="releases/v3">Release 3</a></h2>
+    </article>
+  </body>
+</html>`;
+
+      const privateResult = extractWebScrapeItems(
+        privateBaseHtml,
+        'https://acme.example/news/index.html',
+        {
+          item_selector: 'article.post',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        },
+      );
+
+      expect(privateResult.imageUrl).toBe(
+        'https://acme.example/news/favicon.ico',
+      );
+      expect(privateResult.items).toHaveLength(1);
+      expect(privateResult.items[0]).toMatchObject({
+        guid: 'https://acme.example/news/releases/v3',
+        url: 'https://acme.example/news/releases/v3',
+      });
+
+      const nonHttpBaseHtml = `<!doctype html>
+<html>
+  <head>
+    <base href="javascript:alert(1)" />
+    <link rel="icon" href="favicon.ico" />
+  </head>
+  <body>
+    <article class="post">
+      <h2><a href="releases/v4">Release 4</a></h2>
+    </article>
+  </body>
+</html>`;
+
+      const nonHttpResult = extractWebScrapeItems(
+        nonHttpBaseHtml,
+        'https://acme.example/news/index.html',
+        {
+          item_selector: 'article.post',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        },
+      );
+
+      expect(nonHttpResult.imageUrl).toBe(
+        'https://acme.example/news/favicon.ico',
+      );
+      expect(nonHttpResult.items).toHaveLength(1);
+      expect(nonHttpResult.items[0]).toMatchObject({
+        guid: 'https://acme.example/news/releases/v4',
+        url: 'https://acme.example/news/releases/v4',
+      });
+    });
   });
 
   describe('fetchWebScrapeSource', () => {
