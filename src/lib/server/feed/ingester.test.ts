@@ -9922,7 +9922,7 @@ describe('feed ingester identity and duplicate handling', () => {
     ]);
   });
 
-  it('upgrades a same-batch placeholder stub and deduplicates subsequent title matches under title dedup', async () => {
+  it('keeps a same-batch untitled note and titled post as separate rows under title dedup', async () => {
     const { commitFetchedFeedResult } = await import('./ingester');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
@@ -9968,10 +9968,12 @@ describe('feed ingester identity and duplicate handling', () => {
         ],
       },
     });
-    expect(result.articlesNew).toBe(1);
+    expect(result.articlesNew).toBe(2);
 
     const rows = db
-      .prepare('SELECT url, title FROM articles WHERE feed_id = ?')
+      .prepare(
+        'SELECT url, title FROM articles WHERE feed_id = ? ORDER BY title',
+      )
       .all('feed-dedup-title-stub-same-batch') as Array<{
       url: string;
       title: string;
@@ -9980,6 +9982,10 @@ describe('feed ingester identity and duplicate handling', () => {
       {
         url: 'https://title-batch-stub.example/story-1',
         title: 'Breaking Story Title',
+      },
+      {
+        url: 'https://title-batch-stub.example/story-1',
+        title: 'Untitled',
       },
     ]);
   });
@@ -10150,10 +10156,6 @@ describe('feed ingester identity and duplicate handling', () => {
         );
 
         const initialUrl = `https://${strategy}-${guidMode}.example/post-1`;
-        const secondUrl =
-          strategy === 'title'
-            ? `https://${strategy}-${guidMode}.example/post-2`
-            : initialUrl;
         const initialTitle = 'Initial Article Headline';
         const secondTitle =
           strategy === 'url'
@@ -10198,7 +10200,7 @@ describe('feed ingester identity and duplicate handling', () => {
             items: [
               {
                 guid: guidMode === 'rotating' ? 'rot-guid-2' : '',
-                url: secondUrl,
+                url: initialUrl,
                 title: secondTitle,
                 summary: 'Updated summary text',
                 content: editedBody,
@@ -10242,7 +10244,7 @@ describe('feed ingester identity and duplicate handling', () => {
           content_updated_at: number | null;
         };
 
-        expect(row.url).toBe(secondUrl);
+        expect(row.url).toBe(initialUrl);
         expect(row.title).toBe(secondTitle);
         expect(row.summary).toBe('Updated summary text');
         expect(row.content).toBe(editedBody);
@@ -10292,7 +10294,7 @@ describe('feed ingester identity and duplicate handling', () => {
             items: [
               {
                 guid: guidMode === 'rotating' ? 'rot-guid-3' : '',
-                url: secondUrl,
+                url: initialUrl,
                 title: secondTitle,
                 summary: 'Third summary revision',
                 content: editedBody,
@@ -10635,6 +10637,90 @@ describe('feed ingester identity and duplicate handling', () => {
       )
       .get() as { title: string; summary: string | null };
     expect(placeholderRow.title).toBe('Real Headline');
-    expect(placeholderRow.summary).toBe('Updated summary');
+    expect(placeholderRow.summary).toBe('Initial summary');
+  });
+
+  const pollTitleFeed = async (feedId: string) => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    let now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, dedup_strategy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'title', ?, ?)`,
+    ).run(feedId, `https://${feedId}.example/rss.xml`, feedId, now, now);
+    const poll = (items: Array<{ url: string; title: string; body: string }>) =>
+      commitFetchedFeedResult({
+        feedId,
+        now: () => (now += 1000),
+        fetchResult: {
+          success: true,
+          items: items.map(({ url, title, body }) => ({
+            guid: '',
+            url,
+            title,
+            summary: `${body} summary`,
+            content: `<p>${body}</p>`,
+            categories: [],
+          })),
+        },
+      });
+    const rows = () =>
+      db
+        .prepare(
+          'SELECT title, summary, content, revision_count FROM articles WHERE feed_id = ? ORDER BY title',
+        )
+        .all(feedId);
+    return { poll, rows };
+  };
+
+  it('keeps an untitled note and a titled post sharing a URL stable across polls', async () => {
+    const { poll, rows } = await pollTitleFeed('feed-title-note-and-post');
+    const url = 'https://shared.example/entry';
+    const items = [
+      { url, title: 'Untitled', body: 'A short note' },
+      {
+        url,
+        title: 'Full Post',
+        body: 'The much longer titled post. '.repeat(5),
+      },
+    ];
+    for (let i = 0; i < 3; i++) poll(items);
+
+    expect(rows()).toEqual(
+      [items[1], items[0]].map(({ title, body }) => ({
+        title,
+        summary: `${body} summary`,
+        content: `<p>${body}</p>`,
+        revision_count: 0,
+      })),
+    );
+  });
+
+  it('does not swap content between two publishers sharing a headline when their order reverses', async () => {
+    const { poll, rows } = await pollTitleFeed('feed-title-two-publishers');
+    const first = {
+      url: 'https://first.example/story',
+      title: 'Shared Headline',
+      body: 'First publisher body',
+    };
+    const second = {
+      url: 'https://second.example/story',
+      title: 'Shared Headline',
+      body: 'Second publisher body, considerably longer. '.repeat(5),
+    };
+    poll([first, second]);
+    poll([second, first]);
+    poll([first, second]);
+    poll([second, first]);
+
+    expect(rows()).toEqual([
+      {
+        title: 'Shared Headline',
+        summary: 'First publisher body summary',
+        content: '<p>First publisher body</p>',
+        revision_count: 0,
+      },
+    ]);
   });
 });

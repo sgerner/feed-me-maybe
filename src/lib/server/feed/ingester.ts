@@ -2308,6 +2308,27 @@ export function commitFetchedFeedResult(options: {
         return undefined;
       };
 
+      const placeholderUrlsInFetch = new Set(
+        preparedItems
+          .filter((prepared) => isPlaceholderTitle(prepared.item.title))
+          .map((prepared) => prepared.normalizedUrl),
+      );
+
+      // Title dedup only: without a shared GUID, trust a match just when it is at the same URL,
+      // and never let an untitled item speak for a titled article. Call before reconciling.
+      const isUnverifiedTitleMatch = (
+        existing: ExistingArticle,
+        prepared: PreparedItem,
+      ): boolean =>
+        dedupStrategy === 'title' &&
+        !(
+          prepared.guid &&
+          normalizeGuid(existing.guid || undefined) === prepared.guid
+        ) &&
+        (normalizeArticleUrl(existing.url) !== prepared.normalizedUrl ||
+          (isPlaceholderTitle(prepared.item.title) &&
+            !isPlaceholderTitle(existing.title)));
+
       const findStrategyMatch = (
         prepared: PreparedItem,
         phase: 'initial' | 'deferred',
@@ -2339,13 +2360,21 @@ export function commitFetchedFeedResult(options: {
             }
             return (
               existingById.get(prepared.articleId) ||
-              existingByUrl
-                .get(prepared.normalizedUrl)
-                ?.find((candidate) => isPlaceholderTitle(candidate.title))
+              (placeholderUrlsInFetch.has(prepared.normalizedUrl)
+                ? undefined
+                : existingByUrl
+                    .get(prepared.normalizedUrl)
+                    ?.find((candidate) => isPlaceholderTitle(candidate.title)))
             );
           }
           const urlCandidates = existingByUrl.get(prepared.normalizedUrl);
-          return urlCandidates?.[0] || existingById.get(prepared.articleId);
+          return (
+            urlCandidates?.find((candidate) =>
+              isPlaceholderTitle(candidate.title),
+            ) ||
+            urlCandidates?.[0] ||
+            existingById.get(prepared.articleId)
+          );
         }
         if (dedupStrategy === 'url_and_title') {
           const candidates = existingByUrl.get(prepared.normalizedUrl);
@@ -2478,7 +2507,8 @@ export function commitFetchedFeedResult(options: {
         if (
           hasCandidateContent &&
           !(existing.saved && existing.has_content) &&
-          existing.has_content
+          existing.has_content &&
+          !isUnverifiedTitleMatch(existing, prepared)
         ) {
           const isPreloadGuidMatch =
             Boolean(prepared.guid) &&
@@ -2569,6 +2599,7 @@ export function commitFetchedFeedResult(options: {
           return storedContentById.get(existing.id) ?? null;
         };
 
+        const isUnverified = isUnverifiedTitleMatch(existing, prepared);
         const existingGuidBefore = normalizeGuid(existing.guid || undefined);
         const effectiveGuid = existingGuidBefore || guid;
         if (existing.url !== normalizedUrl) {
@@ -2627,7 +2658,8 @@ export function commitFetchedFeedResult(options: {
         const isPopulatedGuidMatch =
           Boolean(guid) && normalizeGuid(existing.guid || undefined) === guid;
         const isAuthoritativeMatch =
-          isPopulatedGuidMatch || dedupStrategy !== 'default';
+          !isUnverified &&
+          (isPopulatedGuidMatch || dedupStrategy !== 'default');
         const isRedditCanonicalGuid = Boolean(
           guid && getRedditCanonicalIdSuffix(guid),
         );
@@ -2638,7 +2670,7 @@ export function commitFetchedFeedResult(options: {
           Boolean(item.title) &&
           item.title !== existing.title &&
           (isPlaceholderTitle(existing.title) ||
-            isPopulatedGuidMatch ||
+            (isPopulatedGuidMatch && !isUnverified) ||
             (dedupStrategy !== 'default' && !isPlaceholderTitle(item.title)))
         ) {
           const titleCollision = effectiveGuid
@@ -2709,6 +2741,7 @@ export function commitFetchedFeedResult(options: {
           : Boolean(item.content);
         if (
           hasCandidateContent &&
+          !(isUnverified && (existing.has_content || existing.has_summary)) &&
           (upgradedLegacyRedditGuid ||
             !(existing.saved && existing.has_content))
         ) {
