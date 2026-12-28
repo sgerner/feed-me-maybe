@@ -9694,14 +9694,39 @@ describe('feed ingester identity and duplicate handling', () => {
     expect(second.articlesNew).toBe(0);
 
     const rows = db
-      .prepare('SELECT id, url, title FROM articles WHERE feed_id = ?')
+      .prepare(
+        'SELECT id, url, title, summary, revision_count, content_updated_at FROM articles WHERE feed_id = ?',
+      )
       .all('feed-dedup-url') as Array<{
       id: string;
       url: string;
       title: string;
+      summary: string | null;
+      revision_count: number;
+      content_updated_at: number | null;
     }>;
     expect(rows).toHaveLength(1);
     expect(rows[0].title).toBe('Edited Headline');
+    expect(rows[0].summary).toBe('Updated summary');
+    expect(rows[0].revision_count).toBe(1);
+    expect(rows[0].content_updated_at).toBe(now + 2000);
+
+    const revisions = db
+      .prepare(
+        'SELECT title, summary, captured_at FROM article_revisions WHERE article_id = ?',
+      )
+      .all(rows[0].id) as Array<{
+      title: string;
+      summary: string;
+      captured_at: number;
+    }>;
+    expect(revisions).toEqual([
+      {
+        title: 'Original Headline',
+        summary: 'First summary',
+        captured_at: now + 2000,
+      },
+    ]);
   });
 
   it('deduplicates by normalized title when feed dedup_strategy is title and falls back to URL for placeholder titles', async () => {
@@ -10095,5 +10120,521 @@ describe('feed ingester identity and duplicate handling', () => {
       .pluck()
       .get('feed-dedup-url-title');
     expect(count).toBe(2);
+  });
+
+  it('reconciles body, metadata, podcast chapters, and revisions across url, title, and url_and_title with rotating or absent GUIDs', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const baseNow = Date.now();
+
+    const strategies = ['url', 'title', 'url_and_title'] as const;
+    const guidModes = ['rotating', 'absent'] as const;
+
+    let offset = 0;
+    for (const strategy of strategies) {
+      for (const guidMode of guidModes) {
+        offset += 1;
+        const feedId = `feed-reconcile-${strategy}-${guidMode}`;
+        const now = baseNow + offset * 10_000;
+        db.prepare(
+          `INSERT INTO feeds (id, url, title, enabled, dedup_strategy, created_at, updated_at)
+           VALUES (?, ?, ?, 1, ?, ?, ?)`,
+        ).run(
+          feedId,
+          `https://${strategy}-${guidMode}.example/rss.xml`,
+          `Feed ${strategy} ${guidMode}`,
+          strategy,
+          now,
+          now,
+        );
+
+        const initialUrl = `https://${strategy}-${guidMode}.example/post-1`;
+        const secondUrl =
+          strategy === 'title'
+            ? `https://${strategy}-${guidMode}.example/post-2`
+            : initialUrl;
+        const initialTitle = 'Initial Article Headline';
+        const secondTitle =
+          strategy === 'url'
+            ? 'Updated Article Headline'
+            : 'initial article headline';
+        const initialBody =
+          '<p>Original article body with detailed reporting about transit funding.</p>';
+        const editedBody =
+          '<p>Corrected article body with updated figures about transit funding.</p>';
+
+        const first = commitFetchedFeedResult({
+          feedId,
+          now: () => now + 1000,
+          fetchResult: {
+            success: true,
+            items: [
+              {
+                guid: guidMode === 'rotating' ? 'rot-guid-1' : '',
+                url: initialUrl,
+                title: initialTitle,
+                summary: 'Original summary text',
+                content: initialBody,
+                author: 'Alice Reporter',
+                categories: ['transit'],
+                imageUrl: 'https://cdn.example/img-1.jpg',
+                externalUrl: 'https://ext.example/v1',
+                enclosureUrl: 'https://cdn.example/ep-1.mp3',
+                enclosureType: 'audio/mpeg',
+                enclosureChaptersUrl: 'https://cdn.example/chapters-1.json',
+                enclosureChaptersType: 'application/json+chapters',
+              },
+            ],
+          },
+        });
+        expect(first.articlesNew).toBe(1);
+
+        const second = commitFetchedFeedResult({
+          feedId,
+          now: () => now + 2000,
+          fetchResult: {
+            success: true,
+            items: [
+              {
+                guid: guidMode === 'rotating' ? 'rot-guid-2' : '',
+                url: secondUrl,
+                title: secondTitle,
+                summary: 'Updated summary text',
+                content: editedBody,
+                author: 'Bob Editor',
+                categories: ['transit', 'corrections'],
+                imageUrl: 'https://cdn.example/img-2.jpg',
+                externalUrl: 'https://ext.example/v2',
+                enclosureUrl: 'https://cdn.example/ep-2.mp3',
+                enclosureType: 'audio/mpeg',
+                enclosureChaptersUrl: 'https://cdn.example/chapters-2.json',
+                enclosureChaptersType: 'application/json+chapters',
+              },
+            ],
+          },
+        });
+        expect(second.articlesNew).toBe(0);
+
+        const row = db
+          .prepare(
+            `SELECT id, url, title, summary, content, author, categories,
+                    image_url, external_url, enclosure_url,
+                    enclosure_chapters_url, enclosure_chapters_type,
+                    revision_count, content_updated_at
+             FROM articles
+             WHERE feed_id = ?`,
+          )
+          .get(feedId) as {
+          id: string;
+          url: string;
+          title: string;
+          summary: string | null;
+          content: string | null;
+          author: string | null;
+          categories: string | null;
+          image_url: string | null;
+          external_url: string | null;
+          enclosure_url: string | null;
+          enclosure_chapters_url: string | null;
+          enclosure_chapters_type: string | null;
+          revision_count: number;
+          content_updated_at: number | null;
+        };
+
+        expect(row.url).toBe(secondUrl);
+        expect(row.title).toBe(secondTitle);
+        expect(row.summary).toBe('Updated summary text');
+        expect(row.content).toBe(editedBody);
+        expect(row.author).toBe('Bob Editor');
+        expect(JSON.parse(row.categories || '[]')).toEqual([
+          'transit',
+          'corrections',
+        ]);
+        expect(row.image_url).toBe('https://cdn.example/img-2.jpg');
+        expect(row.external_url).toBe('https://ext.example/v2');
+        expect(row.enclosure_url).toBe('https://cdn.example/ep-2.mp3');
+        expect(row.enclosure_chapters_url).toBe(
+          'https://cdn.example/chapters-2.json',
+        );
+        expect(row.enclosure_chapters_type).toBe('application/json+chapters');
+        expect(row.revision_count).toBe(1);
+        expect(row.content_updated_at).toBe(now + 2000);
+
+        const revisions = db
+          .prepare(
+            `SELECT title, summary, content, captured_at
+             FROM article_revisions
+             WHERE article_id = ?
+             ORDER BY captured_at ASC`,
+          )
+          .all(row.id) as Array<{
+          title: string;
+          summary: string;
+          content: string;
+          captured_at: number;
+        }>;
+        expect(revisions).toEqual([
+          {
+            title: initialTitle,
+            summary: 'Original summary text',
+            content: initialBody,
+            captured_at: now + 2000,
+          },
+        ]);
+
+        // Third fetch: summary-only edit + clearing podcast chapters on same enclosure URL
+        const third = commitFetchedFeedResult({
+          feedId,
+          now: () => now + 3000,
+          fetchResult: {
+            success: true,
+            items: [
+              {
+                guid: guidMode === 'rotating' ? 'rot-guid-3' : '',
+                url: secondUrl,
+                title: secondTitle,
+                summary: 'Third summary revision',
+                content: editedBody,
+                author: 'Bob Editor',
+                categories: ['transit', 'corrections'],
+                imageUrl: 'https://cdn.example/img-2.jpg',
+                externalUrl: 'https://ext.example/v2',
+                enclosureUrl: 'https://cdn.example/ep-2.mp3',
+                enclosureType: 'audio/mpeg',
+              },
+            ],
+          },
+        });
+        expect(third.articlesNew).toBe(0);
+
+        const afterThird = db
+          .prepare(
+            `SELECT summary, enclosure_chapters_url, enclosure_chapters_type,
+                    revision_count, content_updated_at
+             FROM articles
+             WHERE id = ?`,
+          )
+          .get(row.id) as {
+          summary: string | null;
+          enclosure_chapters_url: string | null;
+          enclosure_chapters_type: string | null;
+          revision_count: number;
+          content_updated_at: number | null;
+        };
+        expect(afterThird.summary).toBe('Third summary revision');
+        expect(afterThird.enclosure_chapters_url).toBeNull();
+        expect(afterThird.enclosure_chapters_type).toBeNull();
+        expect(afterThird.revision_count).toBe(1);
+        expect(afterThird.content_updated_at).toBe(now + 2000);
+      }
+    }
+  });
+
+  it('preserves default dedup, Reddit, saved, crawled, and placeholder title guards during non-default reconciliation', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. default dedup_strategy with absent GUID does not perform authoritative overwrites or record revisions
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, dedup_strategy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'default', ?, ?)`,
+    ).run(
+      'feed-guard-default',
+      'https://guard-default.example/rss.xml',
+      'Default Guard Feed',
+      now,
+      now,
+    );
+    commitFetchedFeedResult({
+      feedId: 'feed-guard-default',
+      now: () => now + 1000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: '',
+            url: 'https://guard-default.example/story',
+            title: 'Default Headline',
+            summary: 'Original default summary',
+            content: '<p>Original default body content here.</p>',
+            author: 'Original Author',
+            categories: ['orig'],
+            imageUrl: 'https://cdn.example/default-1.jpg',
+            externalUrl: 'https://ext.example/default-1',
+            enclosureUrl: 'https://cdn.example/default-1.mp3',
+            enclosureType: 'audio/mpeg',
+          },
+        ],
+      },
+    });
+    commitFetchedFeedResult({
+      feedId: 'feed-guard-default',
+      now: () => now + 2000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: '',
+            url: 'https://guard-default.example/story',
+            title: 'Default Headline',
+            summary: 'Changed default summary',
+            content: '<p>Edited default body content here.</p>',
+            author: 'Changed Author',
+            categories: ['changed'],
+            imageUrl: 'https://cdn.example/default-2.jpg',
+            externalUrl: 'https://ext.example/default-2',
+            enclosureUrl: 'https://cdn.example/default-2.mp3',
+            enclosureType: 'audio/mpeg',
+          },
+        ],
+      },
+    });
+    const defaultRow = db
+      .prepare(
+        `SELECT id, summary, content, author, categories, image_url, external_url,
+                enclosure_url, revision_count, content_updated_at
+         FROM articles WHERE feed_id = ?`,
+      )
+      .get('feed-guard-default') as {
+      id: string;
+      summary: string | null;
+      content: string | null;
+      author: string | null;
+      categories: string | null;
+      image_url: string | null;
+      external_url: string | null;
+      enclosure_url: string | null;
+      revision_count: number;
+      content_updated_at: number | null;
+    };
+    expect(defaultRow.summary).toBe('Original default summary');
+    expect(defaultRow.content).toBe(
+      '<p>Original default body content here.</p>',
+    );
+    expect(defaultRow.author).toBe('Original Author');
+    expect(JSON.parse(defaultRow.categories || '[]')).toEqual(['orig']);
+    expect(defaultRow.image_url).toBe('https://cdn.example/default-1.jpg');
+    expect(defaultRow.external_url).toBe('https://ext.example/default-1');
+    expect(defaultRow.enclosure_url).toBe('https://cdn.example/default-1.mp3');
+    expect(defaultRow.revision_count).toBe(0);
+    expect(defaultRow.content_updated_at).toBeNull();
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM article_revisions WHERE article_id = ?')
+        .pluck()
+        .get(defaultRow.id),
+    ).toBe(0);
+
+    // 2. Reddit feed with url dedup_strategy still blocks author, in-place content edits, and categories
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, source_type, dedup_strategy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'reddit', 'url', ?, ?)`,
+    ).run(
+      'feed-guard-reddit',
+      'https://www.reddit.com/r/programming/.rss',
+      'Reddit Programming',
+      now,
+      now,
+    );
+    commitFetchedFeedResult({
+      feedId: 'feed-guard-reddit',
+      now: () => now + 1000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'reddit-rot-1',
+            url: 'https://www.reddit.com/r/programming/comments/abc123/test/',
+            title: 'Reddit Thread',
+            summary: 'Initial reddit summary',
+            content: '<p>Initial reddit post body text.</p>',
+            author: '/u/original_op',
+            categories: ['programming'],
+          },
+        ],
+      },
+    });
+    commitFetchedFeedResult({
+      feedId: 'feed-guard-reddit',
+      now: () => now + 2000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'reddit-rot-2',
+            url: 'https://www.reddit.com/r/programming/comments/abc123/test/',
+            title: 'Reddit Thread',
+            summary: 'Initial reddit summary',
+            content: '<p>Edited reddit post body text.</p>',
+            author: '/u/changed_op',
+            categories: ['programming', 'edited'],
+          },
+        ],
+      },
+    });
+    const redditRow = db
+      .prepare(
+        'SELECT author, content, categories FROM articles WHERE feed_id = ?',
+      )
+      .get('feed-guard-reddit') as {
+      author: string | null;
+      content: string | null;
+      categories: string | null;
+    };
+    expect(redditRow.author).toBe('/u/original_op');
+    expect(redditRow.content).toBe('<p>Initial reddit post body text.</p>');
+    expect(JSON.parse(redditRow.categories || '[]')).toEqual(['programming']);
+
+    // 3. Saved articles, crawled bodies, and placeholder titles keep their guards under non-default strategies
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, dedup_strategy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'url', ?, ?)`,
+    ).run(
+      'feed-guard-url',
+      'https://guard-url.example/rss.xml',
+      'URL Guard Feed',
+      now,
+      now,
+    );
+    commitFetchedFeedResult({
+      feedId: 'feed-guard-url',
+      now: () => now + 1000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'saved-1',
+            url: 'https://guard-url.example/saved',
+            title: 'Saved Story',
+            summary: 'Saved summary',
+            content: '<p>Saved original body content.</p>',
+            imageUrl: 'https://cdn.example/saved-1.jpg',
+            categories: [],
+          },
+          {
+            guid: 'crawled-1',
+            url: 'https://guard-url.example/crawled',
+            title: 'Crawled Story',
+            summary: 'Crawled summary',
+            content: '<p>Crawled original body content.</p>',
+            imageUrl: 'https://cdn.example/crawled-1.jpg',
+            categories: [],
+          },
+        ],
+      },
+    });
+    db.prepare(
+      `UPDATE articles SET saved = 1 WHERE feed_id = 'feed-guard-url' AND url = ?`,
+    ).run('https://guard-url.example/saved');
+    db.prepare(
+      `UPDATE articles SET body_origin = 'crawled', content = '<p>Full crawled publisher body.</p>', feed_content = '<p>Crawled original body content.</p>'
+       WHERE feed_id = 'feed-guard-url' AND url = ?`,
+    ).run('https://guard-url.example/crawled');
+
+    commitFetchedFeedResult({
+      feedId: 'feed-guard-url',
+      now: () => now + 2000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'saved-2',
+            url: 'https://guard-url.example/saved',
+            title: 'Untitled',
+            summary: 'Updated saved summary',
+            content: '<p>Attempted overwrite of saved body.</p>',
+            imageUrl: 'https://cdn.example/saved-2.jpg',
+            categories: [],
+          },
+          {
+            guid: 'crawled-2',
+            url: 'https://guard-url.example/crawled',
+            title: 'Crawled Story',
+            summary: 'Crawled summary',
+            content: '<p>Attempted overwrite of crawled body.</p>',
+            imageUrl: 'https://cdn.example/crawled-2.jpg',
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    const savedRow = db
+      .prepare(
+        `SELECT title, content, image_url FROM articles WHERE feed_id = 'feed-guard-url' AND url = ?`,
+      )
+      .get('https://guard-url.example/saved') as {
+      title: string;
+      content: string | null;
+      image_url: string | null;
+    };
+    expect(savedRow.title).toBe('Saved Story');
+    expect(savedRow.content).toBe('<p>Saved original body content.</p>');
+    expect(savedRow.image_url).toBe('https://cdn.example/saved-1.jpg');
+
+    const crawledRow = db
+      .prepare(
+        `SELECT content, image_url FROM articles WHERE feed_id = 'feed-guard-url' AND url = ?`,
+      )
+      .get('https://guard-url.example/crawled') as {
+      content: string | null;
+      image_url: string | null;
+    };
+    expect(crawledRow.content).toBe('<p>Full crawled publisher body.</p>');
+    expect(crawledRow.image_url).toBe('https://cdn.example/crawled-1.jpg');
+
+    // 4. Placeholder title under title dedup_strategy falls back to URL match without overwriting real title
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, dedup_strategy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'title', ?, ?)`,
+    ).run(
+      'feed-guard-title-placeholder',
+      'https://guard-title.example/rss.xml',
+      'Title Placeholder Guard Feed',
+      now,
+      now,
+    );
+    commitFetchedFeedResult({
+      feedId: 'feed-guard-title-placeholder',
+      now: () => now + 1000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: '',
+            url: 'https://guard-title.example/post',
+            title: 'Real Headline',
+            summary: 'Initial summary',
+            categories: [],
+          },
+        ],
+      },
+    });
+    commitFetchedFeedResult({
+      feedId: 'feed-guard-title-placeholder',
+      now: () => now + 2000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: '',
+            url: 'https://guard-title.example/post',
+            title: 'Untitled',
+            summary: 'Updated summary',
+            categories: [],
+          },
+        ],
+      },
+    });
+    const placeholderRow = db
+      .prepare(
+        `SELECT title, summary FROM articles WHERE feed_id = 'feed-guard-title-placeholder'`,
+      )
+      .get() as { title: string; summary: string | null };
+    expect(placeholderRow.title).toBe('Real Headline');
+    expect(placeholderRow.summary).toBe('Updated summary');
   });
 });
