@@ -313,9 +313,9 @@ describe('ArticleList live outbox reconciliation, stepped scroll restoration, an
         }),
       );
       // Load more and in-place reconciliation must both stay scoped to the feed.
-      for (const [, , options] of offlineMocks.reconcileArticlesWithOfflineState
-        .mock.calls) {
-        expect(options).toMatchObject({ visibility: { feedId: 'feed-1' } });
+      for (const call of offlineMocks.reconcileArticlesWithOfflineState.mock
+        .calls as unknown[][]) {
+        expect(call[2]).toMatchObject({ visibility: { feedId: 'feed-1' } });
       }
       expect(mainEl.querySelectorAll('article[id^="article-"]')).toHaveLength(
         49,

@@ -205,6 +205,17 @@ export const articles = sqliteTable(
         table.clearedAt,
         table.id,
       ),
+      index('idx_articles_feed_snoozed')
+        .on(
+          table.feedId,
+          table.snoozedUntil,
+          table.read,
+          table.hidden,
+          table.rejected,
+          table.thumbsDown,
+          table.clearedAt,
+        )
+        .where(sql`${table.snoozedUntil} IS NOT NULL`),
       index('idx_articles_jev_errors')
         .on(sql`${table.jevProcessedAt} DESC`, sql`${table.id} DESC`)
         .where(sql`${table.jevError} != ''`),
