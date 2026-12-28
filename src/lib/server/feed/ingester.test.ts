@@ -10713,6 +10713,9 @@ describe('feed ingester identity and duplicate handling', () => {
     poll([second, first]);
     poll([first, second]);
     poll([second, first]);
+    poll([second, first]);
+    poll([first, second]);
+    poll([first, second]);
 
     expect(rows()).toEqual([
       {

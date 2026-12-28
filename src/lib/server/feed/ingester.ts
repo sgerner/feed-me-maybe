@@ -2314,6 +2314,15 @@ export function commitFetchedFeedResult(options: {
           .map((prepared) => prepared.normalizedUrl),
       );
 
+      // From the raw items: same-title duplicates never reach preparedItems.
+      const urlsInFetch = new Set(
+        dedupStrategy === 'title'
+          ? fetchResult.items
+              .filter((item) => item.url)
+              .map((item) => normalizeArticleUrl(item.url))
+          : [],
+      );
+
       // Title dedup only: without a shared GUID, trust a match just when it is at the same URL,
       // and never let an untitled item speak for a titled article. Call before reconciling.
       const isUnverifiedTitleMatch = (
@@ -2600,9 +2609,12 @@ export function commitFetchedFeedResult(options: {
         };
 
         const isUnverified = isUnverifiedTitleMatch(existing, prepared);
+        // The stored article is still in the feed itself, so this item must not take its identity.
+        const keepsIdentity =
+          isUnverified && urlsInFetch.has(normalizeArticleUrl(existing.url));
         const existingGuidBefore = normalizeGuid(existing.guid || undefined);
         const effectiveGuid = existingGuidBefore || guid;
-        if (existing.url !== normalizedUrl) {
+        if (existing.url !== normalizedUrl && !keepsIdentity) {
           const urlCollision = effectiveGuid
             ? undefined
             : (db
@@ -2626,7 +2638,7 @@ export function commitFetchedFeedResult(options: {
           }
         }
 
-        if (!existingGuidBefore && guid) {
+        if (!existingGuidBefore && guid && !keepsIdentity) {
           articleUpdates.push('guid = ?');
           params.push(guid);
           needsUpdate = true;
