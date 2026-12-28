@@ -1,3 +1,4 @@
+import { snoozedUnreadCountSql } from '#lib/server/snoozed-unread.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { deriveClientSessionId } from '#lib/server/auth/session.ts';
@@ -36,7 +37,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       SELECT f.id, f.url, f.site_url, f.title, f.icon_url, f.category, f.enabled,
              f.poll_suspended_reason, f.last_http_status, f.redirected_from_url,
              f.error_count, f.last_fetch_status, f.last_fetch_at, f.last_error,
-             COALESCE(v.unread_count, 0) AS unread_count,
+             COALESCE(v.unread_count, 0) - ${snoozedUnreadCountSql('f.id', { unclearedOnly: true })} AS unread_count,
              COALESCE(s.saved_count, 0) AS saved_count,
              COALESCE(v.visible_count, 0) AS visible_count
       FROM feeds f
@@ -58,7 +59,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       ORDER BY COALESCE(NULLIF(TRIM(f.title), ''), f.url) COLLATE NOCASE ASC
     `,
       )
-      .all() as Array<{
+      .all(Date.now()) as Array<{
       id: string;
       url: string;
       site_url?: string | null;

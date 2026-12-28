@@ -4,6 +4,7 @@
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
   import { page } from '$app/state';
+  import { isArticleSnoozed } from '#lib/article-snooze.ts';
   import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
@@ -810,7 +811,8 @@
         !article.hidden &&
         !article.rejected &&
         !article.thumbs_down &&
-        !article.cleared_at;
+        !article.cleared_at &&
+        !isArticleSnoozed(article.snoozed_until);
       if (existing) {
         if (!existing.url && article.feed_url) {
           existing.url = article.feed_url;

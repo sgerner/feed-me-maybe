@@ -174,6 +174,66 @@ describe('pruned route server loads', () => {
     expect(feed).not.toHaveProperty('article_count');
   });
 
+  it('leaves actively snoozed articles out of unread counts in the sidebar, /feeds, and /api/feeds', async () => {
+    const { load: loadLayout } = await import('./+layout.server');
+    const { load: loadFeeds } = await import('./feeds/+page.server');
+    const { GET } = await import('./api/feeds/+server');
+    const { snoozedUnreadCountSql } =
+      await import('#lib/server/snoozed-unread.ts');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, { id: 'feed-badge', now });
+    const otherId = insertTestFeed(db, { id: 'feed-other', now });
+    const add = (
+      id: string,
+      snoozedUntil: number | null,
+      extra: Record<string, number> = {},
+      feed = feedId,
+    ) => {
+      insertTestArticle(db, { id, feedId: feed, read: 0, now, ...extra });
+      db.prepare('UPDATE articles SET snoozed_until = ? WHERE id = ?').run(
+        snoozedUntil,
+        id,
+      );
+    };
+    const later = now + 86_400_000;
+    add('badge-plain', null);
+    add('badge-expired', now - 1000);
+    add('badge-snoozed', later);
+    // Already excluded from unread, so snoozing them must not subtract twice.
+    add('badge-snoozed-read', later, { read: 1 });
+    add('badge-snoozed-hidden', later, { hidden: 1 });
+    add('other-snoozed', later, {}, otherId);
+
+    const locals = { sessionId: 'sess-1' };
+    const layout = (await loadLayout({ locals } as never)) as unknown as {
+      feeds: Array<{ id: string; unread_count: number }>;
+    };
+    const page = (await loadFeeds({ locals } as never)) as unknown as {
+      feeds: Array<{ id: string; unread_count: number }>;
+    };
+    const api = (await (await GET({ locals } as never)).json()) as {
+      feeds: Array<{ id: string; unread_count: number }>;
+      totalUnread: number;
+    };
+    for (const { feeds } of [layout, page, api]) {
+      const counts = Object.fromEntries(
+        feeds.map((feed) => [feed.id, feed.unread_count]),
+      );
+      expect(counts).toEqual({ 'feed-badge': 2, 'feed-other': 0 });
+    }
+    expect(api.totalUnread).toBe(2);
+
+    const plan = db
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT ${snoozedUnreadCountSql('f.id', { unclearedOnly: true })} FROM feeds f`,
+      )
+      .all(now) as Array<{ detail: string }>;
+    expect(plan.map((row) => row.detail).join('\n')).toContain(
+      'USING COVERING INDEX idx_articles_feed_snoozed',
+    );
+  });
+
   it('prunes totalArticles from /feeds/[id] load while preserving pagination and 401/404 guards', async () => {
     const { load } = await import('./feeds/[id]/+page.server');
     const db = testDb.db;

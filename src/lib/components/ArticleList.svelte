@@ -4167,7 +4167,15 @@
               unreadOnly: effectiveOfflineUnreadOnly,
               inProgressOnly,
               visibleOnly: visibilityFilter === 'visible',
-              ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
+              ...(visibilityFilter
+                ? {
+                    visibility: {
+                      filter: visibilityFilter,
+                      feedId,
+                      category: categoryFilter,
+                    },
+                  }
+                : {}),
               snapshotAt: activeSnapshotAt,
               ...(activeSnapshotRevision !== undefined
                 ? { snapshotRevision: activeSnapshotRevision }
@@ -4507,7 +4515,15 @@
             : {}),
           inProgressOnly,
           visibleOnly: visibilityFilter === 'visible',
-          ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
+          ...(visibilityFilter
+            ? {
+                visibility: {
+                  filter: visibilityFilter,
+                  feedId,
+                  category: categoryFilter,
+                },
+              }
+            : {}),
           snapshotAt: activeSnapshotAt,
           ...(activeSnapshotRevision !== undefined
             ? { snapshotRevision: activeSnapshotRevision }

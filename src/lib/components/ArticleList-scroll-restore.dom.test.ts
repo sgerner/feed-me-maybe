@@ -254,6 +254,7 @@ describe('ArticleList live outbox reconciliation, stepped scroll restoration, an
       target: mainEl,
       props: {
         articles: makeArticles(1, 25),
+        feedId: 'feed-1',
         initialHasMore: true,
         totalPages: 3,
         initialNextCursor: 'cur-page-2',
@@ -308,8 +309,14 @@ describe('ArticleList live outbox reconciliation, stepped scroll restoration, an
         expect.objectContaining({
           snapshotAt: 1_700_000_000_000,
           snapshotRevision: 7,
+          visibility: { filter: 'visible', feedId: 'feed-1', category: '' },
         }),
       );
+      // Load more and in-place reconciliation must both stay scoped to the feed.
+      for (const call of offlineMocks.reconcileArticlesWithOfflineState.mock
+        .calls as unknown[][]) {
+        expect(call[2]).toMatchObject({ visibility: { feedId: 'feed-1' } });
+      }
       expect(mainEl.querySelectorAll('article[id^="article-"]')).toHaveLength(
         49,
       );
