@@ -744,4 +744,51 @@ describe('Drizzle schema parity with runtime migrations', () => {
       runtimeHandle.cleanup();
     }
   });
+
+  it('adds nullable feeds.default_sort column in migration 260 without altering existing rows and stays idempotent', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-260-');
+    try {
+      const db = runtimeHandle.db;
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('f-260', 'https://example.com/260.xml', 'Mig 260 Feed', 1, ?, ?)`,
+      ).run(now, now);
+
+      db.prepare('DELETE FROM schema_migrations WHERE version = 260').run();
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+      initializeDatabase();
+
+      const columns = db.prepare('PRAGMA table_info(feeds)').all() as Array<{
+        name: string;
+        type: string;
+        notnull: number;
+      }>;
+      const defaultSortCol = columns.find((col) => col.name === 'default_sort');
+      expect(defaultSortCol).toBeDefined();
+      expect(defaultSortCol?.type.toUpperCase()).toBe('TEXT');
+      expect(defaultSortCol?.notnull).toBe(0);
+
+      const row = db
+        .prepare('SELECT id, title, default_sort FROM feeds WHERE id = ?')
+        .get('f-260') as {
+        id: string;
+        title: string;
+        default_sort: string | null;
+      };
+      expect(row).toEqual({
+        id: 'f-260',
+        title: 'Mig 260 Feed',
+        default_sort: null,
+      });
+
+      const recorded = db
+        .prepare('SELECT name FROM schema_migrations WHERE version = 260')
+        .get() as { name: string } | undefined;
+      expect(recorded?.name).toBe('feed_default_sort');
+    } finally {
+      runtimeHandle.cleanup();
+    }
+  });
 });

@@ -13,6 +13,13 @@
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { createFocusGuard, handoffFocus } from '#lib/utils/focus.ts';
 
+  type SaveDefaultSortResult = {
+    ok: boolean;
+    status?: number;
+    defaultSort?: ArticleSort;
+    message?: string;
+  };
+
   let {
     sort,
     ariaLabel = 'Sort articles',
@@ -22,6 +29,7 @@
     feedFilter,
     defaultFeedFilter,
     enableSaveDefault = false,
+    onSaveDefault,
   }: {
     sort: ArticleSort;
     ariaLabel?: string;
@@ -31,6 +39,9 @@
     feedFilter?: FeedFilter;
     defaultFeedFilter?: FeedFilter;
     enableSaveDefault?: boolean;
+    onSaveDefault?: (
+      nextSort: ArticleSort,
+    ) => Promise<SaveDefaultSortResult> | SaveDefaultSortResult;
   } = $props();
 
   function normalizeSort(
@@ -84,7 +95,8 @@
   const showSaveDefaultButton = $derived(
     enableSaveDefault &&
       (sort !== effectiveDefaultSort ||
-        (feedFilter !== undefined &&
+        (!onSaveDefault &&
+          feedFilter !== undefined &&
           feedFilter !== effectiveDefaultFeedFilter)),
   );
 
@@ -115,6 +127,45 @@
     const nextSort = sort;
     const nextFeedFilter = feedFilter ?? effectiveDefaultFeedFilter;
     try {
+      if (onSaveDefault) {
+        const result = await onSaveDefault(nextSort);
+        if (result.status === 401) {
+          markSessionExpired();
+          addToast(
+            result.message ||
+              'Session expired — sign in to save stream defaults.',
+            'error',
+          );
+          return;
+        }
+        if (!result.ok) {
+          addToast(result.message || 'Could not save default sort.', 'error');
+          return;
+        }
+        const savedSort = normalizeSort(result.defaultSort, nextSort);
+        optimisticSavedSort = savedSort;
+        addToast('Saved as default', 'success');
+        if (!showSaveDefaultButton) {
+          await handoffFocus(
+            [
+              () =>
+                sortTabsEl?.querySelector<HTMLButtonElement>(
+                  'button[aria-pressed="true"]',
+                ) ?? null,
+              () =>
+                sortTabsEl?.querySelector<HTMLButtonElement>('button') ?? null,
+            ],
+            { flush: tick, guard: focusGuard },
+          );
+        }
+        try {
+          await refreshAll();
+        } catch {
+          // Keep optimistic saved defaults if background reload fails.
+        }
+        return;
+      }
+
       const response = await fetchWithCsrf('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

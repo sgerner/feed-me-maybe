@@ -49,7 +49,11 @@
     normalizeDedupStrategy,
     type DedupStrategy,
   } from '#lib/constants/dedup-strategies.ts';
-  import type { ArticleSort } from '#lib/constants/article-sort.ts';
+  import {
+    ARTICLE_SORT_OPTIONS,
+    isArticleSort,
+    type ArticleSort,
+  } from '#lib/constants/article-sort.ts';
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -130,6 +134,7 @@
     last_fetch_at?: number | null;
     last_error?: string | null;
     open_mode?: string | null;
+    default_sort?: string | null;
     dedup_strategy?: string | null;
     poll_interval_mins?: number | null;
     auto_mark_read_days?: number | null;
@@ -254,6 +259,7 @@
     enabled: boolean;
     hideGlobally: boolean;
     openMode: string;
+    defaultSort: string;
     dedupStrategy: DedupStrategy;
     pollInterval: string;
     autoMarkReadDays: string;
@@ -288,6 +294,9 @@
       enabled: Boolean(sourceFeed?.enabled),
       hideGlobally: Boolean(sourceFeed?.hide_globally),
       openMode: sourceFeed?.open_mode ?? '',
+      defaultSort: isArticleSort(sourceFeed?.default_sort)
+        ? sourceFeed.default_sort
+        : '',
       dedupStrategy: normalizeDedupStrategy(sourceFeed?.dedup_strategy),
       pollInterval:
         sourceFeed?.poll_interval_mins == null
@@ -438,6 +447,7 @@
     | 'cookie_header'
     | 'custom_headers'
     | 'user_agent'
+    | 'default_sort'
     | 'remove_selector'
     | 'block_rules'
     | 'keep_rules'
@@ -469,6 +479,7 @@
   );
   const isSnoozed = $derived(isFeedSnoozed(snoozedUntil));
   let openMode = $state(initialBaseline.openMode);
+  let defaultSort = $state(initialBaseline.defaultSort);
   let dedupStrategy = $state<DedupStrategy>(initialBaseline.dedupStrategy);
   const selectedDedupStrategyInfo = $derived(
     DEDUP_STRATEGIES.find((option) => option.value === dedupStrategy) ??
@@ -626,6 +637,9 @@
   const openModeDirty = $derived(
     (openMode || '') !== (baseline.openMode || ''),
   );
+  const defaultSortDirty = $derived(
+    (defaultSort || '') !== (baseline.defaultSort || ''),
+  );
   const dedupStrategyDirty = $derived(dedupStrategy !== baseline.dedupStrategy);
   const pollIntervalDirty = $derived(
     String(pollInterval ?? '').trim() !== baseline.pollInterval.trim(),
@@ -694,6 +708,7 @@
       feedUrlDirty,
       categoryDirty,
       openModeDirty,
+      defaultSortDirty,
       dedupStrategyDirty,
       pollIntervalDirty,
       autoMarkReadDaysDirty,
@@ -1084,6 +1099,7 @@
   ): SaveSettingsField | null {
     if (
       explicitField === 'url' ||
+      explicitField === 'default_sort' ||
       explicitField === 'poll_interval_mins' ||
       explicitField === 'auto_mark_read_days' ||
       explicitField === 'css_selector' ||
@@ -1218,11 +1234,21 @@
     ),
   );
 
-  const defaultArticleSort = $derived<ArticleSort>(
+  const globalDefaultArticleSort = $derived<ArticleSort>(
     pageStore.data?.globalSettings?.defaultArticleSort === 'newest' ||
       pageStore.data?.globalSettings?.defaultArticleSort === 'oldest'
       ? pageStore.data.globalSettings.defaultArticleSort
       : 'ranked',
+  );
+  const globalDefaultArticleSortLabel = $derived(
+    ARTICLE_SORT_OPTIONS.find(
+      (option) => option.value === globalDefaultArticleSort,
+    )?.label ?? 'Ranked',
+  );
+  const defaultArticleSort = $derived<ArticleSort>(
+    isArticleSort(feed.default_sort)
+      ? feed.default_sort
+      : globalDefaultArticleSort,
   );
   const serverDefaultFeedFilter = $derived<'all' | 'unread'>(
     pageStore.data?.globalSettings?.defaultFeedFilter === 'unread'
@@ -1504,6 +1530,7 @@
       enabled = nextBaseline.enabled;
       hideGlobally = nextBaseline.hideGlobally;
       openMode = nextBaseline.openMode;
+      defaultSort = nextBaseline.defaultSort;
       dedupStrategy = nextBaseline.dedupStrategy;
       pollInterval = nextBaseline.pollInterval;
       autoMarkReadDays = nextBaseline.autoMarkReadDays;
@@ -1544,6 +1571,7 @@
         if (!enabledDirty) enabled = nextBaseline.enabled;
         if (!hideGloballyDirty) hideGlobally = nextBaseline.hideGlobally;
         if (!openModeDirty) openMode = nextBaseline.openMode;
+        if (!defaultSortDirty) defaultSort = nextBaseline.defaultSort;
         if (!dedupStrategyDirty) dedupStrategy = nextBaseline.dedupStrategy;
         if (!pollIntervalDirty) pollInterval = nextBaseline.pollInterval;
         if (!autoMarkReadDaysDirty) {
@@ -1682,6 +1710,7 @@
     enabled = nextBaseline.enabled;
     hideGlobally = nextBaseline.hideGlobally;
     openMode = nextBaseline.openMode;
+    defaultSort = nextBaseline.defaultSort;
     dedupStrategy = nextBaseline.dedupStrategy;
     pollInterval = nextBaseline.pollInterval;
     autoMarkReadDays = nextBaseline.autoMarkReadDays;
@@ -2341,6 +2370,9 @@
       const existingEnabled = Boolean(feed.enabled);
       const existingHideGlobally = Boolean(feed.hide_globally);
       const existingOpenMode = feed.open_mode ?? null;
+      const existingDefaultSort = isArticleSort(feed.default_sort)
+        ? feed.default_sort
+        : null;
       const existingDedupStrategy = normalizeDedupStrategy(feed.dedup_strategy);
       const existingPollInterval =
         feed.poll_interval_mins == null
@@ -2416,6 +2448,9 @@
       }
       if ((openMode || null) !== existingOpenMode) {
         payload.open_mode = openMode || null;
+      }
+      if ((defaultSort || null) !== existingDefaultSort) {
+        payload.default_sort = defaultSort || null;
       }
       if (dedupStrategy !== existingDedupStrategy) {
         payload.dedup_strategy = dedupStrategy;
@@ -2676,6 +2711,61 @@
         saveSuccess = false;
       }
     }, 2000);
+  }
+
+  async function saveFeedDefaultSort(nextSort: ArticleSort) {
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ default_sort: nextSort }),
+      });
+      const result = (await res.json().catch(() => null)) as {
+        feed?: FeedData;
+        error?: string;
+      } | null;
+      if (res.status === 401) {
+        sessionExpired = true;
+        return {
+          ok: false,
+          status: 401,
+          message: 'Session expired — sign in to save feed default sort.',
+        };
+      }
+      if (!res.ok || !result?.feed) {
+        return {
+          ok: false,
+          status: res.status,
+          message: result?.error || 'Could not save feed default sort.',
+        };
+      }
+      clearSessionExpired();
+      sessionExpired = false;
+      const savedSort = isArticleSort(result.feed.default_sort)
+        ? result.feed.default_sort
+        : nextSort;
+      if (!unmounted) {
+        feed = {
+          ...feed,
+          ...result.feed,
+          default_sort: savedSort,
+        };
+        baseline = {
+          ...baseline,
+          defaultSort: savedSort,
+        };
+        defaultSort = savedSort;
+      }
+      return {
+        ok: true,
+        defaultSort: savedSort,
+      };
+    } catch {
+      return {
+        ok: false,
+        message: 'Could not save feed default sort.',
+      };
+    }
   }
 
   async function updateFeedSnooze(
@@ -4556,6 +4646,44 @@
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
+            Default Sort Override{@render dirtyBadge(defaultSortDirty)}
+          </span>
+          <select
+            id="feed-default-sort"
+            class="select glass-input"
+            bind:value={defaultSort}
+            onchange={() => {
+              if (saveErrorField === 'default_sort') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'default_sort'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'default_sort' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-settings-error'
+              : undefined}
+            onmousedown={(event) => guardAriaDisabledClick(event, saving)}
+            onclick={(event) => guardAriaDisabledClick(event, saving)}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, saving, {
+                keys: SELECT_ACTIVATION_KEYS,
+              })}
+          >
+            <option value="">
+              Use Global Default ({globalDefaultArticleSortLabel})
+            </option>
+            {#each ARTICLE_SORT_OPTIONS as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
             Deduplication Strategy{@render dirtyBadge(dedupStrategyDirty)}
           </span>
           <select
@@ -6059,12 +6187,11 @@
       <ArticleSortPills
         sort={currentSort}
         defaultSort={defaultArticleSort}
-        feedFilter={currentUnreadOnly ? 'unread' : 'all'}
-        defaultFeedFilter={effectiveDefaultFeedFilter}
         ariaLabel="Sort feed articles"
         replace
         urlSource="window"
         enableSaveDefault
+        onSaveDefault={saveFeedDefaultSort}
       />
     {/snippet}
     {#snippet actions()}

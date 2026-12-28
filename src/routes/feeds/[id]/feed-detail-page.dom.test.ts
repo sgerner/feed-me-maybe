@@ -2202,29 +2202,41 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(saveDefaultBtn).not.toBeNull();
     expect(saveDefaultBtn?.textContent).toContain('Save as default');
 
-    mocks.fetchWithCsrf.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
-        success: true,
-        defaultArticleSort: 'oldest',
-        defaultFeedFilter: 'all',
-      }),
-    });
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          feed: {
+            id: 'feed-1',
+            url: 'https://alpha.example.com/rss.xml',
+            title: 'Alpha Feed',
+            category: 'Engineering',
+            enabled: 1,
+            error_count: 0,
+            default_sort: 'oldest',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
     saveDefaultBtn!.click();
     await flushUi();
 
     expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
-      '/api/settings',
+      '/api/feeds/feed-1',
       expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({
-          key: 'stream_defaults',
-          value: JSON.stringify({ sort: 'oldest', feedFilter: 'all' }),
-        }),
+        method: 'PATCH',
+        body: JSON.stringify({ default_sort: 'oldest' }),
       }),
+    );
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalledWith(
+      '/api/settings',
+      expect.anything(),
     );
     expect(mocks.refreshAll).toHaveBeenCalled();
     expect(mocks.addToast).toHaveBeenCalledWith('Saved as default', 'success');
+    expect(
+      nonDefaultTarget.querySelector('[data-save-stream-default]'),
+    ).toBeNull();
   });
   it('preserves focus and constant labels on Clear password and Clear cookie ToggleButtons across toggles and secret input', async () => {
     const target = mountFeedDetail({
@@ -4414,6 +4426,133 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(patchCall).toBeDefined();
     expect(JSON.parse(String(patchCall![1]!.body))).toMatchObject({
       dedup_strategy: 'url',
+    });
+  });
+
+  it('renders Default Sort Override selector, tracks unsaved changes, saves default_sort, and clears back to null', async () => {
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1');
+    mocks.pageStore.data = {
+      feedCategories: ['Engineering'],
+      userId: 'reader',
+      globalSettings: {
+        articleOpenMode: 'app',
+        hideOnOpen: true,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'all',
+      },
+    };
+    const feed = {
+      id: 'feed-1',
+      url: 'https://comic.example.com/rss.xml',
+      title: 'Webcomic Feed',
+      category: 'Comics',
+      enabled: 1,
+      hide_globally: 0,
+      snoozed_until: null,
+      error_count: 0,
+      default_sort: null as string | null,
+    };
+    const target = mountFeedDetail({ feed, sort: 'newest' });
+    await flushUi();
+
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    const sortSelect =
+      target.querySelector<HTMLSelectElement>('#feed-default-sort');
+    expect(sortSelect).not.toBeNull();
+    const options = Array.from(sortSelect!.querySelectorAll('option'));
+    expect(options.map((opt) => opt.getAttribute('value'))).toEqual([
+      '',
+      'ranked',
+      'newest',
+      'oldest',
+    ]);
+    expect(options[0]!.textContent?.trim()).toBe('Use Global Default (Newest)');
+
+    // Select 'oldest' and dispatch change
+    for (const opt of options) {
+      if (opt.getAttribute('value') === 'oldest') {
+        opt.setAttribute('selected', '');
+      } else {
+        opt.removeAttribute('selected');
+      }
+    }
+    sortSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    const sortLabel = sortSelect!.closest('label');
+    expect(sortLabel?.querySelector('[data-dirty-badge]')).not.toBeNull();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          feed: {
+            ...feed,
+            default_sort: 'oldest',
+          },
+          queuedCrawls: 0,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    findButtonByText(target, 'Save Changes').click();
+    await vi.waitFor(() => {
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/feeds/feed-1',
+        expect.objectContaining({ method: 'PATCH' }),
+      );
+    });
+    const firstPatch = mocks.fetchWithCsrf.mock.calls.find(
+      ([url, init]) => url === '/api/feeds/feed-1' && init?.method === 'PATCH',
+    );
+    expect(JSON.parse(String(firstPatch![1]!.body))).toEqual({
+      default_sort: 'oldest',
+    });
+    await flushUi();
+
+    // Effective default sort is now 'oldest'; active sort is 'newest' so Save as default appears
+    expect(target.querySelector('[data-save-stream-default]')).not.toBeNull();
+
+    // Revert back to Use Global Default ('') -> sends default_sort: null
+    mocks.fetchWithCsrf.mockClear();
+    for (const opt of Array.from(sortSelect!.querySelectorAll('option'))) {
+      if (opt.getAttribute('value') === '') {
+        opt.setAttribute('selected', '');
+      } else {
+        opt.removeAttribute('selected');
+      }
+    }
+    sortSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          feed: {
+            ...feed,
+            default_sort: null,
+          },
+          queuedCrawls: 0,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    findButtonByText(target, 'Save Changes').click();
+    await vi.waitFor(() => {
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/feeds/feed-1',
+        expect.objectContaining({ method: 'PATCH' }),
+      );
+    });
+    const clearPatch = mocks.fetchWithCsrf.mock.calls.find(
+      ([url, init]) => url === '/api/feeds/feed-1' && init?.method === 'PATCH',
+    );
+    expect(JSON.parse(String(clearPatch![1]!.body))).toEqual({
+      default_sort: null,
     });
   });
 
