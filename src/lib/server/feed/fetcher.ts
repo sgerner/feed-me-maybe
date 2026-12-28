@@ -11,6 +11,7 @@ import {
 } from '#lib/server/ai/redact.ts';
 import { applyCustomHeadersToRecord } from '#lib/server/feed-auth.ts';
 import {
+  decodeHtmlBytes,
   decodeHtmlEntities,
   decodeXmlBytes,
   escapeHtmlAttribute,
@@ -924,6 +925,34 @@ export function buildCaughtFetchErrorResult(
 }
 
 function decodeFeed(bytes: Buffer, contentType: string): string {
+  const limit = Math.min(bytes.length, 384);
+  let start = 0;
+  if (
+    limit >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+  ) {
+    start = 3;
+  }
+  let leadingPrefix = '';
+  for (let i = start; i < limit; i += 1) {
+    leadingPrefix += String.fromCharCode(bytes[i]);
+  }
+
+  if (/^\s*<\?xml[^>]*encoding\s*=/i.test(leadingPrefix)) {
+    return decodeXmlBytes(bytes, contentType);
+  }
+
+  if (
+    /^(?:text\/html|application\/xhtml\+xml|text\/mf2\+html)(?:;|$)/i.test(
+      contentType.trim(),
+    ) ||
+    /^\s*(?:<!doctype\s+html(?:\s|>|$)|<html[\s>])/i.test(leadingPrefix)
+  ) {
+    return decodeHtmlBytes(bytes, contentType);
+  }
+
   return decodeXmlBytes(bytes, contentType);
 }
 
