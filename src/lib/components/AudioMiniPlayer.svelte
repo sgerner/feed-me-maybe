@@ -19,9 +19,9 @@
     handleAudioPlayEvent,
     handleAudioSeekedEvent,
     handleAudioTimeUpdateEvent,
-    loadAndPlayAudio,
     pauseAudio,
     playNextQueuedAudio,
+    playQueuedAudioTrack,
     removeQueuedAudioTrack,
     reorderAudioQueue,
     seekAudioBy,
@@ -152,8 +152,8 @@
   }
 
   function handlePlayQueuedNow(item: AudioTrack) {
-    removeQueuedAudioTrack(item.articleId, item.enclosureUrl);
-    void loadAndPlayAudio(item);
+    if (offline) return;
+    void playQueuedAudioTrack(item);
   }
 </script>
 

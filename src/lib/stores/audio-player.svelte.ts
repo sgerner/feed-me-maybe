@@ -631,10 +631,28 @@ export function enqueueAudioTrack(
 
 export async function playNextQueuedAudio(): Promise<void> {
   if (state.queue.length === 0) return;
+  if (isBrowserOffline()) {
+    state.isPlaying = false;
+    state.error = formatPlaybackErrorMessage(true);
+    syncAudioMediaSession();
+    return;
+  }
   const [nextTrack, ...rest] = state.queue;
   state.queue = rest;
   persistAudioQueue();
   await loadAndPlayAudio(nextTrack);
+}
+
+export async function playQueuedAudioTrack(track: AudioTrack): Promise<void> {
+  if (!getTrackKey(track)) return;
+  if (isBrowserOffline()) {
+    state.isPlaying = false;
+    state.error = formatPlaybackErrorMessage(true);
+    syncAudioMediaSession();
+    return;
+  }
+  removeQueuedAudioTrack(track.articleId, track.enclosureUrl);
+  await loadAndPlayAudio(track);
 }
 
 export function removeQueuedAudioTrack(
