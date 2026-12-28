@@ -565,4 +565,54 @@ describe('POST /api/articles/[id]/translate', () => {
     };
     expect(noBaseData.translation.translated_html).toContain('href="/docs/go"');
   });
+
+  it('applies AI_BILLING_COOLDOWN_MS (1 hour) on HTTP 402 and blocks queued ai_process jobs past 61 seconds', async () => {
+    const db = await seedProviderAndArticle();
+    const {
+      AI_BILLING_COOLDOWN_MS,
+      AI_PROCESS_JOB_TYPE,
+      claimNextJob,
+      enqueueAiProcess,
+      getProviderCooldown,
+    } = await import('#lib/server/feed/job-queue.ts');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: { message: 'Insufficient credits on provider account' },
+          }),
+          { status: 402, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+
+    const before = Date.now();
+    const res = await callTranslate('art-1');
+
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as {
+      error: string;
+      retryable?: boolean;
+      retryAt?: number;
+    };
+    expect(body.retryable).toBe(false);
+    expect(body.retryAt).toBeGreaterThanOrEqual(
+      before + AI_BILLING_COOLDOWN_MS,
+    );
+
+    const cooldownUntil = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, before);
+    expect(cooldownUntil).toBeGreaterThanOrEqual(
+      before + AI_BILLING_COOLDOWN_MS,
+    );
+
+    const queuedJob = enqueueAiProcess('art-1', {
+      feedId: 'feed-1',
+      now: before,
+    });
+    expect(queuedJob).not.toBeNull();
+    expect(claimNextJob(before + 61_000)).toBeNull();
+    expect(claimNextJob(cooldownUntil + 1)?.id).toBe(queuedJob?.id);
+  });
 });

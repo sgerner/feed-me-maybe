@@ -143,6 +143,35 @@ export function extractAiAttemptRequestIdentity(
 
 export const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
 export const DEFAULT_MAX_RETRY_DELAY_MS = MAX_RETRY_DELAY_MS;
+// An empty provider balance (HTTP 402) only clears when someone tops it up, so AI cooldowns wait
+// this long instead of a minute. Saving AI settings still clears the cooldown immediately.
+export const AI_BILLING_COOLDOWN_MS = 60 * 60 * 1000;
+const DEFAULT_AI_PROVIDER_COOLDOWN_MS = 60_000;
+const AI_COOLDOWN_STATUS_CODES = new Set([400, 401, 402, 403, 404, 429]);
+
+export function resolveAiProviderCooldownRetryAt(
+  error: ProviderHttpError | null | undefined,
+  now = Date.now(),
+): number | null {
+  if (
+    !error ||
+    (!AI_COOLDOWN_STATUS_CODES.has(error.status) && !error.activateCooldown)
+  ) {
+    return null;
+  }
+  const minimumCooldownMs =
+    error.status === 402
+      ? AI_BILLING_COOLDOWN_MS
+      : DEFAULT_AI_PROVIDER_COOLDOWN_MS;
+  const providerRetryAt =
+    typeof error.retryAt === 'number' && Number.isFinite(error.retryAt)
+      ? error.retryAt
+      : 0;
+  return Math.min(
+    Math.max(now + minimumCooldownMs, providerRetryAt),
+    now + MAX_RETRY_DELAY_MS,
+  );
+}
 export const ERROR_BODY_MAX_BYTES = 16 * 1024;
 
 const UNIX_EPOCH_MS_THRESHOLD = 1_000_000_000_000;

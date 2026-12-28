@@ -16,7 +16,10 @@ import {
   AiTruncationError,
   parseLlmJsonObject,
 } from '#lib/server/ai/client.ts';
-import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
+import {
+  extractProviderHttpError,
+  resolveAiProviderCooldownRetryAt,
+} from '#lib/server/ai/provider-error.ts';
 import {
   AI_DIGEST_COOLDOWN_TYPE,
   AI_PROCESS_JOB_TYPE,
@@ -2588,12 +2591,11 @@ async function buildWeeklyDigestRaw(
             ? error
             : new DOMException('Aborted', 'AbortError');
       }
-      const providerError =
-        error instanceof ProviderHttpError
-          ? error
-          : error instanceof Error && error.cause instanceof ProviderHttpError
-            ? error.cause
-            : null;
+      const providerError = extractProviderHttpError(error);
+      const cooldownRetryAt = resolveAiProviderCooldownRetryAt(
+        providerError,
+        now,
+      );
       const truncationError =
         error instanceof AiTruncationError
           ? error
@@ -2602,19 +2604,11 @@ async function buildWeeklyDigestRaw(
             : null;
       if (
         getAiConfigRevision(db) === startedRevision &&
-        providerError &&
-        [400, 401, 402, 403, 404, 429].includes(providerError.status) &&
+        cooldownRetryAt !== null &&
         (!expectedConfigRevision ||
           isAiConfigRevisionCurrent(getDb(), expectedConfigRevision))
       ) {
-        setProviderCooldown(
-          AI_PROCESS_JOB_TYPE,
-          Math.min(
-            Math.max(now + 60_000, providerError.retryAt ?? 0),
-            now + MAX_RETRY_DELAY_MS,
-          ),
-          now,
-        );
+        setProviderCooldown(AI_PROCESS_JOB_TYPE, cooldownRetryAt, now);
       } else if (truncationError) {
         applyDigestBackoffCooldown();
       }
@@ -3772,6 +3766,18 @@ export async function getWeeklyDigestArticles(
           }
           if (error instanceof Error && error.name === 'AbortError') {
             throw error;
+          }
+          const providerError = extractProviderHttpError(error);
+          const cooldownRetryAt = resolveAiProviderCooldownRetryAt(
+            providerError,
+            now,
+          );
+          if (
+            cooldownRetryAt !== null &&
+            getAiConfigRevision(db) === startedRevision &&
+            isAiConfigRevisionCurrent(db, startedConfigRevision)
+          ) {
+            setProviderCooldown(AI_PROCESS_JOB_TYPE, cooldownRetryAt, now);
           }
           console.warn(
             '[digest] AI client lookup failed; using deterministic fallback',
