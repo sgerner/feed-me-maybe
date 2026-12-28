@@ -16,6 +16,7 @@ import {
   validatePublicUrl,
 } from '#lib/server/network.ts';
 import { truncateSummary } from '#lib/server/normalization.ts';
+import { decodeHtmlBytes } from '#lib/utils/format.ts';
 import {
   WEB_SCRAPE_OPTIONAL_SELECTOR_FIELDS,
   WEB_SCRAPE_REQUIRED_SELECTOR_FIELDS,
@@ -471,7 +472,12 @@ export async function fetchWebScrapeSource(
       };
     }
 
-    const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
+    const responseContentType = response.headers.get('content-type') || '';
+    const html = await readResponseText(
+      response,
+      MAX_HTML_RESPONSE_BYTES,
+      (bytes) => decodeHtmlBytes(bytes, responseContentType),
+    );
     const extracted = extractWebScrapeItems(
       html,
       finalUrl,

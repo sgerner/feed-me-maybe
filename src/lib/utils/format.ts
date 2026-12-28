@@ -716,38 +716,88 @@ export function decodeHtmlEntities(text: string): string {
   );
 }
 
-export function decodeXmlBytes(bytes: Uint8Array, contentType = ''): string {
-  const first = bytes.subarray(0, 384);
-  let encoding: string | undefined;
+const HTML_META_CHARSET_SCAN_BYTES = 4096;
+const XML_PROLOG_SCAN_BYTES = 384;
+
+function detectBomEncoding(bytes: Uint8Array): string | undefined {
   if (
-    (first[0] === 0xff && first[1] === 0xfe) ||
-    (first[0] === 0x3c && first[1] === 0)
+    (bytes[0] === 0xff && bytes[1] === 0xfe) ||
+    (bytes[0] === 0x3c && bytes[1] === 0)
   ) {
-    encoding = 'utf-16le';
-  } else if (
-    (first[0] === 0xfe && first[1] === 0xff) ||
-    (first[0] === 0 && first[1] === 0x3c)
+    return 'utf-16le';
+  }
+  if (
+    (bytes[0] === 0xfe && bytes[1] === 0xff) ||
+    (bytes[0] === 0 && bytes[1] === 0x3c)
   ) {
-    encoding = 'utf-16be';
-  } else if (first[0] === 0xef && first[1] === 0xbb && first[2] === 0xbf) {
-    encoding = 'utf-8';
+    return 'utf-16be';
   }
-  encoding ??= /charset\s*=\s*["']?([^;"'\s]+)/i.exec(contentType)?.[1];
-  if (!encoding) {
-    let asciiPrefix = '';
-    for (let i = 0; i < first.length; i += 1) {
-      asciiPrefix += String.fromCharCode(first[i] & 0x7f);
-    }
-    encoding = /^\s*<\?xml[^>]*encoding\s*=\s*["']([^"']+)/i.exec(
-      asciiPrefix,
-    )?.[1];
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return 'utf-8';
   }
+  return undefined;
+}
+
+function parseContentTypeCharset(contentType: string): string | undefined {
+  return /charset\s*=\s*["']?([^;"'\s]+)/i.exec(contentType)?.[1];
+}
+
+function bytesToLatin1Prefix(bytes: Uint8Array, maxBytes: number): string {
+  const limit = Math.min(bytes.length, maxBytes);
+  let prefix = '';
+  for (let i = 0; i < limit; i += 1) {
+    prefix += String.fromCharCode(bytes[i]);
+  }
+  return prefix;
+}
+
+function decodeBytesWithFallback(bytes: Uint8Array, encoding?: string): string {
   try {
     return new TextDecoder(encoding || 'utf-8').decode(bytes);
   } catch {
-    // Unknown charset labels are common in hand-written feeds and OPML files.
+    // Unknown charset labels are common in hand-written feeds, OPML files, and legacy HTML pages.
     return new TextDecoder('utf-8').decode(bytes);
   }
+}
+
+export function decodeXmlBytes(bytes: Uint8Array, contentType = ''): string {
+  let encoding =
+    detectBomEncoding(bytes) ?? parseContentTypeCharset(contentType);
+  if (!encoding) {
+    const prefix = bytesToLatin1Prefix(bytes, XML_PROLOG_SCAN_BYTES);
+    encoding = /^\s*<\?xml[^>]*encoding\s*=\s*["']([^"']+)/i.exec(prefix)?.[1];
+  }
+  return decodeBytesWithFallback(bytes, encoding);
+}
+
+export function decodeHtmlBytes(bytes: Uint8Array, contentType = ''): string {
+  let encoding =
+    detectBomEncoding(bytes) ?? parseContentTypeCharset(contentType);
+  if (!encoding) {
+    const prefix = stripHtmlComments(
+      bytesToLatin1Prefix(bytes, HTML_META_CHARSET_SCAN_BYTES),
+    );
+    scanNamedOpeningTags(prefix, 'meta', (attrSource) => {
+      const attrs = parseOpeningTagAttributes(attrSource);
+      const directCharset = attrs.charset?.trim();
+      if (directCharset) {
+        encoding = directCharset;
+        return false;
+      }
+      if (
+        attrs['http-equiv']?.trim().toLowerCase() === 'content-type' &&
+        attrs.content
+      ) {
+        const metaCharset = parseContentTypeCharset(attrs.content);
+        if (metaCharset) {
+          encoding = metaCharset;
+          return false;
+        }
+      }
+      return undefined;
+    });
+  }
+  return decodeBytesWithFallback(bytes, encoding);
 }
 
 const HTML_ATTRIBUTE_ESCAPES: Record<string, string> = {

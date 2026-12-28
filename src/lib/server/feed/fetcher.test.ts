@@ -5712,6 +5712,149 @@ describe('Feed Fetcher', () => {
     );
   });
 
+  it('decodes windows-1252 Microformats2 h-feed and HTML discovery responses via meta charset without replacement characters', async () => {
+    const toBytes = (parts: Array<string | number>) => {
+      const out: number[] = [];
+      for (const part of parts) {
+        if (typeof part === 'number') {
+          out.push(part);
+        } else {
+          for (let i = 0; i < part.length; i += 1) {
+            out.push(part.charCodeAt(i));
+          }
+        }
+      }
+      return new Uint8Array(out);
+    };
+
+    const polledHfeedBytes = toBytes([
+      '<!doctype html><html><head><meta charset="windows-1252"><title>Caf',
+      0xe9,
+      ' Journal</title></head><body><div class="h-feed"><h1 class="p-name">Caf',
+      0xe9,
+      ' Journal</h1><p class="p-summary">M',
+      0xfc,
+      'nchen ',
+      0x97,
+      ' Daily</p><article class="h-entry"><h2 class="p-name"><a class="u-url" href="/posts/1">',
+      0x93,
+      'R',
+      0xe9,
+      'sum',
+      0xe9,
+      0x94,
+      '</a></h2><div class="e-content"><p>Price: 5',
+      0x80,
+      '</p></div></article></div></body></html>',
+    ]);
+
+    const discoveryHtmlBytes = toBytes([
+      '<!doctype html><html><head><meta content="text/html; charset=windows-1252" http-equiv="Content-Type"><title>Legacy Caf',
+      0xe9,
+      '</title></head><body><section class="h-feed"><h1 class="p-name">Legacy Caf',
+      0xe9,
+      '</h1><article class="h-entry"><h2 class="p-name"><a class="u-url" href="/notes/1">Caf',
+      0xe9,
+      ' ',
+      0x97,
+      ' Note</a></h2><p class="p-summary">M',
+      0xfc,
+      'nchen 9',
+      0x80,
+      '</p></article></section></body></html>',
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://legacy-mf2.example/blog') {
+          return new Response(polledHfeedBytes, {
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        if (target === 'https://legacy-discover.example/') {
+          return new Response(discoveryHtmlBytes, {
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const polled = await fetchFeed('https://legacy-mf2.example/blog', {
+      discover: false,
+    });
+    expect(polled.success).toBe(true);
+    expect(polled.format).toBe('hfeed');
+    expect(polled.title).toBe('Café Journal');
+    expect(polled.description).toBe('München — Daily');
+    expect(polled.items).toHaveLength(1);
+    expect(polled.items[0]?.title).toBe('“Résumé”');
+    expect(polled.items[0]?.content).toContain('Price: 5€');
+    expect(polled.items[0]?.title).not.toContain('\uFFFD');
+    expect(polled.items[0]?.content).not.toContain('\uFFFD');
+
+    const discovered = await fetchFeed('https://legacy-discover.example/', {
+      discover: true,
+    });
+    expect(discovered.success).toBe(true);
+    expect(discovered.format).toBe('hfeed');
+    expect(discovered.title).toBe('Legacy Café');
+    expect(discovered.items).toHaveLength(1);
+    expect(discovered.items[0]?.title).toBe('Café — Note');
+    expect(discovered.items[0]?.summary).toBe('München 9€');
+    expect(discovered.items[0]?.title).not.toContain('\uFFFD');
+    expect(discovered.items[0]?.summary).not.toContain('\uFFFD');
+  });
+
+  it('preserves XML prolog encoding detection when an XML feed is mislabeled as text/html', async () => {
+    const prefix =
+      '<?xml version="1.0" encoding="windows-1252"?><rss version="2.0"><channel><title>Caf';
+    const middle =
+      ' RSS</title><link>https://misconfigured.example/</link><item><title>';
+    const suffix =
+      '</title><link>https://misconfigured.example/1</link></item></channel></rss>';
+    const xmlBytes = new Uint8Array([
+      ...Array.from(prefix, (c) => c.charCodeAt(0)),
+      0xe9,
+      ...Array.from(middle, (c) => c.charCodeAt(0)),
+      0x93,
+      0x43,
+      0x61,
+      0x66,
+      0xe9,
+      0x20,
+      0x97,
+      0x20,
+      0x80,
+      0x94,
+      ...Array.from(suffix, (c) => c.charCodeAt(0)),
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        return new Response(xmlBytes, {
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://misconfigured.example/feed.xml', {
+      discover: false,
+    });
+    expect(result.success).toBe(true);
+    expect(result.format).toBe('rss');
+    expect(result.title).toBe('Café RSS');
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]?.title).toBe('“Café — €”');
+    expect(result.items[0]?.title).not.toContain('\uFFFD');
+  });
+
   it('still returns the existing discovery error for plain HTML pages without h-feed or h-entry', async () => {
     vi.stubGlobal(
       'fetch',

@@ -485,5 +485,104 @@ describe('web-scrape source module', () => {
         'https://new.acme.example/changelog',
       );
     });
+
+    it('decodes windows-1252 HTML pages declared via meta charset and HTTP Content-Type without replacement characters', async () => {
+      const toBytes = (parts: Array<string | number>) => {
+        const out: number[] = [];
+        for (const part of parts) {
+          if (typeof part === 'number') {
+            out.push(part);
+          } else {
+            for (let i = 0; i < part.length; i += 1) {
+              out.push(part.charCodeAt(i));
+            }
+          }
+        }
+        return new Uint8Array(out);
+      };
+
+      const metaDeclaredBytes = toBytes([
+        '<!doctype html><html><head><meta charset="windows-1252"><title>Caf',
+        0xe9,
+        ' Notes</title></head><body><article class="release"><h2><a href="/notes/1">',
+        0x93,
+        'Caf',
+        0xe9,
+        ' ',
+        0x97,
+        ' Edition',
+        0x94,
+        '</a></h2><p class="summary">M',
+        0xfc,
+        'nchen update: 5',
+        0x80,
+        '</p></article></body></html>',
+      ]);
+
+      vi.mocked(fetchSafe).mockResolvedValueOnce({
+        response: new Response(metaDeclaredBytes, {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+        finalUrl: 'https://legacy.example/notes',
+        permanentRedirect: false,
+      });
+
+      const metaResult = await fetchWebScrapeSource(
+        'https://legacy.example/notes',
+        {
+          item_selector: 'article.release',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+          summary_selector: '.summary',
+        },
+      );
+
+      expect(metaResult.success).toBe(true);
+      expect(metaResult.title).toBe('Café Notes');
+      expect(metaResult.items).toHaveLength(1);
+      expect(metaResult.items[0].title).toBe('“Café — Edition”');
+      expect(metaResult.items[0].summary).toBe('München update: 5€');
+      expect(metaResult.items[0].title).not.toContain('\uFFFD');
+      expect(metaResult.items[0].summary).not.toContain('\uFFFD');
+
+      const headerDeclaredBytes = toBytes([
+        '<!doctype html><html><head><title>Caf',
+        0xe9,
+        ' Header</title></head><body><article class="release"><h2><a href="/notes/2">R',
+        0xe9,
+        'sum',
+        0xe9,
+        ' ',
+        0x97,
+        ' Guide</a></h2><p class="summary">Price: 10',
+        0x80,
+        '</p></article></body></html>',
+      ]);
+
+      vi.mocked(fetchSafe).mockResolvedValueOnce({
+        response: new Response(headerDeclaredBytes, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=windows-1252' },
+        }),
+        finalUrl: 'https://legacy.example/header-notes',
+        permanentRedirect: false,
+      });
+
+      const headerResult = await fetchWebScrapeSource(
+        'https://legacy.example/header-notes',
+        {
+          item_selector: 'article.release',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+          summary_selector: '.summary',
+        },
+      );
+
+      expect(headerResult.success).toBe(true);
+      expect(headerResult.title).toBe('Café Header');
+      expect(headerResult.items[0].title).toBe('Résumé — Guide');
+      expect(headerResult.items[0].summary).toBe('Price: 10€');
+    });
   });
 });
