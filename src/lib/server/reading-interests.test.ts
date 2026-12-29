@@ -97,8 +97,7 @@ function score(
   return readingInterestAdjustment(
     {
       id: 'candidate',
-      url: '',
-      external_url: null,
+      story_key: 'id:candidate',
       title,
       summary,
       categories: JSON.stringify(categories),
@@ -146,8 +145,7 @@ describe('reader-specific interest relative to subscription volume', () => {
       readingInterestAdjustment(
         {
           id: 'a',
-          url: '',
-          external_url: null,
+          story_key: 'id:a',
           title: 'Telescope',
           summary: '',
           categories: '',
@@ -199,8 +197,7 @@ describe('reader-specific interest relative to subscription volume', () => {
       readingInterestAdjustment(
         {
           id: outside,
-          url: '',
-          external_url: 'https://news.example/Story',
+          story_key: 'url:https://news.example/Story',
           title: 'Telescope',
           summary: '',
           categories: '',
@@ -455,8 +452,7 @@ describe('reader-specific interest relative to subscription volume', () => {
       readingInterestAdjustment(
         {
           id: 'candidate',
-          url: '',
-          external_url: null,
+          story_key: 'id:candidate',
           title: [...many.keys()].join(' '),
           summary: '',
           categories: '',
