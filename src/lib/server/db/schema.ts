@@ -657,6 +657,7 @@ export const userPreferenceMemory = sqliteTable(
     polarity: text('polarity').notNull().default('positive'), // positive, negative
     strength: real('strength').notNull().default(0.5),
     rawMass: real('raw_mass'),
+    evidenceMass: real('evidence_mass'),
     evidenceCount: integer('evidence_count').notNull().default(1),
     lastReinforced: integer('last_reinforced', { mode: 'timestamp' }).notNull(),
     explanation: text('explanation').default(''),
@@ -677,6 +678,7 @@ export const userPreferenceMemoryArchive = sqliteTable(
     polarity: text('polarity').notNull(),
     strength: real('strength').notNull(),
     rawMass: real('raw_mass'),
+    evidenceMass: real('evidence_mass'),
     evidenceCount: integer('evidence_count').notNull(),
     lastReinforced: integer('last_reinforced', { mode: 'timestamp' }).notNull(),
     explanation: text('explanation').default(''),

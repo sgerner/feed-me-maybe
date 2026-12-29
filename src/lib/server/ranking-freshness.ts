@@ -23,6 +23,7 @@ import {
   updateHeuristicScores,
   updatePreferenceMemoryFromInteractions,
 } from '#lib/server/preferences.ts';
+import { reconcileRejectionTraining } from '#lib/server/interaction-training.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { finishLocalRankingPass } from '#lib/server/local-ranking-refresh.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -483,6 +484,7 @@ export function refreshRankingAfterFeedback(input: {
     const { changedFeatureKeys, deltasByItem } =
       updatePreferenceMemoryFromInteractions(
         articleIds.map((articleId) => ({ articleId, type: input.type })),
+        now,
       );
     for (const featureKey of changedFeatureKeys) {
       learnedFeatures.add(featureKey);
@@ -516,6 +518,18 @@ export function refreshRankingAfterFeedback(input: {
           `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
            VALUES ${valuesSql}`,
         ).run(...params);
+      }
+    }
+    // A story can still be saved or marked read from recovery. Resolve
+    // competing signals before the cohort sees the new preference weights.
+    if (
+      input.type === 'thumbs_down' ||
+      input.type === 'save' ||
+      input.type === 'hide' ||
+      input.type === 'read'
+    ) {
+      for (const key of reconcileRejectionTraining(articleIds)) {
+        learnedFeatures.add(key);
       }
     }
     return advanceRankingFeedbackRevision(now);

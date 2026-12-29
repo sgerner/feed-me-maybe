@@ -8,7 +8,12 @@ import {
   vi,
 } from 'vitest';
 import type { ReaderQueue } from '#lib/reader-queue.ts';
-import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+import {
+  createTestDb,
+  insertTestFeed,
+  insertTestArticle,
+  type TestDbHandle,
+} from '#lib/server/db/test-db.ts';
 
 describe('ranking recency boost for undated articles', () => {
   let testDb: TestDbHandle;
@@ -23,6 +28,31 @@ describe('ranking recency boost for undated articles', () => {
 
   afterAll(() => {
     testDb.cleanup();
+  });
+
+  it('only awards freshness to plausible publication dates at the ranking snapshot', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { rankingScoreExpression } = await import('./ranking');
+    const now = 1_750_000_000_000;
+    const day = 86_400_000;
+    const score = getDb().prepare(`
+      SELECT ${rankingScoreExpression('a', now + 999)} AS score
+        FROM (SELECT 0 AS combined_score, 50 AS heuristic_score,
+          ? AS published_at, ? AS fetched_at) a
+    `);
+    const results = [
+      [now + 300_000, now, 58],
+      [now + 300_001, now - 45 * day, 49],
+      [now + 900 * day, now - 900 * day, 40],
+      [null, now, 50],
+      [null, now - 90 * day, 48],
+      [now - day, now, 58 - 1 / 45],
+      [now - day - 1, now, 54 - (day + 1) / day / 45],
+    ] as const;
+    for (const [published, fetched, expected] of results) {
+      const row = score.get(published, fetched) as { score: number };
+      expect(row.score).toBeCloseTo(expected, 9);
+    }
   });
 
   it('gives zero recency boost when published_at is null so fresh dated stories outrank undated archives', async () => {
@@ -93,6 +123,228 @@ describe('ranking recency boost for undated articles', () => {
       'fresh-dated',
       'undated-archive',
     ]);
+  });
+
+  function seedSyndicatedNews() {
+    const db = testDb.db;
+    const now = Date.now() - 10_000;
+    for (const id of ['paper', 'wire', 'peer']) insertTestFeed(db, { id, now });
+    for (const [id, feedId, score] of [
+      ['original', 'paper', 96],
+      ['syndicated', 'wire', 95],
+      ['exclusive', 'wire', 90],
+      ['other', 'peer', 89],
+      ['follow-up', 'wire', 88],
+    ] as const) {
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: id,
+        now,
+        heuristicScore: score,
+        externalUrl:
+          id === 'syndicated'
+            ? 'https://example.com/original?utm_source=wire'
+            : '',
+      });
+    }
+    return db;
+  }
+
+  it('charges a feed slot only for a displayed story across pages, live updates and reader navigation', async () => {
+    const db = seedSyndicatedNews();
+    const {
+      queryGlobalArticlePage,
+      queryGlobalArticleRankingByIds,
+      buildGlobalStreamFilter,
+    } = await import('./ranking');
+    const { resolveStreamNeighbors } = await import('./reader-neighbors');
+    const expected = ['original', 'exclusive', 'other', 'follow-up'];
+    const page = queryGlobalArticlePage<{
+      id: string;
+      clusterMembers?: Array<{ id: string }>;
+    }>(db, { limit: 2 });
+    expect(page.articles.map((a) => a.id)).toEqual(expected.slice(0, 2));
+    expect(page.articles[0]?.clusterMembers?.map((a) => a.id)).toEqual([
+      'syndicated',
+    ]);
+    expect(
+      queryGlobalArticlePage<{ id: string }>(db, {
+        limit: 2,
+        cursor: page.nextCursor!,
+      }).articles.map((a) => a.id),
+    ).toEqual(expected.slice(2));
+
+    const filter = buildGlobalStreamFilter();
+    const updated = queryGlobalArticleRankingByIds(
+      db,
+      filter.whereClause,
+      filter.params,
+      ['other', 'exclusive'],
+    ) as { id: string }[];
+    expect(updated.map((a) => a.id)).toEqual(['exclusive', 'other']);
+    const copies = queryGlobalArticleRankingByIds(
+      db,
+      filter.whereClause,
+      filter.params,
+      ['syndicated', 'exclusive', 'original'],
+    ) as { id: string }[];
+    expect(copies.map((a) => a.id)).toEqual([
+      'original',
+      'syndicated',
+      'exclusive',
+    ]);
+    for (const [i, id] of expected.entries()) {
+      const feed_id =
+        id === 'original' ? 'paper' : id === 'other' ? 'peer' : 'wire';
+      expect(
+        resolveStreamNeighbors(db, { id, feed_id }, '/?sort=ranked').neighbors,
+      ).toEqual({
+        previous: expected[i - 1] ?? null,
+        next: expected[i + 1] ?? null,
+      });
+    }
+  });
+
+  it.each([true, false])(
+    'navigates from a secondary copy at the listed story position with hide-on-open %s',
+    async (hide) => {
+      const db = seedSyndicatedNews();
+      const { resolveStreamNeighbors } = await import('./reader-neighbors');
+      const { applyArticleState } = await import('./article-state');
+      db.prepare(
+        "UPDATE articles SET heuristic_score = 65 WHERE id = 'syndicated'",
+      ).run();
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', ?, ?)",
+      ).run(String(hide), Date.now());
+      const neighbors = () =>
+        resolveStreamNeighbors(
+          db,
+          { id: 'syndicated', feed_id: 'wire' },
+          '/?sort=ranked',
+        ).neighbors;
+      const initial = neighbors();
+      applyArticleState({ action: 'open', articleIds: ['syndicated'] });
+      const after = neighbors();
+      expect([initial, after]).toEqual([
+        { previous: null, next: 'exclusive' },
+        { previous: null, next: 'exclusive' },
+      ]);
+    },
+  );
+
+  it('does not repeat a read leader on an unread continuation with a legacy score cursor', async () => {
+    const db = seedSyndicatedNews();
+    const { queryGlobalArticlePage, decodeArticleCursor } =
+      await import('./ranking');
+    const { applyArticleState } = await import('./article-state');
+    const first = queryGlobalArticlePage<{ id: string }>(db, {
+      limit: 1,
+      unreadOnly: true,
+    });
+    const cursor = decodeArticleCursor(first.nextCursor!, 'ranked');
+    delete cursor.shId;
+    applyArticleState({ action: 'read', articleIds: ['original'] });
+    db.prepare(
+      "UPDATE articles SET heuristic_score = 40, combined_score = 0 WHERE id = 'original'",
+    ).run();
+    const next = queryGlobalArticlePage<{ id: string }>(db, {
+      limit: 10,
+      unreadOnly: true,
+      cursor,
+    });
+    // The legacy cursor has no score history, so later feedback can still
+    // reorder the rest of the list.
+    expect(next.articles.map((a) => a.id).sort()).toEqual([
+      'exclusive',
+      'follow-up',
+      'other',
+    ]);
+  });
+
+  it('keeps ineligible targeted IDs out of canonical scoring work', async () => {
+    const db = seedSyndicatedNews();
+    const { queryGlobalArticleRankingByIds, buildGlobalStreamFilter } =
+      await import('./ranking');
+    const { resolveCanonicalStoryUrl } = await import('./source-url');
+    const { registerDbFunctions } = await import('./db');
+    const outside = insertTestFeed(db, { category: 'Private' });
+    db.prepare("UPDATE feeds SET category = 'Tech' WHERE id != ?").run(outside);
+    insertTestArticle(db, { feedId: outside, id: 'low', heuristicScore: 1 });
+    const filter = buildGlobalStreamFilter({ category: 'Tech' });
+    const canonical = vi.fn((url: string, externalUrl: string) =>
+      resolveCanonicalStoryUrl({ url, external_url: externalUrl }),
+    );
+    db.function('canonical_story_url', { deterministic: true }, canonical);
+    try {
+      const rows = queryGlobalArticleRankingByIds(
+        db,
+        filter.whereClause,
+        filter.params,
+        ['original', 'syndicated', 'low'],
+      ) as { id: string }[];
+      expect(rows.map((row) => row.id)).toEqual(['original', 'syndicated']);
+      expect(canonical).toHaveBeenCalledTimes(2);
+    } finally {
+      registerDbFunctions(db);
+    }
+  });
+
+  it('filters newly snoozed alternate links out of a retained story', async () => {
+    const db = seedSyndicatedNews();
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const { applyArticleState } = await import('./article-state');
+    const feedId = insertTestFeed(db);
+    insertTestArticle(db, {
+      id: 'lead',
+      feedId,
+      heuristicScore: 100,
+      now: Date.now() - 5_000,
+    });
+    const first = queryGlobalArticlePage<{ id: string }>(db, { limit: 1 });
+    expect(first.articles[0]?.id).toBe('lead');
+    applyArticleState({
+      action: 'snooze',
+      articleIds: ['syndicated'],
+      snoozedUntil: Date.now() + 3_600_000,
+    });
+    const more = queryGlobalArticlePage<{
+      id: string;
+      clusterMembers?: unknown[];
+    }>(db, { limit: 10, cursor: first.nextCursor! });
+    expect(more.articles.map((a) => a.id)).toEqual([
+      'original',
+      'exclusive',
+      'other',
+      'follow-up',
+    ]);
+    expect(more.articles[0]?.clusterMembers).toBeUndefined();
+  });
+
+  it('does not repeat a story through a second feed after its page-one lead is snoozed', async () => {
+    const db = seedSyndicatedNews();
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const { applyArticleState } = await import('./article-state');
+    const first = queryGlobalArticlePage<{ id: string }>(db, { limit: 1 });
+    expect(first.articles[0]?.id).toBe('original');
+    applyArticleState({
+      action: 'snooze',
+      articleIds: ['original'],
+      snoozedUntil: Date.now() + 3_600_000,
+    });
+    const next = queryGlobalArticlePage<{ id: string }>(db, {
+      limit: 10,
+      cursor: first.nextCursor!,
+    });
+    expect(next.articles.map((a) => a.id)).toEqual([
+      'exclusive',
+      'other',
+      'follow-up',
+    ]);
+    // A fresh snapshot still has access to the other source.
+    const fresh = queryGlobalArticlePage<{ id: string }>(db, { limit: 1 });
+    expect(fresh.articles[0]?.id).toBe('syndicated');
   });
 
   it('keeps feed diversity ranking aligned across global lists, live ID batches, inbox loader, and offline snapshots', async () => {

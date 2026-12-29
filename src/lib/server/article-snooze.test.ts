@@ -227,6 +227,80 @@ describe('per-article preset snooze (articles.snoozed_until)', () => {
     expect(restoredSnoozeRow.snoozed_until).toBe(futureTs);
   });
 
+  it('keeps snoozed stories available at expiry despite matching negative feedback', async () => {
+    const { applyArticleState } = await import('./article-state');
+    const {
+      applyPreferenceModelToArticle,
+      applyPreferenceModelToArticles,
+      reconcileAutoHiddenArticlesWithDetails,
+      reconcileFeedArticlesPreferences,
+    } = await import('./preferences');
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const db = testDb.db;
+    const feedId = insertTestFeed(db, {});
+    const add = (title: string) => insertTestArticle(db, { feedId, title });
+    const target = add('In memoriam');
+    const control = add('Obituary: Designer');
+    const until = Date.now() + 86_400_000;
+    const snooze = (articleId: string) =>
+      applyArticleState({
+        articleIds: [articleId],
+        action: 'snooze',
+        snoozedUntil: until,
+      });
+    snooze(target);
+    applyArticleState({
+      articleIds: ['Author', 'Artist', 'Researcher'].map((name) =>
+        add('Obituary: ' + name),
+      ),
+      action: 'reject',
+    });
+
+    const readState = db.prepare(
+      'SELECT hidden, heuristic_score FROM articles WHERE id = ?',
+    );
+    expect(readState.get(control)).toEqual({ hidden: 1, heuristic_score: 25 });
+    expect(readState.get(target)).toEqual({ hidden: 0, heuristic_score: 25 });
+    applyPreferenceModelToArticle(target, { now: until - 1 });
+    expect(
+      applyPreferenceModelToArticles([target], {
+        now: until - 1,
+        skipHeuristicUpdate: true,
+      }),
+    ).toEqual(new Set());
+    expect(
+      reconcileFeedArticlesPreferences([feedId], { now: until - 1 }).hiddenIds,
+    ).toEqual(new Set());
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM user_interactions WHERE article_id = ? AND interaction_type = 'hide'",
+        )
+        .get(target),
+    ).toBeUndefined();
+
+    // An existing model hide can also be retracted while the story is snoozed.
+    snooze(control);
+    expect(
+      reconcileAutoHiddenArticlesWithDetails({ now: until - 1 })
+        .unhiddenArticleIds,
+    ).toEqual([control]);
+    const visible = (snapshotAt: number) =>
+      queryGlobalArticlePage<{ id: string }>(db, {
+        snapshotAt,
+        limit: 10,
+      }).articles.map((row) => row.id);
+    expect(visible(until - 1)).toEqual([]);
+    expect(visible(until)).toEqual(expect.arrayContaining([target, control]));
+
+    // Snoozing does not permanently opt out of future model decisions.
+    applyPreferenceModelToArticle(target, { now: until });
+    expect(readState.get(target)).toMatchObject({ hidden: 1 });
+    expect(applyPreferenceModelToArticles([control], { now: until })).toEqual(
+      new Set([control]),
+    );
+  });
+
   it('hides snoozed articles from / and /inbox, keeps /saved and /articles/[id] accessible, resurfaces on expiry, and sorts /snoozed', async () => {
     const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
     const { load: loadSaved } =
@@ -460,7 +534,8 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 260, name: 'feed_default_sort' },
         { version: 261, name: 'feed_url_rewrite_rules' },
         { version: 262, name: 'active_preference_hide_index' },
-        { version: 263, name: 'feed_webhook_ingest_tokens' },
+        { version: 263, name: 'preference_evidence_mass' },
+        { version: 264, name: 'feed_webhook_ingest_tokens' },
       ]);
       expect(readCoveringIndexState(firstConn)).toEqual([
         'idx_articles_feed_stats',
@@ -542,7 +617,8 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 260, name: 'feed_default_sort' },
         { version: 261, name: 'feed_url_rewrite_rules' },
         { version: 262, name: 'active_preference_hide_index' },
-        { version: 263, name: 'feed_webhook_ingest_tokens' },
+        { version: 263, name: 'preference_evidence_mass' },
+        { version: 264, name: 'feed_webhook_ingest_tokens' },
       ]);
       expect(readCoveringIndexState(secondConn)).toEqual([
         'idx_articles_feed_stats',

@@ -6973,6 +6973,22 @@ describe('offline PWA contract', () => {
             offline_rank_score: 99,
           },
           {
+            id: 'undated',
+            title: 'Undated Archive',
+            published_at: null,
+            fetched_at: now,
+            combined_score: 49,
+            offline_rank_score: null,
+          },
+          {
+            id: 'future',
+            title: 'Future Date',
+            published_at: now + DAY_MS,
+            fetched_at: now - 90 * DAY_MS,
+            combined_score: 50,
+            offline_rank_score: null,
+          },
+          {
             id: 'unread-6d-boosted',
             title: 'Unread 6-Day Boosted',
             read: false,
@@ -7022,6 +7038,8 @@ describe('offline PWA contract', () => {
         'unread-6d-boosted',
         'unread-10d-unboosted',
         'unread-900d-capped-decay',
+        'undated',
+        'future',
         'unread-20d-below-capped',
         'read-high-score',
       ]);
