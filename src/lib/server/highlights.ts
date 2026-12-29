@@ -5,7 +5,7 @@ import {
   type UserTagSummary,
 } from '#lib/article-tags.ts';
 import { getArticleTagsMap } from '#lib/server/article-tags.ts';
-import { getDb } from '#lib/server/db/index.ts';
+import { getDb, isCurrentDb } from '#lib/server/db/index.ts';
 import { advanceReadingProgressRevision } from '#lib/server/local-ranking-refresh.ts';
 import { scheduleReadingDepthRefresh } from '#lib/server/poller.ts';
 import { highlightDepthChanged } from '#lib/server/reading-interests.ts';
@@ -146,7 +146,7 @@ function writeHighlight(
       return true;
     })
     .immediate();
-  if (changed && !db.inTransaction && db === getDb())
+  if (changed && !db.inTransaction && isCurrentDb(db))
     scheduleReadingDepthRefresh();
 }
 

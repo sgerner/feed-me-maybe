@@ -55,6 +55,11 @@ export function registerDbFunctions(database: Database.Database): void {
   );
 }
 
+/** Check identity without opening a database for an isolated caller. */
+export function isCurrentDb(connection: Database.Database): boolean {
+  return db === connection;
+}
+
 export function getDb(): Database.Database {
   if (db) return db;
   const dbPath = readPrivateEnv('DATABASE_URL') || './data/feed-me-maybe.db';

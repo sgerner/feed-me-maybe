@@ -5,6 +5,19 @@ import {
   preferenceTerms,
 } from '#lib/server/preference-terms.ts';
 
+export const READING_INTEREST_MODE = 'reading_interest_mode';
+export type ReadingInterestMode = 'reading' | 'highlights' | 'off';
+
+export function getReadingInterestMode(
+  db: Database.Database,
+): ReadingInterestMode {
+  const mode = db
+    .prepare('SELECT value FROM app_settings WHERE key=?')
+    .pluck()
+    .get(READING_INTEREST_MODE);
+  return mode === 'highlights' || mode === 'off' ? mode : 'reading';
+}
+
 const DAY = 86_400_000;
 const LOOKBACK = 90 * DAY;
 const DEEP_READ_RATIO = 0.75;
@@ -206,13 +219,16 @@ type Depth = {
 
 // One covering index seek per sampled article, regardless of highlight count.
 // Notes, selected text and review activity are never part of the profile.
-const DEPTH_COLUMNS = `a.reading_progress_ratio, a.reading_checkpoint_updated_at,
+const DEPTH_COLUMNS = `a.reading_progress_ratio, a.reading_checkpoint_updated_at`;
+const LATEST_HIGHLIGHT = `
   (SELECT created_at FROM article_highlights WHERE article_id=a.id AND created_at <= ?
    ORDER BY created_at DESC LIMIT 1) AS highlighted_at`;
 
 function articleDepth(db: Database.Database, id: string, now: number) {
   return db
-    .prepare(`SELECT ${DEPTH_COLUMNS} FROM articles a WHERE a.id=?`)
+    .prepare(
+      `SELECT ${DEPTH_COLUMNS}, ${LATEST_HIGHLIGHT} FROM articles a WHERE a.id=?`,
+    )
     .get(now, id) as Depth;
 }
 
@@ -244,7 +260,12 @@ export function highlightDepthChanged(
   createdAt: number,
   now: number,
 ): boolean {
-  if (createdAt > now || createdAt < now - LOOKBACK) return false;
+  if (
+    createdAt > now ||
+    createdAt < now - LOOKBACK ||
+    getReadingInterestMode(db) !== 'highlights'
+  )
+    return false;
   const open = activeOpen(db, id, now);
   return (
     !!open &&
@@ -286,12 +307,15 @@ export function readingDepthChanged(
   )
     return false;
 
+  const mode = getReadingInterestMode(db);
+  if (mode === 'off') return false;
   const open = activeOpen(db, id, now);
   if (
     !open ||
     (wasDeep && previousAt >= open.at) === (isDeep && next.updatedAt >= open.at)
   )
     return false;
+  if (mode !== 'highlights') return true;
   const { highlighted_at } = articleDepth(db, id, now);
   return highlighted_at == null || highlighted_at < open.at;
 }
@@ -302,6 +326,7 @@ export function nextReadingInterestExpiry(
   now: number,
   decayAt = Infinity,
 ): number | null {
+  if (getReadingInterestMode(db) === 'off') return null;
   const choices = [...storyChoices(db, now, recentChoices(db, now)).values()];
   const positives = choices.filter((c) => c.value > 0).length;
   if (positives >= 3)
@@ -469,6 +494,8 @@ function readInterests(
   db: Database.Database,
   now: number,
 ): ReadingInterests | null {
+  const mode = getReadingInterestMode(db);
+  if (mode === 'off') return null;
   const choices = recentChoices(db, now);
   if ([...choices.values()].filter((c) => c.value > 0).length < 3) return null;
   const chosenStories = storyChoices(db, now, choices);
@@ -490,7 +517,8 @@ function readInterests(
       UNION SELECT value FROM json_each(?)
     )
     SELECT a.id, substr(a.title, 1, 4096) AS title, substr(a.summary, 1, 600) AS summary,
-           a.categories, a.story_key, ${DEPTH_COLUMNS}
+           a.categories, a.story_key, ${DEPTH_COLUMNS},
+           ${mode === 'highlights' ? LATEST_HIGHLIGHT : 'NULL AS highlighted_at'}
       FROM sample CROSS JOIN articles a ON a.id = sample.id
      WHERE a.fetched_at <= ?`,
     )
@@ -500,7 +528,7 @@ function readInterests(
       last,
       MAX_ARTICLES,
       JSON.stringify([...choices.keys()]),
-      now,
+      ...(mode === 'highlights' ? [now] : []),
       now,
     ) as Sample[];
   if (!rows.length) return null;

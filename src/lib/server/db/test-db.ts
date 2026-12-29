@@ -73,6 +73,8 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
           'ai_provider_catalog_snapshot',
           'provider_cooldown_ai_process_secret_fingerprint',
           'last_history_prune_at',
+          'auto_hide_strong_dislikes',
+          'reading_interest_mode',
           'last_opml_sync_at',
           'preferred_reading_language'
         );

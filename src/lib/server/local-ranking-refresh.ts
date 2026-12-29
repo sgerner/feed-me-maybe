@@ -37,7 +37,7 @@ function parsePass(raw: unknown): Pass | null {
   }
 }
 
-/** A change in reading depth affects only local scores. Never invalidate a provider job. */
+/** Changes to recent reading signals affect only local scores. Never invalidate a provider job. */
 export function advanceReadingProgressRevision(
   db: Database.Database,
   now: number,
@@ -55,7 +55,7 @@ function generation(db: Database.Database, revision: number): string {
     .get(PROGRESS);
   // Include the local scoring version so old libraries converge through
   // the usual bounded pass without invalidating provider scores.
-  return [5, revision, progress ?? 0].join('/');
+  return [4, revision, progress ?? 0].join('/');
 }
 
 function persist(db: Database.Database, state: Pass, now: number) {

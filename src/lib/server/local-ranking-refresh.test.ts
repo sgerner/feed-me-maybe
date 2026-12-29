@@ -10,6 +10,7 @@ import {
 import { registerDbFunctions } from './db';
 import { applyArticleState, undoArticleState } from './article-state';
 import { calculateHeuristicScore } from './preferences';
+import { applySettingsMutation } from './settings';
 import { refreshLocalRankingBatch } from './local-ranking-refresh';
 import {
   getRankingFeedbackRevision,
@@ -107,7 +108,7 @@ it('refreshes a completed pass once after a local scoring change without revisin
     .prepare(
       `INSERT INTO app_settings(key,value,updated_at) VALUES ('local_ranking_pass',?,?)`,
     )
-    .run(JSON.stringify({ generation: '4/4/0', reviewAt: now + day }), now);
+    .run(JSON.stringify({ generation: '3/4/0', reviewAt: now + day }), now);
   handle.db
     .prepare("UPDATE articles SET heuristic_score=77 WHERE id='story0000'")
     .run();
@@ -335,7 +336,72 @@ function readingSample() {
   }
 }
 
+it('applies highlight timing only by choice and can disable recent interests without losing opens', () => {
+  const { db } = handle;
+  readingSample();
+  const choose = (value: string) =>
+    applySettingsMutation('reading_interest_mode', value);
+  refreshLocalRankingBatch();
+  const openScore = stored('target');
+  expect(openScore).toBeGreaterThan(50);
+  const first = createArticleHighlight('one', { quoteText: 'Private study' });
+  expect(calculateHeuristicScore('target')).toBe(openScore);
+  expect(refreshLocalRankingBatch().scanned).toBe(0);
+  expect(choose('highlights').success).toBe(true);
+  expect(refreshLocalRankingBatch().scored).toBe(16);
+  const deep = stored('target');
+  expect(deep).toBeGreaterThan(openScore);
+  expect(choose('highlights').success).toBe(true);
+  expect(refreshLocalRankingBatch().scanned).toBe(0);
+  expect(choose('off').success).toBe(true);
+  expect(refreshLocalRankingBatch().scored).toBe(16);
+  expect(stored('target')).toBe(50);
+  saveReadingCheckpoint('one', { ratio: 0.8 });
+  deleteArticleHighlight('one', first.id);
+  expect(refreshLocalRankingBatch().scanned).toBe(0);
+  expect(refreshLocalRankingBatch(now + 8 * day).scanned).toBe(0);
+  expect(choose('reading').success).toBe(true);
+  expect(refreshLocalRankingBatch().scored).toBe(16);
+  expect(stored('target')).toBe(deep);
+  expect(getRankingFeedbackRevision()).toBe(0);
+  expect(
+    db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
+  ).toBe(0);
+  expect(
+    db
+      .prepare(
+        "SELECT COUNT(*) FROM user_interactions WHERE interaction_type='open'",
+      )
+      .pluck()
+      .get(),
+  ).toBe(3);
+});
+
+it('removes the local bonus from early rows when it is switched off mid-pass', () => {
+  readingSample();
+  items('older', 65, 2 * day);
+  expect(refreshLocalRankingBatch().pending).toBe(true);
+  expect(stored('target')).toBeGreaterThan(50);
+  expect(applySettingsMutation('reading_interest_mode', 'off').success).toBe(
+    true,
+  );
+  expect(refreshLocalRankingBatch().pending).toBe(true);
+  expect(refreshLocalRankingBatch().pending).toBe(true);
+  expect(refreshLocalRankingBatch().pending).toBe(false);
+  expect(stored('target')).toBe(50);
+  expect(refreshLocalRankingBatch().scanned).toBe(0);
+});
+
+function useHighlights() {
+  handle.db
+    .prepare(
+      "INSERT INTO app_settings(key,value,updated_at) VALUES ('reading_interest_mode','highlights',?)",
+    )
+    .run(now);
+}
+
 it('refreshes local scores on the first and last qualifying highlights only', () => {
+  useHighlights();
   const { db } = handle;
   readingSample();
   refreshLocalRankingBatch();
@@ -380,6 +446,7 @@ it('refreshes local scores on the first and last qualifying highlights only', ()
 });
 
 it('only wakes the live poller after a committed change in depth', async () => {
+  useHighlights();
   const { db } = handle;
   readingSample();
   refreshLocalRankingBatch();
@@ -412,6 +479,7 @@ it('only wakes the live poller after a committed change in depth', async () => {
 });
 
 it('rolls back a highlight if its local score revision fails', () => {
+  useHighlights();
   const { db } = handle;
   readingSample();
   db.exec(`CREATE TEMP TRIGGER fail_depth BEFORE INSERT ON app_settings
@@ -452,6 +520,7 @@ it('notices a deep checkpoint that first qualifies after reopening', () => {
 });
 
 it('keeps checkpoints and weekly decay idle below three distinct positive stories', () => {
+  useHighlights();
   readingSample();
   handle.db
     .prepare(
@@ -469,6 +538,7 @@ it('keeps checkpoints and weekly decay idle below three distinct positive storie
 it.each(['save', 'thumbs_down', 'hide', 'open'])(
   'ignores checkpoints and expiry of a copy superseded by a newer %s',
   (type) => {
+    useHighlights();
     readingSample();
     insertTestArticle(handle.db, {
       id: 'copy',
@@ -607,6 +677,7 @@ it('honors a completed global rebuild and does not rescan reset training on the 
   expect(refreshLocalRankingBatch(now + 100 * day).scanned).toBe(0);
 });
 it('ignores depth on withdrawn, reset, forgotten, dismissed, superseded and expired choices', () => {
+  useHighlights();
   const { db } = handle;
   items('old', 10);
   const add =

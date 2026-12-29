@@ -587,6 +587,11 @@ describe('reader-specific interest relative to subscription volume', () => {
   });
 
   it('bounds history and background sampling to indexed queries and drops snapshots after rollback', () => {
+    library.db
+      .prepare(
+        "INSERT INTO app_settings(key,value,updated_at) VALUES ('reading_interest_mode','highlights',?)",
+      )
+      .run(now);
     const db = library.db;
     for (const id of ['a', 'b', 'c']) log(id);
     const prepare = db.prepare.bind(db);
@@ -710,6 +715,11 @@ describe('reader-specific interest relative to subscription volume', () => {
   });
 
   it('uses only a present highlight from the selected open through now, even when review is muted', () => {
+    library.db
+      .prepare(
+        "INSERT INTO app_settings(key,value,updated_at) VALUES ('reading_interest_mode','highlights',?)",
+      )
+      .run(now);
     const { db } = library;
     for (const id of ['a', 'b', 'c']) log(id);
     const before = score('telescope');
