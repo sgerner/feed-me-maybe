@@ -2093,6 +2093,80 @@ describe('synchronous feed resume reconciliation', () => {
     expect(skippedResetStatus).toBe('pending');
   });
 
+  it('uses the successful score time after failed retries when resuming', async () => {
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const db = testDb.db;
+    const t0 = Date.now() - 30_000;
+    const feedbackAt = t0 + 10_000;
+    db.prepare(
+      "DELETE FROM app_settings WHERE key = 'ranking_feedback_revision'",
+    ).run();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('resume-time', 'https://resume-time.example/rss', 'Resume', 1, ?, ?)`,
+    ).run(t0, t0);
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, jev_score, jev_processed_at, ranking_refreshed_at, jev_error, fetched_at, created_at, updated_at)
+       VALUES (?, 'resume-time', ?, ?, 0.8, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const [id, processed, refreshed, error] of [
+      ['stale-retry', feedbackAt + 1_000, t0, 'provider failed'],
+      [
+        'fresh-retry',
+        feedbackAt + 2_000,
+        feedbackAt + 1_000,
+        'provider failed',
+      ],
+      ['legacy-failed', feedbackAt + 1_000, null, 'provider failed'],
+      ['legacy-cleared-error', feedbackAt + 1_000, null, ''],
+    ] as const) {
+      insertArticle.run(
+        id,
+        `https://resume-time.example/${id}`,
+        id,
+        processed,
+        refreshed,
+        error,
+        t0,
+        t0,
+        t0,
+      );
+    }
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('resume-feedback', 'fresh-retry', 'thumbs_up', ?, '{}')`,
+    ).run(feedbackAt);
+
+    const result = reconcileResumedFeeds(['resume-time'], {
+      db,
+      now: feedbackAt + 3_000,
+      enqueueFetch: false,
+    });
+    expect(result.staleScoresCleared).toBe(3);
+    const scores = db
+      .prepare('SELECT id, jev_score FROM articles ORDER BY id')
+      .all();
+    expect(scores).toEqual([
+      { id: 'fresh-retry', jev_score: 0.8 },
+      { id: 'legacy-cleared-error', jev_score: null },
+      { id: 'legacy-failed', jev_score: null },
+      { id: 'stale-retry', jev_score: null },
+    ]);
+    expect(
+      db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id',
+        )
+        .all(),
+    ).toEqual([
+      { article_id: 'legacy-cleared-error' },
+      { article_id: 'legacy-failed' },
+      { article_id: 'stale-retry' },
+    ]);
+  });
+
   it('recomputes AI fallback combined_score on stale-score clear, guards tie lookups, and forwards explicit db handles', async () => {
     const { mkdtempSync, rmSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
