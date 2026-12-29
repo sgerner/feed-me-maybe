@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { getDb } from '#lib/server/db/index.ts';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { encodeArticleCursor } from '#lib/server/ranking.ts';
@@ -133,6 +141,42 @@ describe('GET /api/articles delta reconciliation and stateIds sync', () => {
       url,
     } as unknown as Parameters<typeof GET>[0]);
   }
+
+  it.each(['', '&feedId=feed-1'])(
+    'uses the live freshness boundary for requested IDs even with an older page snapshot %s',
+    async (scope) => {
+      const at = Date.now() - 3_600_000;
+      const db = getDb();
+      const set = db.prepare(
+        "UPDATE articles SET feed_id='feed-1', published_at=?, combined_score=? WHERE id=?",
+      );
+      set.run(at - 86_400_000, 70, 'post-1');
+      set.run(at - 60_000, 68, 'post-2');
+      const query = '?sort=ranked&unread=1&snapshotAt=' + at + scope;
+      const requested = '&id=post-2&id=post-1';
+      const ids = async (params: string) => {
+        const page = await (await callGet(params)).json();
+        return page.articles.map((a: { id: string }) => a.id);
+      };
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(at);
+      try {
+        expect(await ids(query)).toEqual(['post-1', 'post-2']);
+        expect(await ids(query + requested)).toEqual(['post-1', 'post-2']);
+        db.prepare("UPDATE articles SET fetched_at=? WHERE id='post-2'").run(
+          at + 1,
+        );
+        clock.mockReturnValue(at + 3_600_000);
+        expect(await ids(query)).toEqual(['post-1']);
+        expect(await ids(query + requested)).toEqual(['post-2', 'post-1']);
+        db.prepare("UPDATE articles SET snoozed_until=? WHERE id='post-1'").run(
+          at + 7_200_000,
+        );
+        expect(await ids(query + requested)).toEqual(['post-2']);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   it.each(['excludeIds=post-1', 'offset=1'])(
     'keeps the ranked feed cutoff with %s',

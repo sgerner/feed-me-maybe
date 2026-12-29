@@ -85,6 +85,10 @@ function resolveReferenceTimeExpression(referenceTimeMs?: number): string {
   return "strftime('%s', 'now') * 1000";
 }
 
+const MAX_RECENT_BOOST = 8;
+const FEED_PENALTY = 2.5;
+const MAX_FEED_PENALTY = 15;
+
 export function rankingScoreExpression(
   alias = 'a',
   referenceTimeMs?: number,
@@ -99,7 +103,7 @@ export function rankingScoreExpression(
   const ageDays = `MAX(0.0, (${nowExpr} - (${timestamp})) / 86400000.0)`;
   const recentBoost = `CASE
     WHEN ${undated} THEN 0
-    WHEN ${alias}.published_at >= ${nowExpr} - 86400000 THEN 8
+    WHEN ${alias}.published_at >= ${nowExpr} - 86400000 THEN ${MAX_RECENT_BOOST}
     WHEN ${alias}.published_at >= ${nowExpr} - 259200000 THEN 4
     WHEN ${alias}.published_at >= ${nowExpr} - 604800000 THEN 2
     ELSE 0
@@ -119,7 +123,7 @@ export function chronologicalOrderByClause(
 
 export function diversifiedScoreExpression(alias?: string): string {
   const prefix = alias ? `${alias}.` : '';
-  return `(${prefix}rank_score - MIN((${prefix}feed_rank - 1) * 2.5, 15))`;
+  return `(${prefix}rank_score - MIN((${prefix}feed_rank - 1) * ${FEED_PENALTY}, ${MAX_FEED_PENALTY}))`;
 }
 
 export function diversifiedOrderByClause(alias?: string): string {
@@ -777,6 +781,7 @@ type GlobalStreamFilterOptions = {
   includeArticleId?: string;
   anchorVisibility?: boolean;
   feedId?: string | null;
+  referenceTimeMs?: number;
   snapshotAt?: number;
   afterSnapshotAt?: number;
   excludeIds?: readonly string[];
@@ -793,7 +798,8 @@ export function buildGlobalStreamFilter(
   const f = options.feedAlias ?? 'f';
 
   const category = normalizeCategory(options.category);
-  const effectiveNow = options.snapshotAt ?? Date.now();
+  const effectiveNow =
+    options.snapshotAt ?? options.referenceTimeMs ?? Date.now();
   if (!options.feedId) {
     parts.push(`${f}.enabled = 1`);
     if (!category) {
@@ -1047,10 +1053,14 @@ export function buildRankedStoryClustersCte(
     ? `1 + COUNT(*) FILTER (WHERE a.id != ?) OVER (
          ${feedOrder} ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)`
     : `ROW_NUMBER() OVER (${feedOrder})`;
-  // Reuse the same candidate snapshot in both windows.
-  return `story_candidates AS MATERIALIZED (
-        SELECT a.id, a.feed_id, a.read, a.hidden, a.cleared_at, a.snoozed_until,
-               COALESCE(a.rejected, 0) AS rejected, a.thumbs_down,
+  // Retain visibility columns only for snapshot windows that consult them.
+  // Materialize historical scores once before the window reuses them.
+  const visibilityFields =
+    options.visibleWhere || prefix
+      ? 'a.read, a.hidden, a.cleared_at, a.snoozed_until, COALESCE(a.rejected, 0) AS rejected, a.thumbs_down,'
+      : '';
+  return `story_candidates AS ${options.scoreWatermark !== undefined ? 'MATERIALIZED' : ''} (
+        SELECT a.id, a.feed_id, a.saved, ${visibilityFields}
                ${options.partitionReadExpr ?? 'a.read'} AS rank_read,
                ${score} AS rank_score,
                ${effectiveTimestampExpression('a')} AS effective_ts,
@@ -1068,13 +1078,13 @@ export function buildRankedStoryClustersCte(
         FROM story_candidates a
       ),
       ranked_article_ids AS (
-        SELECT a.id, a.feed_id, a.rank_read, a.rank_score, a.effective_ts, a.cluster_key, a.visible,
+        SELECT a.id, a.feed_id, a.saved, a.rank_read, a.rank_score, a.effective_ts, a.cluster_key, a.visible,
                ${feedRank} AS feed_rank
         FROM clustered a
         WHERE a.cluster_rank = 1
       ),
       ranked_stories AS (
-        SELECT id, ${diversifiedScoreExpression()} AS effective_score, effective_ts, cluster_key
+        SELECT id, saved, ${diversifiedScoreExpression()} AS effective_score, effective_ts, cluster_key
         FROM ranked_article_ids
         WHERE visible
       )`;
@@ -1606,6 +1616,61 @@ export function queryGlobalArticlePage<
 }
 
 /**
+ * Score a batch of IDs in the live global stream, including alternate copies.
+ * Locate their representatives via the story index. Only earlier leaders in
+ * the same feed and read partition can change each representative's penalty.
+ * Keep eligibility inline so SQLite can seek by ID, story and feed separately.
+ * Use an indexed upper bound on freshness with slack for floating-point
+ * rounding. No additional predecessor can matter after the penalty caps.
+ */
+export function buildRequestedStoryScoresCte(
+  whereClause: string,
+  referenceTimeMs: number,
+): string {
+  return `requested_ids AS (SELECT value AS id FROM json_each(?)),
+    eligible AS NOT MATERIALIZED (
+      SELECT a.id, a.feed_id, a.read, a.story_key,
+             ${effectiveScoreExpression('a')} AS base_score,
+             ${rankingScoreExpression('a', referenceTimeMs)} AS rank_score,
+             ${effectiveTimestampExpression('a')} AS effective_ts
+        FROM articles a JOIN feeds f ON f.id = a.feed_id
+       WHERE ${whereClause}
+    ),
+    requested_copies AS MATERIALIZED (
+      SELECT e.*,
+             ROW_NUMBER() OVER (
+               PARTITION BY e.story_key ORDER BY e.rank_score DESC, e.effective_ts DESC, e.id DESC
+             ) AS cluster_rank
+      FROM eligible e
+      WHERE e.story_key IN (
+        SELECT story_key FROM eligible WHERE id IN (SELECT id FROM requested_ids)
+      )
+    ),
+    ranked_article_ids AS MATERIALIZED (
+      SELECT leader.*,
+             1 + (SELECT COUNT(*) FROM (
+               SELECT 1 FROM eligible e
+               WHERE e.feed_id = leader.feed_id AND e.read = leader.read
+                 AND e.base_score >= leader.rank_score - ${MAX_RECENT_BOOST} - 0.000001
+                 AND (e.rank_score, e.effective_ts, e.id) > (leader.rank_score, leader.effective_ts, leader.id)
+                 AND NOT EXISTS (
+                   SELECT 1 FROM eligible peer
+                   WHERE peer.story_key = e.story_key AND peer.id != e.id
+                     AND (peer.rank_score, peer.effective_ts, peer.id) > (e.rank_score, e.effective_ts, e.id)
+                 )
+               LIMIT ${Math.ceil(MAX_FEED_PENALTY / FEED_PENALTY)}
+             )) AS feed_rank
+      FROM requested_copies leader WHERE leader.cluster_rank = 1
+    ),
+    requested_scores AS (
+      SELECT c.id, c.cluster_rank, p.id AS leader_id, p.effective_ts,
+             ${diversifiedScoreExpression('p')} AS effective_score
+      FROM requested_copies c JOIN ranked_article_ids p ON p.story_key = c.story_key
+      WHERE c.id IN (SELECT id FROM requested_ids)
+    )`;
+}
+
+/**
  * Read selected article IDs in their position within the full global ranking.
  * The ID filter is deliberately applied after per-feed ranks are calculated,
  * so a small live-update batch keeps the same ordering as the complete list.
@@ -1617,6 +1682,7 @@ export function queryGlobalArticleRankingByIds(
   articleIds: string[],
   sort: ArticleSort = 'ranked',
   clusterByCanonicalUrl = true,
+  referenceTimeMs = Date.now(),
 ): unknown[] {
   if (articleIds.length === 0) return [];
 
@@ -1633,32 +1699,18 @@ export function queryGlobalArticleRankingByIds(
   }
 
   if (clusterByCanonicalUrl) {
-    // A targeted refresh must return even a requested alternate copy. Order
-    // those rows at the position of the story they belong to in the stream.
-    // Lower-scoring rows cannot lead any requested story or precede one
-    // in its feed. Skip normalizing their URLs, especially for new arrivals.
-    const referenceTimeMs = Date.now();
-    const score = rankingScoreExpression('a', referenceTimeMs);
-    const cutoff = `(SELECT MIN(${score})
-                     FROM articles a JOIN feeds f ON f.id = a.feed_id
-                     WHERE (${whereClause}) AND a.id IN (${idPlaceholders}))`;
-    const contenders = `(${whereClause}) AND ${score} >= ${cutoff}`;
     const query = `
-      WITH ${buildRankedStoryClustersCte(contenders, { referenceTimeMs })}
+      WITH ${buildRequestedStoryScoresCte(whereClause, referenceTimeMs)}
       SELECT ${articleColumnsSql(db)}
-      FROM clustered c
-      JOIN ranked_stories p ON p.cluster_key = c.cluster_key
-      JOIN articles a ON a.id = c.id
+      FROM requested_scores r
+      JOIN articles a ON a.id = r.id
       JOIN feeds f ON f.id = a.feed_id
-      WHERE c.id IN (${idPlaceholders})
-      ORDER BY p.effective_score DESC, p.effective_ts DESC, p.id DESC, c.cluster_rank
+      ORDER BY r.effective_score DESC, r.effective_ts DESC, r.leader_id DESC, r.cluster_rank
     `;
-    return db
-      .prepare(query)
-      .all(...whereParams, ...whereParams, ...articleIds, ...articleIds);
+    return db.prepare(query).all(JSON.stringify(articleIds), ...whereParams);
   }
   const query = `
-    WITH ${buildFeedDiversityCte(whereClause)}
+    WITH ${buildFeedDiversityCte(whereClause, { referenceTimeMs })}
     SELECT ${articleColumnsSql(db)}
     FROM ranked_article_ids p
     JOIN articles a ON a.id = p.id

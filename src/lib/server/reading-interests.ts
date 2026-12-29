@@ -1,6 +1,5 @@
 import type Database from 'better-sqlite3';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
-import { resolveCanonicalStoryUrl } from '#lib/server/source-url.ts';
 import {
   normalizeToken,
   preferenceTerms,
@@ -64,12 +63,7 @@ function mergeChoice(prior: Choice | undefined, choice: Choice): Choice {
   };
 }
 
-type StoryRef = { id: string; url: string | null; external_url: string | null };
-
-function storyKey(row: StoryRef): string {
-  const url = resolveCanonicalStoryUrl(row);
-  return url ? 'url:' + url : 'id:' + row.id;
-}
+type StoryRef = { id: string; story_key: string };
 
 export type ReadingInterests = {
   terms: Map<string, number>;
@@ -168,13 +162,13 @@ function storyChoices(
   const chosenRows = db
     .prepare(
       `
-    SELECT a.id, a.url, a.external_url FROM json_each(?) ids
+    SELECT a.id, a.story_key FROM json_each(?) ids
     CROSS JOIN articles a ON a.id = ids.value WHERE a.fetched_at <= ?
   `,
     )
     .all(JSON.stringify([...choices.keys()]), now) as StoryRef[];
   for (const row of chosenRows) {
-    const key = storyKey(row);
+    const key = row.story_key;
     chosenStories.set(
       key,
       mergeChoice(chosenStories.get(key), choices.get(row.id)!),
@@ -425,7 +419,7 @@ function readInterests(
       UNION SELECT value FROM json_each(?)
     )
     SELECT a.id, substr(a.title, 1, 4096) AS title, substr(a.summary, 1, 600) AS summary,
-           a.categories, a.url, a.external_url, a.reading_progress_ratio, a.reading_checkpoint_updated_at
+           a.categories, a.story_key, a.reading_progress_ratio, a.reading_checkpoint_updated_at
       FROM sample CROSS JOIN articles a ON a.id = sample.id
      WHERE a.fetched_at <= ?`,
     )
@@ -443,7 +437,7 @@ function readInterests(
   // with dismissals taking precedence just as they do for a single article.
   const stories = new Map<string, Sample>();
   for (const row of rows) {
-    const key = storyKey(row);
+    const key = row.story_key;
     const previous = stories.get(key);
     const choice = choices.get(row.id);
     const prior = previous && choices.get(previous.id);
@@ -544,7 +538,7 @@ export function readingInterestAdjustment(
   for (const [term, weight] of itemTerms(item, ignoreSummary)) {
     score += (profile.terms.get(term) ?? 0) * weight;
   }
-  if (score <= 0 || profile.evidenceStories.has(storyKey(item))) return 0;
+  if (score <= 0 || profile.evidenceStories.has(item.story_key)) return 0;
   if (
     !ignoreSummary &&
     profile.reprints.size &&
