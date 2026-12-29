@@ -1,6 +1,6 @@
 import { getDb } from '#lib/server/db/index.ts';
 
-const RANKING_PROVIDERS = ['jev', 'subq'] as const;
+const RANKING_PROVIDERS = ['jev', 'subq', 'local'] as const;
 export type RankingProvider = (typeof RANKING_PROVIDERS)[number];
 
 const RANKING_PROVIDER_SETTING = 'ranking_provider';

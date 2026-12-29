@@ -22,7 +22,10 @@ import {
   getRankingProviderSnapshot,
   isRankingProvider,
 } from '#lib/server/ranking-provider.ts';
-import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
+import {
+  cancelRankingRequests,
+  isRankingProviderConfigured,
+} from '#lib/server/ai/jev.ts';
 import { clearProviderScoresAndRefreshCombinedScores } from '#lib/server/scoring.ts';
 import {
   applyPreferenceModelToArticles,
@@ -796,6 +799,15 @@ function updateRankingProvider(value: string): {
       // active. Clear it and recompute fallback combined scores in one pass so
       // old provider scores are never reused under the new selection.
       clearProviderScoresAndRefreshCombinedScores();
+      if (value === 'local') {
+        // The queue also carries unfinished local repairs. Drop completed
+        // heuristic work and let the poller finish the rest without a provider.
+        db.prepare(
+          'DELETE FROM ranking_refresh_queue WHERE heuristic_revision = requested_revision',
+        ).run();
+        db.prepare("DELETE FROM jobs WHERE type = 'jev_process'").run();
+        return true;
+      }
       db.prepare('DELETE FROM ranking_refresh_queue').run();
       db.prepare(
         "DELETE FROM jobs WHERE type = 'jev_process' AND status != 'processing'",
@@ -813,6 +825,7 @@ function updateRankingProvider(value: string): {
     .immediate();
 
   if (changed) {
+    if (value === 'local') cancelRankingRequests();
     wakePoller();
   }
 
@@ -821,9 +834,11 @@ function updateRankingProvider(value: string): {
     provider: value,
     configured: isRankingProviderConfigured(value),
     changed,
-    message: changed
-      ? 'Ranking provider updated; article scores are being recalculated'
-      : 'Ranking provider is already selected',
+    message: !changed
+      ? 'Ranking provider is already selected'
+      : value === 'local'
+        ? 'Local ranking is active. External ranking scores have been cleared.'
+        : 'Ranking provider updated. Article scores are being recalculated.',
   };
 }
 

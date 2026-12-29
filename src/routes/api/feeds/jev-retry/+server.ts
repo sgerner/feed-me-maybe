@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { getRankingProvider } from '#lib/server/ranking-provider.ts';
 import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
 import {
   MAX_MANUAL_JEV_RETRY_BATCH,
@@ -13,15 +14,18 @@ export const POST: RequestHandler = ({ locals, request }) =>
     maxLimit: MAX_MANUAL_JEV_RETRY_BATCH,
     allowFeedId: false,
     ensureInitialized: true,
-    beforeRetry: () =>
-      isRankingProviderConfigured()
-        ? null
-        : Response.json(
-            {
-              error:
-                'Configure credentials for the active ranking provider before retrying.',
-            },
-            { status: 409 },
-          ),
+    beforeRetry: () => {
+      const provider = getRankingProvider();
+      if (isRankingProviderConfigured(provider)) return null;
+      return Response.json(
+        {
+          error:
+            provider === 'local'
+              ? 'Local ranking is active. There are no external ranking jobs to retry.'
+              : 'Configure credentials for the active ranking provider before retrying.',
+        },
+        { status: 409 },
+      );
+    },
     retry: ({ limit }) => retryFailedJevJobs({ limit }),
   });

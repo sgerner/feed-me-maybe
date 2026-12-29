@@ -26,6 +26,7 @@ import {
 import { reconcileRejectionTraining } from '#lib/server/interaction-training.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { finishLocalRankingPass } from '#lib/server/local-ranking-refresh.ts';
+import { getRankingProvider } from '#lib/server/ranking-provider.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
   captureAllEffectiveScores,
@@ -276,8 +277,9 @@ export function markArticleForRankingRefresh(
   articleId: string,
   requestedRevision = getRankingFeedbackRevision(),
   now = Date.now(),
-): void {
+): boolean {
   const db = getDb();
+  if (getRankingProvider(db) === 'local') return false;
   const article = db
     .prepare(
       `SELECT a.ranking_refreshed_at
@@ -291,7 +293,7 @@ export function markArticleForRankingRefresh(
          AND COALESCE(a.thumbs_down, 0) = 0`,
     )
     .get(articleId) as { ranking_refreshed_at: number | null } | undefined;
-  if (!article) return;
+  if (!article) return false;
 
   const lastRefresh = Number(article.ranking_refreshed_at || 0);
   const notBefore = Math.max(now, lastRefresh + RANKING_REFRESH_RATE_LIMIT_MS);
@@ -303,6 +305,7 @@ export function markArticleForRankingRefresh(
        requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
        not_before = MAX(ranking_refresh_queue.not_before, excluded.not_before)`,
   ).run(articleId, requestedRevision, notBefore, now);
+  return true;
 }
 
 function refreshCohortTargets(input: {
@@ -352,7 +355,10 @@ function refreshCohortTargets(input: {
     const enabledTargetIds = getExistingIds(combinedTargets, true).filter(
       (id) => !preserveCachedRankingIds.has(id),
     );
-    if (enabledTargetIds.length) {
+    // Local scoring still runs below and wakes the background pass. Only
+    // external providers need invalidation and a durable follow-up.
+    const external = getRankingProvider(db) !== 'local';
+    if (external && enabledTargetIds.length) {
       const enabledJson = JSON.stringify(enabledTargetIds);
       db.prepare(
         `INSERT INTO ranking_refresh_queue
@@ -403,7 +409,7 @@ function refreshCohortTargets(input: {
     const activeEnabledTargetIds = enabledTargetIds.filter(
       (id) => !newlyHiddenSet.has(id),
     );
-    if (activeEnabledTargetIds.length) {
+    if (external && activeEnabledTargetIds.length) {
       db.prepare(
         `UPDATE ranking_refresh_queue SET heuristic_revision = ?
          WHERE requested_revision = ? AND article_id IN (SELECT value FROM json_each(?))`,
@@ -942,6 +948,7 @@ export function queueActiveWindowRankingRefresh(options: {
   respectRateLimit: boolean;
 }): number {
   const db = getDb();
+  if (getRankingProvider(db) === 'local') return 0;
   const activeCutoff = options.now - RECENT_ARTICLE_WINDOW_MS;
   const result = options.respectRateLimit
     ? db
@@ -1281,7 +1288,11 @@ export function refreshRankingAfterGlobalProfileMutation(
       });
 
       let extraQueuedCount = 0;
-      if (!interactionsCleared && extraUnhiddenIds.length > 0) {
+      if (
+        !interactionsCleared &&
+        extraUnhiddenIds.length > 0 &&
+        getRankingProvider(db) !== 'local'
+      ) {
         const extraRows = db
           .prepare(
             `SELECT a.id FROM articles a
