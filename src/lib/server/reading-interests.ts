@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { parseJsonTextArray } from '#lib/server/normalization.ts';
+import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { resolveCanonicalStoryUrl } from '#lib/server/source-url.ts';
 import {
   normalizeToken,
@@ -57,7 +57,20 @@ export type ReadingInterests = {
   evidence: Set<string>;
   confidence: number;
   evidenceStories: Set<string>;
+  reprints: Set<string>;
 };
+
+// Preserve word order, numbers and punctuation so a new installment or an
+// updated lead can still benefit from the reader's interest in this subject.
+function reprintKey(item: ReadingItem): string {
+  const visible = (text: string) =>
+    stripHtml(text).normalize('NFKC').toLowerCase();
+  const title = visible((item.title || '').slice(0, 4096));
+  return (
+    title &&
+    JSON.stringify([title, visible((item.summary || '').slice(0, 600))])
+  );
+}
 
 // Read a bounded slice of the manual feedback index. A story contributes
 // at most one label. Bulk read, passive visibility and automatic actions
@@ -381,6 +394,7 @@ function readInterests(
   let selections = 0;
   let positiveCount = 0;
   const evidence = new Set<string>();
+  const reprints = new Set<string>();
   for (const row of storyRows) {
     const choice = choices.get(row.id);
     let value = 0;
@@ -399,13 +413,23 @@ function readInterests(
         selections += Math.min(1, value);
       }
     }
+    let distinctWords = 0;
+    let remember = value > 0;
     for (const [term, weight] of itemTerms(row)) {
+      if (!term.startsWith('topic:')) distinctWords++;
       const count = counts.get(term) || { df: 0, background: 0, selected: 0 };
       count.df++;
       count.background += weight;
       if (choice && choice.at > (cutoffs.get(term)?.archived_at ?? -Infinity))
         count.selected += value * weight;
+      else remember = false;
       counts.set(term, count);
+    }
+    // Avoid treating short recurring headings as copies. Categories can
+    // differ between feeds and do not make a headline more distinctive.
+    if (remember && distinctWords >= 5) {
+      const key = reprintKey(row);
+      if (key) reprints.add(key);
     }
   }
   if (positiveCount < 3) return null;
@@ -426,6 +450,7 @@ function readInterests(
     terms,
     evidence,
     evidenceStories: new Set(chosenStories.keys()),
+    reprints,
     confidence: Math.min(1, selections / 5),
   };
 }
@@ -442,7 +467,13 @@ export function readingInterestAdjustment(
   for (const [term, weight] of itemTerms(item, ignoreSummary)) {
     score += (profile.terms.get(term) ?? 0) * weight;
   }
-  if (score > 0 && profile.evidenceStories.has(storyKey(item))) return 0;
+  if (score <= 0 || profile.evidenceStories.has(storyKey(item))) return 0;
+  if (
+    !ignoreSummary &&
+    profile.reprints.size &&
+    profile.reprints.has(reprintKey(item))
+  )
+    return 0;
   // Quantize to hundredths so tiny age changes don't churn score history.
   return Math.round(Math.min(6, 3 * profile.confidence * score) * 100) / 100;
 }
