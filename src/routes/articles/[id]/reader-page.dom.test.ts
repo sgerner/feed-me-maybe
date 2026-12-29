@@ -7845,6 +7845,148 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     }
   });
 
+  it('marks session expired and hides chapters panel when chapters endpoint returns HTTP 401', async () => {
+    const { clearSessionExpired, isSessionExpired } =
+      await import('#lib/client/auth.ts');
+    const { clearPodcastChaptersCacheForTests } =
+      await import('#lib/utils/podcast-chapters.ts');
+    clearSessionExpired();
+    clearPodcastChaptersCacheForTests();
+
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-chapters-401',
+        enclosure_url: 'https://cdn.example.com/episodes/ch-401.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_chapters_url: 'https://cdn.example.com/episodes/ch-401.json',
+        enclosure_chapters_type: 'application/json+chapters',
+      },
+      content: '<p>Episode with expired session</p>',
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes('/api/articles/art-pod-chapters-401/chapters')) {
+          return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+
+    try {
+      await mounted.flushUi();
+      expect(isSessionExpired()).toBe(true);
+      expect(
+        mounted.target.querySelector('#reader-enclosure-chapters'),
+      ).toBeNull();
+    } finally {
+      clearSessionExpired();
+      clearPodcastChaptersCacheForTests();
+      await mounted.unmountPage();
+    }
+  });
+
+  it('renders reader-chapter-link class and includes all chapter controls in coarse-pointer 2.75rem touch target rule', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { clearPodcastChaptersCacheForTests } =
+      await import('#lib/utils/podcast-chapters.ts');
+    clearPodcastChaptersCacheForTests();
+
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-chapters-touch',
+        enclosure_url: 'https://cdn.example.com/episodes/ch-touch.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_duration_seconds: 1800,
+        enclosure_chapters_url:
+          'https://cdn.example.com/episodes/ch-touch.json',
+        enclosure_chapters_type: 'application/json+chapters',
+      },
+      content: '<p>Episode with touch-friendly chapters</p>',
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes('/api/articles/art-pod-chapters-touch/chapters')) {
+          return new Response(
+            JSON.stringify({
+              version: '1.2.0',
+              chapters: [
+                {
+                  startTime: 0,
+                  title: 'Intro',
+                  url: 'https://example.com/intro',
+                },
+              ],
+            }),
+            {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+
+    try {
+      await mounted.flushUi();
+      const toggleBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-chapters-toggle',
+      );
+      expect(toggleBtn).not.toBeNull();
+
+      mounted.dispatchPrimaryClick(toggleBtn!);
+      await mounted.flushUi();
+
+      const chapterRow = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-chapters-list button.reader-chapter-row',
+      );
+      const chapterLink = mounted.target.querySelector<HTMLAnchorElement>(
+        '#reader-enclosure-chapters-list a.reader-chapter-link',
+      );
+      expect(chapterRow).not.toBeNull();
+      expect(chapterLink).not.toBeNull();
+      expect(chapterLink?.getAttribute('href')).toBe(
+        'https://example.com/intro',
+      );
+
+      const appCss = readFileSync(
+        resolve(process.cwd(), 'src/app.css'),
+        'utf8',
+      );
+      const coarseMatch = appCss.match(
+        /@media \(pointer: coarse\)\s*\{([\s\S]*?)\n\}/,
+      );
+      expect(coarseMatch?.[1]).toContain('#reader-enclosure-chapters-toggle');
+      expect(coarseMatch?.[1]).toContain('.reader-chapter-row');
+      expect(coarseMatch?.[1]).toContain('.reader-chapter-link');
+      expect(coarseMatch?.[1]).toContain('min-width: 2.75rem');
+      expect(coarseMatch?.[1]).toContain('min-height: 2.75rem');
+    } finally {
+      clearPodcastChaptersCacheForTests();
+      await mounted.unmountPage();
+    }
+  });
+
   it('queues audio enclosure from #reader-enclosure-audio-bar without interrupting active playback', async () => {
     const audioStore = await import('#lib/stores/audio-player.svelte.ts');
     audioStore.resetAudioPlayerForTests();
