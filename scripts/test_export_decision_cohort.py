@@ -32,6 +32,10 @@ class ExporterModule(Protocol):
 
     def parse_authors(self, raw_author: str) -> list[str]: ...
 
+    def tokenize(self, text: str) -> list[str]: ...
+
+    def detect_content_type(self, title: str, summary: str, content: str) -> str: ...
+
     def parse_timestamp(self, value: str) -> int: ...
 
 
@@ -100,6 +104,30 @@ assert IMAGE_SPEC and IMAGE_SPEC.loader
 _image_evaluator_module = importlib.util.module_from_spec(IMAGE_SPEC)
 IMAGE_SPEC.loader.exec_module(_image_evaluator_module)
 image_evaluator: ImageEvaluatorModule = _image_evaluator_module
+
+
+class TitleFeaturesTests(unittest.TestCase):
+    def test_technical_and_international_terms(self) -> None:
+        self.assertEqual(
+            exporter.tokenize("C++ Ｃ＃ F# .NET Node.js AI go 42 the"),
+            ["c_plus_plus", "c_sharp", "f_sharp", "dotnet", "nodejs", "ai"],
+        )
+        self.assertEqual(
+            exporter.tokenize("東京大学 अवकाश κόσμος Cafe\u0301"),
+            ["東京", "京大", "大学", "अवकाश", "κόσμος", "café"],
+        )
+        self.assertEqual(exporter.tokenize("x" * 4096 + " C++"), [])
+        self.assertEqual(exporter.tokenize("x" * 100 + " Rust"), ["rust"])
+
+    def test_ignores_html_attributes_and_script_text(self) -> None:
+        self.assertEqual(
+            exporter.detect_content_type(
+                '<span class="podcast">Geology</span>',
+                '<a href="/video">Details</a>',
+                "<script>obituary</script><p>A field guide to minerals</p>",
+            ),
+            "tutorial",
+        )
 
 
 class TemporalExportTests(unittest.TestCase):

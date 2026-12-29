@@ -2,7 +2,11 @@ import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import crypto from 'node:crypto';
-import { parseJsonTextArray } from '#lib/server/normalization.ts';
+import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
+import {
+  normalizeToken,
+  preferenceTerms,
+} from '#lib/server/preference-terms.ts';
 import {
   calculateCombinedScore,
   refreshCombinedScore,
@@ -60,8 +64,6 @@ type PreferenceUpsertResult = {
 };
 
 const TITLE_PHRASE_LIMIT = 8;
-const MAX_TITLE_TOKENIZE_LENGTH = 4096;
-const MAX_TITLE_TOKENS = 64;
 const MAX_AUTHOR_LENGTH = 512;
 export const DECAY_HALF_LIFE_DAYS = 45;
 const SIGNAL_WEIGHTS: Record<string, number> = {
@@ -108,71 +110,6 @@ const NEGATIVE_QUALITY_SIGNALS = new Set([
   'thin_rewrite',
   'ad_copy',
 ]);
-const STOPWORDS = new Set([
-  'the',
-  'and',
-  'for',
-  'with',
-  'that',
-  'this',
-  'from',
-  'your',
-  'have',
-  'has',
-  'are',
-  'was',
-  'were',
-  'will',
-  'would',
-  'could',
-  'should',
-  'about',
-  'into',
-  'their',
-  'there',
-  'after',
-  'before',
-  'what',
-  'when',
-  'where',
-  'which',
-  'while',
-  'who',
-  'how',
-  'its',
-  'his',
-  'her',
-  'our',
-  'you',
-  'new',
-  'over',
-  'under',
-  'out',
-  'off',
-  'all',
-  'not',
-  'also',
-  'just',
-  'more',
-  'than',
-  'some',
-  'very',
-]);
-
-function normalizeToken(text: string): string {
-  return text
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/(?<![\p{L}\p{N}])c\+\+(?![\p{L}\p{N}])/gu, 'c_plus_plus')
-    .replace(/(?<![\p{L}\p{N}])c#(?![\p{L}\p{N}])/gu, 'c_sharp')
-    .replace(/(?<![\p{L}\p{N}])f#(?![\p{L}\p{N}])/gu, 'f_sharp')
-    .replace(/(?<![\p{L}\p{N}])\.net(?![\p{L}\p{N}])/gu, 'dotnet')
-    .replace(/(?<![\p{L}\p{N}])node\.js(?![\p{L}\p{N}])/gu, 'nodejs')
-    .replace(/[^\p{L}\p{N}]+/gu, '_')
-    .replace(/^_+|_+$/g, '')
-    .trim();
-}
-
 function normalizeLabel(text: string): string {
   return normalizeToken(text);
 }
@@ -277,30 +214,6 @@ function parseJsonStringArray(
     .filter((item, index, items) => items.indexOf(item) === index);
 }
 
-function tokenize(text: string): string[] {
-  const tokens: string[] = [];
-  const boundedText = text.slice(0, MAX_TITLE_TOKENIZE_LENGTH);
-  const tokenPattern =
-    /(?<![\p{L}\p{N}])(?:c\+\+|c#|f#|\.net|node\.js)(?![\p{L}\p{N}])|[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/giu;
-
-  for (const match of boundedText.matchAll(tokenPattern)) {
-    const token = normalizeToken(match[0]);
-    const characterCount = [...token].length;
-    if (
-      token &&
-      (token.length >= 3 ||
-        token === 'ai' ||
-        (characterCount >= 2 && /[^\p{Script=Latin}]/u.test(token))) &&
-      !STOPWORDS.has(token)
-    ) {
-      tokens.push(token);
-      if (tokens.length >= MAX_TITLE_TOKENS) break;
-    }
-  }
-
-  return tokens;
-}
-
 function extractNGrams(tokens: string[], n: number): string[] {
   const ngrams: string[] = [];
   for (let i = 0; i <= tokens.length - n; i++) {
@@ -317,7 +230,15 @@ function detectContentType(
   summary: string,
   content: string,
 ): string {
-  const blob = `${title} ${summary} ${content}`.toLowerCase();
+  // A class name such as "video-player" tells us little about the article.
+  const blob = [
+    title.slice(0, 4096),
+    summary.slice(0, 8000),
+    content.slice(0, 8000),
+  ]
+    .map(stripHtml)
+    .join(' ')
+    .toLowerCase();
   if (
     /\bobituary\b|\bobit\b|\bin memoriam\b|\bpassed away\b|\bdied at\b|\bdeath of\b/.test(
       blob,
@@ -461,10 +382,10 @@ function extractFeatures(
   // events are intentionally excluded from phrase learning below. This keeps
   // recurring feed boilerplate (for example, "Breakfast links") from
   // dominating the model.
-  const tokens = tokenize(title);
+  const tokens = preferenceTerms(title, TITLE_PHRASE_LIMIT);
 
   // Single tokens
-  for (const token of tokens.slice(0, TITLE_PHRASE_LIMIT)) {
+  for (const token of tokens) {
     features.push({ type: 'phrase', label: `phrase:${token}`, weight: 0.35 });
   }
 
