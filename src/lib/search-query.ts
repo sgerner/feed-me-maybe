@@ -54,6 +54,20 @@ export type SavedSearchQueryTarget = {
   sort: SearchSort;
 };
 
+export const SEARCH_HAS_VALUES = [
+  'audio',
+  'video',
+  'comments',
+  'highlights',
+  'notes',
+] as const;
+
+export type SearchHasFilter = (typeof SEARCH_HAS_VALUES)[number];
+
+export type SearchMinutesConstraint =
+  | { op: '<' | '<=' | '>' | '>=' | '='; value: number }
+  | { op: '..'; min: number; max: number };
+
 export type SearchFilters = {
   feed?: string;
   excludeFeeds?: string[];
@@ -61,6 +75,9 @@ export type SearchFilters = {
   excludeCategories?: string[];
   tags?: string[];
   excludeTags?: string[];
+  has?: SearchHasFilter[];
+  excludeHas?: SearchHasFilter[];
+  minutes?: SearchMinutesConstraint[];
   title?: string[];
   excludeTitle?: string[];
   author?: string[];
@@ -129,6 +146,8 @@ const KNOWN_OPERATORS = new Set([
   'from',
   'category',
   'tag',
+  'has',
+  'minutes',
   'before',
   'after',
   'date',
@@ -144,6 +163,7 @@ const KNOWN_OPERATORS = new Set([
 ]);
 
 const VALID_STATE_SET = new Set<string>(STATE_FILTER_VALUES);
+const VALID_HAS_SET = new Set<string>(SEARCH_HAS_VALUES);
 
 const NAMED_HTML_ENTITIES: Record<string, string> = {
   amp: '&',
@@ -165,6 +185,66 @@ function isExplicitSearchStateFilter(
   value: string,
 ): value is ExplicitSearchStateFilter {
   return VALID_STATE_SET.has(value);
+}
+
+function isSearchHasFilter(value: string): value is SearchHasFilter {
+  return VALID_HAS_SET.has(value);
+}
+
+function parsePositiveMinutesInteger(raw: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new SearchQueryError(
+      'minutes must be a positive integer, comparison (<, <=, >, >=), or range (N..M)',
+    );
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new SearchQueryError(
+      'minutes must be a positive integer greater than 0',
+    );
+  }
+  return parsed;
+}
+
+function parseMinutesConstraint(
+  rawValue: string,
+  negated: boolean,
+): SearchMinutesConstraint {
+  if (negated) {
+    throw new SearchQueryError('minutes filter does not support negation');
+  }
+  const value = rawValue.trim();
+  if (!value) {
+    throw new SearchQueryError('minutes requires a value');
+  }
+
+  const rangeMatch = value.match(/^(\d+)\.\.(\d+)$/);
+  if (rangeMatch) {
+    const min = parsePositiveMinutesInteger(rangeMatch[1]);
+    const max = parsePositiveMinutesInteger(rangeMatch[2]);
+    if (min > max) {
+      throw new SearchQueryError(
+        `minutes range ${min}..${max} is inverted; minimum must be <= maximum`,
+      );
+    }
+    return { op: '..', min, max };
+  }
+
+  const cmpMatch = value.match(/^(<=|>=|<|>)(\d+)$/);
+  if (cmpMatch) {
+    const op = cmpMatch[1] as '<' | '<=' | '>' | '>=';
+    const num = parsePositiveMinutesInteger(cmpMatch[2]);
+    return { op, value: num };
+  }
+
+  if (/^\d+$/.test(value)) {
+    const num = parsePositiveMinutesInteger(value);
+    return { op: '=', value: num };
+  }
+
+  throw new SearchQueryError(
+    'minutes must be a positive integer, comparison (<, <=, >, >=), or range (N..M)',
+  );
 }
 
 function isQuotedToken(token: string): boolean {
@@ -869,6 +949,36 @@ export function parseSearchQuery(
           pushFilterValue(filters, 'excludeTags', normalizedTag);
         } else {
           pushFilterValue(filters, 'tags', normalizedTag);
+        }
+        break;
+      }
+      case 'has': {
+        const normalizedHas = value.trim().toLowerCase();
+        if (!normalizedHas) {
+          throw new SearchQueryError('has requires a value');
+        }
+        if (!isSearchHasFilter(normalizedHas)) {
+          throw new SearchQueryError(
+            `Unsupported ${negated ? '-has' : 'has'}:${normalizedHas} filter`,
+          );
+        }
+        const targetKey = negated ? 'excludeHas' : 'has';
+        const existing = filters[targetKey];
+        if (existing) {
+          if (!existing.includes(normalizedHas)) {
+            existing.push(normalizedHas);
+          }
+        } else {
+          filters[targetKey] = [normalizedHas];
+        }
+        break;
+      }
+      case 'minutes': {
+        const constraint = parseMinutesConstraint(value, negated);
+        if (filters.minutes) {
+          filters.minutes.push(constraint);
+        } else {
+          filters.minutes = [constraint];
         }
         break;
       }
@@ -2325,10 +2435,19 @@ const BASE_OPERATOR_SUGGESTIONS: ReadonlyArray<{
   { operator: 'is:unread', description: 'Only unread stories', complete: true },
   { operator: 'is:saved', description: 'Only saved stories', complete: true },
   { operator: 'is:read', description: 'Only read stories', complete: true },
+  {
+    operator: 'has:',
+    description: 'Filter by audio, video, comments, highlights, or notes',
+  },
+  { operator: 'minutes:', description: 'Filter by estimated reading time' },
   { operator: '-author:', description: 'Exclude an author' },
   { operator: '-domain:', description: 'Exclude a domain' },
   { operator: '-feed:', description: 'Exclude a feed' },
   { operator: '-category:', description: 'Exclude a category' },
+  {
+    operator: '-has:',
+    description: 'Exclude audio, video, comments, highlights, or notes',
+  },
 ];
 
 export function findActiveTokenBounds(
@@ -2441,6 +2560,73 @@ export function getSearchOperatorSuggestions(
         }));
     }
 
+    if (opName === 'has') {
+      const hasOptions: ReadonlyArray<{
+        val: SearchHasFilter;
+        posDesc: string;
+        negDesc: string;
+      }> = [
+        {
+          val: 'audio',
+          posDesc: 'Stories with audio enclosures',
+          negDesc: 'Exclude stories with audio enclosures',
+        },
+        {
+          val: 'video',
+          posDesc: 'Stories with video enclosures',
+          negDesc: 'Exclude stories with video enclosures',
+        },
+        {
+          val: 'comments',
+          posDesc: 'Stories with discussion links',
+          negDesc: 'Exclude stories with discussion links',
+        },
+        {
+          val: 'highlights',
+          posDesc: 'Stories with saved highlights',
+          negDesc: 'Exclude stories with saved highlights',
+        },
+        {
+          val: 'notes',
+          posDesc: 'Stories with personal notes',
+          negDesc: 'Exclude stories with personal notes',
+        },
+      ];
+      return hasOptions
+        .filter((item) => !partialVal || item.val.startsWith(partialVal))
+        .slice(0, maxResults)
+        .map((item) => {
+          const insertText = `${negatedPrefix}has:${item.val}`;
+          return {
+            label: insertText,
+            insertText,
+            description: negatedPrefix ? item.negDesc : item.posDesc,
+            complete: true,
+          };
+        });
+    }
+
+    if (!negatedPrefix && opName === 'minutes') {
+      const presets = [
+        { val: '<=5', desc: 'Quick reads (5 min or less)' },
+        { val: '<=10', desc: 'Short reads (10 min or less)' },
+        { val: '5..15', desc: 'Medium reads (5 to 15 min)' },
+        { val: '>=15', desc: 'Longer reads (15 min or more)' },
+        { val: '>30', desc: 'Deep reads (over 30 min)' },
+      ];
+      return presets
+        .filter(
+          (p) => !partialVal || p.val.toLowerCase().startsWith(partialVal),
+        )
+        .slice(0, maxResults)
+        .map((p) => ({
+          label: `minutes:${p.val}`,
+          insertText: `minutes:${p.val}`,
+          description: p.desc,
+          complete: true,
+        }));
+    }
+
     if (!negatedPrefix && (opName === 'after' || opName === 'date')) {
       const presets =
         opName === 'date'
@@ -2520,12 +2706,15 @@ export type CachedSearchableArticle = {
   id: string;
   scope?: string | null;
   url: string;
+  comments_url?: string | null;
   title: string;
   author?: string | null;
   summary?: string | null;
   content?: string | null;
+  enclosure_kind?: string | null;
   categories?: string | null;
   user_tags?: string[];
+  note?: string | null;
   published_at?: number | null;
   fetched_at?: number | null;
   read_at?: number | null;
@@ -2552,6 +2741,7 @@ export type CachedSearchableArticle = {
   offline_base_rank_score?: number | null;
   offline_rank_score?: number | null;
   rank_score?: number | null;
+  reading_time_minutes?: number | null;
 };
 
 export type SearchFeedMetadata = {
@@ -3619,6 +3809,70 @@ function evaluateSingleArticleMatch(
     )
   ) {
     return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+
+  if (filters.has?.length || filters.excludeHas?.length) {
+    const matchesCachedHas = (value: SearchHasFilter): boolean | undefined => {
+      switch (value) {
+        case 'audio':
+          return article.enclosure_kind === 'audio';
+        case 'video':
+          return article.enclosure_kind === 'video';
+        case 'comments':
+          return (
+            typeof article.comments_url === 'string' &&
+            article.comments_url.trim().length > 0
+          );
+        case 'notes':
+          return (
+            typeof article.note === 'string' && article.note.trim().length > 0
+          );
+        case 'highlights':
+          // Highlight records are not cached on OfflineArticle, so the result is unknown.
+          return undefined;
+      }
+    };
+
+    if (filters.has?.some((h) => matchesCachedHas(h) !== true)) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (filters.excludeHas?.some((h) => matchesCachedHas(h) !== false)) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+  }
+
+  if (filters.minutes && filters.minutes.length > 0) {
+    const readingMinutes = article.reading_time_minutes;
+    if (
+      typeof readingMinutes !== 'number' ||
+      !Number.isInteger(readingMinutes) ||
+      readingMinutes <= 0
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    for (const constraint of filters.minutes) {
+      if (constraint.op === '<' && !(readingMinutes < constraint.value)) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+      if (constraint.op === '<=' && !(readingMinutes <= constraint.value)) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+      if (constraint.op === '>' && !(readingMinutes > constraint.value)) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+      if (constraint.op === '>=' && !(readingMinutes >= constraint.value)) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+      if (constraint.op === '=' && readingMinutes !== constraint.value) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+      if (
+        constraint.op === '..' &&
+        (readingMinutes < constraint.min || readingMinutes > constraint.max)
+      ) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+    }
   }
 
   const pubTimestamp = effectivePublicationTimestamp(article);

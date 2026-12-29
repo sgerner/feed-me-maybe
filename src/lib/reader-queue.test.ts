@@ -68,7 +68,10 @@ describe('isActiveArticleReaderPage', () => {
 describe('reader stream origin validation and returnPath routing', () => {
   it('accepts valid in-app stream paths and preserves query strings', () => {
     expect(validateStreamOrigin('/')).toBe('/');
-    expect(validateStreamOrigin('/inbox')).toBe('/inbox');
+    expect(validateStreamOrigin('/inbox')).toBe('/');
+    expect(validateStreamOrigin('/inbox?category=Tech&sort=newest#top')).toBe(
+      '/?category=Tech&sort=newest#top',
+    );
     expect(validateStreamOrigin('/?category=Tech&sort=newest')).toBe(
       '/?category=Tech&sort=newest',
     );
@@ -122,7 +125,7 @@ describe('reader stream origin validation and returnPath routing', () => {
         rawFrom: '/inbox?sort=newest',
         hasQueueMatch: false,
       }),
-    ).toBe('/inbox?sort=newest');
+    ).toBe('/?sort=newest');
 
     // Explicit invalid `from` never falls back to stale storage or open redirects
     for (const unsafe of [
@@ -168,9 +171,7 @@ describe('reader stream origin validation and returnPath routing', () => {
         mode: 'app',
         from: '/inbox?category=AI&sort=newest',
       }),
-    ).toBe(
-      '/articles/art-1?mode=app&from=%2Finbox%3Fcategory%3DAI%26sort%3Dnewest',
-    );
+    ).toBe('/articles/art-1?mode=app&from=%2F%3Fcategory%3DAI%26sort%3Dnewest');
 
     expect(
       buildReaderArticleHref('art-1', {
@@ -207,7 +208,7 @@ describe('stale-queue rejection and cross-page reader queues', () => {
       }),
     ).toMatchObject({
       ids: ['a1', 'a2', 'a3'],
-      source: '/inbox',
+      source: '/',
     });
 
     // Stale queue when navigating from /saved or /digest

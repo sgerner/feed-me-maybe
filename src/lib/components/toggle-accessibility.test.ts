@@ -278,7 +278,7 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     );
     expect(readerOverflowLink).not.toBeNull();
     expect(readerOverflowLink?.getAttribute('href')).toBe(
-      '/articles/art-unsaved?mode=app&from=%2Finbox',
+      '/articles/art-unsaved?mode=app&from=%2F',
     );
     expect(readerOverflowLink?.textContent?.trim()).toBe('Open in reader');
     expect(

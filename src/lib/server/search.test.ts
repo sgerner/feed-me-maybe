@@ -2696,6 +2696,262 @@ describe('personal search engine', () => {
     ).toBe(true);
   });
 
+  it('evaluates has:, -has:, NOT has:, and minutes: across searchArticles and countSearchMatchesBatch including NULL handling', async () => {
+    const { countSearchMatchesBatch, parseSearchQuery, searchArticles } =
+      await import('./search');
+    const readingTimeModule = await import('./reading-time');
+    const db = testDb.db;
+
+    // Seed diverse metadata on existing and new articles
+    db.prepare(
+      `UPDATE articles
+       SET enclosure_kind = 'audio',
+           comments_url = 'https://news.ycombinator.com/item?id=100',
+           note = 'Important quantum note',
+           reading_time_minutes = 5
+       WHERE id = 'article-quantum'`,
+    ).run();
+
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         enclosure_kind, comments_url, note, reading_time_minutes,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'article-video-10m',
+      'feed-science',
+      'https://example.com/video-10m',
+      'Recorded lecture on compilers',
+      'Grace Hopper',
+      'Video walkthrough of SSA optimization.',
+      'Full transcript of the compiler lecture.',
+      '["research"]',
+      'video',
+      '   ',
+      '',
+      10,
+      now - 500,
+      now - 500,
+      0,
+      0,
+      0,
+      0,
+      70,
+      70,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         enclosure_kind, comments_url, note, reading_time_minutes,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'article-long-35m',
+      'feed-world',
+      'https://example.com/long-35m',
+      'Long-form infrastructure report',
+      'Ada Lovelace',
+      'Deep analysis of global fiber networks.',
+      'Extended report body.',
+      '["world"]',
+      null,
+      'https://lobste.rs/s/abc123',
+      '   ',
+      35,
+      now - 200,
+      now - 200,
+      1,
+      0,
+      0,
+      0,
+      65,
+      65,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         enclosure_kind, comments_url, note, reading_time_minutes,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'article-null-meta',
+      'feed-world',
+      'https://example.com/null-meta',
+      'Brief link post',
+      'Anonymous',
+      'Short link with no reading time or enclosure.',
+      '',
+      '["world"]',
+      null,
+      null,
+      '',
+      null,
+      now - 100,
+      now - 100,
+      0,
+      0,
+      0,
+      0,
+      50,
+      50,
+      now,
+      now,
+    );
+
+    // Add a highlight on article-long-35m
+    db.prepare(
+      `INSERT INTO article_highlights
+        (id, article_id, quote_text, prefix_text, suffix_text, note, body_origin, created_at, updated_at)
+       VALUES (?, ?, ?, '', '', '', 'full', ?, ?)`,
+    ).run(
+      'hl-1',
+      'article-long-35m',
+      'Subsea cables carry over 95% of intercontinental traffic.',
+      now,
+      now,
+    );
+
+    expect(
+      searchArticles({ query: 'has:audio', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-quantum']);
+
+    expect(
+      searchArticles({ query: 'has:video', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-video-10m']);
+
+    // -has:video and NOT has:video include articles with NULL enclosure_kind
+    const withoutVideo = searchArticles({
+      query: '-has:video',
+      sort: 'recent',
+    }).articles.map((a) => a.id);
+    expect(withoutVideo).toContain('article-quantum');
+    expect(withoutVideo).toContain('article-long-35m');
+    expect(withoutVideo).toContain('article-null-meta');
+    expect(withoutVideo).not.toContain('article-video-10m');
+
+    expect(
+      searchArticles({ query: 'NOT has:video', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(withoutVideo);
+
+    expect(
+      searchArticles({ query: 'has:comments', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-long-35m', 'article-quantum']);
+
+    expect(
+      searchArticles({ query: '-has:comments', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toContain('article-video-10m');
+    expect(
+      searchArticles({ query: '-has:comments', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toContain('article-null-meta');
+
+    expect(
+      searchArticles({ query: 'has:notes', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-quantum']);
+
+    expect(
+      searchArticles({ query: '-has:notes', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).not.toContain('article-quantum');
+
+    expect(
+      searchArticles({ query: 'has:highlights', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-long-35m']);
+
+    expect(
+      searchArticles({ query: '-has:highlights', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).not.toContain('article-long-35m');
+
+    // minutes: predicates exclude NULL reading_time_minutes
+    expect(
+      searchArticles({ query: 'minutes:<10', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-quantum']);
+    expect(
+      searchArticles({ query: 'minutes:<=10', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-video-10m', 'article-quantum']);
+    expect(
+      searchArticles({ query: 'minutes:10', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-video-10m']);
+    expect(
+      searchArticles({ query: 'minutes:5..15', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-video-10m', 'article-quantum']);
+    expect(
+      searchArticles({ query: 'minutes:>10', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-long-35m']);
+    expect(
+      searchArticles({ query: 'minutes:>=10', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['article-long-35m', 'article-video-10m']);
+
+    // countSearchMatchesBatch parity with searchArticles
+    const batchCounts = countSearchMatchesBatch([
+      parseSearchQuery('is:unread minutes:<=10'),
+      parseSearchQuery('has:highlights'),
+      parseSearchQuery('has:audio has:notes'),
+      parseSearchQuery('-has:video minutes:>=5'),
+    ]);
+    expect(batchCounts).toEqual([
+      { unreadCount: 2, totalCount: 2 },
+      { unreadCount: 0, totalCount: 1 },
+      { unreadCount: 1, totalCount: 1 },
+      { unreadCount: 1, totalCount: 2 },
+    ]);
+
+    // When reading_time_minutes column is absent, minutes: safely returns 0 matches
+    const colSpy = vi
+      .spyOn(readingTimeModule, 'hasArticleReadingTimeColumn')
+      .mockReturnValue(false);
+    try {
+      const noColRes = searchArticles({
+        query: 'minutes:<=10',
+        sort: 'recent',
+      });
+      expect(noColRes.total).toBe(0);
+      expect(noColRes.articles).toEqual([]);
+    } finally {
+      colSpy.mockRestore();
+    }
+  });
+
   it('upgrades a populated v16/v17 database to v18/v19 with HTML normalization before the single FTS rebuild, stays idempotent on second startup, and preserves FTS and read-scope ordering across rowid churn', async () => {
     const { closeDb, getDb } = await import('#lib/server/db/index.ts');
     const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
