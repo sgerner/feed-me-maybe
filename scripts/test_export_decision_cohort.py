@@ -388,6 +388,7 @@ class TemporalExportTests(unittest.TestCase):
             '{"ranking_scores":[]}',
             '{"ranking_scores":{"jev":true,"heuristic":"55","combined":null}}',
             '{"ranking_scores":{"jev":1.1,"heuristic":-1,"combined":101}}',
+            '{"ranking_scores":{"combined":0}}',
             '{"ranking_scores":{"jev":1e999,"heuristic":null}}',
         ):
             with self.subTest(metadata=metadata):

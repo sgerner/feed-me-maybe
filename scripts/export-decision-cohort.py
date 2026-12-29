@@ -924,7 +924,8 @@ def baseline_for(row: sqlite3.Row, *, temporal: bool) -> dict[str, float | None]
             scores = {}
         jev = bounded_score(scores.get("jev"), 1)
         heuristic = bounded_score(scores.get("heuristic"), 100)
-        combined = bounded_score(scores.get("combined"), 100)
+        # The serving query treats a stored zero as unscored and uses the heuristic instead.
+        combined = bounded_score(scores.get("combined"), 100) or None
     else:
         jev = finite_or_none(row["jev_score"])
         heuristic = (
@@ -1230,7 +1231,8 @@ def export_cohort(args: argparse.Namespace) -> dict[str, Any]:
                 (
                     "Jev, heuristic and combined scores come from ranking_scores recorded before "
                     "the first active manual open or downvote (timestamp, then rowid). Missing "
-                    "or invalid scores are null. Logged scores can reflect feedback since cutoff. "
+                    "or invalid scores and the combined zero sentinel are null. "
+                    "Logged scores can reflect feedback since cutoff. "
                     "aiComposite requires all three scores at the first action."
                 )
                 if temporal
