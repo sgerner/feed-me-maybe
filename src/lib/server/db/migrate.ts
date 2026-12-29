@@ -2720,6 +2720,35 @@ const migrations: Migration[] = [
   },
   {
     version: 264,
+    name: 'indexed_story_identity',
+    apply: (db) => {
+      // Use the same URL parser for ranked, chronological and targeted reads.
+      // A stored value keeps backup integrity checks independent of app functions.
+      // Rebuild these keys in a migration if canonical_story_url ever changes.
+      ensureColumn(db, 'articles', 'story_key', "TEXT NOT NULL DEFAULT ''");
+      const key = (prefix: string) =>
+        `COALESCE('url:' || NULLIF(canonical_story_url(${prefix}url, ${prefix}external_url), ''), 'id:' || ${prefix}id)`;
+      db.exec(`
+        DROP INDEX IF EXISTS idx_articles_canonical_url;
+        UPDATE articles SET story_key = ${key('')};
+        CREATE INDEX idx_articles_canonical_url ON articles(story_key, id);
+
+        DROP TRIGGER IF EXISTS articles_story_after_insert;
+        CREATE TRIGGER articles_story_after_insert AFTER INSERT ON articles
+        BEGIN
+          UPDATE articles SET story_key = ${key('NEW.')} WHERE rowid = NEW.rowid;
+        END;
+        DROP TRIGGER IF EXISTS articles_story_after_update;
+        CREATE TRIGGER articles_story_after_update AFTER UPDATE OF id, url, external_url ON articles
+        WHEN OLD.id IS NOT NEW.id OR OLD.url IS NOT NEW.url OR OLD.external_url IS NOT NEW.external_url
+        BEGIN
+          UPDATE articles SET story_key = ${key('NEW.')} WHERE rowid = NEW.rowid;
+        END;
+      `);
+    },
+  },
+  {
+    version: 265,
     name: 'feed_webhook_ingest_tokens',
     apply: (db) => {
       ensureColumn(db, 'feeds', 'webhook_token_prefix', 'TEXT');
@@ -2980,7 +3009,7 @@ export function initializeDatabase(): void {
     "CREATE INDEX IF NOT EXISTS idx_articles_external_url ON articles(external_url) WHERE external_url IS NOT NULL AND external_url != ''",
   ).run();
   db.prepare(
-    "CREATE INDEX IF NOT EXISTS idx_articles_canonical_url ON articles(LOWER(RTRIM(CASE WHEN INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '?') > 0 AND (INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#') = 0 OR INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '?') < INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#')) THEN SUBSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), 1, INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '?') - 1) WHEN INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#') > 0 THEN SUBSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), 1, INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#') - 1) ELSE COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)) END, '/')), id)",
+    'CREATE INDEX IF NOT EXISTS idx_articles_canonical_url ON articles(story_key, id)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_normalized_title ON articles(normalized_title)',
