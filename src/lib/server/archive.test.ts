@@ -3665,4 +3665,209 @@ describe('archive fetching safety and challenge detection', () => {
     const elapsedMs = performance.now() - start;
     expect(elapsedMs).toBeLessThan(50);
   });
+
+  it('decodes non-UTF-8 publisher HTML via HTTP headers, meta tags, and unknown-charset fallback', async () => {
+    const toBytes = (parts: Array<string | number>) => {
+      const out: number[] = [];
+      for (const part of parts) {
+        if (typeof part === 'number') {
+          out.push(part);
+        } else {
+          for (let i = 0; i < part.length; i += 1) {
+            out.push(part.charCodeAt(i));
+          }
+        }
+      }
+      return new Uint8Array(out);
+    };
+
+    // 1. Windows-1252 declared via HTTP Content-Type header
+    const win1252Bytes = toBytes([
+      '<!doctype html><html><head><title>Caf',
+      0xe9,
+      ' Report</title></head><body><article><h1>',
+      0x93,
+      'Caf',
+      0xe9,
+      ' ',
+      0x97,
+      ' Edition',
+      0x94,
+      '</h1><p>M',
+      0xfc,
+      'nchen correspondents reported a 5',
+      0x80,
+      ' ticket update for regional rail commuters across Bavaria this morning.</p><p>Additional editorial commentary ensures Readability extracts the complete article body without dropping the opening paragraph.</p></article></body></html>',
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(win1252Bytes, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=windows-1252' },
+          }),
+      ),
+    );
+
+    const win1252Article = await fetchPublisherArticle(
+      'https://93.184.216.34/win1252',
+    );
+    expect(win1252Article).not.toBeNull();
+    expect(win1252Article?.title).toBe('Café Report');
+    expect(win1252Article?.content).toContain('“Café — Edition”');
+    expect(win1252Article?.content).toContain('München');
+    expect(win1252Article?.content).toContain('5€');
+    expect(win1252Article?.content).not.toContain('\uFFFD');
+
+    const win1252Preview = await previewPublisherArticle(
+      'https://93.184.216.34/win1252',
+    );
+    expect(win1252Preview).not.toBeNull();
+    expect(win1252Preview?.title).toBe('Café Report');
+    expect(win1252Preview?.content).toContain('München');
+    expect(win1252Preview?.content).toContain('5€');
+    expect(win1252Preview?.content).not.toContain('\uFFFD');
+
+    // 2. Shift_JIS declared via <meta charset="shift_jis">
+    // 東京 = 0x93 0x8c 0x8b 0x9e, 日本語 = 0x93 0xfa 0x96 0x7b 0x8c 0xea, 記事 = 0x8b 0x4c 0x8e 0x96
+    const shiftJisBytes = toBytes([
+      '<!doctype html><html><head><meta charset="shift_jis"><title>',
+      0x93,
+      0x8c,
+      0x8b,
+      0x9e,
+      ' ',
+      0x8b,
+      0x4c,
+      0x8e,
+      0x96,
+      '</title></head><body><article><h1>',
+      0x93,
+      0x8c,
+      0x8b,
+      0x9e,
+      ' ',
+      0x8b,
+      0x4c,
+      0x8e,
+      0x96,
+      '</h1><p>',
+      0x93,
+      0xfa,
+      0x96,
+      0x7b,
+      0x8c,
+      0xea,
+      ' publisher dispatch covering regional transit schedules and infrastructure upgrades in central districts.</p><p>Second paragraph with enough prose to guarantee clean article extraction across both fetch and preview paths.</p></article></body></html>',
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(shiftJisBytes, {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+      ),
+    );
+
+    const shiftJisArticle = await fetchPublisherArticle(
+      'https://93.184.216.34/shift-jis',
+    );
+    expect(shiftJisArticle).not.toBeNull();
+    expect(shiftJisArticle?.title).toBe('東京 記事');
+    expect(shiftJisArticle?.content).toContain('日本語');
+    expect(shiftJisArticle?.content).not.toContain('\uFFFD');
+
+    const shiftJisPreview = await previewPublisherArticle(
+      'https://93.184.216.34/shift-jis',
+    );
+    expect(shiftJisPreview).not.toBeNull();
+    expect(shiftJisPreview?.title).toBe('東京 記事');
+    expect(shiftJisPreview?.content).toContain('日本語');
+    expect(shiftJisPreview?.content).not.toContain('\uFFFD');
+
+    // 3. ISO-8859-1 declared via <meta http-equiv="Content-Type" ...>
+    const iso88591Bytes = toBytes([
+      '<!doctype html><html><head><meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1"><title>R',
+      0xe9,
+      'sum',
+      0xe9,
+      ' Archive</title></head><body><article><h1>',
+      0xdc,
+      'ber Na',
+      0xef,
+      've Guide</h1><p>A thorough r',
+      0xe9,
+      'sum',
+      0xe9,
+      ' of historical typography and legacy character encodings priced at ',
+      0xa3,
+      '12 in print editions.</p><p>Further paragraphs provide ample context for Readability extraction and selector preview verification.</p></article></body></html>',
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(iso88591Bytes, {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+      ),
+    );
+
+    const isoArticle = await fetchPublisherArticle(
+      'https://93.184.216.34/iso-8859-1',
+    );
+    expect(isoArticle).not.toBeNull();
+    expect(isoArticle?.title).toBe('Résumé Archive');
+    expect(isoArticle?.content).toContain('Über Naïve Guide');
+    expect(isoArticle?.content).toContain('£12');
+    expect(isoArticle?.content).not.toContain('\uFFFD');
+
+    const isoPreview = await previewPublisherArticle(
+      'https://93.184.216.34/iso-8859-1',
+    );
+    expect(isoPreview).not.toBeNull();
+    expect(isoPreview?.title).toBe('Résumé Archive');
+    expect(isoPreview?.content).toContain('Über Naïve Guide');
+    expect(isoPreview?.content).toContain('£12');
+    expect(isoPreview?.content).not.toContain('\uFFFD');
+
+    // 4. Unknown charset header falls back cleanly to UTF-8 without throwing
+    const utf8FallbackBytes = new TextEncoder().encode(
+      '<!doctype html><html><head><title>Fallback Café</title></head><body><article><h1>Fallback Café</h1><p>Valid UTF-8 prose with naïve résumé accents and €20 pricing still decodes cleanly when the publisher sends an unrecognized charset label.</p><p>Additional paragraph ensuring Readability extracts the full fallback article body without errors.</p></article></body></html>',
+    );
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(utf8FallbackBytes, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=x-unknown-charset' },
+          }),
+      ),
+    );
+
+    const fallbackArticle = await fetchPublisherArticle(
+      'https://93.184.216.34/unknown-charset',
+    );
+    expect(fallbackArticle).not.toBeNull();
+    expect(fallbackArticle?.title).toBe('Fallback Café');
+    expect(fallbackArticle?.content).toContain('naïve résumé accents and €20');
+    expect(fallbackArticle?.content).not.toContain('\uFFFD');
+
+    const fallbackPreview = await previewPublisherArticle(
+      'https://93.184.216.34/unknown-charset',
+    );
+    expect(fallbackPreview).not.toBeNull();
+    expect(fallbackPreview?.title).toBe('Fallback Café');
+    expect(fallbackPreview?.content).toContain('naïve résumé accents and €20');
+    expect(fallbackPreview?.content).not.toContain('\uFFFD');
+  });
 });
