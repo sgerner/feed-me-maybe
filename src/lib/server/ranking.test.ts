@@ -409,6 +409,157 @@ describe('ranking recency boost for undated articles', () => {
       }
   });
 
+  it('produces the full story order, alternate links and cursor cutoffs after first-page pruning', async () => {
+    const {
+      buildRankedStoryClustersCte,
+      buildGlobalStreamFilter,
+      queryGlobalArticlePage,
+      decodeArticleCursor,
+    } = await import('./ranking');
+    const { db } = testDb;
+    const now = 1_830_000_000_000;
+    const day = 86_400_000;
+    db.transaction(() => {
+      for (let f = 0; f < 15; f++) {
+        const feedId = insertTestFeed(db, {
+          category: f % 2 ? 'Science' : 'Local',
+          enabled: f !== 14,
+          now,
+        });
+        for (let n = 0; n < 90; n++) {
+          const id = `item-${f}-${n}`;
+          const i = n * 15 + f;
+          insertTestArticle(db, {
+            id,
+            feedId,
+            now,
+            fetchedAt: i % 59 ? now : now + 1,
+            read: i % 7 === 0,
+            saved: i % 13 === 0,
+            hidden: i % 23 === 0,
+            rejected: i % 43 === 0,
+            thumbsDown: i % 31 === 0,
+            clearedAt: i % 41 === 0 ? now - 1 : null,
+            externalUrl:
+              n % 4 === 1 && f > 0
+                ? `https://example.com/item-0-${n}#copy`
+                : '',
+            publishedAt:
+              i % 11 === 0
+                ? null
+                : i % 19 === 0
+                  ? now + day
+                  : now - (n % 8) * day,
+            heuristicScore: f === 0 ? 92 : 65 + ((i * 7) % 21),
+            combinedScore: n % 4 === 1 && f > 0 ? 2 : i % 9 ? 0 : 85.5,
+          });
+        }
+      }
+      db.prepare('UPDATE articles SET snoozed_until=? WHERE id IN (?,?)').run(
+        now + day,
+        'item-0-8',
+        'item-2-1',
+      );
+    })();
+
+    for (const category of [undefined, 'Science']) {
+      if (category) db.exec('ANALYZE');
+      for (const unreadOnly of [false, true]) {
+        const filter = { category, unreadOnly, snapshotAt: now };
+        const { whereClause, params } = buildGlobalStreamFilter(filter);
+        const full = db
+          .prepare(
+            `
+          WITH ${buildRankedStoryClustersCte(whereClause, { referenceTimeMs: now })}
+          SELECT p.id, p.effective_score AS score, p.effective_ts AS timestamp,
+            (SELECT json_group_array(c.id ORDER BY c.cluster_rank) FROM clustered c
+             WHERE c.cluster_key = p.cluster_key AND c.id <> p.id) AS copies
+          FROM ranked_stories p
+          ORDER BY score DESC, timestamp DESC, p.id DESC LIMIT 201
+        `,
+          )
+          .all(...params) as {
+          id: string;
+          score: number;
+          timestamp: number;
+          copies: string;
+        }[];
+        for (const limit of [1, 7, 25, 200]) {
+          const page = queryGlobalArticlePage<{
+            id: string;
+            clusterMembers?: { id: string }[];
+          }>(db, { ...filter, sort: 'ranked', limit });
+          expect(
+            page.articles.map((row) => [
+              row.id,
+              row.clusterMembers?.map((m) => m.id) ?? [],
+            ]),
+          ).toEqual(
+            full.slice(0, limit).map((row) => [row.id, JSON.parse(row.copies)]),
+          );
+          expect(page.hasMore).toBe(full.length > limit);
+          const { id, score, timestamp } = full[limit - 1];
+          expect(
+            decodeArticleCursor(page.nextCursor!, 'ranked', 'live'),
+          ).toMatchObject({
+            id,
+            score,
+            timestamp,
+          });
+        }
+      }
+    }
+  });
+
+  it('preserves a late feed winner and its weak copies across a long raw-score tie', async () => {
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const { db } = testDb;
+    const now = 1_830_000_000_000;
+    const same = insertTestFeed(db, { now });
+    const other = insertTestFeed(db, { now });
+    for (let i = 0; i < 500; i++) {
+      insertTestArticle(db, {
+        id: 'flood-' + String(i).padStart(3, '0'),
+        feedId: same,
+        now,
+        heuristicScore: 90,
+      });
+    }
+    insertTestArticle(db, {
+      id: 'late',
+      feedId: other,
+      now,
+      heuristicScore: 89,
+    });
+    insertTestArticle(db, {
+      id: 'copy',
+      feedId: same,
+      now,
+      heuristicScore: 1,
+      externalUrl: 'https://example.com/late',
+    });
+    db.transaction(() => {
+      const page = queryGlobalArticlePage<{
+        id: string;
+        clusterMembers?: { id: string }[];
+      }>(db, {
+        sort: 'ranked',
+        limit: 10,
+        snapshotAt: now,
+      });
+      expect(page.articles.slice(0, 3).map((row) => row.id)).toEqual([
+        'flood-499',
+        'late',
+        'flood-498',
+      ]);
+      expect(page.articles[1].clusterMembers?.map((m) => m.id)).toEqual([
+        'copy',
+      ]);
+      expect(db.inTransaction).toBe(true);
+    })();
+    expect(db.inTransaction).toBe(false);
+  });
+
   it('filters newly snoozed alternate links out of a retained story', async () => {
     const db = seedSyndicatedNews();
     const { queryGlobalArticlePage } = await import('./ranking');
