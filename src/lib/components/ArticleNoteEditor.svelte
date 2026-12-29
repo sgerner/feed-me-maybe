@@ -41,18 +41,25 @@
     clearSessionExpired,
     markSessionExpired,
   } from '#lib/client/session-auth.ts';
+  import { formatAudioTime } from '#lib/stores/audio-player.svelte.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
     MAX_ARTICLE_NOTE_LENGTH,
+    insertTimestampIntoNote,
     normalizeArticleNote,
     validateArticleNote,
   } from '#lib/utils/article-note.ts';
+  import { findTimestampMatches } from '#lib/utils/podcast-timestamps.ts';
 
   let {
     articleId,
     note = undefined,
     noteUpdatedAt = null,
     disabled = false,
+    hasAudioEnclosure = false,
+    currentAudioTime = 0,
+    audioDurationSeconds = null,
+    onSeekAudio = undefined,
     onNoteChange = undefined,
   }: {
     articleId: string;
@@ -60,6 +67,10 @@
     note?: string;
     noteUpdatedAt?: string | null;
     disabled?: boolean;
+    hasAudioEnclosure?: boolean;
+    currentAudioTime?: number;
+    audioDurationSeconds?: number | null;
+    onSeekAudio?: (seconds: number) => void;
     onNoteChange?: (
       articleId: string,
       note: string,
@@ -100,10 +111,60 @@
   const toggleDisabled = $derived(
     isDisabled && savedNote.length === 0 && draft.length === 0,
   );
+  const timestampChips = $derived.by(() => {
+    if (!hasAudioEnclosure || !draft) return [];
+    const matches = findTimestampMatches(draft, audioDurationSeconds);
+    const seen: Record<number, true> = {};
+    const chips: { text: string; seconds: number }[] = [];
+    for (const match of matches) {
+      if (seen[match.seconds]) continue;
+      seen[match.seconds] = true;
+      chips.push({ text: match.text, seconds: match.seconds });
+    }
+    return chips;
+  });
 
   /** The note as the user currently sees it, saved or not. */
   export function currentNote(): string {
     return normalizedDraft;
+  }
+
+  /** Expand the note editor if needed, insert a formatted audio timestamp, and focus the textarea. */
+  export async function insertTimestamp(seconds: number): Promise<boolean> {
+    if (isDisabled || checkOffline()) return false;
+    const token = `[${formatAudioTime(seconds)}]`;
+    const hasSelection =
+      expanded &&
+      textareaEl !== null &&
+      typeof textareaEl.selectionStart === 'number' &&
+      typeof textareaEl.selectionEnd === 'number';
+    const selStart = hasSelection ? textareaEl!.selectionStart : draft.length;
+    const selEnd = hasSelection ? textareaEl!.selectionEnd : draft.length;
+
+    const result = insertTimestampIntoNote(draft, token, selStart, selEnd);
+    if (!result.ok) {
+      errorMessage = result.error;
+      statusMessage = '';
+      if (!expanded) {
+        expanded = true;
+      }
+      await tick();
+      textareaEl?.focus();
+      return false;
+    }
+
+    draft = result.value;
+    errorMessage = '';
+    statusMessage = '';
+    if (!expanded) {
+      expanded = true;
+    }
+    await tick();
+    if (textareaEl) {
+      textareaEl.focus();
+      textareaEl.setSelectionRange?.(result.caret, result.caret);
+    }
+    return true;
   }
 
   function resolveIncoming(id: string): NoteVersion {
@@ -342,7 +403,8 @@
       related &&
       containerEl?.contains(related) &&
       (related.hasAttribute('data-article-note-save') ||
-        related.hasAttribute('data-article-note-clear'))
+        related.hasAttribute('data-article-note-clear') ||
+        related.hasAttribute('data-article-note-timestamp'))
     ) {
       return;
     }
@@ -439,6 +501,29 @@
         class="w-full resize-y border border-[var(--fmm-rule-strong)] bg-[var(--fmm-canvas)] px-2.5 py-2 text-xs leading-relaxed text-[var(--fmm-ink)] placeholder:text-[var(--fmm-ink-muted)] focus:border-[var(--fmm-accent-rule)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
       ></textarea>
 
+      {#if hasAudioEnclosure && timestampChips.length > 0}
+        <div
+          data-article-note-timestamps
+          class="mt-2 flex flex-wrap items-center gap-1.5"
+        >
+          <span class="text-[11px] text-[var(--fmm-ink-muted)]">
+            Timestamps
+          </span>
+          {#each timestampChips as chip (chip.seconds)}
+            <button
+              type="button"
+              data-article-note-timestamp-chip
+              data-audio-seek-seconds={String(chip.seconds)}
+              aria-label={`Jump to ${chip.text}`}
+              class="fmm-chip h-6 justify-center gap-1 px-2 text-[11px] font-medium tabular-nums"
+              onclick={() => onSeekAudio?.(chip.seconds)}
+            >
+              {chip.text}
+            </button>
+          {/each}
+        </div>
+      {/if}
+
       <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2 text-[11px]">
           <span
@@ -480,7 +565,20 @@
           {/if}
         </div>
 
-        <div class="flex items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
+          {#if hasAudioEnclosure}
+            <button
+              type="button"
+              data-article-note-timestamp
+              disabled={isDisabled}
+              onmousedown={(event) => event.preventDefault()}
+              class="fmm-chip h-7 justify-center px-2.5 text-xs font-medium tabular-nums disabled:cursor-not-allowed disabled:opacity-40"
+              aria-label={`Insert timestamp ${formatAudioTime(currentAudioTime)}`}
+              onclick={() => void insertTimestamp(currentAudioTime)}
+            >
+              Insert {formatAudioTime(currentAudioTime)}
+            </button>
+          {/if}
           {#if savedNote.length > 0 || draft.trim().length > 0}
             <button
               type="button"

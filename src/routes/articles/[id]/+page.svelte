@@ -1557,6 +1557,11 @@
     );
   }
 
+  async function handleBookmarkAudioTimestamp() {
+    if (!isAudioEnclosure || isOfflineReader) return;
+    await noteEditor?.insertTimestamp(displayedAudioTime);
+  }
+
   function handleAudioSeekInput(event: Event) {
     if (isOfflineReader || !isCurrentAudioMetadataReady) return;
     const target = event.currentTarget as HTMLInputElement | null;
@@ -10524,6 +10529,10 @@
               note={article.note === null ? '' : article.note}
               noteUpdatedAt={article.note_updated_at}
               disabled={isOfflineReader}
+              hasAudioEnclosure={isAudioEnclosure}
+              currentAudioTime={displayedAudioTime}
+              audioDurationSeconds={enclosureDurationSeconds}
+              onSeekAudio={handleAudioSeekTo}
               onNoteChange={(id, nextNote, nextNoteUpdatedAt) => {
                 if (article.id === id) {
                   readerNoteOverride = {
@@ -11397,7 +11406,7 @@
               id="reader-enclosure-controls"
               class="mt-3 flex flex-wrap items-center justify-between gap-2"
             >
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
                 <button
                   id="reader-enclosure-skip-back"
                   type="button"
@@ -11420,6 +11429,19 @@
                 >
                   +30s
                 </button>
+                {#if isAudioEnclosure && !isOfflineReader}
+                  <button
+                    id="reader-enclosure-bookmark-timestamp"
+                    type="button"
+                    disabled={article.note === undefined}
+                    class="reader-enclosure-control inline-flex min-h-8 items-center justify-center gap-1 rounded-none border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
+                    style="border-color: var(--fmm-rule); color: var(--fmm-ink);"
+                    aria-label={`Bookmark timestamp ${formatAudioTime(displayedAudioTime)} in note`}
+                    onclick={() => void handleBookmarkAudioTimestamp()}
+                  >
+                    Bookmark {formatAudioTime(displayedAudioTime)}
+                  </button>
+                {/if}
               </div>
 
               <div class="flex flex-wrap items-center gap-2">
