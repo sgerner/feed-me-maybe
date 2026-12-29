@@ -118,21 +118,33 @@ The preparation script checks the archive SHA-256 and refuses to replace existin
 ```bash
 umask 077
 study=/path/to/private/directory
-python3 -B scripts/prepare_deskdrop.py "$study/deskdrop-v5.zip" "$study/deskdrop.json"
+split=dev
+python3 -B scripts/prepare_deskdrop.py "$study/deskdrop-v5.zip" "$study/$split.json" --split "$split"
 export APP_SECRET="$(openssl rand -hex 32)"
-DESKDROP_DATASET="$study/deskdrop.json" \
-  npx vitest run --silent=false --reporter=verbose src/lib/server/deskdrop-replay.test.ts
+for history in views catalog; do
+  DESKDROP_DATASET="$study/$split.json" DESKDROP_HISTORY="$history" \
+    npx vitest run --silent=false --reporter=verbose src/lib/server/deskdrop-replay.test.ts
+done
 ```
+
+Prepare a new file if you used the earlier views-only format. Use `dev` (the default)
+for development and reserve `test` for a finished comparison. As in IDEA, the first
+byte of SHA-256 of the reader ID assigns values below 64 to development and the rest
+to evaluation. Each reader belongs to one split. The original result below used
+**all 275 eligible readers** before this split existed. Use `--split all` with
+`DESKDROP_HISTORY=views` to reproduce that cohort. Both groups contributed to the
+published aggregate, so future test results cannot count as wholly independent evidence.
 
 DeskDrop has views and explicit feedback, with no impression list. Among stories a
 reader **viewed**, how often does the ranker put a later like or bookmark above a story
 with neither action? This is a conditional preference check. It cannot measure recall
-of unread stories or establish causal lift. The background here consists only of earlier
-views, a narrower sample than in the news replay.
+of unread stories or establish causal lift. Both history modes score the same sessions
+and candidates in a separate in-memory library per reader.
 
-- Use the first event per reader and session as its cutoff. Train only on first views
-  strictly before that cutoff. Exclude self-shares, missing stories and interactions
-  outside the lifetime of a share. Break simultaneous views by archive order.
+- Use the first event per reader and session as its cutoff. Replay only actions strictly
+  before that cutoff, even across overlapping sessions. Exclude self-shares, missing
+  stories and interactions outside the lifetime of a share. Break simultaneous actions
+  by archive order.
 - Require five distinct earlier views. Compare first views of stories shared before
   the session. A positive requires a like or bookmark later than the view in that same
   session. Use sessions with both kinds of outcome. Ignore comments and follows.
@@ -140,8 +152,16 @@ views, a narrower sample than in the news replay.
   of text after removing links and normalizing whitespace. Hash article IDs. The prepared
   data omits reader and session IDs, profile details, URL columns and device information.
   Treat the output as private because it still groups reading histories.
-- Hide candidate view times, actions and order from the ranker. Remove temporary
-  candidates before replaying the next session, even if the sessions overlap.
+- Hide candidate view times, actions and order from the ranker. In `views` mode (the
+  default), replay only first views. The catalog consists of these past views, with
+  candidates added temporarily for scoring.
+- In `catalog` mode, add stories at share time, strictly before each cutoff. Remove
+  stories and their interaction rows at or before the cutoff. Previously learned
+  preference weights persist. Alongside first views, replay the first LIKE as
+  `thumbs_up` and first BOOKMARK as `save` per story at their actual timestamps.
+  Each requires a strictly earlier eligible view, which may be in another session.
+  The shared catalog is a proxy for available stories. Exposure is unknown, and
+  this mode changes both feedback and background, so it cannot isolate either effect.
 - Compare positive and other viewed stories within a session, giving half credit for
   equal scores. Average the pairs within each session, then sessions per reader,
   then readers equally. Use the same paired bootstrap as IDEA.

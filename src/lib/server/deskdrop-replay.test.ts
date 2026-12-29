@@ -16,11 +16,19 @@ type Article = {
   lead: string;
   source: string;
   published: number;
-  opened: number;
+  removed: number | null;
+};
+
+type History = 'views' | 'catalog';
+type Action = {
+  id: string;
+  type: 'open' | 'thumbs_up' | 'save';
+  at: number;
 };
 
 type Reader = {
-  history: Article[];
+  history: Action[];
+  own: string[];
   sessions: { at: number; ids: string[]; positives: string[] }[];
 };
 
@@ -43,7 +51,12 @@ function concordance(
   return wins / n;
 }
 
-function replay(reader: Reader): Observations {
+function replay(
+  reader: Reader,
+  catalog: Article[],
+  mode: History,
+  score = replayScores,
+): Observations {
   const db = getDb();
   if (!db.memory) throw new Error('Replay requires an in-memory database');
   const feed =
@@ -54,8 +67,36 @@ function replay(reader: Reader): Observations {
     VALUES (?,?,?,?,?,?,?,?,?)`);
   const log =
     db.prepare(`INSERT INTO user_interactions(id, article_id, interaction_type, timestamp, metadata)
-    VALUES (?,?,'open',?,?)`);
-  const byId = new Map(reader.history.map((x) => [x.id, x]));
+    VALUES (?,?,?,?,?)`);
+  const mark = {
+    open: db.prepare('UPDATE articles SET read=1, read_at=? WHERE id=?'),
+    thumbs_up: db.prepare(
+      'UPDATE articles SET thumbs_up=1, updated_at=? WHERE id=?',
+    ),
+    save: db.prepare('UPDATE articles SET saved=1, saved_at=? WHERE id=?'),
+  };
+  const remove = db.prepare('DELETE FROM articles WHERE id=?');
+  const byId = new Map(catalog.map((x) => [x.id, x]));
+  const own = new Set(reader.own);
+  const opened = new Map(
+    reader.history.filter((a) => a.type === 'open').map((a) => [a.id, a.at]),
+  );
+  const timeline: (
+    Action | { id: string; type: 'share' | 'remove'; at: number }
+  )[] = reader.history.filter((a) => mode === 'catalog' || a.type === 'open');
+  if (mode === 'catalog') {
+    for (const { id, published, removed } of catalog) {
+      if (own.has(id)) continue;
+      timeline.push({ id, type: 'share', at: published });
+      if (removed !== null) timeline.push({ id, type: 'remove', at: removed });
+    }
+    // Removals take effect at the cutoff. All other events must precede it.
+    timeline.sort(
+      (a, b) =>
+        a.at - b.at ||
+        Number(b.type === 'remove') - Number(a.type === 'remove'),
+    );
+  }
   const observations: Observations = new Map();
   function insert(a: Article, time: number) {
     const source = a.source || 'unknown';
@@ -84,40 +125,58 @@ function replay(reader: Reader): Observations {
       const { at, ids } = session;
       if (at < previous) throw new Error('Unsorted sessions');
       previous = at;
-      while (
-        offset < reader.history.length &&
-        reader.history[offset].opened < at
-      ) {
-        const past = reader.history[offset++];
-        vi.setSystemTime(past.opened);
-        insert(past, past.opened);
+      while (offset < timeline.length) {
+        const { id, type, at: time } = timeline[offset];
+        if (time > at || (time === at && type !== 'remove')) break;
+        offset++;
+        const article = byId.get(id);
+        if (!article || own.has(id)) throw new Error('Ineligible article');
+        if (type === 'remove') {
+          remove.run(id);
+          continue;
+        }
+        if (type === 'share') {
+          insert(article, time);
+          continue;
+        }
+        if (
+          article.published >= time ||
+          (article.removed !== null && article.removed <= time)
+        )
+          throw new Error('Interaction outside share lifetime');
+        vi.setSystemTime(time);
+        if (mode === 'views') insert(article, time);
         const { deltasByItem } = updatePreferenceMemoryFromInteractions([
-          { articleId: past.id, type: 'open' },
+          { articleId: id, type },
         ]);
         log.run(
-          past.id,
-          past.id,
-          past.opened,
+          String(offset),
+          id,
+          type,
+          time,
           JSON.stringify({ preference_deltas: deltasByItem[0] }),
         );
-        db.prepare('UPDATE articles SET read=1, read_at=? WHERE id=?').run(
-          past.opened,
-          past.id,
-        );
+        mark[type].run(time, id);
       }
       vi.setSystemTime(at);
-      // Evaluated sessions can overlap. Do not count candidates as catalog
-      // history until the view has actually happened.
       db.exec('SAVEPOINT candidates');
       for (const id of ids) {
         const a = byId.get(id);
-        if (!a || a.published >= at || a.opened < at)
+        const view = opened.get(id);
+        if (
+          !a ||
+          own.has(id) ||
+          a.published >= at ||
+          view === undefined ||
+          view < at ||
+          (a.removed !== null && a.removed <= view)
+        )
           throw new Error('Ineligible candidate');
-        // The entire candidate set is available together. Never expose the
-        // future view time, within-session order, or outcome to the ranker.
-        insert(a, at);
+        // Catalog stories already exist by share time. In views-only mode,
+        // expose candidates just for scoring, even if sessions overlap.
+        if (mode === 'views') insert(a, at);
       }
-      const scores = replayScores(db, ids, at);
+      const scores = score(db, ids, at);
       db.exec('ROLLBACK TO candidates; RELEASE candidates');
       const positives = new Set(session.positives);
       for (const [model, values] of Object.entries(scores)) {
@@ -159,15 +218,20 @@ it('compares positives with other viewed stories, assigning half credit to ties'
 
 it('uses only strictly earlier views and isolates readers even if a session fails', () => {
   const at = Date.UTC(2020, 1, 2);
-  const make = (id: string, title: string, opened: number): Article => ({
-    id,
-    title,
-    lead: '',
-    source: id,
-    published: at - 10_000,
-    opened,
-  });
+  const catalog: Article[] = [];
+  const make = (id: string, title: string, opened: number): Action => {
+    catalog.push({
+      id,
+      title,
+      lead: '',
+      source: id,
+      published: at - 10_000,
+      removed: null,
+    });
+    return { id, type: 'open', at: opened };
+  };
   const reader: Reader = {
+    own: [],
     history: [
       make('a', 'Lunar orbit', at - 1000),
       make('b', 'Lunar orbit', at - 900),
@@ -183,24 +247,29 @@ it('uses only strictly earlier views and isolates readers even if a session fail
     ],
     sessions: [{ at, ids: ['y', 'x'], positives: ['x'] }],
   };
-  const first = replay(reader);
+  const first = replay(reader, catalog, 'views');
   expect(first.get('baseline.concordance')).toEqual([0.5]);
   expect(first.get('ranked.concordance')).toEqual([1]);
   // In an overlapping session, future views supply no background corpus.
   const overlap: Reader = {
-    history: reader.history.map((row) =>
-      ['f', 'g', 'h'].includes(row.id) ? { ...row, title: 'Lunar orbit' } : row,
-    ),
+    ...reader,
     sessions: [
       { at: at - 500, ids: ['f', 'g', 'h'], positives: ['f'] },
       ...reader.sessions,
     ],
   };
-  expect(replay(overlap).get('ranked.concordance')?.[1]).toBe(1);
+  const changed = catalog.map((row) =>
+    ['f', 'g', 'h'].includes(row.id) ? { ...row, title: 'Lunar orbit' } : row,
+  );
+  expect(replay(overlap, changed, 'views').get('ranked.concordance')?.[1]).toBe(
+    1,
+  );
   reader.sessions[0].positives = ['y'];
-  expect(replay(reader).get('ranked.concordance')).toEqual([0]);
+  expect(replay(reader, catalog, 'views').get('ranked.concordance')).toEqual([
+    0,
+  ]);
   reader.sessions[0].ids.push('a');
-  expect(() => replay(reader)).toThrow('Ineligible');
+  expect(() => replay(reader, catalog, 'views')).toThrow('Ineligible');
   for (const table of [
     'articles',
     'feeds',
@@ -216,11 +285,125 @@ it('uses only strictly earlier views and isolates readers even if a session fail
   }
 });
 
+it('replays only available shares and earlier actions across overlapping sessions', () => {
+  const share = (
+    id: string,
+    published = 1,
+    removed: number | null = null,
+  ): Article => ({
+    id,
+    title: 'Orbit ' + id,
+    lead: '',
+    source: id,
+    published,
+    removed,
+  });
+  const catalog = [
+    share('a'),
+    share('b'),
+    share('c'),
+    share('d'),
+    share('past'),
+    share('own'),
+    share('removed', 2, 20),
+    share('background', 10),
+    share('future', 20),
+  ];
+  const reader: Reader = {
+    own: ['own'],
+    history: [
+      { id: 'past', type: 'open', at: 3 },
+      { id: 'past', type: 'save', at: 8 },
+      { id: 'a', type: 'open', at: 11 },
+      { id: 'a', type: 'thumbs_up', at: 19 },
+      { id: 'past', type: 'thumbs_up', at: 20 },
+      { id: 'c', type: 'open', at: 21 },
+      { id: 'a', type: 'save', at: 22 },
+      { id: 'b', type: 'open', at: 23 },
+      { id: 'd', type: 'open', at: 24 },
+    ],
+    sessions: [
+      { at: 10, ids: ['a', 'b'], positives: ['a'] },
+      { at: 20, ids: ['c', 'd'], positives: ['c'] },
+    ],
+  };
+  for (const mode of ['views', 'catalog'] as const) {
+    replay(reader, catalog, mode, (db, ids, at) => {
+      const first = at === 10;
+      const rich = mode === 'catalog';
+      const available = db
+        .prepare('SELECT id FROM articles ORDER BY id')
+        .pluck()
+        .all();
+      expect(available).toEqual(
+        rich
+          ? first
+            ? ['a', 'b', 'c', 'd', 'past', 'removed']
+            : ['a', 'b', 'background', 'c', 'd', 'past']
+          : first
+            ? ['a', 'b', 'past']
+            : ['a', 'c', 'd', 'past'],
+      );
+      const actions = db
+        .prepare(
+          'SELECT article_id, interaction_type, timestamp FROM user_interactions ORDER BY timestamp',
+        )
+        .raw()
+        .all();
+      expect(actions).toEqual([
+        ['past', 'open', 3],
+        ...(rich ? [['past', 'save', 8]] : []),
+        ...(first ? [] : [['a', 'open', 11]]),
+        ...(!first && rich ? [['a', 'thumbs_up', 19]] : []),
+      ]);
+      if (rich) {
+        expect(
+          db
+            .prepare(
+              "SELECT saved_at, thumbs_up, fetched_at FROM articles WHERE id='past'",
+            )
+            .raw()
+            .get(),
+        ).toEqual([8, 0, 1]);
+        expect(
+          db
+            .prepare("SELECT thumbs_up, saved FROM articles WHERE id='a'")
+            .raw()
+            .get(),
+        ).toEqual([first ? 0 : 1, 0]);
+        expect(
+          db
+            .prepare('SELECT MAX(last_reinforced) FROM user_preference_memory')
+            .pluck()
+            .get(),
+        ).toBe(first ? 8 : 19);
+      }
+      return replayScores(db, ids, at);
+    });
+  }
+});
+
 const dataset = process.env.DESKDROP_DATASET;
 if (dataset) {
   it('replays DeskDrop v5 sessions', { timeout: 600_000 }, () => {
-    const readers: Reader[] = JSON.parse(readFileSync(dataset, 'utf8'));
-    const report = summarize(readers.map(replay));
+    const mode = process.env.DESKDROP_HISTORY ?? 'views';
+    if (mode !== 'views' && mode !== 'catalog')
+      throw new Error('Use DESKDROP_HISTORY=views or catalog');
+    const {
+      split,
+      catalog,
+      readers,
+    }: { split: string; catalog: Article[]; readers: Reader[] } = JSON.parse(
+      readFileSync(dataset, 'utf8'),
+    );
+    if (!readers || !catalog || !['dev', 'test', 'all'].includes(split))
+      throw new Error(
+        'Prepare DeskDrop again using scripts/prepare_deskdrop.py',
+      );
+    const report = summarize(
+      readers.map((reader) => replay(reader, catalog, mode)),
+    );
+    console.log('DeskDrop v5', split, mode);
     expect(report.length).toBeGreaterThan(0);
     console.table(report);
   });
