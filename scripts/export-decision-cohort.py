@@ -560,12 +560,7 @@ def profile_from_current_memory(
 
     return format_profile(
         grouped,
-        source_counts(
-            connection,
-            as_of_ms,
-            strict_before=False,
-            article_cols=tables["articles"],
-        ),
+        current_sources(connection, as_of_ms, tables["articles"]),
     )
 
 
@@ -592,83 +587,79 @@ def active_profile_interaction_sql(alias: str, timestamp_ms: int) -> str:
     )
 
 
-def source_counts(
-    connection: sqlite3.Connection,
-    before_ms: int,
-    *,
-    strict_before: bool,
-    article_cols: set[str] | None = None,
+def rank_sources(
+    rows: Iterable[tuple[str, int, int]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    comparator = "<" if strict_before else "<="
-    cols = article_cols or set()
-    pos_guards: list[str] = []
-    if not strict_before:
-        if "thumbs_down" in cols:
-            pos_guards.append("COALESCE(a.thumbs_down, 0) = 0")
-        if "rejected" in cols:
-            pos_guards.append("COALESCE(a.rejected, 0) = 0")
-    current_pos_guard = ("AND " + " AND ".join(pos_guards)) if pos_guards else ""
-    current_neg_guard = (
-        "AND COALESCE(a.thumbs_up, 0) = 0" if (not strict_before and "thumbs_up" in cols) else ""
+    """Mirror rankSources in jev.ts, using only decisions available at the snapshot."""
+    positives: Counter[str] = Counter()
+    negatives: Counter[str] = Counter()
+    for raw, positive, negative in rows:
+        source = compact_text(sanitize_outbound_url(raw), 100).strip()
+        if source:
+            positives[source] += positive
+            negatives[source] += negative
+
+    total_positive, total_negative = positives.total(), negatives.total()
+    ranked = []
+    for source, positive in positives.items():
+        negative = negatives[source]
+        gap = (
+            positive * total_negative - negative * total_positive
+            if total_positive and total_negative
+            else positive - negative
+        )
+        if gap * (positive - negative) <= 0:
+            continue
+        strength = abs(gap) / (positive + negative + 4)
+        ranked.append((strength, max(positive, negative), source, gap > 0))
+    # Compare UTF-16 code units as in JavaScript, independent of the host locale.
+    ranked.sort(key=lambda row: (-row[0], -row[1], row[2].encode("utf-16-be")))
+
+    def top(preferred: bool) -> list[dict[str, Any]]:
+        return [
+            {"source": source, "interactions": interactions}
+            for _, interactions, source, liked in ranked
+            if liked == preferred
+        ][:5]
+
+    return top(True), top(False)
+
+
+def current_sources(
+    connection: sqlite3.Connection, as_of_ms: int, article_cols: set[str]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    positive_guards = "".join(
+        f" AND COALESCE(a.{column}, 0) = 0"
+        for column in ("thumbs_down", "rejected")
+        if column in article_cols
     )
-    positive = connection.execute(
-        f"""SELECT COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS source,
-                   COUNT(DISTINCT a.id) AS interaction_count
-            FROM user_interactions ui JOIN articles a ON a.id = ui.article_id
+    negative_guard = " AND COALESCE(a.thumbs_up, 0) = 0" if "thumbs_up" in article_cols else ""
+    rows = connection.execute(
+        f"""WITH source_decisions AS (
+                SELECT ui.article_id,
+                       MAX(ui.interaction_type IN ('thumbs_down', 'hide')) AS negative,
+                       MAX(ui.interaction_type IN ('thumbs_up', 'boost')) AS endorsed
+                FROM user_interactions ui
+                WHERE ui.interaction_type IN (
+                    'open', 'read', 'thumbs_up', 'boost', 'save', 'thumbs_down', 'hide'
+                )
+                  AND ui.timestamp <= ?
+                  AND {active_profile_interaction_sql("ui", as_of_ms)}
+                  AND {manual_interaction_sql("ui")}
+                GROUP BY ui.article_id
+            )
+            SELECT COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS source,
+                   COUNT(*) FILTER (WHERE NOT d.negative {positive_guards}) AS positive,
+                   COUNT(*) FILTER (
+                       WHERE d.negative AND NOT d.endorsed {negative_guard}
+                   ) AS negative
+            FROM source_decisions d
+            JOIN articles a ON a.id = d.article_id
             JOIN feeds f ON f.id = a.feed_id
-            WHERE ui.interaction_type IN ('open', 'read', 'thumbs_up', 'boost', 'save')
-              AND ui.timestamp {comparator} ?
-              {current_pos_guard}
-              AND {active_profile_interaction_sql("ui", before_ms)}
-              AND NOT EXISTS (
-                SELECT 1 FROM user_interactions ui_neg
-                WHERE ui_neg.article_id = a.id
-                  AND ui_neg.interaction_type IN ('thumbs_down', 'hide')
-                  AND ui_neg.timestamp {comparator} ?
-                  AND {active_profile_interaction_sql("ui_neg", before_ms)}
-                  AND (ui_neg.interaction_type = 'thumbs_down' OR COALESCE(json_extract(
-                       CASE WHEN json_valid(ui_neg.metadata) THEN ui_neg.metadata ELSE '{{}}' END,
-                       '$.auto'), 0) = 0)
-              )
-            GROUP BY f.id ORDER BY interaction_count DESC, source ASC LIMIT 5""",
-        (before_ms, before_ms),
-    ).fetchall()
-    negative = connection.execute(
-        f"""SELECT COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS source,
-                   COUNT(DISTINCT a.id) AS interaction_count
-            FROM user_interactions ui JOIN articles a ON a.id = ui.article_id
-            JOIN feeds f ON f.id = a.feed_id
-            WHERE ui.interaction_type IN ('thumbs_down', 'hide') AND ui.timestamp {comparator} ?
-              {current_neg_guard}
-              AND {active_profile_interaction_sql("ui", before_ms)}
-              AND (ui.interaction_type = 'thumbs_down' OR COALESCE(json_extract(
-                   CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{{}}' END,
-                   '$.auto'), 0) = 0)
-              AND NOT EXISTS (
-                SELECT 1 FROM user_interactions ui_pos
-                WHERE ui_pos.article_id = a.id
-                  AND ui_pos.interaction_type IN ('thumbs_up', 'boost')
-                  AND ui_pos.timestamp {comparator} ?
-                  AND {active_profile_interaction_sql("ui_pos", before_ms)}
-              )
-            GROUP BY f.id ORDER BY interaction_count DESC, source ASC LIMIT 5""",
-        (before_ms, before_ms),
-    ).fetchall()
-    preferred = [
-        {
-            "source": compact_text(sanitize_outbound_url(row["source"]), 100),
-            "interactions": int(row["interaction_count"] or 0),
-        }
-        for row in positive
-    ]
-    avoided = [
-        {
-            "source": compact_text(sanitize_outbound_url(row["source"]), 100),
-            "interactions": int(row["interaction_count"] or 0),
-        }
-        for row in negative
-    ]
-    return preferred, avoided
+            GROUP BY f.id""",
+        (as_of_ms,),
+    )
+    return rank_sources((row["source"], row["positive"], row["negative"]) for row in rows)
 
 
 def format_profile(
@@ -774,6 +765,7 @@ def temporal_profile(
 ) -> tuple[dict[str, Any], int, int]:
     """Replay pre-cutoff interactions, omitting this candidate's own history."""
     memory: dict[tuple[str, str, str], dict[str, float | int]] = {}
+    names: dict[str, str] = {}
     pos_articles: dict[str, str] = {}
     neg_articles: dict[str, str] = {}
     thumbs_up_articles: set[str] = set()
@@ -787,6 +779,7 @@ def temporal_profile(
         timestamp = int(event["timestamp"])
         article_id = str(event["article_id"])
         feed_id = str(event["feed_id"])
+        names[feed_id] = event["source"]
         if interaction_type in ("open", "read", "thumbs_up", "boost", "save"):
             pos_articles[article_id] = feed_id
             if interaction_type in ("thumbs_up", "boost"):
@@ -861,19 +854,10 @@ def temporal_profile(
             evidence=evidence,
         )
 
-    def ranked_sources(counts: Counter[str]) -> list[dict[str, Any]]:
-        names: dict[str, str] = {}
-        for event in events:
-            names.setdefault(
-                str(event["feed_id"]),
-                compact_text(sanitize_outbound_url(event["source"]), 100),
-            )
-        rows = sorted(counts.items(), key=lambda item: (-item[1], names.get(item[0], "")))[:5]
-        return [
-            {"source": names.get(feed_id, ""), "interactions": count} for feed_id, count in rows
-        ]
-
-    profile = format_profile(grouped, (ranked_sources(positives), ranked_sources(negatives)))
+    sources = rank_sources(
+        (name, positives[feed_id], negatives[feed_id]) for feed_id, name in names.items()
+    )
+    profile = format_profile(grouped, sources)
     return profile, used_events, len(memory)
 
 

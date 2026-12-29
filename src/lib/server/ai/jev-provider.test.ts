@@ -286,7 +286,7 @@ describe('selected ranking provider', () => {
     ).toEqual({ jev_score: 0.82 });
   });
 
-  it('deduplicates source preferences and ignores automatic hides', async () => {
+  it('counts manual decisions once and ignores automated, reversed and future votes', async () => {
     await insertArticle('profile-candidate');
     const { getDb } = await import('#lib/server/db/index.ts');
     const { processJevArticle } = await import('./jev');
@@ -347,23 +347,17 @@ describe('selected ranking provider', () => {
       'profile-open-1',
       'profile-opened',
       'open',
-      now,
+      now - 2,
       '{}',
     );
     insertInteraction.run(
       'profile-open-2',
       'profile-opened',
       'open',
-      now + 1,
+      now - 1,
       '{}',
     );
-    insertInteraction.run(
-      'profile-read',
-      'profile-opened',
-      'read',
-      now + 2,
-      '{}',
-    );
+    insertInteraction.run('profile-read', 'profile-opened', 'read', now, '{}');
     insertInteraction.run(
       'profile-auto-hide',
       'profile-auto-hidden',
@@ -379,13 +373,51 @@ describe('selected ranking provider', () => {
       '{}',
     );
 
+    insertInteraction.run(
+      'auto-down',
+      'profile-opened',
+      'thumbs_down',
+      now,
+      '{"auto":true}',
+    );
+    insertInteraction.run(
+      'auto-up',
+      'profile-manually-hidden',
+      'boost',
+      now,
+      '{"auto":1}',
+    );
+    insertInteraction.run(
+      'undone',
+      'profile-opened',
+      'hide',
+      now,
+      '{"undone_at":1}',
+    );
+    insertInteraction.run(
+      'reset',
+      'profile-manually-hidden',
+      'thumbs_up',
+      now,
+      '{"training_reset_at":1}',
+    );
+    insertInteraction.run(
+      'later',
+      'profile-opened',
+      'thumbs_down',
+      now + 60_000,
+      '{}',
+    );
+
+    // A conflicting endorsement is inconclusive even if article flags are missing.
+    await insertArticle('conflict');
+    insertInteraction.run('manual-up', 'conflict', 'boost', now, '{}');
+    insertInteraction.run('manual-down', 'conflict', 'thumbs_down', now, '{}');
+
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
-      .mockResolvedValue(
-        new Response(
-          JSON.stringify({ answers: { would_open: { noul: 0.82 } } }),
-          { status: 200 },
-        ),
+      .mockImplementation(async () =>
+        Response.json({ answers: { would_open: { noul: 0.82 } } }),
       );
     await processJevArticle('profile-candidate');
 
@@ -394,18 +426,109 @@ describe('selected ranking provider', () => {
       preferred_sources: Array<{ source: string; interactions: number }>;
       avoided_sources: Array<{ source: string; interactions: number }>;
     };
-    expect(profile.preferred_sources).toContainEqual({
-      source: 'Provider feed',
-      interactions: 1,
-    });
-    expect(profile.avoided_sources).not.toContainEqual({
-      source: 'Automatic Hide Feed',
-      interactions: 1,
-    });
-    expect(profile.avoided_sources).toContainEqual({
-      source: 'Manual Hide Feed',
-      interactions: 1,
-    });
+    expect(profile.preferred_sources).toEqual([
+      { source: 'Provider feed', interactions: 1 },
+    ]);
+    expect(profile.avoided_sources).toEqual([
+      { source: 'Manual Hide Feed', interactions: 1 },
+    ]);
+
+    // Crossing the event timestamp must invalidate the cached profile without a new write.
+    await insertArticle('later-candidate');
+    vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+    await processJevArticle('later-candidate');
+    const later = JSON.parse(String(fetchSpy.mock.calls[1][1]?.body)).state
+      .reader_profile;
+    expect(later.preferred_sources ?? []).toEqual([]);
+    expect(later.avoided_sources).toEqual([
+      { source: 'Manual Hide Feed', interactions: 1 },
+      { source: 'Provider feed', interactions: 1 },
+    ]);
+  });
+
+  it('ranks distinctive sources above prolific mixed feeds and shrinks sparse evidence', async () => {
+    await insertArticle('affinity-candidate');
+    const { processJevArticle } = await import('./jev');
+    const db = testDb.db;
+    const now = Date.now();
+    const feed = db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    );
+    const article = db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    const action = db.prepare(
+      "INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, '{}')",
+    );
+    function seed(id: string, positive: number, negative: number, title = id) {
+      feed.run(id, `https://example.com/${id}.xml`, title, now, now);
+      for (let i = 0; i < positive + negative; i++) {
+        const story = `${id}-${i}`;
+        article.run(
+          story,
+          id,
+          `https://example.com/${story}`,
+          story,
+          now,
+          now,
+          now,
+        );
+        action.run(story, story, i < positive ? 'save' : 'hide', now);
+      }
+    }
+    // Mirrored histories put the reader's baseline at 50%. One perfect decision
+    // should rank below the consistent 8/10 and the well-supported 64/100.
+    for (const [name, wins, losses] of [
+      ['Firehose', 64, 36],
+      ['Steady', 8, 2],
+      ['Niche', 5, 0],
+      ['C', 1, 0],
+      ['B', 1, 0],
+      ['A', 1, 0],
+    ] as const) {
+      seed(name, wins, losses);
+      seed(`Anti-${name}`, losses, wins);
+    }
+    seed('Split', 10, 10);
+    seed('alias1', 10, 0, 'https://wire.example/rss?key=one');
+    seed('alias2', 0, 10, 'https://wire.example/rss?key=two');
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () =>
+        Response.json({ answers: { would_open: { noul: 0.7 } } }),
+      );
+    await processJevArticle('affinity-candidate');
+    const profile = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body)).state
+      .reader_profile;
+    const expected = [
+      { source: 'Niche', interactions: 5 },
+      { source: 'Steady', interactions: 8 },
+      { source: 'Firehose', interactions: 64 },
+      { source: 'A', interactions: 1 },
+      { source: 'B', interactions: 1 },
+    ];
+    expect(profile.preferred_sources).toEqual(expected);
+    expect(profile.avoided_sources).toEqual(
+      expected.map(({ source, interactions }) => ({
+        source: `Anti-${source}`,
+        interactions,
+      })),
+    );
+
+    // With just these two sources, 64/100 is below average but is not a dislike.
+    db.prepare(
+      "DELETE FROM user_interactions WHERE article_id NOT LIKE 'Firehose-%' AND article_id NOT LIKE 'Niche-%'",
+    ).run();
+    await insertArticle('affinity-next');
+    await processJevArticle('affinity-next');
+    const updated = JSON.parse(String(fetchSpy.mock.calls[1][1]?.body)).state
+      .reader_profile;
+    expect(updated.preferred_sources).toEqual([
+      { source: 'Niche', interactions: 5 },
+    ]);
+    expect(updated.avoided_sources ?? []).toEqual([]);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
   it('profiles features whose decayed rows only reach the cutoff together', async () => {
@@ -889,18 +1012,18 @@ describe('selected ranking provider', () => {
       model: 'jev-latest',
     });
     const interactionScansAfterFirst = prepareSpy.mock.calls.filter(([sql]) =>
-      String(sql).includes('COUNT(DISTINCT a.id) AS interaction_count'),
+      String(sql).includes('WITH source_decisions AS'),
     ).length;
-    expect(interactionScansAfterFirst).toBe(2);
+    expect(interactionScansAfterFirst).toBe(1);
 
     expect(await processJevArticle('cache-art-2')).toEqual({
       model: 'jev-latest',
     });
     const interactionScansAfterSecond = prepareSpy.mock.calls.filter(([sql]) =>
-      String(sql).includes('COUNT(DISTINCT a.id) AS interaction_count'),
+      String(sql).includes('WITH source_decisions AS'),
     ).length;
-    // Cached profile must not re-run the two user_interactions GROUP BY scans
-    expect(interactionScansAfterSecond).toBe(2);
+    // Cached profile must not re-run the user_interactions GROUP BY scan
+    expect(interactionScansAfterSecond).toBe(1);
     expect(
       db
         .prepare(
@@ -1267,9 +1390,9 @@ describe('selected ranking provider', () => {
     await processJevArticle('undo-cache-cand-2');
     expect(sentProfiles[1].preferred_sources ?? []).toEqual([]);
     const scansAfterUndo = prepareSpy.mock.calls.filter(([sql]) =>
-      String(sql).includes('COUNT(DISTINCT a.id) AS interaction_count'),
+      String(sql).includes('WITH source_decisions AS'),
     ).length;
-    expect(scansAfterUndo).toBe(2);
+    expect(scansAfterUndo).toBe(1);
 
     // Updating undone_at timestamp alone also invalidates cache signature
     db.prepare(
@@ -1277,9 +1400,9 @@ describe('selected ranking provider', () => {
     ).run(now + 500);
     await processJevArticle('undo-cache-cand-3');
     const scansAfterTimestampUpdate = prepareSpy.mock.calls.filter(([sql]) =>
-      String(sql).includes('COUNT(DISTINCT a.id) AS interaction_count'),
+      String(sql).includes('WITH source_decisions AS'),
     ).length;
-    expect(scansAfterTimestampUpdate).toBe(4);
+    expect(scansAfterTimestampUpdate).toBe(2);
   });
 
   it('treats a large numeric Retry-After header as delay-seconds and caps it at 1 hour', async () => {
@@ -1462,9 +1585,9 @@ describe('selected ranking provider', () => {
     const insertUi = db.prepare(
       'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
     );
-    insertUi.run('ui-up-1', 'art-untitled-pref', 'open', now, '{}');
-    insertUi.run('ui-tp-1', 'art-titled-pref', 'thumbs_up', now + 1, '{}');
-    insertUi.run('ui-ua-1', 'art-untitled-avoid', 'thumbs_down', now + 2, '{}');
+    insertUi.run('ui-up-1', 'art-untitled-pref', 'open', now - 2, '{}');
+    insertUi.run('ui-tp-1', 'art-titled-pref', 'thumbs_up', now - 1, '{}');
+    insertUi.run('ui-ua-1', 'art-untitled-avoid', 'thumbs_down', now, '{}');
     clearReaderProfileCache();
 
     const outboundCalls: Array<{ url: string; body: string }> = [];
@@ -2830,7 +2953,7 @@ describe('selected ranking provider', () => {
        VALUES
          ('ui-auto-mark-read-2', 'art-auto-read-2', 'read', ?, '{"auto":true,"reason":"filter_rule","rule_type":"mark_read"}'),
          ('ui-auto-save-1', 'art-read-saved', 'save', ?, '{"auto":true,"reason":"filter_rule","rule_type":"auto_save"}')`,
-    ).run(now + 1000, now + 1000);
+    ).run(now, now);
     prepareSpy.mockClear();
 
     // Second unread article hits readerProfileCache (no user_preference_memory rebuild)
@@ -2840,8 +2963,8 @@ describe('selected ranking provider', () => {
     const rebuiltProfile = prepareSpy.mock.calls.some(
       ([sql]) =>
         typeof sql === 'string' &&
-        sql.includes('FROM user_preference_memory') &&
-        sql.includes('ORDER BY last_reinforced DESC'),
+        (sql.includes('WITH strong AS MATERIALIZED') ||
+          sql.includes('WITH source_decisions AS')),
     );
     expect(rebuiltProfile).toBe(false);
     expect(capturedProfiles[1]?.preferred_sources).toEqual([

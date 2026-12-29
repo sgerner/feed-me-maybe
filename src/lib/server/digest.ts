@@ -1,3 +1,4 @@
+import { scoreWithFreshness } from '#lib/publication-freshness.ts';
 import { isArticleSnoozed } from '#lib/article-snooze.ts';
 import { normalizeCategory } from '#lib/category.ts';
 import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
@@ -320,24 +321,8 @@ function scoreArticle(article: FeedArticleRow, now?: number): number {
     return precomputed;
   }
   const referenceNow = now ?? Date.now();
-  const combined =
-    article.combined_score && article.combined_score > 0
-      ? article.combined_score
-      : (article.heuristic_score ?? 0);
-  const published = article.published_at ?? article.fetched_at ?? 0;
-  const ageDays = Math.max(0, (referenceNow - published) / DAY_MS);
-  const recentBoost =
-    article.published_at == null
-      ? 0
-      : ageDays <= 1
-        ? 8
-        : ageDays <= 3
-          ? 4
-          : ageDays <= 7
-            ? 2
-            : 0;
-  const agePenalty = Math.min(ageDays / 45, 10);
-  return combined + recentBoost - agePenalty;
+  const base = article.combined_score || article.heuristic_score || 0;
+  return scoreWithFreshness(base, article, referenceNow);
 }
 
 function getArticleTime(article: FeedArticleRow): number {
@@ -3143,7 +3128,7 @@ function queryWindowArticles(
     whereParts.push('(f.snoozed_until IS NULL OR f.snoozed_until <= ?)');
     params.push(windowEnd);
   }
-  const select = `${buildFeedArticleSelect(now)} WHERE ${whereParts.join(' AND ')} ORDER BY ${rankingOrderExpression('a', now)} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
+  const select = `${buildFeedArticleSelect(windowEnd)} WHERE ${whereParts.join(' AND ')} ORDER BY ${rankingOrderExpression('a', windowEnd)} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
   const rows = db.prepare(select).all(...params) as DigestQueryArticleRow[];
   return rows.map(normalizeDigestArticleRow);
 }
@@ -3164,18 +3149,18 @@ function filterEligibleArticles(
   );
 }
 
+function projectedRankScore(
+  article: FeedArticleRow,
+  windowEnd: number,
+): number {
+  const score = scoreArticle(article, windowEnd);
+  return Number.isFinite(score) ? Math.round(score * 1000) / 1000 : 0;
+}
+
 function projectDigestArticle(
   article: FeedArticleRow,
-  referenceNow?: number,
+  windowEnd: number,
 ): DigestArticle {
-  const precomputed = (article as DigestArticleRow).rank_score;
-  const computedScore =
-    typeof precomputed === 'number' && Number.isFinite(precomputed)
-      ? precomputed
-      : scoreArticle(article, referenceNow);
-  const rankScore = Number.isFinite(computedScore)
-    ? Math.round(computedScore * 1000) / 1000
-    : 0;
   return {
     id: article.id,
     feed_id: article.feed_id,
@@ -3195,7 +3180,7 @@ function projectDigestArticle(
     read: Number(article.read),
     saved: Number(article.saved),
     hidden: Number(article.hidden),
-    rank_score: rankScore,
+    rank_score: projectedRankScore(article, windowEnd),
     ...(article.thumbs_up ? { thumbs_up: 1 } : {}),
     ...(article.thumbs_down ? { thumbs_down: 1 } : {}),
   };
@@ -3394,7 +3379,7 @@ function hydrateSnapshotDigest(
           : chunk;
         const chunkRows = (
           db
-            .prepare(`${buildFeedArticleSelect()} ${whereClause}`)
+            .prepare(`${buildFeedArticleSelect(windowEnd)} ${whereClause}`)
             .all(...queryParams) as DigestQueryArticleRow[]
         ).map(normalizeDigestArticleRow);
         rows.push(...chunkRows);
@@ -5148,18 +5133,21 @@ export function getCachedOfflineDigests(
 
     const projectedById = new Map<string, DigestArticle>();
     const toArticle = (article: FeedArticleRow): DigestArticle => {
-      const precomputed = (article as DigestArticleRow).rank_score;
-      if (typeof precomputed === 'number' && Number.isFinite(precomputed)) {
-        let shared = sharedProjectedById.get(article.id);
-        if (!shared) {
-          shared = projectDigestArticle(article, windowEnd);
-          sharedProjectedById.set(article.id, shared);
-        }
-        return shared;
-      }
       let projected = projectedById.get(article.id);
       if (!projected) {
-        projected = projectDigestArticle(article, windowEnd);
+        // Share summary parsing across issues, but age the article at each
+        // issue's own deadline, independent of download time and visit order.
+        const shared = sharedProjectedById.get(article.id);
+        if (shared) {
+          const score = projectedRankScore(article, windowEnd);
+          projected =
+            score === shared.rank_score
+              ? shared
+              : { ...shared, rank_score: score };
+        } else {
+          projected = projectDigestArticle(article, windowEnd);
+          sharedProjectedById.set(article.id, projected);
+        }
         projectedById.set(article.id, projected);
       }
       return projected;
@@ -5873,8 +5861,8 @@ export function getCachedDigestNeighbors(
     }
     const scopeSuffix =
       scopeWhereParts.length > 0 ? ` AND ${scopeWhereParts.join(' AND ')}` : '';
-    const liveSelect = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND ${baseEligiblePredicate} AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?) AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ?${scopeSuffix} ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC`;
-    const targetSelect = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.id = ? AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ?${scopeSuffix} LIMIT 1`;
+    const liveSelect = `${buildFeedArticleSelect(windowEnd)} WHERE f.enabled = 1 AND ${baseEligiblePredicate} AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?) AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ?${scopeSuffix} ORDER BY ${rankingOrderExpression('a', windowEnd)} DESC, COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC`;
+    const targetSelect = `${buildFeedArticleSelect(windowEnd)} WHERE f.enabled = 1 AND a.id = ? AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ?${scopeSuffix} LIMIT 1`;
 
     const liveWindowArticles = (
       db

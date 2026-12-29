@@ -1034,6 +1034,52 @@ describe('weekly digest', () => {
     ).toBe(true);
   });
 
+  it('scores shared articles at each briefing’s own publication window when hydrating online and offline', async () => {
+    const {
+      getWeeklyDigestArticles,
+      getCachedOfflineDigests,
+      projectDigestResponse,
+    } = await import('./digest');
+    const now = Date.UTC(2001, 0, 10, 12);
+    const later = now + 2 * 86_400_000;
+    const feedId = insertTestFeed(testDb.db, { now });
+    insertTestArticle(testDb.db, {
+      id: 'shared-news',
+      feedId,
+      now,
+      heuristicScore: 50,
+    });
+
+    const first = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    const second = await getWeeklyDigestArticles({
+      now: later,
+      windowDays: 14,
+      forceRefresh: true,
+    });
+    const offline = getCachedOfflineDigests(8, { now: later });
+    for (const [issue, expected] of [
+      [first, 58],
+      [second, 53.956],
+    ] as const) {
+      const restored = projectDigestResponse(
+        await getWeeklyDigestArticles({
+          now: later,
+          windowDays: issue.windowDays,
+          signature: issue.signature,
+        }),
+      );
+      expect(restored.allArticles[0]?.rank_score).toBe(expected);
+      const cached = offline
+        .map((entry) => entry.payload as typeof restored)
+        .find((payload) => payload.signature === issue.signature);
+      expect(cached?.allArticles[0]?.rank_score).toBe(expected);
+    }
+  });
+
   it('assigns distinct eligible coverage to each section and prioritizes unread and saved recommendations', async () => {
     const { getWeeklyDigestArticles } = await import('./digest');
     const now = Date.UTC(2001, 0, 10, 12);

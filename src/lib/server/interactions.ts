@@ -1,10 +1,13 @@
 import type Database from 'better-sqlite3';
+import { advanceReadingProgressRevision } from '#lib/server/local-ranking-refresh.ts';
+import { readingDepthChanged } from '#lib/server/reading-interests.ts';
 import {
   applyArticleState,
   ArticleStateError,
   type ArticleStateAction,
 } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { scheduleReadingDepthRefresh } from '#lib/server/poller.ts';
 
 export type InteractionType =
   | 'read'
@@ -193,6 +196,7 @@ export function saveReadingCheckpoint(
   }
 
   const serialized = JSON.stringify(checkpoint);
+  let progressChanged = false;
   const persistTx = db.transaction((): ReadingCheckpoint => {
     const currentArticle = db
       .prepare(
@@ -315,9 +319,16 @@ export function saveReadingCheckpoint(
       checkpoint.updatedAt,
     );
 
+    if (
+      readingDepthChanged(db, articleId, currentArticle, checkpoint, Date.now())
+    ) {
+      advanceReadingProgressRevision(db, Date.now());
+      progressChanged = true;
+    }
     return checkpoint;
   });
   const persisted = persistTx();
+  if (progressChanged) scheduleReadingDepthRefresh();
 
   return { status: 'saved', checkpoint: persisted };
 }
