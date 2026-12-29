@@ -249,6 +249,52 @@ and candidates in a separate in-memory library per reader.
   equal scores. Average the pairs within each session, then sessions per reader,
   then readers equally. Use the same paired bootstrap as IDEA.
 
+## First-list ratings in Portuguese
+
+[NewsREC v1](https://doi.org/10.5281/zenodo.4604008) by Gabriel Machado Lunardi
+and José Palazzo Moreira de Oliveira is available under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+See [Lunardi et al.](https://doi.org/10.1016/j.asoc.2020.106771) for the study design.
+Its election coverage includes false stories. A vote records a reader's preference.
+It says nothing about whether an article is accurate. This test measures how well
+the ranker orders a reader's opposite ratings on new headlines after initial feedback.
+
+Download the original `news.csv`, `ratings.csv`, `news_ratings.csv` and `recLists.csv`
+from [the archive](https://zenodo.org/records/4604008) into a private directory outside
+this repository. The command verifies all four checksums, selects the reader split as
+in IDEA, normalizes headline spacing and hashes article IDs. It omits reader IDs, article
+bodies and demographics. Keep the derived histories private too. Use a new output path
+for each split.
+
+```bash
+umask 077
+study=/path/to/private/directory
+split=dev
+python3 -B scripts/prepare_newsrec.py "$study" "$study/$split.json" --split "$split"
+export APP_SECRET="$(openssl rand -hex 32)"
+NEWSREC_DATASET="$study/$split.json" \
+  npx vitest run --silent=false --reporter=verbose src/lib/server/newsrec-replay.test.ts
+```
+
+- Use only the first recorded generation time per reader. Accept a single 20-item
+  list or a 20-item diversified list contained in its 100-item input pool. Exclude
+  ambiguous batches and never score the unseen pool as impressions.
+- Train on the reader's unambiguous earlier +1 and −1 votes as likes and dislikes.
+  Require at least one prior vote and all 20 headlines to be new to that history.
+  Ignore the generation millisecond. End evaluation at the next generation or after
+  24 hours, whichever is earlier. Drop zeros and conflicting votes on the same story
+  within a window. Resolve the training and outcome windows independently.
+- Score the original headline (`titulo_original`) using the local heuristic. The study
+  lacks article publication times, so compare scores before freshness and outlet
+  penalties. No source, recommendation policy, predicted score, veracity label or
+  current-list vote enters the scorer.
+- Use only readers with both positive and negative votes on this list. For each reader,
+  count the fraction of positive versus negative pairs ordered correctly, giving half
+  credit to ties. Unrated headlines have no outcome. Average readers equally. Report
+  the same reader bootstrap against preference memory alone and against 0.5.
+- This is a narrow test of explicit feedback transfer. The original recommendation
+  policies influenced exposure, and most activity occurred in short sessions. These
+  data cannot establish long-term effects, factual quality or live engagement.
+
 ## Initial results for the recent interest adjustment
 
 These comparisons used the scoring code in `12841cd2`. Each baseline disables only
