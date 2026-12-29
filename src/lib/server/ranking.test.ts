@@ -263,7 +263,46 @@ describe('ranking recency boost for undated articles', () => {
     ]);
   });
 
-  it('keeps ineligible targeted IDs out of canonical scoring work', async () => {
+  it.each(['newest', 'oldest', 'ranked'] as const)(
+    'groups equivalent URL spellings in %s order without merging significant queries',
+    async (sort) => {
+      const db = testDb.db;
+      const { queryGlobalArticlePage } = await import('./ranking');
+      const now = Date.now();
+      const feedId = insertTestFeed(db);
+      const second = insertTestFeed(db);
+      insertTestArticle(db, {
+        id: 'a',
+        feedId,
+        now: now - 1000,
+        url: 'https://EXAMPLE.com:443/feed/../Story?x=1&utm_source=wire',
+      });
+      insertTestArticle(db, {
+        id: 'b',
+        feedId: second,
+        now,
+        url: 'https://example.com/Story?x=1#heading',
+      });
+      insertTestArticle(db, {
+        id: 'c',
+        feedId,
+        now: now - 2000,
+        url: 'https://example.com/Story?x=2',
+      });
+      const rows = queryGlobalArticlePage<{
+        id: string;
+        clusterMembers?: { id: string }[];
+      }>(db, { sort }).articles;
+      expect(rows.map((row) => row.id).sort()).toEqual(['b', 'c']);
+      expect(
+        rows
+          .find((row) => row.id === 'b')
+          ?.clusterMembers?.map((row) => row.id),
+      ).toEqual(['a']);
+    },
+  );
+
+  it('excludes ineligible targeted IDs without re-parsing story URLs', async () => {
     const db = seedSyndicatedNews();
     const { queryGlobalArticleRankingByIds, buildGlobalStreamFilter } =
       await import('./ranking');
@@ -285,7 +324,7 @@ describe('ranking recency boost for undated articles', () => {
         ['original', 'syndicated', 'low'],
       ) as { id: string }[];
       expect(rows.map((row) => row.id)).toEqual(['original', 'syndicated']);
-      expect(canonical).toHaveBeenCalledTimes(2);
+      expect(canonical).not.toHaveBeenCalled();
     } finally {
       registerDbFunctions(db);
     }

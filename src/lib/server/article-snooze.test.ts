@@ -535,6 +535,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 261, name: 'feed_url_rewrite_rules' },
         { version: 262, name: 'active_preference_hide_index' },
         { version: 263, name: 'preference_evidence_mass' },
+        { version: 264, name: 'indexed_story_identity' },
       ]);
       expect(readCoveringIndexState(firstConn)).toEqual([
         'idx_articles_feed_stats',
@@ -617,6 +618,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 261, name: 'feed_url_rewrite_rules' },
         { version: 262, name: 'active_preference_hide_index' },
         { version: 263, name: 'preference_evidence_mass' },
+        { version: 264, name: 'indexed_story_identity' },
       ]);
       expect(readCoveringIndexState(secondConn)).toEqual([
         'idx_articles_feed_stats',

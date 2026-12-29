@@ -2395,7 +2395,7 @@ describe('/articles/[id]/+page.server load', () => {
       'art-hn-newer',
       'feed-hn',
       'https://news.ycombinator.com/item?id=1002',
-      'https://story.example.com/deep-dive?utm_medium=social',
+      'https://story.example.com:443/feed/../deep-dive?utm_medium=social',
       'https://news.ycombinator.com/item?id=1002',
       'Newer HN Submission',
       'Summary',
@@ -2426,7 +2426,7 @@ describe('/articles/[id]/+page.server load', () => {
       now,
     );
 
-    // Same bucket path but different significant query param -> must be rejected by resolveCanonicalStoryUrl
+    // A significant query parameter is a different story.
     insertArticle.run(
       'art-different-query',
       'feed-lobsters',
@@ -2571,7 +2571,7 @@ describe('/articles/[id]/+page.server load', () => {
       db
         .prepare(`EXPLAIN QUERY PLAN ${_buildReaderSiblingCoverageSql()}`)
         .all(
-          'https://story.example.com/deep-dive',
+          'url:https://story.example.com/deep-dive',
           'art-main',
           'feed-main',
         ) as Array<{ detail: string }>

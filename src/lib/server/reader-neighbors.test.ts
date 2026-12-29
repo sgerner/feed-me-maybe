@@ -157,7 +157,7 @@ describe('stream-aware reader server neighbors', () => {
     },
   );
 
-  it('normalizes each visible URL at most once per ranked window, plus the reader anchor', async () => {
+  it('reuses the indexed URL for ranked windows and the reader anchor', async () => {
     const { registerDbFunctions } = await import('./db/index');
     const { resolveCanonicalStoryUrl } = await import('./source-url');
     const { queryGlobalArticlePage } = await import('./ranking');
@@ -185,7 +185,7 @@ describe('stream-aware reader server neighbors', () => {
     try {
       const page = queryGlobalArticlePage(db, { sort: 'ranked' });
       expect(page.articles).toHaveLength(count / 2);
-      expect(calls).toBeLessThanOrEqual(count);
+      expect(calls).toBe(0);
       calls = 0;
       const { neighbors } = resolveStreamNeighbors(
         db,
@@ -193,7 +193,7 @@ describe('stream-aware reader server neighbors', () => {
         '/?sort=ranked',
       );
       expect(neighbors).toEqual({ previous: '0', next: '4' });
-      expect(calls).toBeLessThanOrEqual(count + 1);
+      expect(calls).toBe(0);
     } finally {
       registerDbFunctions(db);
     }
