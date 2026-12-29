@@ -140,6 +140,16 @@ See [Heitz et al., IDEA](https://ceur-ws.org/Vol-3898/paper1.pdf) for the datase
 [Mattis et al., Nudges for News Recommenders](https://doi.org/10.1093/joc/jqaf019)
 for the field experiment.
 
+## How feedback transfers to another article
+
+A liked article can share an author, several overlapping phrases and a
+category with the next article. Those matches often come from the same
+action. Keep the first three positive points of the net preference adjustment.
+For an excess of `x` points above three, add `3x / (3 + x)`. Stronger matches
+still rank higher, with less than six points in total from this adjustment.
+Negative adjustments, direct actions on the article, stored preferences and
+the evidence used for automatic hiding keep their existing scales.
+
 ## Recent reading interests
 
 For ranking, compare terms in a reader's deliberate choices with their prevalence
@@ -155,8 +165,10 @@ preference entries.
   Deleting a preference excludes earlier choices on matching stories from this
   profile, including delta-free opens. An opaque exclusion ID supports restore.
   Permanent deletion keeps the exclusion. New choices can teach the term again.
-- Use a 45-day half-life. A reading checkpoint past three quarters adds modest
-  support only if it follows a qualifying open. Missing progress has no penalty.
+- Use a 45-day half-life. An open starts with weight 1. A save, like, boost
+  or qualifying read to at least three quarters of the article gives a story
+  weight 1.3. These signals never stack in the recent profile. A checkpoint
+  must follow an eligible open. Missing progress has no penalty.
 - Estimate term prevalence from a bounded sample of recent articles available
   by the most recent positive choice, including the acted-on articles. Count
   a term once per story. A title match has more weight than a lead match.

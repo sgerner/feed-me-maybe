@@ -8,13 +8,16 @@ import {
 const DAY = 86_400_000;
 const LOOKBACK = 90 * DAY;
 const DEEP_READ_RATIO = 0.75;
+// Explicit actions also train persistent preferences. Give each strong story
+// the same extra support here, including one opened and read in depth.
+const STRONG_CHOICE = 1.3;
 const MAX_EVENTS = 320;
 const MAX_ARTICLES = 224;
 const SIGNAL = new Map([
   ['open', 1],
-  ['save', 1.5],
-  ['thumbs_up', 2],
-  ['boost', 2],
+  ['save', STRONG_CHOICE],
+  ['thumbs_up', STRONG_CHOICE],
+  ['boost', STRONG_CHOICE],
   ['hide', 0],
   ['thumbs_down', -1.5],
 ]);
@@ -476,7 +479,7 @@ function readInterests(
         (row.reading_checkpoint_updated_at ?? 0) >= choice.at &&
         (row.reading_checkpoint_updated_at ?? Infinity) <= now;
       value =
-        (completed ? 1.3 : choice.value) *
+        (completed ? STRONG_CHOICE : choice.value) *
         2 ** ((choice.at - now) / (45 * DAY));
       evidence.add(row.id);
       if (value > 0) {

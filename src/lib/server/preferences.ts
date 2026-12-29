@@ -1849,6 +1849,17 @@ function preferenceAdjustment(signal: number): number {
   return Math.max(-25, Math.min(25, Math.round(signal * 8)));
 }
 
+// A single endorsement can match the next story's author, category and
+// several overlapping phrases. Keep the first three net points, then let
+// stronger matches approach six without tying every well-supported story.
+// Direct actions, negative feedback and the auto-hide decision stay separate.
+function preferenceRankAdjustment(signal: number): number {
+  const points = preferenceAdjustment(signal);
+  const excess = points - 3;
+  if (excess <= 0) return points;
+  return 3 + Math.round((1000 * (3 * excess)) / (3 + excess)) / 1000;
+}
+
 function computePreferenceStateFromFeatures(
   features: Feature[],
   resolvedByKey: Map<string, ResolvedNetPreference>,
@@ -1909,7 +1920,7 @@ function computePreferenceStateFromFeatures(
     .slice(0, MAX_PERSISTED_MATCHED_FEATURES);
 
   return {
-    adjustment: preferenceAdjustment(signal),
+    adjustment: preferenceRankAdjustment(signal),
     shouldAutoHide: preferenceAdjustment(autoHideSignal) <= -18,
     totalNegativeEvidence,
     matchedFeatures,
