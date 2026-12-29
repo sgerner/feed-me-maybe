@@ -30,6 +30,7 @@ import {
 } from './preferences';
 import { refreshRankingAfterGlobalProfileMutation } from './ranking-freshness';
 import { applySettingsMutation } from './settings';
+import { withScoreHistorySuppressed } from './score-history';
 
 vi.mock('#lib/server/poller.ts', () => ({ wakePoller: vi.fn() }));
 
@@ -334,6 +335,10 @@ describe('reader-specific interest relative to subscription volume', () => {
     } finally {
       spy.mockRestore();
     }
+    // A small set of preferences is resolved once, not looked up per batch.
+    expect(queries.some((sql) => sql.includes('WHERE (type, label) IN'))).toBe(
+      false,
+    );
     const steps = queries.flatMap((sql) =>
       sql.includes('substr(a.content, 1, 8000)')
         ? ['load']
@@ -399,6 +404,34 @@ describe('reader-specific interest relative to subscription volume', () => {
     } finally {
       db.exec('DROP TRIGGER reject_tail');
     }
+  });
+
+  it('keeps matches beyond a large profile and respects outer score suppression', () => {
+    const db = library.db;
+    db.prepare(
+      `
+      WITH RECURSIVE sequence(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM sequence WHERE i < 1100)
+      INSERT INTO user_preference_memory
+        (id,type,label,polarity,strength,raw_mass,evidence_count,last_reinforced,created_at)
+      SELECT 'p-' || i,'topic','topic:channel_' || i,'positive',0.8,0.8,1,?,? FROM sequence
+    `,
+    ).run(now, now);
+    const ids = db.transaction(() =>
+      Array.from({ length: 401 }, (_, i) =>
+        article('channel-' + i, 'A report', '', [
+          i === 400 ? 'Channel 1100' : 'Miscellaneous',
+        ]),
+      ),
+    )();
+    withScoreHistorySuppressed(() => updateHeuristicScores(ids, { db, now }));
+    const score = db
+      .prepare('SELECT heuristic_score FROM articles WHERE id=?')
+      .pluck();
+    expect(score.get(ids[0])).toBe(50);
+    expect(score.get(ids[400])).toBeGreaterThan(50);
+    expect(
+      db.prepare('SELECT count(*) FROM article_score_history').pluck().get(),
+    ).toBe(0);
   });
 
   it('still reads bodies for negative filters and flushes sparse matches exactly once', () => {
