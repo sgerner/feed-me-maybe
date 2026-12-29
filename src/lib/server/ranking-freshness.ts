@@ -6,6 +6,11 @@ import {
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  FEEDBACK_REVISION_SETTING,
+  getRankingFeedbackRevision,
+  advanceRankingFeedbackRevision,
+} from '#lib/server/db/ranking-revision.ts';
+import {
   sqlArticleAiWaveHeld,
   sqlArticleCrawlUnsettled,
 } from '#lib/server/feed/enrichment-sql.ts';
@@ -19,6 +24,7 @@ import {
   updatePreferenceMemoryFromInteractions,
 } from '#lib/server/preferences.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
+import { finishLocalRankingPass } from '#lib/server/local-ranking-refresh.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
   captureAllEffectiveScores,
@@ -27,7 +33,8 @@ import {
   withScoreMutationContext,
 } from '#lib/server/score-history.ts';
 
-const FEEDBACK_REVISION_SETTING = 'ranking_feedback_revision';
+export { getRankingFeedbackRevision };
+
 const VISIBLE_ARTICLE_LIMIT = 30;
 const RECENT_UNSCORED_LIMIT = 20;
 const RECENT_AFFECTED_SCAN_LIMIT = 300;
@@ -41,18 +48,6 @@ type FeedbackType = Extract<
   InteractionType,
   'thumbs_up' | 'thumbs_down' | 'boost' | 'save' | 'hide' | 'read' | 'open'
 >;
-
-function parseRevision(value: string | null | undefined): number {
-  const revision = Number(value || 0);
-  return Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
-}
-
-export function getRankingFeedbackRevision(db = getDb()): number {
-  const row = db
-    .prepare('SELECT value FROM app_settings WHERE key = ?')
-    .get(FEEDBACK_REVISION_SETTING) as { value: string | null } | undefined;
-  return parseRevision(row?.value);
-}
 
 export function getLatestRankingFeedbackTimestamp(db = getDb()): number | null {
   const row = db
@@ -95,22 +90,6 @@ export function getLatestRankingFeedbackTimestamp(db = getDb()): number | null {
     { latest_feedback_at: number | null } | undefined;
   const ts = row?.latest_feedback_at;
   return typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? ts : null;
-}
-
-function advanceRankingFeedbackRevision(now: number): number {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `INSERT INTO app_settings (key, value, updated_at)
-       VALUES (?, '1', ?)
-       ON CONFLICT(key) DO UPDATE SET
-         value = CAST(COALESCE(value, '0') AS INTEGER) + 1,
-         updated_at = excluded.updated_at
-       RETURNING value`,
-    )
-    .get(FEEDBACK_REVISION_SETTING, now) as
-    { value: string | null } | undefined;
-  return parseRevision(row?.value);
 }
 
 function normalizeIds(values: unknown, limit: number): string[] {
@@ -1331,6 +1310,9 @@ export function refreshRankingAfterGlobalProfileMutation(
         }
       }
 
+      // A global rebuild already covered the entire library, including any
+      // pending background cursor. Reset must not read old interactions.
+      finishLocalRankingPass(db, revision, now, interactionsCleared);
       return {
         revision,
         articleCount: activeCount + extraQueuedCount,

@@ -7,6 +7,7 @@ import {
 
 const DAY = 86_400_000;
 const LOOKBACK = 90 * DAY;
+const DEEP_READ_RATIO = 0.75;
 const MAX_EVENTS = 320;
 const MAX_ARTICLES = 224;
 const SIGNAL = new Map([
@@ -105,6 +106,43 @@ function recentChoices(
     }
   }
   return choices;
+}
+
+/** Avoid scheduling a library pass for a passive scroll or a superseded open. */
+export function readingDepthChanged(
+  db: Database.Database,
+  id: string,
+  previous:
+    | {
+        reading_progress_ratio: number | null;
+        reading_checkpoint_updated_at: number | null;
+      }
+    | undefined,
+  next: { ratio: number; updatedAt: number },
+  now: number,
+): boolean {
+  const wasDeep = (previous?.reading_progress_ratio ?? 0) >= DEEP_READ_RATIO;
+  const isDeep = next.ratio >= DEEP_READ_RATIO;
+  if (wasDeep === isDeep) return false;
+  const choices = recentChoices(db, now);
+  const choice = choices.get(id);
+  if (
+    choice?.value !== 1 ||
+    [...choices.values()].filter((c) => c.value > 0).length < 3
+  )
+    return false;
+  const at = wasDeep ? previous?.reading_checkpoint_updated_at : next.updatedAt;
+  return at != null && at >= choice.at && at <= now;
+}
+
+/** When the next currently active label will leave the bounded profile. */
+export function nextReadingInterestExpiry(
+  db: Database.Database,
+  now: number,
+): number | null {
+  const choices = [...recentChoices(db, now).values()];
+  if (choices.filter((c) => c.value > 0).length < 3) return null;
+  return Math.min(...choices.map((c) => c.at)) + LOOKBACK + 1;
 }
 
 function itemTerms(
@@ -304,7 +342,7 @@ function readInterests(
     if (choice?.value) {
       const completed =
         choice.value === 1 &&
-        (row.reading_progress_ratio ?? 0) >= 0.75 &&
+        (row.reading_progress_ratio ?? 0) >= DEEP_READ_RATIO &&
         (row.reading_checkpoint_updated_at ?? 0) >= choice.at &&
         (row.reading_checkpoint_updated_at ?? Infinity) <= now;
       value =

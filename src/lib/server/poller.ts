@@ -1,4 +1,5 @@
 import { getDb } from '#lib/server/db/index.ts';
+import { refreshLocalRankingBatch } from '#lib/server/local-ranking-refresh.ts';
 import { building } from '$app/env';
 import {
   drainActiveWorker,
@@ -35,6 +36,8 @@ const HISTORY_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const LAST_HISTORY_PRUNE_SETTING_KEY = 'last_history_prune_at';
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let rankingTimer: ReturnType<typeof setTimeout> | null = null;
+let waitingForReadingDepth = false;
 let pollTimerDueAt: number | null = null;
 let pollStarted = false;
 let wakeRequested = false;
@@ -78,7 +81,40 @@ export function startPolling(): void {
   scheduleNextPoll(INITIAL_POLL_DELAY_MS);
 }
 
+function scheduleRankingBatch(progress = false): void {
+  if (!pollStarted) return;
+  // Let scroll oscillations settle. Never postpone work already in flight.
+  if (rankingTimer) {
+    if (!waitingForReadingDepth) return;
+    clearTimeout(rankingTimer);
+  }
+  waitingForReadingDepth = progress;
+  rankingTimer = setTimeout(
+    () => {
+      rankingTimer = null;
+      if (pollStarted) runLocalRanking(Date.now());
+    },
+    progress ? 5000 : 500,
+  );
+  rankingTimer.unref?.();
+}
+
+export function scheduleReadingDepthRefresh(): void {
+  scheduleRankingBatch(true);
+}
+
+function runLocalRanking(now: number) {
+  try {
+    if (refreshLocalRankingBatch(now).pending) scheduleRankingBatch();
+  } catch (error) {
+    recordAppError({ source: 'poller.local-ranking', error });
+  }
+}
+
 export function stopPolling(): void {
+  if (rankingTimer) clearTimeout(rankingTimer);
+  rankingTimer = null;
+  waitingForReadingDepth = false;
   pollStarted = false;
   wakeRequested = false;
   startupReclaimed = false;
@@ -284,6 +320,8 @@ async function runPollCycle(
       });
     }
   }
+
+  if (!rankingTimer) runLocalRanking(now);
 
   triggerBackgroundOpmlSync(now);
 
