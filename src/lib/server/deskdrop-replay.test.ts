@@ -24,6 +24,7 @@ const histories = [
   'views+feedback',
   'catalog',
   'catalog+feedback',
+  'legacy',
 ] as const;
 type History = (typeof histories)[number];
 type Action = {
@@ -92,10 +93,11 @@ function replay(
   const timeline: (
     Action | { id: string; type: 'share' | 'remove'; at: number }
   )[] = reader.history.filter((a) => includeFeedback || a.type === 'open');
-  if (includeCatalog) {
+  if (mode !== 'legacy') {
     for (const { id, published, removed } of catalog) {
       if (own.has(id)) continue;
-      timeline.push({ id, type: 'share', at: published });
+      if (includeCatalog) timeline.push({ id, type: 'share', at: published });
+      // Deleting an unseen share is a no-op in views mode.
       if (removed !== null) timeline.push({ id, type: 'remove', at: removed });
     }
     // Removals take effect at the cutoff. All other events must precede it.
@@ -158,7 +160,7 @@ function replay(
           { articleId: id, type },
         ]);
         log.run(
-          String(offset),
+          type === 'open' ? id : `${type}:${id}`,
           id,
           type,
           time,
@@ -313,7 +315,8 @@ it('replays only available shares and earlier actions across overlapping session
     share('d'),
     share('past'),
     share('own'),
-    share('removed', 2, 20),
+    share('removed', 2, 18),
+    share('withdrawn', 2, 20),
     share('background', 10),
     share('future', 20),
   ];
@@ -321,6 +324,8 @@ it('replays only available shares and earlier actions across overlapping session
     own: ['own'],
     history: [
       { id: 'past', type: 'open', at: 3 },
+      { id: 'withdrawn', type: 'open', at: 5 },
+      { id: 'withdrawn', type: 'save', at: 7 },
       { id: 'past', type: 'save', at: 8 },
       { id: 'a', type: 'open', at: 11 },
       { id: 'a', type: 'thumbs_up', at: 19 },
@@ -340,19 +345,20 @@ it('replays only available shares and earlier actions across overlapping session
       const first = at === 10;
       const shared = mode === 'catalog' || mode === 'catalog+feedback';
       const explicit = mode === 'views+feedback' || mode === 'catalog+feedback';
+      const retained = first || mode === 'legacy';
       const available = db
         .prepare('SELECT id FROM articles ORDER BY id')
         .pluck()
         .all();
-      expect(available).toEqual(
-        shared
-          ? first
-            ? ['a', 'b', 'c', 'd', 'past', 'removed']
-            : ['a', 'b', 'background', 'c', 'd', 'past']
-          : first
-            ? ['a', 'b', 'past']
-            : ['a', 'c', 'd', 'past'],
-      );
+      const expected = shared
+        ? first
+          ? ['a', 'b', 'c', 'd', 'past', 'removed']
+          : ['a', 'b', 'background', 'c', 'd', 'past']
+        : first
+          ? ['a', 'b', 'past']
+          : ['a', 'c', 'd', 'past'];
+      if (retained) expected.push('withdrawn');
+      expect(available).toEqual(expected);
       const actions = db
         .prepare(
           'SELECT article_id, interaction_type, timestamp FROM user_interactions ORDER BY timestamp',
@@ -361,6 +367,8 @@ it('replays only available shares and earlier actions across overlapping session
         .all();
       expect(actions).toEqual([
         ['past', 'open', 3],
+        ...(retained ? [['withdrawn', 'open', 5]] : []),
+        ...(retained && explicit ? [['withdrawn', 'save', 7]] : []),
         ...(explicit ? [['past', 'save', 8]] : []),
         ...(first ? [] : [['a', 'open', 11]]),
         ...(!first && explicit ? [['a', 'thumbs_up', 19]] : []),

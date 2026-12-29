@@ -131,9 +131,11 @@ Prepare a new file if you used the earlier views-only format. Use `dev` (the def
 for development and reserve `test` for a finished comparison. As in IDEA, the first
 byte of SHA-256 of the reader ID assigns values below 64 to development and the rest
 to evaluation. Each reader belongs to one split. The original result below used
-**all 275 eligible readers** before this split existed. Use `--split all` with
-`DESKDROP_HISTORY=views` to reproduce that cohort. Both groups contributed to the
-published aggregate, so future test results cannot count as wholly independent evidence.
+**all 275 eligible readers** before this split existed. To reproduce it, prepare with
+`--split all` and run with `DESKDROP_HISTORY=legacy`. This replays only first views and
+keeps previously viewed stories and their opens after withdrawal, as the original replay
+did. Both groups contributed to the published aggregate, so future test results cannot
+count as wholly independent evidence.
 
 DeskDrop has views and explicit feedback, with no impression list. Among stories a
 reader **viewed**, how often does the ranker put a later like or bookmark above a story
@@ -155,9 +157,10 @@ and candidates in a separate in-memory library per reader.
 - Hide candidate view times, actions and order from the ranker. Both `views` (the
   default) and `catalog` replay only first views. In `views`, the catalog consists
   of past views, with candidates added temporarily for scoring. In `catalog`, add
-  stories at share time strictly before each cutoff. Apply removals through the
-  cutoff, deleting the story and its interaction rows. Previously learned weights
-  persist. The shared catalog approximates availability. Actual exposure is unknown.
+  stories at share time strictly before each cutoff. The shared catalog approximates
+  availability. Actual exposure is unknown.
+- In all four comparison modes, remove withdrawn stories and their interaction rows
+  at or before the cutoff. Previously learned weights persist.
 - Append `+feedback` to either mode to replay the first LIKE as `thumbs_up` and first
   BOOKMARK as `save` per story at their actual timestamps. Each requires a strictly
   earlier eligible view, which may be in another session. Compare modes that differ
