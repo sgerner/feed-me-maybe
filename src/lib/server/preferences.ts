@@ -503,6 +503,7 @@ export type PreferenceMemoryInputRow = {
   strength: number | null | undefined;
   raw_mass?: number | null | undefined;
   evidence_count: number | null | undefined;
+  evidence_mass?: number | null | undefined;
   last_reinforced: number | null | undefined;
   explanation?: string | null | undefined;
   created_at?: number | null | undefined;
@@ -540,6 +541,7 @@ export type ArchivedPreferenceInputRow = {
   strength: number | null | undefined;
   raw_mass?: number | null | undefined;
   evidence_count: number | null | undefined;
+  evidence_mass?: number | null | undefined;
   last_reinforced: number | null | undefined;
   explanation?: string | null | undefined;
   created_at?: number | null | undefined;
@@ -605,6 +607,16 @@ export function readStoredStrengthAndMass(
     Number.isFinite(rawMassNumber) ? rawMassNumber : 0,
   );
   return { storedStrength, storedMass };
+}
+
+// Each decision contributes one unit at its original timestamp, independent of
+// its strength. Legacy rows only know the raw count at last_reinforced.
+export function readStoredEvidenceMass(
+  count: number,
+  mass: number | null | undefined,
+): number {
+  const value = mass ?? count;
+  return Number.isFinite(value) ? Math.max(0, Math.min(count, value)) : 0;
 }
 
 type PolarityRepresentative = {
@@ -673,7 +685,8 @@ export function resolveNetPreferences(
     );
     const decayedStrength = storedStrength * decayMultiplier;
     const decayedMass = storedMass * decayMultiplier;
-    const decayedEvidence = evidence * decayMultiplier;
+    const decayedEvidence =
+      readStoredEvidenceMass(evidence, row.evidence_mass) * decayMultiplier;
 
     const key = `${normalized.type}|${normalized.label}`;
     const current = grouped.get(key) || {
@@ -891,7 +904,8 @@ export function resolveArchivedPreferences(
     );
     const decayedStrength = storedStrength * decayMultiplier;
     const decayedMass = storedMass * decayMultiplier;
-    const decayedEvidence = evidence * decayMultiplier;
+    const decayedEvidence =
+      readStoredEvidenceMass(evidence, row.evidence_mass) * decayMultiplier;
 
     validRows.push({
       id: rowId,
@@ -901,6 +915,7 @@ export function resolveArchivedPreferences(
       strength: row.strength,
       raw_mass: row.raw_mass,
       evidence_count: evidence,
+      evidence_mass: row.evidence_mass,
       last_reinforced: lastReinforced,
       explanation: row.explanation,
       created_at: row.created_at,
@@ -1116,9 +1131,29 @@ function interactionPolarityDeltas(type: InteractionType): {
   return { positiveDelta, negativeDelta };
 }
 
+type PreferenceRow = {
+  id: string;
+  type: string;
+  label: string;
+  polarity: string;
+  strength: number;
+  raw_mass: number | null;
+  evidence_count: number;
+  evidence_mass: number | null;
+  last_reinforced: number;
+};
+
+type StoredPrefRow = PreferenceRow & { created_at: number };
+
+type MutablePrefRow = StoredPrefRow & {
+  isNew: boolean;
+  isDirty: boolean;
+};
+
 /** Batch preference memory updates across multiple article interactions. */
 export function updatePreferenceMemoryFromInteractions(
   items: Array<{ articleId: string; type: InteractionType }>,
+  now = Date.now(),
 ): {
   changedFeatureKeys: string[];
   deltasByItem: PreferenceMemoryDelta[][];
@@ -1161,22 +1196,7 @@ export function updatePreferenceMemoryFromInteractions(
 
   if (!uniqueFeaturePairs.size) return { changedFeatureKeys: [], deltasByItem };
 
-  type MutablePrefRow = {
-    id: string;
-    type: string;
-    label: string;
-    polarity: 'positive' | 'negative';
-    strength: number;
-    raw_mass: number | null;
-    evidence_count: number;
-    last_reinforced: number;
-    created_at: number;
-    isNew: boolean;
-    isDirty: boolean;
-  };
-
   const db = getDb();
-  const now = Date.now();
   const pairs = [...uniqueFeaturePairs.values()];
   const prefByTriple = new Map<string, MutablePrefRow>();
 
@@ -1186,22 +1206,12 @@ export function updatePreferenceMemoryFromInteractions(
     const params = chunk.flatMap(([type, label]) => [type, label]);
     const rows = db
       .prepare(
-        `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at
+        `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, evidence_mass, last_reinforced, created_at
          FROM user_preference_memory
          WHERE (type, label) IN (${placeholders})
          ORDER BY COALESCE(raw_mass, strength) DESC, last_reinforced DESC`,
       )
-      .all(...params) as Array<{
-      id: string;
-      type: string;
-      label: string;
-      polarity: 'positive' | 'negative';
-      strength: number;
-      raw_mass: number | null;
-      evidence_count: number;
-      last_reinforced: number;
-      created_at: number;
-    }>;
+      .all(...params) as StoredPrefRow[];
     for (const row of rows) {
       const tripleKey = `${row.type}\0${row.label}\0${row.polarity}`;
       if (!prefByTriple.has(tripleKey)) {
@@ -1234,6 +1244,13 @@ export function updatePreferenceMemoryFromInteractions(
       const nextMass = Math.max(0, decayedMass + delta);
       existing.strength = nextStrength;
       existing.raw_mass = nextMass;
+      existing.evidence_mass =
+        readStoredEvidenceMass(
+          existing.evidence_count,
+          existing.evidence_mass,
+        ) *
+          decayMultiplier +
+        1;
       existing.evidence_count = (existing.evidence_count || 0) + 1;
       existing.last_reinforced = now;
       existing.isDirty = true;
@@ -1251,6 +1268,7 @@ export function updatePreferenceMemoryFromInteractions(
       strength,
       raw_mass: rawMass,
       evidence_count: 1,
+      evidence_mass: 1,
       last_reinforced: now,
       created_at: now,
       isNew: true,
@@ -1317,9 +1335,17 @@ export function updatePreferenceMemoryFromInteractions(
     }
   }
 
+  writePreferenceRows(db, prefByTriple.values());
+  return { changedFeatureKeys: [...changedFeatureKeys], deltasByItem };
+}
+
+function writePreferenceRows(
+  db: Database.Database,
+  rows: Iterable<MutablePrefRow>,
+): void {
   const toInsert: MutablePrefRow[] = [];
   const toUpdate: MutablePrefRow[] = [];
-  for (const entry of prefByTriple.values()) {
+  for (const entry of rows) {
     if (!entry.isDirty) continue;
     if (entry.isNew) toInsert.push(entry);
     else toUpdate.push(entry);
@@ -1328,7 +1354,7 @@ export function updatePreferenceMemoryFromInteractions(
   for (let offset = 0; offset < toInsert.length; offset += 80) {
     const chunk = toInsert.slice(offset, offset + 80);
     const valuesSql = chunk
-      .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .join(', ');
     const params = chunk.flatMap((row) => [
       row.id,
@@ -1338,42 +1364,50 @@ export function updatePreferenceMemoryFromInteractions(
       row.strength,
       row.raw_mass,
       row.evidence_count,
+      row.evidence_mass,
       row.last_reinforced,
       '',
       row.created_at,
     ]);
     db.prepare(
       `INSERT INTO user_preference_memory
-         (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+         (id, label, type, polarity, strength, raw_mass, evidence_count, evidence_mass, last_reinforced, explanation, created_at)
        VALUES ${valuesSql}`,
     ).run(...params);
   }
 
+  updatePreferenceRows(db, toUpdate);
+}
+
+function updatePreferenceRows(
+  db: Database.Database,
+  toUpdate: PreferenceRow[],
+): void {
   for (let offset = 0; offset < toUpdate.length; offset += 150) {
     const chunk = toUpdate.slice(offset, offset + 150);
-    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?)').join(', ');
+    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
     const params = chunk.flatMap((row) => [
       row.id,
       row.strength,
       row.raw_mass,
       row.evidence_count,
+      row.evidence_mass,
       row.last_reinforced,
     ]);
     db.prepare(
-      `WITH updates(id, strength, raw_mass, evidence_count, last_reinforced) AS (
+      `WITH updates(id, strength, raw_mass, evidence_count, evidence_mass, last_reinforced) AS (
          VALUES ${valuesSql}
        )
        UPDATE user_preference_memory
        SET strength = updates.strength,
            raw_mass = updates.raw_mass,
            evidence_count = updates.evidence_count,
+           evidence_mass = updates.evidence_mass,
            last_reinforced = updates.last_reinforced
        FROM updates
        WHERE user_preference_memory.id = updates.id`,
     ).run(...params);
   }
-
-  return { changedFeatureKeys: [...changedFeatureKeys], deltasByItem };
 }
 
 /** Batch-reverse preference contributions across multiple undone interactions. */
@@ -1426,38 +1460,17 @@ export function reversePreferenceMemoryDeltasBatch(
   const db = getDb();
   const now = Date.now();
   const ids = [...candidateIds];
-  const existingById = new Map<
-    string,
-    {
-      id: string;
-      type: string;
-      label: string;
-      polarity: string;
-      strength: number;
-      raw_mass: number | null;
-      evidence_count: number;
-      last_reinforced: number;
-    }
-  >();
+  const existingById = new Map<string, PreferenceRow>();
 
   for (let offset = 0; offset < ids.length; offset += SQLITE_IN_CHUNK_SIZE) {
     const chunk = ids.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
     const rows = db
       .prepare(
-        `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
+        `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, evidence_mass, last_reinforced
          FROM user_preference_memory
          WHERE id IN (${chunk.map(() => '?').join(', ')})`,
       )
-      .all(...chunk) as Array<{
-      id: string;
-      type: string;
-      label: string;
-      polarity: string;
-      strength: number;
-      raw_mass: number | null;
-      evidence_count: number;
-      last_reinforced: number;
-    }>;
+      .all(...chunk) as PreferenceRow[];
     for (const row of rows) {
       existingById.set(row.id, { ...row });
     }
@@ -1506,6 +1519,18 @@ export function reversePreferenceMemoryDeltasBatch(
         const nextStrength = Math.max(0, Math.min(currentStrength, nextMass));
         existing.strength = nextStrength;
         existing.raw_mass = nextMass;
+        existing.evidence_mass = Math.max(
+          0,
+          Math.min(
+            remainingEvidence,
+            readStoredEvidenceMass(
+              existing.evidence_count,
+              existing.evidence_mass,
+            ) *
+              decayMultiplier -
+              decayFactor,
+          ),
+        );
         existing.evidence_count = remainingEvidence;
         existing.last_reinforced = now;
         idsToUpdate.add(existing.id);
@@ -1528,30 +1553,7 @@ export function reversePreferenceMemoryDeltasBatch(
   const updateList = [...idsToUpdate]
     .map((id) => existingById.get(id))
     .filter((row): row is NonNullable<typeof row> => Boolean(row));
-  for (let offset = 0; offset < updateList.length; offset += 150) {
-    const chunk = updateList.slice(offset, offset + 150);
-    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?)').join(', ');
-    const params = chunk.flatMap((row) => [
-      row.id,
-      row.strength,
-      row.raw_mass,
-      row.evidence_count,
-      row.last_reinforced,
-    ]);
-    db.prepare(
-      `WITH updates(id, strength, raw_mass, evidence_count, last_reinforced) AS (
-         VALUES ${valuesSql}
-       )
-       UPDATE user_preference_memory
-       SET strength = updates.strength,
-           raw_mass = updates.raw_mass,
-           evidence_count = updates.evidence_count,
-           last_reinforced = updates.last_reinforced
-       FROM updates
-       WHERE user_preference_memory.id = updates.id`,
-    ).run(...params);
-  }
-
+  updatePreferenceRows(db, updateList);
   return [...reversedFeatureKeys];
 }
 
@@ -1628,51 +1630,19 @@ export function restorePreferenceMemoryDeltasBatch(
     return { changedFeatureKeys: [], restoredDeltasByEvent };
   }
 
-  type RestorablePrefRow = {
-    id: string;
-    type: string;
-    label: string;
-    polarity: 'positive' | 'negative';
-    strength: number;
-    raw_mass: number | null;
-    evidence_count: number;
-    last_reinforced: number;
-    created_at: number;
-    isNew: boolean;
-    isDirty: boolean;
-  };
-
   const db = getDb();
   const now = Date.now();
-  const prefById = new Map<string, RestorablePrefRow>();
-  const prefByTriple = new Map<string, RestorablePrefRow>();
+  const prefById = new Map<string, MutablePrefRow>();
+  const prefByTriple = new Map<string, MutablePrefRow>();
   const maxArchivedAtByFeature = new Map<string, number>();
   const userDeletedOriginalIds = new Set<string>();
 
-  const registerRow = (row: {
-    id: string;
-    type: string;
-    label: string;
-    polarity: string;
-    strength: number;
-    raw_mass: number | null;
-    evidence_count: number;
-    last_reinforced: number;
-    created_at: number;
-  }) => {
+  const registerRow = (row: StoredPrefRow) => {
     if (row.polarity !== 'positive' && row.polarity !== 'negative') return;
     let entry = prefById.get(row.id);
     if (!entry) {
       entry = {
-        id: row.id,
-        type: row.type,
-        label: row.label,
-        polarity: row.polarity,
-        strength: row.strength,
-        raw_mass: row.raw_mass,
-        evidence_count: row.evidence_count,
-        last_reinforced: row.last_reinforced,
-        created_at: row.created_at,
+        ...row,
         isNew: false,
         isDirty: false,
       };
@@ -1689,21 +1659,11 @@ export function restorePreferenceMemoryDeltasBatch(
     const chunk = ids.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
     const rows = db
       .prepare(
-        `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at
+        `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, evidence_mass, last_reinforced, created_at
          FROM user_preference_memory
          WHERE id IN (${chunk.map(() => '?').join(', ')})`,
       )
-      .all(...chunk) as Array<{
-      id: string;
-      type: string;
-      label: string;
-      polarity: string;
-      strength: number;
-      raw_mass: number | null;
-      evidence_count: number;
-      last_reinforced: number;
-      created_at: number;
-    }>;
+      .all(...chunk) as StoredPrefRow[];
     for (const row of rows) registerRow(row);
   }
 
@@ -1714,22 +1674,12 @@ export function restorePreferenceMemoryDeltasBatch(
     const params = chunk.flatMap(([type, label]) => [type, label]);
     const rows = db
       .prepare(
-        `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at
+        `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, evidence_mass, last_reinforced, created_at
          FROM user_preference_memory
          WHERE (type, label) IN (${placeholders})
          ORDER BY COALESCE(raw_mass, strength) DESC, last_reinforced DESC`,
       )
-      .all(...params) as Array<{
-      id: string;
-      type: string;
-      label: string;
-      polarity: string;
-      strength: number;
-      raw_mass: number | null;
-      evidence_count: number;
-      last_reinforced: number;
-      created_at: number;
-    }>;
+      .all(...params) as StoredPrefRow[];
     for (const row of rows) registerRow(row);
 
     const archivedRows = db
@@ -1825,6 +1775,13 @@ export function restorePreferenceMemoryDeltasBatch(
           0,
           storedMass * existingDecay + scaledDelta,
         );
+        existing.evidence_mass =
+          readStoredEvidenceMass(
+            existing.evidence_count,
+            existing.evidence_mass,
+          ) *
+            existingDecay +
+          decayMultiplier;
         existing.evidence_count = (existing.evidence_count || 0) + 1;
         existing.last_reinforced = now;
         existing.isDirty = true;
@@ -1845,7 +1802,7 @@ export function restorePreferenceMemoryDeltasBatch(
           : delta.preferenceId;
         const rawMass = Math.max(0, scaledDelta);
         const strength = Math.min(1, rawMass);
-        const created: RestorablePrefRow = {
+        const created: MutablePrefRow = {
           id: restoredId,
           type: delta.type,
           label: delta.label,
@@ -1853,6 +1810,7 @@ export function restorePreferenceMemoryDeltasBatch(
           strength,
           raw_mass: rawMass,
           evidence_count: 1,
+          evidence_mass: decayMultiplier,
           last_reinforced: now,
           created_at: createdAt,
           isNew: true,
@@ -1872,62 +1830,7 @@ export function restorePreferenceMemoryDeltasBatch(
     restoredDeltasByEvent[event.eventIndex] = updatedDeltas;
   }
 
-  const toInsert: RestorablePrefRow[] = [];
-  const toUpdate: RestorablePrefRow[] = [];
-  for (const entry of prefById.values()) {
-    if (!entry.isDirty) continue;
-    if (entry.isNew) toInsert.push(entry);
-    else toUpdate.push(entry);
-  }
-
-  for (let offset = 0; offset < toInsert.length; offset += 80) {
-    const chunk = toInsert.slice(offset, offset + 80);
-    const valuesSql = chunk
-      .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .join(', ');
-    const params = chunk.flatMap((row) => [
-      row.id,
-      row.label,
-      row.type,
-      row.polarity,
-      row.strength,
-      row.raw_mass,
-      row.evidence_count,
-      row.last_reinforced,
-      '',
-      row.created_at,
-    ]);
-    db.prepare(
-      `INSERT INTO user_preference_memory
-         (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
-       VALUES ${valuesSql}`,
-    ).run(...params);
-  }
-
-  for (let offset = 0; offset < toUpdate.length; offset += 150) {
-    const chunk = toUpdate.slice(offset, offset + 150);
-    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?)').join(', ');
-    const params = chunk.flatMap((row) => [
-      row.id,
-      row.strength,
-      row.raw_mass,
-      row.evidence_count,
-      row.last_reinforced,
-    ]);
-    db.prepare(
-      `WITH updates(id, strength, raw_mass, evidence_count, last_reinforced) AS (
-         VALUES ${valuesSql}
-       )
-       UPDATE user_preference_memory
-       SET strength = updates.strength,
-           raw_mass = updates.raw_mass,
-           evidence_count = updates.evidence_count,
-           last_reinforced = updates.last_reinforced
-       FROM updates
-       WHERE user_preference_memory.id = updates.id`,
-    ).run(...params);
-  }
-
+  writePreferenceRows(db, prefById.values());
   return { changedFeatureKeys: [...changedFeatureKeys], restoredDeltasByEvent };
 }
 
@@ -2058,7 +1961,7 @@ export function getPreferenceStateForArticle(
   const rows = db
     .prepare(
       `
-    SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
+    SELECT id, type, label, polarity, strength, raw_mass, evidence_count, evidence_mass, last_reinforced
     FROM user_preference_memory
     WHERE (type, label) IN (${placeholders})
   `,
@@ -3215,7 +3118,7 @@ export function calculateHeuristicScoresForArticles(
       : options.readingInterests;
   const prefRows = db
     .prepare(
-      `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
+      `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, evidence_mass, last_reinforced
        FROM user_preference_memory
        WHERE evidence_count > 0`,
     )
@@ -3432,7 +3335,7 @@ function computePreferenceStatesBatch(
     const prefRows = db
       .prepare(
         `
-        SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
+        SELECT id, type, label, polarity, strength, raw_mass, evidence_count, evidence_mass, last_reinforced
         FROM user_preference_memory
         WHERE (type, label) IN (${placeholders})
       `,
@@ -3895,7 +3798,7 @@ export function resolveAutoHideAttributionForArticles(
   const prefRows = db
     .prepare(
       `SELECT p.id, p.type, p.label, p.polarity, p.strength, p.raw_mass,
-              p.evidence_count, p.last_reinforced
+              p.evidence_count, p.evidence_mass, p.last_reinforced
        FROM json_each(?) AS k
        CROSS JOIN user_preference_memory AS p
          ON p.type = k.value ->> 0 AND p.label = k.value ->> 1`,

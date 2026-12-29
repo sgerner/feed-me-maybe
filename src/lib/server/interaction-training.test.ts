@@ -20,9 +20,15 @@ import {
   type TestDbHandle,
 } from './db/test-db';
 import {
+  applyPreferenceModelToArticle,
+  applyPreferenceModelToArticles,
   calculateHeuristicScore,
   DECAY_HALF_LIFE_DAYS,
   getArticleHideReason,
+  getPreferenceStateForArticle,
+  reconcileAutoHiddenArticlesWithDetails,
+  resolveArchivedPreferences,
+  type ArchivedPreferenceInputRow,
 } from './preferences';
 import { applySettingsMutation } from './settings';
 
@@ -53,7 +59,7 @@ describe('training from explicit article rejections', () => {
   function evidence() {
     return library.db
       .prepare(
-        `SELECT id, polarity, evidence_count, raw_mass
+        `SELECT id, polarity, evidence_count, evidence_mass, raw_mass
          FROM user_preference_memory
          WHERE label = 'negative_filter:obituary'
          ORDER BY polarity`,
@@ -62,6 +68,7 @@ describe('training from explicit article rejections', () => {
       id: string;
       polarity: string;
       evidence_count: number;
+      evidence_mass: number;
       raw_mass: number;
     }>;
   }
@@ -105,6 +112,115 @@ describe('training from explicit article rejections', () => {
         { polarity: 'positive', evidence_count: 6 },
       ]);
       expect(evidence()[0].raw_mass).toBeCloseTo(positive.raw_mass / 2, 5);
+      expect(evidence()[0].evidence_mass).toBeCloseTo(3, 5);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('keeps year-old rejections aged through a new vote, reversal and replay', () => {
+    const now = Date.now();
+    const old = now - 365 * 86_400_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(old);
+    try {
+      act('reject', 'one', 'two');
+      clock.mockReturnValue(now);
+      act('reject', 'three');
+      const support = 1 + 2 * 2 ** (-365 / DECAY_HALF_LIFE_DAYS);
+      expect(evidence()[0].evidence_count).toBe(3);
+      expect(evidence()[0].evidence_mass).toBeCloseTo(support, 8);
+      expect(getPreferenceStateForArticle('target').adjustment).toBeLessThan(
+        -18,
+      );
+      expect(
+        getPreferenceStateForArticle('target').totalNegativeEvidence,
+      ).toBeCloseTo(support, 8);
+      expect(getArticleState('target')?.hidden).toBe(false);
+      applyPreferenceModelToArticle('target');
+      expect(getArticleState('target')?.hidden).toBe(false);
+      expect(applyPreferenceModelToArticles(['target'])).toEqual(new Set());
+
+      const restoreOld = act('restore', 'one', 'two');
+      expect(evidence()[0].evidence_mass).toBeCloseTo(1, 8);
+      undoArticleState(restoreOld);
+      expect(evidence()[0].evidence_mass).toBeCloseTo(support, 8);
+      const restoreAll = act('restore', 'one', 'two', 'three');
+      expect(evidence()).toEqual([]);
+      clock.mockReturnValue(now + DECAY_HALF_LIFE_DAYS * 86_400_000);
+      undoArticleState(restoreAll);
+      expect(evidence()[0].evidence_count).toBe(3);
+      expect(evidence()[0].evidence_mass).toBeCloseTo(support / 2, 8);
+      expect(getArticleState('target')?.hidden).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('reconciles a hide when support decays below the threshold, even with a low rank', () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now - 18 * 86_400_000);
+    try {
+      act('reject', 'one', 'two');
+      clock.mockReturnValue(now);
+      act('reject', 'three');
+      expect(getArticleState('target')?.hidden).toBe(true);
+      const later = now + 86_400_000;
+      const state = getPreferenceStateForArticle('target', { now: later });
+      expect(state.totalNegativeEvidence).toBeLessThan(2.5);
+      expect(state.adjustment).toBeLessThan(-18);
+      expect(
+        reconcileAutoHiddenArticlesWithDetails({ now: later })
+          .unhiddenArticleIds,
+      ).toEqual(['target']);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('discounts an archived undo at its original time, then merges and restores without refreshing old votes', () => {
+    const db = library.db;
+    const now = Date.now();
+    const halfLife = DECAY_HALF_LIFE_DAYS * 86_400_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now - 3 * halfLife);
+    const mutate = (key: string) =>
+      expect(applySettingsMutation(key, 'true').success).toBe(true);
+    try {
+      act('reject', 'one', 'two');
+      clock.mockReturnValue(now - halfLife);
+      act('reject', 'three');
+      const [original] = evidence();
+      expect(original.evidence_mass).toBeCloseTo(1.5);
+      mutate('delete_pref_' + original.id);
+      act('restore', 'one');
+      clock.mockReturnValue(now);
+      const archived = db
+        .prepare(
+          'SELECT * FROM user_preference_memory_archive WHERE original_id = ?',
+        )
+        .get(original.id) as ArchivedPreferenceInputRow;
+      expect(resolveArchivedPreferences([archived])[0]).toMatchObject({
+        evidenceCount: 3,
+        negativeDecayedEvidence: 0.75,
+      });
+
+      const feedId = insertTestFeed(db);
+      insertTestArticle(db, { feedId, id: 'four', title: 'Obituary: Author' });
+      act('reject', 'four');
+      mutate('restore_pref_' + original.id);
+      // Only two, three and four remain, at ages of 3, 1 and 0 half-lives.
+      expect(evidence()).toMatchObject([
+        { evidence_count: 3, evidence_mass: 1.625 },
+      ]);
+      expect(getArticleState('target')?.hidden).toBe(false);
+      mutate('reset_training');
+      clock.mockReturnValue(now + halfLife);
+      mutate('restore_archived_training');
+      expect(evidence()).toMatchObject([
+        { evidence_count: 3, evidence_mass: 1.625 },
+      ]);
+      expect(
+        getPreferenceStateForArticle('target').totalNegativeEvidence,
+      ).toBeCloseTo(1.625 / 2);
     } finally {
       clock.mockRestore();
     }
