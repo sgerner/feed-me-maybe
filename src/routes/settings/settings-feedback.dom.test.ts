@@ -697,7 +697,13 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       flushSync();
       save.click();
       flushSync();
+      const group = root.querySelector<HTMLElement>(
+        '[aria-label="Confirm ranking provider switch"]',
+      )!;
+      const reveal = vi.fn();
+      group.scrollIntoView = reveal;
       await tick();
+      expect(reveal).toHaveBeenCalledWith({ block: 'center' });
       return root.querySelector<HTMLButtonElement>(
         '#confirm-ranking-provider-switch',
       )!;

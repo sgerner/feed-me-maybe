@@ -799,13 +799,16 @@ function updateRankingProvider(value: string): {
       // active. Clear it and recompute fallback combined scores in one pass so
       // old provider scores are never reused under the new selection.
       clearProviderScoresAndRefreshCombinedScores();
-      db.prepare('DELETE FROM ranking_refresh_queue').run();
       if (value === 'local') {
-        // Retire active leases too. A late response cannot requeue work or
-        // restore a score after the revision changed.
+        // The queue also carries unfinished local repairs. Drop completed
+        // heuristic work and let the poller finish the rest without a provider.
+        db.prepare(
+          'DELETE FROM ranking_refresh_queue WHERE heuristic_revision = requested_revision',
+        ).run();
         db.prepare("DELETE FROM jobs WHERE type = 'jev_process'").run();
         return true;
       }
+      db.prepare('DELETE FROM ranking_refresh_queue').run();
       db.prepare(
         "DELETE FROM jobs WHERE type = 'jev_process' AND status != 'processing'",
       ).run();
@@ -823,7 +826,7 @@ function updateRankingProvider(value: string): {
 
   if (changed) {
     if (value === 'local') cancelRankingRequests();
-    else wakePoller();
+    wakePoller();
   }
 
   return {

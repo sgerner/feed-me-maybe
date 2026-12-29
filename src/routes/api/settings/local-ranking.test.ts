@@ -23,7 +23,10 @@ import {
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { getRankingProviderSnapshot } from '#lib/server/ranking-provider.ts';
-import { refreshRankingAfterGlobalProfileMutation } from '#lib/server/ranking-freshness.ts';
+import {
+  flushRankingRefreshQueue,
+  refreshRankingAfterGlobalProfileMutation,
+} from '#lib/server/ranking-freshness.ts';
 import { POST as toggleAi } from '../ai/config/+server';
 import { POST as retry } from '../feeds/jev-retry/+server';
 import { POST } from './+server';
@@ -221,6 +224,77 @@ describe('Local ranking with both external providers configured', () => {
     });
     expectNoExternalWork();
   });
+
+  it('finishes local repairs queued before switching off provider work', async () => {
+    const { db } = testDb;
+    const later = Date.now() + 60_000;
+    const insert = db.prepare(
+      'INSERT INTO ranking_refresh_queue(article_id, requested_revision, heuristic_revision, not_before, created_at) VALUES (?, 0, ?, ?, ?)',
+    );
+    const ready = insertTestArticle(db, {
+      feedId,
+      title: 'Already scored',
+      heuristicScore: 50,
+    });
+    insert.run(ready, 0, later, Date.now());
+    insert.run(articleId, null, later, Date.now());
+    db.prepare('UPDATE articles SET heuristic_score = 7 WHERE id = ?').run(
+      articleId,
+    );
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('No external requests'));
+    await selectProvider('local');
+    expect(
+      db.prepare('SELECT article_id FROM ranking_refresh_queue').all(),
+    ).toEqual([{ article_id: articleId }]);
+    await flushRankingRefreshQueue();
+    expect(
+      db
+        .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+        .pluck()
+        .get(articleId),
+    ).toBe(50);
+    expectNoExternalWork();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([200, 429])(
+    'does not retry an already replaced score when the previous provider selection returns HTTP %i',
+    async (status) => {
+      const { db } = testDb;
+      const pending = Promise.withResolvers<Response>();
+      const fetch = vi
+        .spyOn(globalThis, 'fetch')
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce(
+          Response.json({ answers: { would_open: { noul: 0.65 } } }),
+        );
+      const late = scoreArticleWithJev(articleId);
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+      await selectProvider('local');
+      await selectProvider('jev');
+      expect(await scoreArticleWithJev(articleId)).toBe(0.65);
+      expectNoExternalWork();
+      pending.resolve(
+        Response.json(
+          status === 200
+            ? { answers: { would_open: { noul: 0.95 } } }
+            : { error: 'Rate limited' },
+          { status },
+        ),
+      );
+      expect(await late).toBeNull();
+      expectNoExternalWork();
+      expect(
+        db
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .pluck()
+          .get(articleId),
+      ).toBe(0.65);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it.each([200, 429])(
     'discards a late HTTP %i response without restoring external work',

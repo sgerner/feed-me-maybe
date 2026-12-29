@@ -327,7 +327,10 @@
       return;
     confirmingProviderChange = true;
     await tick();
-    document.getElementById('confirm-ranking-provider-switch')?.focus();
+    const confirm = document.getElementById('confirm-ranking-provider-switch');
+    // Focus alone can leave the action behind the fixed mobile navigation.
+    confirm?.focus({ preventScroll: true });
+    confirm?.closest('[role="group"]')?.scrollIntoView?.({ block: 'center' });
   }
 
   async function cancelRankingProviderSwitch() {

@@ -685,12 +685,11 @@ async function scoreArticleWithJevInternal(
   // story while the response is in flight does not change those fields.
   const articleSnapshotChanged = () =>
     !isDeepStrictEqual(getArticle(articleId, true), article);
-  const providerChanged = () => {
+  const selectionChanged = () => {
     const current = getRankingProviderSnapshot();
     return (
       current.provider !== provider ||
-      current.revision !== providerSnapshot.revision ||
-      readApiKey(provider) !== apiKey
+      current.revision !== providerSnapshot.revision
     );
   };
 
@@ -702,10 +701,13 @@ async function scoreArticleWithJevInternal(
     );
     const stored = db
       .transaction(() => {
+        // The new provider selection has its own queue. Re-marking from an
+        // obsolete request can invalidate a replacement score or delay it.
+        if (selectionChanged()) return false;
         const currentRevision = getRankingFeedbackRevision();
         if (
           currentRevision !== profileRevision ||
-          providerChanged() ||
+          readApiKey(provider) !== apiKey ||
           articleSnapshotChanged()
         ) {
           markArticleForRankingRefresh(articleId, currentRevision);
@@ -759,8 +761,9 @@ async function scoreArticleWithJevInternal(
     const message = truncateError(error, [apiKey]);
     const suppressError = db
       .transaction(() => {
+        if (selectionChanged()) return true;
         const currentRevision = getRankingFeedbackRevision();
-        if (providerChanged()) {
+        if (readApiKey(provider) !== apiKey) {
           markArticleForRankingRefresh(articleId, currentRevision);
           return true;
         }
