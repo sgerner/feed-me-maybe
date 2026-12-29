@@ -917,6 +917,124 @@ describe('selected ranking provider', () => {
     ]);
   });
 
+  it.each([
+    [
+      'feed title',
+      "UPDATE feeds SET title='Different source' WHERE id='provider-feed'",
+    ],
+    [
+      'feed category',
+      "UPDATE feeds SET category='Different category' WHERE id='provider-feed'",
+    ],
+    [
+      'publication time',
+      "UPDATE articles SET published_at=fetched_at-86400000 WHERE id='snapshot'",
+    ],
+    [
+      'fallback fetch time',
+      "UPDATE articles SET fetched_at=fetched_at-86400000 WHERE id='snapshot'",
+    ],
+  ])(
+    'discards an in-flight score after the candidate changes its %s',
+    async (_name, sql) => {
+      await insertArticle('snapshot');
+      const db = testDb.db;
+      const { processJevArticle } = await import('./jev');
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(() => {
+        db.prepare(sql).run();
+        return Promise.resolve(
+          Response.json({ answers: { would_open: { noul: 0.99 } } }),
+        );
+      });
+
+      expect(await processJevArticle('snapshot')).toBeUndefined();
+      expect(
+        db
+          .prepare(
+            "SELECT jev_score, jev_processed_at, combined_score FROM articles WHERE id='snapshot'",
+          )
+          .get(),
+      ).toEqual({
+        jev_score: null,
+        jev_processed_at: null,
+        combined_score: 77,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT article_id FROM ranking_refresh_queue WHERE article_id='snapshot'",
+          )
+          .get(),
+      ).toEqual({ article_id: 'snapshot' });
+    },
+  );
+
+  it('accepts a fetch-time correction when the publication time did not change', async () => {
+    await insertArticle('dated');
+    const { processJevArticle } = await import('./jev');
+    testDb.db
+      .prepare(
+        "UPDATE articles SET published_at=fetched_at-86400000 WHERE id='dated'",
+      )
+      .run();
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(() => {
+      testDb.db
+        .prepare(
+          "UPDATE articles SET fetched_at=fetched_at+30000 WHERE id='dated'",
+        )
+        .run();
+      return Promise.resolve(
+        Response.json({ answers: { would_open: { noul: 0.52 } } }),
+      );
+    });
+    expect(await processJevArticle('dated')).toEqual({ model: 'jev-latest' });
+    expect(
+      testDb.db
+        .prepare("SELECT jev_score FROM articles WHERE id='dated'")
+        .pluck()
+        .get(),
+    ).toBe(0.52);
+  });
+
+  it.each([
+    [200, 'removed', ''],
+    [200, 'replaced', 'new-test-key'],
+    [401, 'replaced', 'new-test-key'],
+  ] as const)(
+    'ignores a %i response for a %s provider key',
+    async (status, _change, nextKey) => {
+      await insertArticle('provider-key');
+      const db = testDb.db;
+      const { processJevArticle } = await import('./jev');
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(() => {
+        process.env.JEV_API_KEY = nextKey;
+        return Promise.resolve(
+          Response.json(
+            status === 200
+              ? { answers: { would_open: { noul: 0.91 } } }
+              : { error: { message: 'Invalid key' } },
+            { status },
+          ),
+        );
+      });
+      expect(await processJevArticle('provider-key')).toBeUndefined();
+      expect(
+        db
+          .prepare(
+            "SELECT jev_score, jev_processed_at, jev_error FROM articles WHERE id='provider-key'",
+          )
+          .get(),
+      ).toEqual({ jev_score: null, jev_processed_at: null, jev_error: '' });
+      expect(
+        db
+          .prepare(
+            "SELECT article_id FROM ranking_refresh_queue WHERE article_id='provider-key'",
+          )
+          .get(),
+      ).toEqual({ article_id: 'provider-key' });
+    },
+  );
+
   it('rejects in-flight scores after stub content upgrades while allowing read/save updated_at bumps', async () => {
     await insertArticle('stub-upgrade-race');
     await insertArticle('read-bump-ok');

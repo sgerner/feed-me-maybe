@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   fetchSafe,
@@ -131,11 +132,9 @@ type ArticleJevRow = {
   title: string | null;
   summary: string | null;
   content: string | null;
-  content_length: number;
   author: string | null;
   categories: string | null;
-  published_at: number | null;
-  fetched_at: number;
+  publication_time: number;
   hidden: number;
   rejected: number;
   thumbs_down: number;
@@ -445,13 +444,16 @@ function getReaderProfile(): Record<string, unknown> {
   return profile;
 }
 
-function getArticle(articleId: string): ArticleJevRow | undefined {
+function getArticle(
+  articleId: string,
+  includeRead = false,
+): ArticleJevRow | undefined {
   return getDb()
     .prepare(
       `
-        SELECT a.title, a.summary, a.content, length(a.content) AS content_length,
+        SELECT a.title, a.summary, a.content,
                a.author, a.categories,
-               a.published_at, a.fetched_at,
+               COALESCE(NULLIF(a.published_at, 0), a.fetched_at, 0) AS publication_time,
                COALESCE(a.hidden, 0) AS hidden,
                COALESCE(a.rejected, 0) AS rejected,
                COALESCE(a.thumbs_down, 0) AS thumbs_down,
@@ -466,15 +468,15 @@ function getArticle(articleId: string): ArticleJevRow | undefined {
         WHERE a.id = ?
           AND f.enabled = 1
           AND a.cleared_at IS NULL
-          AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+          AND (? OR COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
       `,
     )
-    .get(articleId) as ArticleJevRow | undefined;
+    .get(articleId, Number(includeRead)) as ArticleJevRow | undefined;
 }
 
 function buildState(article: ArticleJevRow): Record<string, unknown> {
   const hasReadyAnalysis = article.ai_analysis_status === 'ready';
-  const publishedAt = Number(article.published_at || article.fetched_at || 0);
+  const publishedAt = Number(article.publication_time);
   const ageHours = publishedAt
     ? Math.max(0, (Date.now() - publishedAt) / (60 * 60 * 1000))
     : null;
@@ -662,53 +664,16 @@ async function scoreArticleWithJevInternal(
   const db = getDb();
   const profileRevision = getRankingFeedbackRevision();
   const profileFeedbackTimestamp = getLatestRankingFeedbackTimestamp(db) ?? 0;
-  const readAnalysisVersion = db
-    .prepare(
-      'SELECT processed_at FROM article_ai_metadata WHERE article_id = ?',
-    )
-    .pluck();
-  const readArticleSnapshot = db.prepare(
-    `SELECT a.title, a.summary, a.content, a.author, a.categories,
-            length(a.content) AS content_length, a.cleared_at,
-            COALESCE(a.hidden, 0) AS hidden,
-            COALESCE(a.rejected, 0) AS rejected,
-            COALESCE(a.thumbs_down, 0) AS thumbs_down,
-            f.enabled AS feed_enabled
-     FROM articles a
-     JOIN feeds f ON f.id = a.feed_id
-     WHERE a.id = ?`,
-  );
-  const analysisChanged = () =>
-    (readAnalysisVersion.get(articleId) ?? null) !== article.ai_processed_at;
-  const articleSnapshotChanged = () => {
-    const current = readArticleSnapshot.get(articleId) as
-      | {
-          title: string | null;
-          summary: string | null;
-          content: string | null;
-          author: string | null;
-          categories: string | null;
-          content_length: number | null;
-          cleared_at: number | null;
-          hidden: number | null;
-          rejected: number | null;
-          thumbs_down: number | null;
-          feed_enabled: number | null;
-        }
-      | undefined;
-    if (!current || !current.feed_enabled || current.cleared_at != null)
-      return true;
+  // Reuse the exact source fields that produced the request. Opening a
+  // story while the response is in flight does not change those fields.
+  const articleSnapshotChanged = () =>
+    !isDeepStrictEqual(getArticle(articleId, true), article);
+  const providerChanged = () => {
+    const current = getRankingProviderSnapshot();
     return (
-      Boolean(current.hidden) !== Boolean(article.hidden) ||
-      Boolean(current.rejected) !== Boolean(article.rejected) ||
-      Boolean(current.thumbs_down) !== Boolean(article.thumbs_down) ||
-      (current.title ?? null) !== (article.title ?? null) ||
-      (current.summary ?? null) !== (article.summary ?? null) ||
-      (current.content ?? null) !== (article.content ?? null) ||
-      (current.author ?? null) !== (article.author ?? null) ||
-      (current.categories ?? null) !== (article.categories ?? null) ||
-      Number(current.content_length ?? 0) !==
-        Number(article.content_length ?? 0)
+      current.provider !== providerSnapshot.provider ||
+      current.revision !== providerSnapshot.revision ||
+      readApiKey(current.provider) !== apiKey
     );
   };
 
@@ -721,13 +686,10 @@ async function scoreArticleWithJevInternal(
     const stored = db
       .transaction(() => {
         const currentRevision = getRankingFeedbackRevision();
-        const currentProvider = getRankingProviderSnapshot();
         if (
-          analysisChanged() ||
-          articleSnapshotChanged() ||
           currentRevision !== profileRevision ||
-          currentProvider.provider !== providerSnapshot.provider ||
-          currentProvider.revision !== providerSnapshot.revision
+          providerChanged() ||
+          articleSnapshotChanged()
         ) {
           markArticleForRankingRefresh(articleId, currentRevision);
           return false;
@@ -781,20 +743,11 @@ async function scoreArticleWithJevInternal(
     const suppressError = db
       .transaction(() => {
         const currentRevision = getRankingFeedbackRevision();
-        const currentProvider = getRankingProviderSnapshot();
-        if (
-          currentProvider.provider !== providerSnapshot.provider ||
-          currentProvider.revision !== providerSnapshot.revision ||
-          !isRankingProviderConfigured(currentProvider.provider)
-        ) {
+        if (providerChanged()) {
           markArticleForRankingRefresh(articleId, currentRevision);
           return true;
         }
-        if (
-          !analysisChanged() &&
-          !articleSnapshotChanged() &&
-          currentRevision === profileRevision
-        ) {
+        if (currentRevision === profileRevision && !articleSnapshotChanged()) {
           db.prepare(
             'UPDATE articles SET jev_processed_at = ?, jev_error = ? WHERE id = ?',
           ).run(Date.now(), message, articleId);
