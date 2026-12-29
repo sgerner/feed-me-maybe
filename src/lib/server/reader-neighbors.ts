@@ -395,30 +395,31 @@ function queryFeedStreamNeighbors(
       });
     }
 
-    const seekNeighbor = (higher: boolean): string | null => {
-      const op = higher ? '>' : '<';
-      const order = higher ? 'ASC' : 'DESC';
-      const row = db
-        .prepare(
-          `
-          SELECT a.id
-          FROM articles a JOIN feeds f ON f.id = a.feed_id
-          WHERE ${whereClause}
-            AND (${scoreExpr}, ${timestampExpr}, a.id) ${op} (?, ?, ?)
-          ORDER BY ${scoreExpr} ${order}, ${timestampExpr} ${order}, a.id ${order}
-          LIMIT 1
-        `,
-        )
-        .get(
-          feedId,
-          now,
-          target.effective_score,
-          target.effective_ts,
-          articleId,
-        ) as { id: string } | undefined;
-      return row?.id ?? null;
-    };
-    return { previous: seekNeighbor(true), next: seekNeighbor(false) };
+    // Evaluate the scoring expression and both interaction predicates once,
+    // then keep only the nearest result in each direction.
+    const result = db
+      .prepare(
+        `
+      WITH eligible AS MATERIALIZED (
+        SELECT a.id, ${scoreExpr} AS score, ${timestampExpr} AS stamp
+        FROM articles a JOIN feeds f ON f.id = a.feed_id
+        WHERE ${whereClause}
+      )
+      SELECT (
+        SELECT id FROM eligible WHERE (score, stamp, id) > (@score, @stamp, @id)
+        ORDER BY score, stamp, id LIMIT 1
+      ) AS previous, (
+        SELECT id FROM eligible WHERE (score, stamp, id) < (@score, @stamp, @id)
+        ORDER BY score DESC, stamp DESC, id DESC LIMIT 1
+      ) AS next
+    `,
+      )
+      .get(feedId, now, {
+        score: target.effective_score,
+        stamp: target.effective_ts,
+        id: articleId,
+      }) as ArticleNeighbors;
+    return result;
   }
 
   if (options.sort === 'newest' || options.sort === 'oldest') {
