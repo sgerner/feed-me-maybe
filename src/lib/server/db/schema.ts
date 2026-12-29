@@ -49,62 +49,74 @@ export const appSettings = sqliteTable('app_settings', {
 });
 
 // ── Feeds ──
-export const feeds = sqliteTable('feeds', {
-  id: text('id').primaryKey(),
-  url: text('url').notNull().unique(),
-  title: text('title').default(''),
-  customTitle: integer('custom_title', { mode: 'boolean' })
-    .notNull()
-    .default(false),
-  description: text('description').default(''),
-  siteUrl: text('site_url').default(''),
-  blogrollUrl: text('blogroll_url'),
-  category: text('category').default(''),
-  iconUrl: text('icon_url').default(''),
-  enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
-  hideGlobally: integer('hide_globally', { mode: 'boolean' })
-    .notNull()
-    .default(false),
-  snoozedUntil: integer('snoozed_until'),
-  useProxy: integer('use_proxy', { mode: 'boolean' }).notNull().default(false),
-  fetchFullText: integer('fetch_full_text', { mode: 'boolean' })
-    .notNull()
-    .default(false),
-  cssSelector: text('css_selector').default(''),
-  authUsername: text('auth_username').default(''),
-  authPassword: text('auth_password').default(''),
-  cookieHeader: text('cookie_header').default(''),
-  userAgent: text('user_agent').default(''),
-  customHeaders: text('custom_headers').default(''),
-  removeSelector: text('remove_selector').default(''),
-  urlRewriteRules: text('url_rewrite_rules').default(''),
-  blockRules: text('block_rules').default(''),
-  keepRules: text('keep_rules').default(''),
-  markReadRules: text('mark_read_rules').default(''),
-  autoSaveRules: text('auto_save_rules').default(''),
-  autoTagRules: text('auto_tag_rules').default(''),
-  errorCount: integer('error_count').notNull().default(0),
-  pollSuspendedReason: text('poll_suspended_reason'),
-  lastHttpStatus: integer('last_http_status'),
-  redirectedFromUrl: text('redirected_from_url'),
-  lastFetchStatus: text('last_fetch_status').default('never'),
-  lastFetchAt: integer('last_fetch_at', { mode: 'timestamp' }),
-  lastError: text('last_error').default(''),
-  etag: text('etag'),
-  lastModifiedHeader: text('last_modified_header'),
-  pollIntervalMins: integer('poll_interval_mins').default(15),
-  openMode: text('open_mode'), // null = use global, 'app', 'iframe', 'tab'
-  defaultSort: text('default_sort'), // null = use global, 'ranked', 'newest', 'oldest'
-  dedupStrategy: text('dedup_strategy').notNull().default('default'),
-  autoMarkReadDays: integer('auto_mark_read_days'), // null = use global, 0 = never, 1..365 = days
-  sourceType: text('source_type').default('rss'),
-  sourceMetadata: text('source_metadata').default('{}'),
-  language: text('language'),
-  lastChangedAt: integer('last_changed_at', { mode: 'timestamp' }),
-  fetchCountSinceChange: integer('fetch_count_since_change').default(0),
-  createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
-  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
-});
+export const feeds = sqliteTable(
+  'feeds',
+  {
+    id: text('id').primaryKey(),
+    url: text('url').notNull().unique(),
+    title: text('title').default(''),
+    customTitle: integer('custom_title', { mode: 'boolean' })
+      .notNull()
+      .default(false),
+    description: text('description').default(''),
+    siteUrl: text('site_url').default(''),
+    blogrollUrl: text('blogroll_url'),
+    category: text('category').default(''),
+    iconUrl: text('icon_url').default(''),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+    hideGlobally: integer('hide_globally', { mode: 'boolean' })
+      .notNull()
+      .default(false),
+    snoozedUntil: integer('snoozed_until'),
+    useProxy: integer('use_proxy', { mode: 'boolean' })
+      .notNull()
+      .default(false),
+    fetchFullText: integer('fetch_full_text', { mode: 'boolean' })
+      .notNull()
+      .default(false),
+    cssSelector: text('css_selector').default(''),
+    authUsername: text('auth_username').default(''),
+    authPassword: text('auth_password').default(''),
+    cookieHeader: text('cookie_header').default(''),
+    userAgent: text('user_agent').default(''),
+    customHeaders: text('custom_headers').default(''),
+    removeSelector: text('remove_selector').default(''),
+    urlRewriteRules: text('url_rewrite_rules').default(''),
+    blockRules: text('block_rules').default(''),
+    keepRules: text('keep_rules').default(''),
+    markReadRules: text('mark_read_rules').default(''),
+    autoSaveRules: text('auto_save_rules').default(''),
+    autoTagRules: text('auto_tag_rules').default(''),
+    errorCount: integer('error_count').notNull().default(0),
+    pollSuspendedReason: text('poll_suspended_reason'),
+    lastHttpStatus: integer('last_http_status'),
+    redirectedFromUrl: text('redirected_from_url'),
+    lastFetchStatus: text('last_fetch_status').default('never'),
+    lastFetchAt: integer('last_fetch_at', { mode: 'timestamp' }),
+    lastError: text('last_error').default(''),
+    etag: text('etag'),
+    lastModifiedHeader: text('last_modified_header'),
+    pollIntervalMins: integer('poll_interval_mins').default(15),
+    openMode: text('open_mode'), // null = use global, 'app', 'iframe', 'tab'
+    defaultSort: text('default_sort'), // null = use global, 'ranked', 'newest', 'oldest'
+    dedupStrategy: text('dedup_strategy').notNull().default('default'),
+    autoMarkReadDays: integer('auto_mark_read_days'), // null = use global, 0 = never, 1..365 = days
+    sourceType: text('source_type').default('rss'),
+    sourceMetadata: text('source_metadata').default('{}'),
+    webhookTokenPrefix: text('webhook_token_prefix'),
+    webhookTokenHash: text('webhook_token_hash'),
+    language: text('language'),
+    lastChangedAt: integer('last_changed_at', { mode: 'timestamp' }),
+    fetchCountSinceChange: integer('fetch_count_since_change').default(0),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_feeds_webhook_token_hash')
+      .on(table.webhookTokenHash)
+      .where(sql`${table.webhookTokenHash} IS NOT NULL`),
+  ],
+);
 
 // ── Articles ──
 export const articles = sqliteTable(

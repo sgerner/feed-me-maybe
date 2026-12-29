@@ -460,6 +460,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 260, name: 'feed_default_sort' },
         { version: 261, name: 'feed_url_rewrite_rules' },
         { version: 262, name: 'active_preference_hide_index' },
+        { version: 263, name: 'feed_webhook_ingest_tokens' },
       ]);
       expect(readCoveringIndexState(firstConn)).toEqual([
         'idx_articles_feed_stats',
@@ -541,6 +542,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 260, name: 'feed_default_sort' },
         { version: 261, name: 'feed_url_rewrite_rules' },
         { version: 262, name: 'active_preference_hide_index' },
+        { version: 263, name: 'feed_webhook_ingest_tokens' },
       ]);
       expect(readCoveringIndexState(secondConn)).toEqual([
         'idx_articles_feed_stats',
