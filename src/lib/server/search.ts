@@ -25,6 +25,7 @@ import {
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
 import {
+  hasArticleReadingTimeColumn,
   normalizeReadingTimeMinutes,
   readingTimeSelectExpression,
 } from '#lib/server/reading-time.ts';
@@ -298,6 +299,71 @@ function appendStructuredFilterPredicates(
         'NOT EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.normalized_tag = ?)',
       );
       params.push(normalizedTag);
+    }
+  }
+
+  if (filters.has && filters.has.length > 0) {
+    for (const hasVal of filters.has) {
+      switch (hasVal) {
+        case 'audio':
+        case 'video':
+          conds.push('a.enclosure_kind = ?');
+          params.push(hasVal);
+          break;
+        case 'comments':
+          conds.push("TRIM(COALESCE(a.comments_url, '')) <> ''");
+          break;
+        case 'notes':
+          conds.push("TRIM(COALESCE(a.note, '')) <> ''");
+          break;
+        case 'highlights':
+          conds.push(
+            'EXISTS (SELECT 1 FROM article_highlights h WHERE h.article_id = a.id)',
+          );
+          break;
+      }
+    }
+  }
+  if (filters.excludeHas && filters.excludeHas.length > 0) {
+    for (const hasVal of filters.excludeHas) {
+      switch (hasVal) {
+        case 'audio':
+        case 'video':
+          conds.push("COALESCE(a.enclosure_kind, '') <> ?");
+          params.push(hasVal);
+          break;
+        case 'comments':
+          conds.push("TRIM(COALESCE(a.comments_url, '')) = ''");
+          break;
+        case 'notes':
+          conds.push("TRIM(COALESCE(a.note, '')) = ''");
+          break;
+        case 'highlights':
+          conds.push(
+            'NOT EXISTS (SELECT 1 FROM article_highlights h WHERE h.article_id = a.id)',
+          );
+          break;
+      }
+    }
+  }
+
+  if (filters.minutes && filters.minutes.length > 0) {
+    if (!hasArticleReadingTimeColumn()) {
+      conds.push('0 = 1');
+    } else {
+      for (const constraint of filters.minutes) {
+        if (constraint.op === '..') {
+          conds.push(
+            '(a.reading_time_minutes IS NOT NULL AND a.reading_time_minutes >= ? AND a.reading_time_minutes <= ?)',
+          );
+          params.push(constraint.min, constraint.max);
+        } else {
+          conds.push(
+            `(a.reading_time_minutes IS NOT NULL AND a.reading_time_minutes ${constraint.op} ?)`,
+          );
+          params.push(constraint.value);
+        }
+      }
     }
   }
 

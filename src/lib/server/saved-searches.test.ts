@@ -718,4 +718,67 @@ describe('saved searches service, counts, and migration', () => {
       updateSavedSearch('legacy-invalid-op', { query: 'quantum is:starred' }),
     ).toThrow(SavedSearchError);
   });
+
+  it('accepts and counts saved searches using has:, -has:, and minutes: operators', () => {
+    const db = testDb.db;
+    const now = Date.now();
+    db.prepare(
+      `UPDATE articles
+       SET enclosure_kind = 'audio',
+           comments_url = 'https://news.ycombinator.com/item?id=42',
+           note = 'Follow up on qubit error rates',
+           reading_time_minutes = 6
+       WHERE id = 'art-unread'`,
+    ).run();
+    db.prepare(
+      `UPDATE articles
+       SET enclosure_kind = 'video',
+           reading_time_minutes = 25
+       WHERE id = 'art-read'`,
+    ).run();
+    db.prepare(
+      `INSERT INTO article_highlights
+        (id, article_id, quote_text, prefix_text, suffix_text, note, body_origin, created_at, updated_at)
+       VALUES (?, ?, ?, '', '', '', 'full', ?, ?)`,
+    ).run('hl-saved-1', 'art-unread', 'Fault-tolerant milestone', now, now);
+
+    const quickUnread = createSavedSearch({
+      name: 'Quick Unread',
+      query: 'is:unread minutes:<=10',
+      pinned: true,
+    });
+    expect(quickUnread.unreadCount).toBe(1);
+    expect(quickUnread.totalCount).toBe(1);
+
+    const podcasts = createSavedSearch({
+      name: 'Podcasts with Notes',
+      query: 'has:audio has:notes has:highlights -has:video',
+    });
+    expect(podcasts.unreadCount).toBe(1);
+    expect(podcasts.totalCount).toBe(1);
+
+    expect(() =>
+      createSavedSearch({
+        name: 'Invalid Has',
+        query: 'has:podcast',
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        status: 400,
+        field: 'query',
+      }),
+    );
+
+    expect(() =>
+      createSavedSearch({
+        name: 'Invalid Minutes',
+        query: '-minutes:10',
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        status: 400,
+        field: 'query',
+      }),
+    );
+  });
 });

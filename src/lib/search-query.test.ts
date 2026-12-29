@@ -14,6 +14,7 @@ import {
   clearOfflineSearchTokenCache,
   clearQueryFilters,
   deriveToolbarStateFromQuery,
+  extractPositiveHighlightTerms,
   extractStandaloneNegation,
   findActiveSavedSearchId,
   findActiveTokenBounds,
@@ -2337,5 +2338,292 @@ describe('lazy offline field tokenization and revision/hash token cache', () => 
       'capped-decay-900d',
       'below-capped-20d',
     ]);
+  });
+
+  it('parses has:, -has:, NOT has:, and minutes: operators and rejects malformed inputs', () => {
+    const parsedHas = parseSearchQuery(
+      'HAS:Audio has:comments has:notes has:highlights -has:video NOT has:audio',
+    );
+    expect(parsedHas.filters.has).toEqual([
+      'audio',
+      'comments',
+      'notes',
+      'highlights',
+    ]);
+    expect(parsedHas.filters.excludeHas).toEqual(['video', 'audio']);
+
+    // Deduplicates repeated has: values
+    expect(parseSearchQuery('has:audio has:AUDIO').filters.has).toEqual([
+      'audio',
+    ]);
+
+    // Supports all minutes: comparison forms and inclusive ranges
+    expect(parseSearchQuery('minutes:<10').filters.minutes).toEqual([
+      { op: '<', value: 10 },
+    ]);
+    expect(parseSearchQuery('minutes:<=10').filters.minutes).toEqual([
+      { op: '<=', value: 10 },
+    ]);
+    expect(parseSearchQuery('minutes:>30').filters.minutes).toEqual([
+      { op: '>', value: 30 },
+    ]);
+    expect(parseSearchQuery('minutes:>=30').filters.minutes).toEqual([
+      { op: '>=', value: 30 },
+    ]);
+    expect(parseSearchQuery('minutes:10').filters.minutes).toEqual([
+      { op: '=', value: 10 },
+    ]);
+    expect(parseSearchQuery('minutes:5..15').filters.minutes).toEqual([
+      { op: '..', min: 5, max: 15 },
+    ]);
+    expect(parseSearchQuery('minutes:10..10').filters.minutes).toEqual([
+      { op: '..', min: 10, max: 10 },
+    ]);
+    expect(
+      parseSearchQuery('is:unread minutes:>=5 minutes:<=15').filters.minutes,
+    ).toEqual([
+      { op: '>=', value: 5 },
+      { op: '<=', value: 15 },
+    ]);
+
+    // Invalid has: values
+    for (const invalid of [
+      'has:',
+      'has:""',
+      'has:podcast',
+      '-has:youtube',
+      'NOT has:unknown',
+      'has:audio,video',
+    ]) {
+      expect(() => parseSearchQuery(invalid)).toThrow(SearchQueryError);
+    }
+
+    // Invalid minutes: values and negations
+    for (const invalid of [
+      'minutes:',
+      'minutes:""',
+      'minutes:0',
+      'minutes:-5',
+      'minutes:<=0',
+      'minutes:<0',
+      'minutes:>0',
+      'minutes:>=0',
+      'minutes:5.5',
+      'minutes:20..5',
+      'minutes:0..10',
+      'minutes:5..',
+      'minutes:..10',
+      'minutes:=10',
+      'minutes:abc',
+      '-minutes:10',
+      '-minutes:<=10',
+      'NOT minutes:10',
+      'NOT minutes:5..15',
+    ]) {
+      expect(() => parseSearchQuery(invalid)).toThrow(SearchQueryError);
+    }
+
+    // clearQueryFilters strips has:, -has:, NOT has:, and minutes:
+    expect(
+      clearQueryFilters(
+        'rust has:audio -has:video NOT has:notes minutes:<=10 is:unread',
+      ),
+    ).toBe('rust');
+    expect(clearQueryFilters('has:highlights minutes:5..15')).toBe('');
+
+    // extractPositiveHighlightTerms ignores has: and minutes: operators
+    expect(
+      extractPositiveHighlightTerms('rust has:notes -has:video minutes:<=10'),
+    ).toEqual(['rust']);
+  });
+
+  it('provides autocomplete suggestions for has:, -has:, and minutes:', () => {
+    const hasOp = getSearchOperatorSuggestions('ha', 2);
+    expect(hasOp.map((s) => s.insertText)).toContain('has:');
+
+    const negHasOp = getSearchOperatorSuggestions('-ha', 3);
+    expect(negHasOp.map((s) => s.insertText)).toContain('-has:');
+
+    const minutesOp = getSearchOperatorSuggestions('min', 3);
+    expect(minutesOp.map((s) => s.insertText)).toContain('minutes:');
+
+    const hasValues = getSearchOperatorSuggestions('has:', 4);
+    expect(hasValues.map((s) => s.insertText)).toEqual([
+      'has:audio',
+      'has:video',
+      'has:comments',
+      'has:highlights',
+      'has:notes',
+    ]);
+    expect(hasValues.every((s) => s.complete)).toBe(true);
+
+    const hasPartial = getSearchOperatorSuggestions('is:unread has:au', 16);
+    expect(hasPartial.map((s) => s.insertText)).toEqual(['has:audio']);
+
+    const negHasValues = getSearchOperatorSuggestions('-has:', 5);
+    expect(negHasValues.map((s) => s.insertText)).toEqual([
+      '-has:audio',
+      '-has:video',
+      '-has:comments',
+      '-has:highlights',
+      '-has:notes',
+    ]);
+
+    const negHasPartial = getSearchOperatorSuggestions('-has:v', 6);
+    expect(negHasPartial.map((s) => s.insertText)).toEqual(['-has:video']);
+
+    const minutesPresets = getSearchOperatorSuggestions('minutes:', 8);
+    expect(minutesPresets.map((s) => s.insertText)).toEqual([
+      'minutes:<=5',
+      'minutes:<=10',
+      'minutes:5..15',
+      'minutes:>=15',
+      'minutes:>30',
+    ]);
+
+    const minutesPartial = getSearchOperatorSuggestions('minutes:<=', 10);
+    expect(minutesPartial.map((s) => s.insertText)).toEqual([
+      'minutes:<=5',
+      'minutes:<=10',
+    ]);
+
+    // Negated minutes: is unsupported and yields no suggestions
+    expect(getSearchOperatorSuggestions('-minutes:', 9)).toEqual([]);
+  });
+
+  it('evaluates has:, -has:, and minutes: against cached offline articles', () => {
+    const now = 1_750_000_000_000;
+    const corpus: CachedSearchableArticle[] = [
+      {
+        id: 'pod-short',
+        url: 'https://example.com/pod-short',
+        title: 'Short podcast episode',
+        enclosure_kind: 'audio',
+        comments_url: 'https://news.ycombinator.com/item?id=1',
+        note: 'Great guest interview',
+        reading_time_minutes: 5,
+        published_at: now - 1_000,
+      },
+      {
+        id: 'vid-medium',
+        url: 'https://example.com/vid-medium',
+        title: 'Medium video talk',
+        enclosure_kind: 'video',
+        comments_url: '   ',
+        note: '',
+        reading_time_minutes: 10,
+        published_at: now - 2_000,
+      },
+      {
+        id: 'long-essay',
+        url: 'https://example.com/long-essay',
+        title: 'Deep dive essay',
+        enclosure_kind: null,
+        comments_url: null,
+        note: '   ',
+        reading_time_minutes: 35,
+        published_at: now - 3_000,
+      },
+      {
+        id: 'no-rt',
+        url: 'https://example.com/no-rt',
+        title: 'Link post without reading time',
+        enclosure_kind: null,
+        comments_url: 'https://example.com/discuss',
+        note: null,
+        reading_time_minutes: null,
+        published_at: now - 4_000,
+      },
+    ];
+
+    expect(
+      searchCachedArticles(corpus, { query: 'has:audio', now }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['pod-short']);
+    expect(
+      searchCachedArticles(corpus, { query: 'has:video', now }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['vid-medium']);
+    expect(
+      searchCachedArticles(corpus, { query: '-has:video', now }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['pod-short', 'long-essay', 'no-rt']);
+    expect(
+      searchCachedArticles(corpus, {
+        query: 'NOT has:audio',
+        now,
+      }).articles.map((a) => a.id),
+    ).toEqual(['vid-medium', 'long-essay', 'no-rt']);
+    expect(
+      searchCachedArticles(corpus, { query: 'has:comments', now }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['pod-short', 'no-rt']);
+    expect(
+      searchCachedArticles(corpus, {
+        query: '-has:comments',
+        now,
+      }).articles.map((a) => a.id),
+    ).toEqual(['vid-medium', 'long-essay']);
+    expect(
+      searchCachedArticles(corpus, { query: 'has:notes', now }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['pod-short']);
+    expect(
+      searchCachedArticles(corpus, { query: '-has:notes', now }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['vid-medium', 'long-essay', 'no-rt']);
+
+    // Uncached highlights: conservative (no false positives) and no runtime error
+    expect(
+      searchCachedArticles(corpus, {
+        query: 'has:highlights',
+        now,
+      }).articles.map((a) => a.id),
+    ).toEqual([]);
+    expect(
+      searchCachedArticles(corpus, {
+        query: '-has:highlights',
+        now,
+      }).articles.map((a) => a.id),
+    ).toEqual(['pod-short', 'vid-medium', 'long-essay', 'no-rt']);
+
+    // minutes: comparisons exclude null reading_time_minutes
+    expect(
+      searchCachedArticles(corpus, { query: 'minutes:<10', now }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['pod-short']);
+    expect(
+      searchCachedArticles(corpus, { query: 'minutes:<=10', now }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['pod-short', 'vid-medium']);
+    expect(
+      searchCachedArticles(corpus, { query: 'minutes:10', now }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['vid-medium']);
+    expect(
+      searchCachedArticles(corpus, {
+        query: 'minutes:5..15',
+        now,
+      }).articles.map((a) => a.id),
+    ).toEqual(['pod-short', 'vid-medium']);
+    expect(
+      searchCachedArticles(corpus, { query: 'minutes:>10', now }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['long-essay']);
+    expect(
+      searchCachedArticles(corpus, { query: 'minutes:>=10', now }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['vid-medium', 'long-essay']);
   });
 });
