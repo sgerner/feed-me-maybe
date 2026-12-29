@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { parseJsonTextArray } from '#lib/server/normalization.ts';
+import { resolveCanonicalStoryUrl } from '#lib/server/source-url.ts';
 import {
   normalizeToken,
   preferenceTerms,
@@ -35,10 +36,27 @@ type Event = {
 
 type Choice = { value: number; at: number };
 
+function strongerChoice(choice: Choice, prior: Choice): boolean {
+  return (
+    (choice.value <= 0
+      ? choice.value < prior.value
+      : prior.value > 0 && choice.value > prior.value) ||
+    (choice.value === prior.value && choice.at > prior.at)
+  );
+}
+
+type StoryRef = { id: string; url: string | null; external_url: string | null };
+
+function storyKey(row: StoryRef): string {
+  const url = resolveCanonicalStoryUrl(row);
+  return url ? 'url:' + url : 'id:' + row.id;
+}
+
 export type ReadingInterests = {
   terms: Map<string, number>;
   evidence: Set<string>;
   confidence: number;
+  evidenceStories: Set<string>;
 };
 
 // Read a bounded slice of the manual feedback index. A story contributes
@@ -89,6 +107,7 @@ function recentChoices(
     }
     if (
       meta.undone_at ||
+      meta.preference_suppressed ||
       !Array.isArray(meta.preference_deltas) ||
       meta.preference_deltas.some((d: { reversed?: boolean }) => d?.reversed)
     )
@@ -96,12 +115,7 @@ function recentChoices(
     const previous = choices.get(id);
     // Active dismissals take precedence over an earlier open. Otherwise
     // use the strongest active signal and decay it from its actual date.
-    if (
-      !previous ||
-      (value <= 0
-        ? value < previous.value
-        : previous.value > 0 && value > previous.value)
-    ) {
+    if (!previous || strongerChoice({ value, at }, previous)) {
       choices.set(id, { value, at });
     }
   }
@@ -246,10 +260,11 @@ export function* readingExclusionsForDeletedPreferences(
   }
 }
 
-type Sample = ReadingItem & {
-  reading_progress_ratio: number | null;
-  reading_checkpoint_updated_at: number | null;
-};
+type Sample = ReadingItem &
+  StoryRef & {
+    reading_progress_ratio: number | null;
+    reading_checkpoint_updated_at: number | null;
+  };
 
 // Ingestion and feedback each run several scoring passes synchronously in
 // one SQLite transaction. Share a lazily built snapshot for exactly that
@@ -286,7 +301,23 @@ function readInterests(
   now: number,
 ): ReadingInterests | null {
   const choices = recentChoices(db, now);
-  const positives = [...choices.values()].filter((c) => c.value > 0);
+  if ([...choices.values()].filter((c) => c.value > 0).length < 3) return null;
+  const chosenRows = db
+    .prepare(
+      `
+    SELECT a.id, a.url, a.external_url FROM json_each(?) ids
+    CROSS JOIN articles a ON a.id = ids.value WHERE a.fetched_at <= ?
+  `,
+    )
+    .all(JSON.stringify([...choices.keys()]), now) as StoryRef[];
+  const chosenStories = new Map<string, Choice>();
+  for (const row of chosenRows) {
+    const key = storyKey(row);
+    const choice = choices.get(row.id)!;
+    const prior = chosenStories.get(key);
+    if (!prior || strongerChoice(choice, prior)) chosenStories.set(key, choice);
+  }
+  const positives = [...chosenStories.values()].filter((c) => c.value > 0);
   if (positives.length < 3) return null;
   const last = Math.max(...positives.map((c) => c.at));
   // Use the publication index to bound work even for large libraries. Only
@@ -304,7 +335,7 @@ function readInterests(
       UNION SELECT value FROM json_each(?)
     )
     SELECT a.id, substr(a.title, 1, 4096) AS title, substr(a.summary, 1, 600) AS summary,
-           a.categories, a.reading_progress_ratio, a.reading_checkpoint_updated_at
+           a.categories, a.url, a.external_url, a.reading_progress_ratio, a.reading_checkpoint_updated_at
       FROM sample CROSS JOIN articles a ON a.id = sample.id
      WHERE a.fetched_at <= ?`,
     )
@@ -317,6 +348,20 @@ function readInterests(
       now,
     ) as Sample[];
   if (!rows.length) return null;
+
+  // One representative per exact story. Prefer the strongest active choice,
+  // with dismissals taking precedence just as they do for a single article.
+  const stories = new Map<string, Sample>();
+  for (const row of rows) {
+    const key = storyKey(row);
+    const previous = stories.get(key);
+    const choice = choices.get(row.id);
+    const prior = previous && choices.get(previous.id);
+    if (!previous || (choice && (!prior || strongerChoice(choice, prior)))) {
+      stories.set(key, row);
+    }
+  }
+  const storyRows = [...stories.values()];
 
   // Older installations did not mark delta-free events at deletion. Honor
   // existing archive cutoffs for those terms while still allowing new choices.
@@ -336,7 +381,7 @@ function readInterests(
   let selections = 0;
   let positiveCount = 0;
   const evidence = new Set<string>();
-  for (const row of rows) {
+  for (const row of storyRows) {
     const choice = choices.get(row.id);
     let value = 0;
     if (choice?.value) {
@@ -366,10 +411,10 @@ function readInterests(
   if (positiveCount < 3) return null;
   // Contrast selected stories with the reader's own subscriptions. Unopened
   // stories estimate term frequency, they are never stored as dislikes.
-  const rate = Math.min(0.5, (selections + 1) / (rows.length + 5));
+  const rate = Math.min(0.5, (selections + 1) / (storyRows.length + 5));
   const terms = new Map<string, number>();
   for (const [term, count] of counts) {
-    if (count.df >= rows.length * 0.8) continue;
+    if (count.df >= storyRows.length * 0.8) continue;
     const residual = count.selected - rate * count.background;
     if (residual <= 0) continue;
     terms.set(
@@ -377,13 +422,18 @@ function readInterests(
       residual / Math.sqrt(count.df + (term.startsWith('topic:') ? 8 : 4)),
     );
   }
-  return { terms, evidence, confidence: Math.min(1, selections / 5) };
+  return {
+    terms,
+    evidence,
+    evidenceStories: new Set(chosenStories.keys()),
+    confidence: Math.min(1, selections / 5),
+  };
 }
 
 // This is a ranking signal only. It never contributes to auto-hiding or
 // permanent preference memory, nor is the text profile sent to a provider.
 export function readingInterestAdjustment(
-  item: ReadingItem,
+  item: ReadingItem & StoryRef,
   profile: ReadingInterests | null,
   ignoreSummary = false,
 ): number {
@@ -392,6 +442,7 @@ export function readingInterestAdjustment(
   for (const [term, weight] of itemTerms(item, ignoreSummary)) {
     score += (profile.terms.get(term) ?? 0) * weight;
   }
+  if (score > 0 && profile.evidenceStories.has(storyKey(item))) return 0;
   // Quantize to hundredths so tiny age changes don't churn score history.
   return Math.round(Math.min(6, 3 * profile.confidence * score) * 100) / 100;
 }

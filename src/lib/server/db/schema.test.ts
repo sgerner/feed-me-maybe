@@ -4,6 +4,10 @@ import {
   generateSQLiteMigration,
 } from 'drizzle-kit/api';
 import { describe, expect, it } from 'vitest';
+import type {
+  ArchivedPreferenceInputRow,
+  PreferenceMemoryInputRow,
+} from '../preferences';
 import * as schema from './schema';
 import { createTestDb, insertTestFeed, insertTestArticle } from './test-db';
 
@@ -99,6 +103,76 @@ describe('Drizzle schema parity with runtime migrations', () => {
     } finally {
       drizzleDb.close();
       runtimeHandle.cleanup();
+    }
+  });
+
+  it('upgrades active and archived votes without changing their count or age', async () => {
+    const handle = createTestDb('feed-me-maybe-evidence-upgrade-');
+    const { db } = handle;
+    try {
+      const { runVersionedMigrations } = await import('./migrate');
+      const {
+        resolveNetPreferences,
+        resolveArchivedPreferences,
+        updatePreferenceMemoryFromInteractions,
+        DECAY_HALF_LIFE_DAYS,
+      } = await import('../preferences');
+      const now = Date.now();
+      const old = now - DECAY_HALF_LIFE_DAYS * 86_400_000;
+      db.exec(`ALTER TABLE user_preference_memory DROP COLUMN evidence_mass;
+        ALTER TABLE user_preference_memory_archive DROP COLUMN evidence_mass;
+        DELETE FROM schema_migrations WHERE version = 263`);
+      db.prepare(
+        `INSERT INTO user_preference_memory
+        (id, type, label, polarity, strength, evidence_count, last_reinforced, created_at)
+        VALUES ('existing','topic','topic:science','negative',1,3,?,?)`,
+      ).run(old, old);
+      db.prepare(
+        `INSERT INTO user_preference_memory_archive
+        (original_id, type, label, polarity, strength, evidence_count, last_reinforced,
+         created_at, archive_reason, archived_at)
+        VALUES ('archive','topic','topic:nature','positive',1,4,?,?,'user_deleted',?)`,
+      ).run(old, old, now);
+      runVersionedMigrations();
+      runVersionedMigrations();
+
+      const active = () =>
+        db
+          .prepare("SELECT * FROM user_preference_memory WHERE id = 'existing'")
+          .get() as PreferenceMemoryInputRow;
+      const archive = db
+        .prepare('SELECT * FROM user_preference_memory_archive')
+        .all() as ArchivedPreferenceInputRow[];
+      expect(active().evidence_mass).toBeNull();
+      expect(resolveNetPreferences([active()], { now })[0]).toMatchObject({
+        evidenceCount: 3,
+        negativeDecayedEvidence: 1.5,
+      });
+      expect(resolveArchivedPreferences(archive, { now })[0]).toMatchObject({
+        evidenceCount: 4,
+        positiveDecayedEvidence: 2,
+      });
+
+      const feedId = insertTestFeed(db);
+      const articleId = insertTestArticle(db, {
+        feedId,
+        categories: '["Science"]',
+      });
+      updatePreferenceMemoryFromInteractions(
+        [{ articleId, type: 'hide' }],
+        now,
+      );
+      expect(active()).toMatchObject({
+        evidence_count: 4,
+        evidence_mass: 2.5,
+        last_reinforced: now,
+      });
+      expect(
+        resolveNetPreferences([{ ...active(), evidence_mass: 0 }], { now })[0]
+          .negativeDecayedEvidence,
+      ).toBe(0);
+    } finally {
+      handle.cleanup();
     }
   });
 

@@ -1,34 +1,33 @@
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { isOutboundTrackingParam } from '#lib/utils/tracking-url.ts';
 
-export function normalizeSourceUrl(
+const CANONICAL_AGGREGATOR_PARAM_RE = /^(?:ref|source|src)$/i;
+
+function normalizeUrl(
   value: string,
-  stripTracking = false,
-  preserveFragment = false,
+  stripTracking: boolean,
+  preserveFragment: boolean,
+  story: boolean,
 ): string {
   if (!value) return '';
   try {
+    // The ranked stream calls this once per candidate. Parse and serialize
+    // only once, even for links with many tracking and referral parameters.
     const url = new URL(value.trim());
-    if (!preserveFragment) url.hash = '';
-    url.hostname = url.hostname.toLowerCase();
-    if (url.protocol === 'http:' && url.port === '80') url.port = '';
-    if (url.protocol === 'https:' && url.port === '443') url.port = '';
-
-    if (stripTracking) {
-      for (const key of [...url.searchParams.keys()]) {
-        if (isOutboundTrackingParam(key)) {
-          url.searchParams.delete(key);
-        }
+    if (!preserveFragment && url.href.includes('#')) url.hash = '';
+    // URL already folds HTTP(S) hostnames and removes default ports.
+    if (/[A-Z]/.test(url.hostname)) url.hostname = url.hostname.toLowerCase();
+    if (url.href.includes('?')) {
+      const params: [string, string][] = [];
+      for (const [key, val] of url.searchParams) {
+        if (stripTracking && isOutboundTrackingParam(key)) continue;
+        if (story && CANONICAL_AGGREGATOR_PARAM_RE.test(key)) continue;
+        params.push([key, val]);
       }
+      params.sort(([a], [b]) => a.localeCompare(b));
+      url.search = params.length ? new URLSearchParams(params).toString() : '';
     }
-
-    const sortedParams = [...url.searchParams.entries()].sort(([a], [b]) =>
-      a.localeCompare(b),
-    );
-    url.search = '';
-    for (const [key, val] of sortedParams) url.searchParams.append(key, val);
-
-    if (url.pathname.length > 1) {
+    if (url.pathname.length > 1 && url.pathname.endsWith('/')) {
       url.pathname = url.pathname.replace(/\/+$/, '');
     }
     return url.href;
@@ -37,33 +36,21 @@ export function normalizeSourceUrl(
   }
 }
 
-const CANONICAL_AGGREGATOR_PARAM_RE = /^(?:ref|source|src)$/i;
+export function normalizeSourceUrl(
+  value: string,
+  stripTracking = false,
+  preserveFragment = false,
+): string {
+  return normalizeUrl(value, stripTracking, preserveFragment, false);
+}
 
-/**
- * Canonicalizes an article URL for cross-feed story clustering by reusing
- * `normalizeSourceUrl` (stripping outbound tracking parameters, default ports,
- * and fragments, lowercasing scheme/host, and sorting query parameters) and
- * additionally removing common aggregator referral params and trailing slashes
- * while preserving case-sensitive path segments and query keys/values.
- */
+/** Remove tracking, common aggregator referrals and trailing slashes only
+ * for story identity. Functional parameters and path case remain significant. */
 export function canonicalizeArticleUrl(
   value: string | null | undefined,
 ): string {
-  if (typeof value !== 'string') return '';
-  const trimmed = value.trim();
-  if (!trimmed) return '';
-  const normalized = normalizeSourceUrl(trimmed, true, false);
-  try {
-    const parsed = new URL(normalized);
-    for (const key of [...parsed.searchParams.keys()]) {
-      if (CANONICAL_AGGREGATOR_PARAM_RE.test(key)) {
-        parsed.searchParams.delete(key);
-      }
-    }
-    return parsed.toString().replace(/\/+$/, '');
-  } catch {
-    return normalized.replace(/\/+$/, '');
-  }
+  if (typeof value !== 'string' || !value.trim()) return '';
+  return normalizeUrl(value, true, false, true).replace(/\/+$/, '');
 }
 
 /**

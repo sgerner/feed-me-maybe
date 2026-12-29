@@ -34,7 +34,6 @@ import {
   type ArticleNeighbors,
 } from '#lib/server/neighbor-window.ts';
 import {
-  buildFeedDiversityCte,
   buildGlobalStreamFilter,
   buildRankedStoryClustersCte,
   chronologicalStoryFilter,
@@ -217,26 +216,25 @@ function queryGlobalStreamNeighbors(
   const scope = { category: options.category, snapshotAt: Date.now() };
   const targetFilter = buildGlobalStreamFilter({
     ...scope,
-    articleAlias: 'target',
     includeArticleId: articleId,
   });
 
   const target = db
     .prepare(
       `
-      SELECT target.id,
-             target.feed_id,
-             target.read,
-             target.hidden,
-             target.rejected,
-             target.thumbs_down,
-             target.cleared_at,
-             ${storyClusterKey('target')} AS cluster_key,
-             ${options.sort === 'ranked' ? rankingOrderExpression('target', scope.snapshotAt) : '0'} AS rank_score,
-             ${effectiveTimestampExpression('target')} AS effective_ts
-      FROM articles target
-      JOIN feeds f ON f.id = target.feed_id
-      WHERE target.id = ? AND ${targetFilter.whereClause}
+      SELECT a.id,
+             a.feed_id,
+             a.read,
+             a.hidden,
+             a.rejected,
+             a.thumbs_down,
+             a.cleared_at,
+             ${storyClusterKey('a')} AS cluster_key,
+             a.snoozed_until,
+             ${effectiveTimestampExpression('a')} AS effective_ts
+      FROM articles a
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE a.id = ? AND ${targetFilter.whereClause}
     `,
     )
     .get(articleId, ...targetFilter.params) as
@@ -249,7 +247,7 @@ function queryGlobalStreamNeighbors(
         thumbs_down: number;
         cleared_at: number | null;
         cluster_key: string;
-        rank_score: number;
+        snoozed_until: number | null;
         effective_ts: number;
       }
     | undefined;
@@ -288,23 +286,18 @@ function queryGlobalStreamNeighbors(
     articleId,
     target.read,
   );
-  const targetRankScore =
-    scoreWatermark !== undefined
-      ? Number(
-          (
-            db
-              .prepare(
-                `SELECT ${rankingOrderExpression('target', scope.snapshotAt, scoreWatermark)} AS rank_score FROM articles target WHERE target.id = ?`,
-              )
-              .get(articleId) as { rank_score: number } | undefined
-          )?.rank_score ?? target.rank_score,
-        )
-      : target.rank_score;
-
-  // Restore a still-visible anchor's partition before scoring its siblings.
-  // Removed anchors stay outside the window and contribute no penalty.
-  const diversityCte = buildFeedDiversityCte(whereClause, {
-    partitionBy: 'a.feed_id, CASE WHEN a.id = ? THEN ? ELSE a.read END',
+  // Include the opened copy in leader selection even after hide-on-open.
+  // Its story may be represented by a different feed. Navigate from that
+  // representative, with the same source penalties as the list.
+  const unlistedAnchor = Boolean(
+    target.hidden ||
+    target.rejected ||
+    target.thumbs_down ||
+    (target.snoozed_until != null && target.snoozed_until > scope.snapshotAt),
+  );
+  const storyCte = buildRankedStoryClustersCte(targetFilter.whereClause, {
+    partitionReadExpr: 'CASE WHEN a.id = ? THEN ? ELSE a.read END',
+    unlistedAnchor,
     referenceTimeMs: scope.snapshotAt,
     scoreWatermark,
   });
@@ -312,54 +305,31 @@ function queryGlobalStreamNeighbors(
   const row = db
     .prepare(
       `
-      WITH ${diversityCte},
-      ${buildRankedStoryClustersCte()},
-      anchor AS (
-        SELECT (? - MIN(COUNT(*) * 2.5, 15.0)) AS anchor_score,
-               ? AS anchor_ts
-        FROM ranked_article_ids s
-        WHERE s.feed_id = ?
-          AND s.read = ?
-          AND s.id != ?
-          AND (s.rank_score, ${effectiveTimestampExpression('s')}, s.id) > (?, ?, ?)
-      )
+      WITH ${storyCte}
       SELECT
         (
-          SELECT s.id
-          FROM clustered s, anchor
-          WHERE s.cluster_rank = 1 AND s.cluster_key != ?
-            AND (s.effective_score, s.effective_ts, s.id)
-              > (anchor.anchor_score, anchor.anchor_ts, ?)
+          SELECT s.id FROM ranked_stories s
+          WHERE (s.effective_score, s.effective_ts, s.id)
+            > (anchor.effective_score, anchor.effective_ts, anchor.id)
           ORDER BY s.effective_score ASC, s.effective_ts ASC, s.id ASC
           LIMIT 1
         ) AS previous_id,
         (
-          SELECT s.id
-          FROM clustered s, anchor
-          WHERE s.cluster_rank = 1 AND s.cluster_key != ?
-            AND (s.effective_score, s.effective_ts, s.id)
-              < (anchor.anchor_score, anchor.anchor_ts, ?)
+          SELECT s.id FROM ranked_stories s
+          WHERE (s.effective_score, s.effective_ts, s.id)
+            < (anchor.effective_score, anchor.effective_ts, anchor.id)
           ORDER BY s.effective_score DESC, s.effective_ts DESC, s.id DESC
           LIMIT 1
         ) AS next_id
+      FROM ranked_stories anchor WHERE anchor.cluster_key = ?
     `,
     )
     .get(
       articleId,
       preOpenRead,
-      ...whereParams,
-      targetRankScore,
-      target.effective_ts,
-      target.feed_id,
-      preOpenRead,
-      articleId,
-      targetRankScore,
-      target.effective_ts,
-      articleId,
+      ...targetFilter.params,
+      ...(unlistedAnchor ? [articleId] : []),
       target.cluster_key,
-      articleId,
-      target.cluster_key,
-      articleId,
     ) as { previous_id: string | null; next_id: string | null } | undefined;
 
   return {

@@ -2706,6 +2706,20 @@ const migrations: Migration[] = [
   },
   {
     version: 263,
+    name: 'preference_evidence_mass',
+    apply: (db) => {
+      // NULL keeps the original count anchored at the row's last reinforcement.
+      ensureColumn(db, 'user_preference_memory', 'evidence_mass', 'REAL');
+      ensureColumn(
+        db,
+        'user_preference_memory_archive',
+        'evidence_mass',
+        'REAL',
+      );
+    },
+  },
+  {
+    version: 264,
     name: 'feed_next_page_url',
     apply: (db) => {
       ensureColumn(db, 'feeds', 'next_page_url', 'TEXT');
