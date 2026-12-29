@@ -8,6 +8,7 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
+import { ACTIVE_PREFERENCE_HIDE } from './preference-hide.ts';
 
 // ── Auth ──
 export const sessions = sqliteTable('sessions', {
@@ -616,6 +617,9 @@ export const userInteractions = sqliteTable(
         table.interactionType,
         table.articleId,
       ),
+      index('idx_interactions_preference_hide')
+        .on(table.articleId)
+        .where(sql.raw(ACTIVE_PREFERENCE_HIDE)),
       index('idx_user_interactions_visibility_active')
         .on(table.articleId, sql`${table.timestamp} DESC`)
         .where(sql`${visibilityTypePredicate} AND ${activeUndonePredicate}`),

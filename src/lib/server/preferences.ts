@@ -4,6 +4,7 @@ import {
   type ReadingInterests,
 } from '#lib/server/reading-interests.ts';
 import type Database from 'better-sqlite3';
+import { ACTIVE_PREFERENCE_HIDE } from '#lib/server/db/preference-hide.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import crypto from 'node:crypto';
@@ -2439,28 +2440,9 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
     COALESCE(am.signals, '[]') AS ai_signals
   `;
   const autoHideExistsClause = `
-        AND EXISTS (
-          SELECT 1 FROM user_interactions ui
-          WHERE ui.article_id = a.id
-            AND ui.interaction_type = 'hide'
-            AND COALESCE(
-              json_extract(
-                CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-                '$.auto'
-              ),
-              0
-            ) = 1
-            AND json_extract(
-              CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-              '$.reason'
-            ) = 'preference_model'
-            AND COALESCE(
-              json_extract(
-                CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-                '$.undone_at'
-              ),
-              0
-            ) = 0
+        AND a.id IN (
+          SELECT article_id FROM user_interactions INDEXED BY idx_interactions_preference_hide
+          WHERE ${ACTIVE_PREFERENCE_HIDE}
         )
   `;
 

@@ -5,7 +5,7 @@ import {
 } from 'drizzle-kit/api';
 import { describe, expect, it } from 'vitest';
 import * as schema from './schema';
-import { createTestDb } from './test-db';
+import { createTestDb, insertTestFeed, insertTestArticle } from './test-db';
 
 function listTablesAndColumns(db: Database.Database): Record<string, string[]> {
   const tables = db
@@ -78,6 +78,7 @@ describe('Drizzle schema parity with runtime migrations', () => {
           'idx_articles_url',
           'idx_articles_normalized_title',
           'idx_articles_unread_visible_fetched',
+          'idx_interactions_preference_hide',
           'idx_article_ai_metadata_status_recency',
           'idx_articles_recovery_uncleared_order',
           'idx_articles_feed_recovery_uncleared_order',
@@ -98,6 +99,74 @@ describe('Drizzle schema parity with runtime migrations', () => {
     } finally {
       drizzleDb.close();
       runtimeHandle.cleanup();
+    }
+  });
+
+  it('indexes only active preference hides in existing libraries, including after undo and restore', async () => {
+    const handle = createTestDb('feed-me-maybe-auto-hide-index-');
+    const { db } = handle;
+    try {
+      db.exec(`DROP INDEX idx_interactions_preference_hide;
+        DELETE FROM schema_migrations WHERE version=262`);
+      const now = Date.now();
+      const feedId = insertTestFeed(db, { now });
+      const log =
+        db.prepare(`INSERT INTO user_interactions(id,article_id,interaction_type,timestamp,metadata)
+      VALUES (?,?,?,?,?)`);
+      const active = { auto: true, reason: 'preference_model' };
+      for (const [id, metadata] of [
+        ['match', active],
+        ['undo', { ...active, undone_at: now }],
+        ['manual', { auto: false, reason: 'preference_model' }],
+        ['filter', { auto: true, reason: 'filter_rule' }],
+        ['opening', { auto: true, reason: 'hide_on_open' }],
+        ['wrong-type', active],
+        ['malformed', '{'],
+      ] as const) {
+        insertTestArticle(db, { id, feedId, hidden: true, now });
+        log.run(
+          id,
+          id,
+          id === 'wrong-type' ? 'open' : 'hide',
+          now,
+          typeof metadata === 'string' ? metadata : JSON.stringify(metadata),
+        );
+      }
+      log.run('second', 'match', 'hide', now, JSON.stringify(active));
+      const { runVersionedMigrations } = await import('./migrate');
+      runVersionedMigrations();
+      runVersionedMigrations();
+      db.exec('ANALYZE');
+      const { reconcileAutoHiddenArticlesWithDetails } =
+        await import('../preferences');
+      const remaining = () =>
+        reconcileAutoHiddenArticlesWithDetails({
+          db,
+          now,
+          allowUnhide: false,
+          skipScoreUpdate: true,
+        }).remainingAutoHiddenIds.sort();
+      expect(remaining()).toEqual(['match']);
+      const change = db.prepare(
+        "UPDATE user_interactions SET metadata=json_set(metadata,'$.undone_at',?) WHERE article_id=?",
+      );
+      change.run(now, 'match');
+      expect(remaining()).toEqual([]);
+      change.run(0, 'undo');
+      expect(remaining()).toEqual(['undo']);
+      const { ACTIVE_PREFERENCE_HIDE } = await import('./preference-hide');
+      const plan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN SELECT article_id FROM user_interactions INDEXED BY idx_interactions_preference_hide WHERE ${ACTIVE_PREFERENCE_HIDE}`,
+        )
+        .all();
+      expect(plan).toContainEqual(
+        expect.objectContaining({
+          detail: expect.stringContaining('idx_interactions_preference_hide'),
+        }),
+      );
+    } finally {
+      handle.cleanup();
     }
   });
 
