@@ -709,6 +709,8 @@ describe('ranking recency boost for undated articles', () => {
       ['snooze-rank-a', 'snooze-rank-feed-a', 90],
       ['snooze-rank-b', 'snooze-rank-feed-a', 89],
       ['snooze-rank-c', 'snooze-rank-feed-b', 88],
+      ['snooze-rank-d', 'snooze-rank-feed-a', 80],
+      ['snooze-rank-e', 'snooze-rank-feed-a', 70],
     ] as const) {
       const ts = now - 10_000;
       insert.run(
@@ -724,6 +726,11 @@ describe('ranking recency boost for undated articles', () => {
       );
     }
 
+    applyArticleState({
+      articleIds: ['snooze-rank-e'],
+      action: 'snooze',
+      snoozedUntil: now + 60 * 60 * 1000,
+    });
     const page1 = queryGlobalArticlePage<{ id: string }>(db, {
       snapshotAt: now,
       limit: 2,
@@ -742,10 +749,11 @@ describe('ranking recency boost for undated articles', () => {
     ]);
 
     applyArticleState({
-      articleIds: ['snooze-rank-a'],
+      articleIds: ['snooze-rank-a', 'snooze-rank-d'],
       action: 'snooze',
       snoozedUntil: now + 60 * 60 * 1000,
     });
+    applyArticleState({ articleIds: ['snooze-rank-e'], action: 'unsnooze' });
     const page2 = queryGlobalArticlePage<{ id: string }>(db, {
       cursor: page1.nextCursor!,
       limit: 2,
@@ -754,6 +762,13 @@ describe('ranking recency boost for undated articles', () => {
       'snooze-rank-b',
     ]);
 
+    expect(
+      queryGlobalArticlePage<{ id: string }>(db, {
+        cursor: page1.nextCursor!,
+        limit: 10,
+        clusterByCanonicalUrl: false,
+      }).articles.map((article) => article.id),
+    ).toEqual(['snooze-rank-b']);
     const freshGlobalPage = queryGlobalArticlePage<{ id: string }>(db, {
       snapshotAt: Date.now(),
       limit: 10,
@@ -761,6 +776,7 @@ describe('ranking recency boost for undated articles', () => {
     expect(freshGlobalPage.articles.map((article) => article.id)).toEqual([
       'snooze-rank-b',
       'snooze-rank-c',
+      'snooze-rank-e',
     ]);
 
     const feedPage2 = getFeedArticles({
@@ -769,6 +785,7 @@ describe('ranking recency boost for undated articles', () => {
       sort: 'ranked',
       cursor: feedPage1.nextCursor!,
     });
+    expect(feedPage2.nextCursor).toBeNull();
     expect(feedPage2.articles.map((article) => article.id)).toEqual([
       'snooze-rank-b',
     ]);
@@ -779,6 +796,7 @@ describe('ranking recency boost for undated articles', () => {
     });
     expect(freshFeedPage.articles.map((article) => article.id)).toEqual([
       'snooze-rank-b',
+      'snooze-rank-e',
     ]);
   });
 

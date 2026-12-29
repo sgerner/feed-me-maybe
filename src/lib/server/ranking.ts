@@ -691,15 +691,10 @@ export function buildSnapshotSnoozeClause(
   const ashId = watermarks.ashId;
   return {
     sql: `COALESCE((
-      SELECT CASE
-        WHEN json_valid(ash.before_state) = 1
-          AND json_type(ash.before_state, '$.snoozedUntil') = 'null' THEN 1
-        WHEN json_valid(ash.before_state) = 1
-          AND json_type(ash.before_state, '$.snoozedUntil') IS NOT NULL
-          AND json_extract(ash.before_state, '$.snoozedUntil') <= ? THEN 1
-        WHEN json_valid(ash.before_state) = 1
-          AND json_type(ash.before_state, '$.snoozedUntil') IS NOT NULL THEN 0
-        ELSE NULL
+      SELECT CASE WHEN json_valid(ash.before_state) THEN
+        CASE WHEN json_type(ash.before_state, '$.snoozedUntil') = 'null' THEN 1
+          ELSE json_extract(ash.before_state, '$.snoozedUntil') <= ?
+        END
       END
       FROM article_state_history ash
       WHERE ash.article_id = ${alias}.id AND ash.rowid > ?
@@ -764,7 +759,7 @@ export function buildFeedDiversityCte(
   );
   const windowOrderPrefix = options.windowOrderPrefix ?? '';
   return `${cteName} AS (
-      SELECT a.id, a.feed_id, a.read, a.hidden, a.cleared_at, COALESCE(a.rejected, 0) AS rejected, a.thumbs_down, a.published_at, a.fetched_at,
+      SELECT a.id, a.feed_id, a.read, a.hidden, a.cleared_at, a.snoozed_until, COALESCE(a.rejected, 0) AS rejected, a.thumbs_down, a.published_at, a.fetched_at,
              ${score} AS rank_score,
              ROW_NUMBER() OVER (
                PARTITION BY ${partitionBy}
@@ -1264,6 +1259,15 @@ function executeGlobalArticleQuery(
 
   const cursorWhereParts: string[] = [];
   const postWhereParams: unknown[] = [];
+  // Keep a newly snoozed row in its original diversity slot but exclude it
+  // from results and cluster members. Older snoozes remain off this snapshot.
+  if (retainSnapshotRanks) postWhereParams.push(Date.now());
+  const visibilityWhere = (prefix: string) => [
+    ...visibilityWhereParts.map((part) => prefix + part),
+    ...(retainSnapshotRanks
+      ? [`(${prefix}snoozed_until IS NULL OR ${prefix}snoozed_until <= ?)`]
+      : []),
+  ];
 
   if (decodedCursor) {
     const cursorClause = buildArticleCursorWhereClause(decodedCursor);
@@ -1299,9 +1303,7 @@ function executeGlobalArticleQuery(
   });
 
   if (clusterByCanonicalUrl) {
-    const visibleWhere = visibilityWhereParts
-      .map((part) => `s.${part}`)
-      .join(' AND ');
+    const visibleWhere = visibilityWhere('s.').join(' AND ');
     const pageWhereParts = ['cluster_rank = 1', ...cursorWhereParts];
     const query = `
       WITH ${diversityCte},
@@ -1334,7 +1336,7 @@ function executeGlobalArticleQuery(
       ) as InternalScoredRow[];
   }
 
-  const postWhereParts = [...visibilityWhereParts, ...cursorWhereParts];
+  const postWhereParts = [...visibilityWhere(''), ...cursorWhereParts];
 
   const query = `
     WITH ${diversityCte},
@@ -1343,6 +1345,7 @@ function executeGlobalArticleQuery(
              read,
              hidden,
              cleared_at,
+             snoozed_until,
              rejected,
              thumbs_down,
              ${effectiveTimestampExpression('')} AS effective_ts,

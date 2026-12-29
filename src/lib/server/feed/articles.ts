@@ -609,13 +609,17 @@ export function getFeedArticles(
       }
       rankedPreWhere.push('a.feed_id = ?', 'a.cleared_at IS NULL');
       rankedPreParams.push(options.feedId);
-      const snapshotSnooze = buildSnapshotSnoozeClause('a', cursorSnapshotAt, {
-        ashId: snapshotAshId,
-        revisionChanged:
-          decodedCursor?.revision !== undefined
-            ? getServerStateRevision(db) !== decodedCursor.revision
-            : false,
-      });
+      const snapshotSnooze = buildSnapshotSnoozeClause(
+        'a',
+        cursorSnapshotAt,
+        watermarks,
+      );
+      if (watermarks?.revisionChanged) {
+        rankedPreWhere.push(
+          '(a.snoozed_until IS NULL OR a.snoozed_until <= ?)',
+        );
+        rankedPreParams.push(Date.now());
+      }
       rankedPreWhere.push(snapshotSnooze.sql, 'a.fetched_at <= ?');
       rankedPreParams.push(...snapshotSnooze.params, cursorSnapshotAt);
       if (explicitAfterSnapshotAt !== undefined) {
