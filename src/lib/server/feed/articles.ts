@@ -3,6 +3,7 @@ import { resolveAutoHideAttributionForArticles } from '#lib/server/preferences.t
 import {
   ArticleCursorError,
   buildArticleCursorWhereClause,
+  buildSnapshotSnoozeClause,
   buildSnapshotUnreadClause,
   buildSnapshotVisibleClause,
   chronologicalOrderByClause,
@@ -606,13 +607,17 @@ export function getFeedArticles(
         rankedPreWhere.push(snapshotUnread.sql);
         rankedPreParams.push(...snapshotUnread.params);
       }
-      rankedPreWhere.push(
-        'a.feed_id = ?',
-        'a.cleared_at IS NULL',
-        '(a.snoozed_until IS NULL OR a.snoozed_until <= ?)',
-        'a.fetched_at <= ?',
-      );
-      rankedPreParams.push(options.feedId, cursorSnapshotAt, cursorSnapshotAt);
+      rankedPreWhere.push('a.feed_id = ?', 'a.cleared_at IS NULL');
+      rankedPreParams.push(options.feedId);
+      const snapshotSnooze = buildSnapshotSnoozeClause('a', cursorSnapshotAt, {
+        ashId: snapshotAshId,
+        revisionChanged:
+          decodedCursor?.revision !== undefined
+            ? getServerStateRevision(db) !== decodedCursor.revision
+            : false,
+      });
+      rankedPreWhere.push(snapshotSnooze.sql, 'a.fetched_at <= ?');
+      rankedPreParams.push(...snapshotSnooze.params, cursorSnapshotAt);
       if (explicitAfterSnapshotAt !== undefined) {
         rankedPreWhere.push('a.fetched_at > ?');
         rankedPreParams.push(explicitAfterSnapshotAt);

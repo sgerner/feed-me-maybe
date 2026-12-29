@@ -674,6 +674,42 @@ export function buildSnapshotVisibleClause(
   };
 }
 
+/** Keep article snooze membership fixed at the start of a paginated snapshot. */
+export function buildSnapshotSnoozeClause(
+  alias: string,
+  snapshotAt: number,
+  watermarks?: SnapshotWatermarks,
+): { sql: string; params: number[] } {
+  const current = `(${alias}.snoozed_until IS NULL OR ${alias}.snoozed_until <= ?)`;
+  if (
+    !isNonNegativeSafeInt(watermarks?.ashId) ||
+    watermarks?.revisionChanged !== true
+  ) {
+    return { sql: current, params: [snapshotAt] };
+  }
+
+  const ashId = watermarks.ashId;
+  return {
+    sql: `COALESCE((
+      SELECT CASE
+        WHEN json_valid(ash.before_state) = 1
+          AND json_type(ash.before_state, '$.snoozedUntil') = 'null' THEN 1
+        WHEN json_valid(ash.before_state) = 1
+          AND json_type(ash.before_state, '$.snoozedUntil') IS NOT NULL
+          AND json_extract(ash.before_state, '$.snoozedUntil') <= ? THEN 1
+        WHEN json_valid(ash.before_state) = 1
+          AND json_type(ash.before_state, '$.snoozedUntil') IS NOT NULL THEN 0
+        ELSE NULL
+      END
+      FROM article_state_history ash
+      WHERE ash.article_id = ${alias}.id AND ash.rowid > ?
+      ORDER BY ash.rowid ASC
+      LIMIT 1
+    ), ${current}) = 1`,
+    params: [snapshotAt, ashId, snapshotAt],
+  };
+}
+
 export function buildArticleCursorWhereClause(
   cursor: ArticleCursor,
   options: {
@@ -775,7 +811,15 @@ export function buildGlobalStreamFilter(
       params.push(effectiveNow);
     }
   }
-  if (options.includeArticleId && options.anchorVisibility !== false) {
+  if (options.visibleSnapshotAt !== undefined) {
+    const snapshotSnooze = buildSnapshotSnoozeClause(
+      a,
+      options.visibleSnapshotAt,
+      options.watermarks,
+    );
+    parts.push(snapshotSnooze.sql);
+    params.push(...snapshotSnooze.params);
+  } else if (options.includeArticleId && options.anchorVisibility !== false) {
     parts.push(
       `((${a}.snoozed_until IS NULL OR ${a}.snoozed_until <= ?) OR ${a}.id = ?)`,
     );
