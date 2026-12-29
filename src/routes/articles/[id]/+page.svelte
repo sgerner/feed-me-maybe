@@ -1443,7 +1443,12 @@
             headers: { Accept: 'application/json' },
           },
         );
-        if (controller.signal.aborted || !res.ok) return;
+        if (controller.signal.aborted) return;
+        if (res.status === 401) {
+          markSessionExpired();
+          return;
+        }
+        if (!res.ok) return;
         const payload: unknown = await res.json();
         if (controller.signal.aborted) return;
         const normalized = parsePodcastChaptersJson(payload);
@@ -11666,7 +11671,7 @@
                             target="_blank"
                             rel="noopener noreferrer"
                             aria-label="Open chapter link for {chapter.title}"
-                            class="inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded-none border transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                            class="reader-chapter-link inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded-none border transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
                             style="border-color: var(--fmm-rule); color: var(--fmm-ink-muted);"
                           >
                             <svg

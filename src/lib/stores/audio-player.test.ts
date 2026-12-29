@@ -554,6 +554,160 @@ describe('audio-player store', () => {
     expect(getAudioPlayerState().error).toBeNull();
   });
 
+  it('preserves buffered playback, position, and resume state on offline same-track seek', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    mockAudio.setCurrentTime(312);
+    handleAudioTimeUpdateEvent();
+    handleAudioPlayEvent();
+    flushAudioResume(true);
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(312);
+
+    mockAudio.playMock.mockClear();
+    mockAudio.pauseMock.mockClear();
+    mockAudio.loadMock.mockClear();
+
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: true,
+    });
+
+    await loadAndPlayAudio(EPISODE_1, { startSeconds: 600 });
+
+    expect(mockAudio.getCurrentTime()).toBe(312);
+    expect(getAudioPlayerState().currentTime).toBe(312);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(312);
+    expect(getAudioPlayerState().error).toContain('while offline');
+    expect(mockAudio.playMock).not.toHaveBeenCalled();
+    expect(mockAudio.pauseMock).not.toHaveBeenCalled();
+    expect(mockAudio.loadMock).not.toHaveBeenCalled();
+  });
+
+  it('preserves active buffered playback on offline cross-track seek with startSeconds', async () => {
+    writeEnclosureResumePosition('ep-2', 520, 2400, storage);
+
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    mockAudio.setCurrentTime(312);
+    handleAudioTimeUpdateEvent();
+    handleAudioPlayEvent();
+    flushAudioResume(true);
+
+    mockAudio.pauseMock.mockClear();
+    mockAudio.removeAttributeMock.mockClear();
+    mockAudio.loadMock.mockClear();
+    mockAudio.playMock.mockClear();
+
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: true,
+    });
+
+    await loadAndPlayAudio(EPISODE_2, { startSeconds: 900 });
+
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-1');
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().currentTime).toBe(312);
+    expect(mockAudio.getCurrentTime()).toBe(312);
+    expect(mockAudio.getSrc()).toBe(EPISODE_1.enclosureUrl);
+    expect(mockAudio.pauseMock).not.toHaveBeenCalled();
+    expect(mockAudio.removeAttributeMock).not.toHaveBeenCalled();
+    expect(mockAudio.loadMock).not.toHaveBeenCalled();
+    expect(mockAudio.playMock).not.toHaveBeenCalled();
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(312);
+    expect(readEnclosureResumePosition('ep-2', storage)).toBe(520);
+    expect(getAudioPlayerState().error).toContain('while offline');
+  });
+
+  it('preserves pending chapter seek target on offline idle load without overwriting resume storage and applies it on reconnect', async () => {
+    writeEnclosureResumePosition('ep-1', 120, 1800, storage);
+
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: true,
+    });
+
+    await loadAndPlayAudio(EPISODE_1, { startSeconds: 450 });
+
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-1');
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().currentTime).toBe(450);
+    expect(getAudioPlayerState().error).toContain('while offline');
+    expect(mockAudio.getSrc()).toBe('');
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(120);
+
+    mockAudio.loadMock.mockClear();
+    mockAudio.playMock.mockClear();
+
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: false,
+    });
+
+    await toggleAudioPlayPause();
+    expect(mockAudio.getSrc()).toBe(EPISODE_1.enclosureUrl);
+    expect(mockAudio.loadMock).toHaveBeenCalledTimes(1);
+    expect(mockAudio.playMock).toHaveBeenCalledTimes(1);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().error).toBeNull();
+
+    mockAudio.setCurrentTime(0);
+    handleAudioLoadedMetadata();
+    expect(getAudioPlayerState().metadataReady).toBe(true);
+    expect(mockAudio.getCurrentTime()).toBe(450);
+    expect(getAudioPlayerState().currentTime).toBe(450);
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(450);
+  });
+
+  it('preserves pending chapter seek target on offline cross-track load while paused and applies it on reconnect', async () => {
+    writeEnclosureResumePosition('ep-2', 520, 2400, storage);
+
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    mockAudio.setCurrentTime(200);
+    pauseAudio();
+
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: true,
+    });
+
+    await loadAndPlayAudio(EPISODE_2, { startSeconds: 780 });
+
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-2');
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().currentTime).toBe(780);
+    expect(getAudioPlayerState().error).toContain('while offline');
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(200);
+    expect(readEnclosureResumePosition('ep-2', storage)).toBe(520);
+
+    mockAudio.loadMock.mockClear();
+    mockAudio.playMock.mockClear();
+    mockAudio.setDuration(2400);
+
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: false,
+    });
+
+    await toggleAudioPlayPause();
+    mockAudio.setCurrentTime(0);
+    handleAudioLoadedMetadata();
+
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().error).toBeNull();
+    expect(mockAudio.getCurrentTime()).toBe(780);
+    expect(getAudioPlayerState().currentTime).toBe(780);
+    expect(readEnclosureResumePosition('ep-2', storage)).toBe(780);
+  });
+
   it('reloads audio element and restores resume position when retrying after audioEl.error', async () => {
     await loadAndPlayAudio(EPISODE_1);
     handleAudioLoadedMetadata();

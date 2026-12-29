@@ -486,11 +486,22 @@ export async function loadAndPlayAudio(
 
   const currentKey = getTrackKey(state.track);
   if (currentKey === nextKey) {
+    if (isBrowserOffline()) {
+      state.error = formatPlaybackErrorMessage(true);
+      syncAudioMediaSession();
+      return;
+    }
     state.track = { ...track };
     if (requestedStartSeconds !== null) {
       seekAudioTo(requestedStartSeconds);
     }
     await playAudio();
+    return;
+  }
+
+  if (isBrowserOffline() && requestedStartSeconds !== null && state.isPlaying) {
+    state.error = formatPlaybackErrorMessage(true);
+    syncAudioMediaSession();
     return;
   }
 
@@ -537,7 +548,6 @@ export async function loadAndPlayAudio(
   lastResumeSavedAt = 0;
 
   if (isBrowserOffline()) {
-    pendingStartTimeSeconds = null;
     clearAudioElement();
     state.error = formatPlaybackErrorMessage(true);
     syncAudioMediaSession();
