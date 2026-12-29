@@ -12,6 +12,10 @@ import {
   readingExclusionsForDeletedPreferences,
   type DeletedInterest,
 } from '#lib/server/reading-interests.ts';
+import {
+  batchUpdateInteractionMetadata,
+  reconcileRejectionTraining,
+} from '#lib/server/interaction-training.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   advanceRankingProviderRevision,
@@ -108,25 +112,25 @@ function parseSafeInteractionMetadata(
   }
 }
 
-function batchUpdateInteractionMetadata(
+// Restoring a decision can reinstate a rejection or release a weaker
+// decision if its rejection was undone while the memory was archived.
+function restoreInteractionMetadata(
   db: Database.Database,
   updates: Array<{ id: string; metadata: string }>,
 ): void {
   if (!updates.length) return;
-  for (let offset = 0; offset < updates.length; offset += 300) {
-    const chunk = updates.slice(offset, offset + 300);
-    const valuesSql = chunk.map(() => '(?, ?)').join(', ');
-    const params = chunk.flatMap((item) => [item.id, item.metadata]);
-    db.prepare(
-      `WITH updated(id, metadata) AS (
-         VALUES ${valuesSql}
-       )
-       UPDATE user_interactions
-       SET metadata = updated.metadata
-       FROM updated
-       WHERE user_interactions.id = updated.id`,
-    ).run(...params);
-  }
+  batchUpdateInteractionMetadata(updates, db);
+  const restored = db
+    .prepare(
+      `SELECT DISTINCT article_id
+       FROM user_interactions
+      WHERE id IN (SELECT value FROM json_each(?))
+        AND (interaction_type = 'thumbs_down' OR instr(metadata, '"preference_suppressed"') > 0)`,
+    )
+    .all(JSON.stringify(updates.map((item) => item.id))) as Array<{
+    article_id: string;
+  }>;
+  reconcileRejectionTraining(restored.map((row) => row.article_id));
 }
 
 function excludeDeletedReadingInterests(
@@ -151,7 +155,7 @@ function excludeDeletedReadingInterests(
     metadata.reading_interest_exclusions = [...exclusions, row.prefId];
     updates.push({ id: row.id, metadata: JSON.stringify(metadata) });
   }
-  batchUpdateInteractionMetadata(db, updates);
+  batchUpdateInteractionMetadata(updates, db);
 }
 
 function fencePreferenceDeltasForDeletedPreference(
@@ -217,7 +221,7 @@ function fencePreferenceDeltasForDeletedPreference(
     updates.push({ id: row.id, metadata: JSON.stringify(metadata) });
   }
 
-  batchUpdateInteractionMetadata(db, updates);
+  batchUpdateInteractionMetadata(updates, db);
 }
 
 function clearTrainingResetMarkers(db: Database.Database): void {
@@ -254,7 +258,7 @@ function clearTrainingResetMarkers(db: Database.Database): void {
     }
     updates.push({ id: row.id, metadata: JSON.stringify(metadata) });
   }
-  batchUpdateInteractionMetadata(db, updates);
+  restoreInteractionMetadata(db, updates);
 }
 
 type ActivePreferenceRowState = {
@@ -708,7 +712,7 @@ function restoreArchivedRows(
     }
     metadataUpdates.push({ id, metadata: JSON.stringify(metadata) });
   }
-  batchUpdateInteractionMetadata(db, metadataUpdates);
+  restoreInteractionMetadata(db, metadataUpdates);
 
   const activeRows = db
     .prepare(
@@ -1328,7 +1332,7 @@ export function applySettingsMutation(
           delete metadata.preference_deltas;
           return { id: row.id, metadata: JSON.stringify(metadata) };
         });
-        batchUpdateInteractionMetadata(db, retainedUpdates);
+        batchUpdateInteractionMetadata(retainedUpdates, db);
 
         const retainedJson = JSON.stringify(
           retainedInteractionRows.map((row) => row.id),

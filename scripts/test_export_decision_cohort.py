@@ -26,6 +26,16 @@ class ExporterModule(Protocol):
 
     def export_cohort(self, args: Namespace) -> dict[str, Any]: ...
 
+    def validate_schema(self, connection: sqlite3.Connection) -> dict[str, set[str]]: ...
+
+    def interaction_features(
+        self, connection: sqlite3.Connection, tables: dict[str, set[str]], cutoff_ms: int
+    ) -> list[sqlite3.Row]: ...
+
+    def temporal_profile(
+        self, events: list[sqlite3.Row], candidate_id: str, cutoff_ms: int
+    ) -> tuple[dict[str, Any], int, int]: ...
+
     def iso_timestamp(self, epoch_ms: int | float | None) -> str | None: ...
 
     def open_readonly(self, path: Path, immutable: bool = False) -> sqlite3.Connection: ...
@@ -511,6 +521,37 @@ class TemporalExportTests(unittest.TestCase):
                 profile["avoided_sources"],
                 [{"source": f"Anti-{name}", "interactions": count} for name, count in expected],
             )
+
+    def test_rejection_only_suppresses_weaker_training_while_active_at_cutoff(self) -> None:
+        self.connection.execute("DELETE FROM user_interactions")
+        self.connection.row_factory = sqlite3.Row
+        self._article("rejected", self.cutoff - 1000, "Observatory findings")
+        self._interaction("rejected", "save", self.cutoff - 500)
+        self._interaction("rejected", "hide", self.cutoff - 350)
+        self._interaction("rejected", "thumbs_down", self.cutoff)
+        self._interaction("rejected", "read", self.cutoff + 100)
+        self.connection.execute(
+            "UPDATE user_interactions SET metadata = ? WHERE interaction_type = 'thumbs_down'",
+            (json.dumps({"undone_at": self.cutoff + 500}),),
+        )
+        # A present-day marker must not rewrite the past or outlive the rejection.
+        self.connection.execute(
+            "UPDATE user_interactions SET metadata = ? WHERE interaction_type = 'save'",
+            (json.dumps({"preference_suppressed": True}),),
+        )
+        schema = exporter.validate_schema(self.connection)
+
+        def snapshot(offset: int) -> tuple[dict[str, Any], int, int]:
+            cutoff = self.cutoff + offset
+            events = exporter.interaction_features(self.connection, schema, cutoff)
+            return exporter.temporal_profile(events, "unrelated", cutoff)
+
+        self.assertEqual(snapshot(0)[1], 2)
+        rejected, count, _ = snapshot(200)
+        self.assertEqual(count, 1)
+        self.assertEqual(rejected["positive_preferences"], [])
+        self.assertTrue(rejected["negative_preferences"])
+        self.assertEqual(snapshot(500)[1], 3)
 
     def test_undo_is_applied_as_of_the_profile_or_label_snapshot(self) -> None:
         vote_at = self.cutoff + 220_000

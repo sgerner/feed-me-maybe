@@ -220,6 +220,59 @@ describe('training from explicit article rejections', () => {
     ]);
   });
 
+  it('does not use a reset rejection to suppress training from a later decision', () => {
+    act('reject', 'one');
+    expect(applySettingsMutation('reset_training', 'true').success).toBe(true);
+    act('save', 'one');
+    expect(evidence()).toMatchObject([
+      { polarity: 'positive', evidence_count: 1 },
+    ]);
+    act('unreject', 'one');
+    expect(evidence()).toMatchObject([
+      { polarity: 'positive', evidence_count: 1 },
+    ]);
+  });
+
+  it('restoring a reset rejection suspends only the still-active decisions again', () => {
+    act('reject', 'one');
+    expect(applySettingsMutation('reset_training', 'true').success).toBe(true);
+    act('save', 'one', 'two');
+    expect(evidence()).toMatchObject([
+      { polarity: 'positive', evidence_count: 2 },
+    ]);
+    expect(
+      applySettingsMutation('restore_archived_training', 'true').success,
+    ).toBe(true);
+    expect(evidence()).toMatchObject([
+      { polarity: 'negative', evidence_count: 1 },
+      { polarity: 'positive', evidence_count: 1 },
+    ]);
+    act('unreject', 'one');
+    expect(evidence()).toMatchObject([
+      { polarity: 'positive', evidence_count: 2 },
+    ]);
+  });
+
+  it('retains independent evidence across the archive of an already suppressed decision', () => {
+    act('save', 'one', 'two');
+    act('reject', 'one');
+    const [rejection] = evidence();
+    expect(
+      applySettingsMutation('delete_pref_' + rejection.id, 'true').success,
+    ).toBe(true);
+    expect(
+      applySettingsMutation('restore_pref_' + rejection.id, 'true').success,
+    ).toBe(true);
+    expect(evidence()).toMatchObject([
+      { polarity: 'negative', evidence_count: 1 },
+      { polarity: 'positive', evidence_count: 1 },
+    ]);
+    act('unreject', 'one');
+    expect(evidence()).toMatchObject([
+      { polarity: 'positive', evidence_count: 2 },
+    ]);
+  });
+
   it.each(['delete', 'reset'])(
     'respects permanent %s while a save is suppressed',
     (mode) => {

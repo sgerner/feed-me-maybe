@@ -6,8 +6,8 @@ import {
 
 export function batchUpdateInteractionMetadata(
   updates: Array<{ id: string; metadata: string }>,
+  db = getDb(),
 ): void {
-  const db = getDb();
   for (let offset = 0; offset < updates.length; offset += 300) {
     const chunk = updates.slice(offset, offset + 300);
     const valuesSql = chunk.map(() => '(?, ?)').join(', ');
@@ -37,7 +37,8 @@ export function reconcileRejectionTraining(articleIds: string[]): string[] {
         AND interaction_type IN ('thumbs_down', 'open', 'read', 'save', 'hide')
         AND CASE WHEN json_valid(metadata) THEN
           COALESCE(metadata ->> '$.auto', 0) = 0 AND
-          COALESCE(metadata ->> '$.undone_at', 0) = 0 END
+          COALESCE(metadata ->> '$.undone_at', 0) = 0 AND
+          COALESCE(metadata ->> '$.training_reset_at', 0) = 0 END
       ORDER BY rowid`,
     )
     .all(JSON.stringify(articleIds)) as Array<{
