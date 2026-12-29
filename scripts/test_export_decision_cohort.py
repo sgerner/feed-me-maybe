@@ -324,6 +324,113 @@ class TemporalExportTests(unittest.TestCase):
         self.assertEqual(by_id["new-mixed"]["state"]["candidate"]["age_hours"], expected_age)
         self.assertNotIn("label", by_id["new-mixed"]["state"])
 
+    def test_baselines_use_only_the_first_manual_label_snapshot(self) -> None:
+        first = {"jev": 0.8, "heuristic": 50, "combined": 71}
+        later = {"jev": 0.05, "heuristic": 12, "combined": 9}
+        self.connection.execute(
+            "UPDATE user_interactions SET metadata = ? WHERE article_id = 'new-mixed' "
+            "AND interaction_type = 'open'",
+            (json.dumps({"ranking_scores": first, "operation_id": "private-operation"}),),
+        )
+        self.connection.execute(
+            "UPDATE user_interactions SET metadata = ? WHERE interaction_type = 'thumbs_down'",
+            (json.dumps({"ranking_scores": later}),),
+        )
+        # Earlier excluded events and a tied later event must not supply the snapshot.
+        self.connection.executemany(
+            "INSERT INTO user_interactions VALUES (?, 'new-mixed', 'thumbs_down', ?, ?)",
+            [
+                ("auto", self.cutoff + 40_000, json.dumps({"auto": True, "ranking_scores": later})),
+                ("undo", self.cutoff + 50_000, json.dumps({"undone_at": self.as_of})),
+                ("tie", self.cutoff + 300_000, json.dumps({"ranking_scores": later})),
+            ],
+        )
+        self.connection.commit()
+        result = self._export()
+        rows = {row["id"]: row for row in result["rows"]}
+        mixed = rows["new-mixed"]
+        self.assertEqual(mixed["label"], 0)
+        self.assertEqual(mixed["labelContext"]["firstActionType"], "open")
+        self.assertEqual(
+            mixed["labelContext"]["firstActionAt"], exporter.iso_timestamp(self.cutoff + 300_000)
+        )
+        self.assertEqual(
+            mixed["baseline"],
+            {"jevScore": 0.8, "heuristic": 50, "storedCombinedScore": 71, "aiComposite": 0.72},
+        )
+        self.assertEqual(rows["new-down-late-ai"]["baseline"]["heuristic"], 12)
+        self.assertNotIn("private-operation", json.dumps(result))
+        self.assertEqual(
+            result["provenance"]["baselineScoredRows"],
+            {"jevScore": 2, "heuristic": 2, "storedCombinedScore": 2, "aiComposite": 2},
+        )
+
+        self.connection.execute(
+            "UPDATE articles SET heuristic_score = 99, combined_score = 97, jev_score = 0.98"
+        )
+        self.connection.commit()
+        self.assertEqual(self._export()["rows"], result["rows"])
+
+    def test_missing_scores_never_fall_forward_or_get_filled_from_defaults(self) -> None:
+        self.connection.execute(
+            "UPDATE user_interactions SET metadata = ? WHERE article_id = 'new-mixed' "
+            "AND interaction_type = 'thumbs_down'",
+            ('{"ranking_scores":{"jev":0.91,"heuristic":80,"combined":87}}',),
+        )
+        self.connection.execute(
+            "UPDATE article_ai_metadata SET quality_score = NULL WHERE article_id = 'new-mixed'"
+        )
+        for metadata in (
+            None,
+            "broken",
+            "[]",
+            "{}",
+            '{"ranking_scores":[]}',
+            '{"ranking_scores":{"jev":true,"heuristic":"55","combined":null}}',
+            '{"ranking_scores":{"jev":1.1,"heuristic":-1,"combined":101}}',
+            '{"ranking_scores":{"jev":1e999,"heuristic":null}}',
+        ):
+            with self.subTest(metadata=metadata):
+                self.connection.execute(
+                    "UPDATE user_interactions SET metadata = ? WHERE article_id = 'new-mixed' "
+                    "AND interaction_type = 'open'",
+                    (metadata,),
+                )
+                self.connection.commit()
+                mixed = next(row for row in self._export()["rows"] if row["id"] == "new-mixed")
+                self.assertEqual(mixed["labelContext"]["firstActionType"], "open")
+                self.assertEqual(
+                    mixed["baseline"],
+                    dict.fromkeys(("jevScore", "heuristic", "storedCombinedScore", "aiComposite")),
+                )
+
+    def test_automated_events_never_teach_or_label_a_temporal_cohort(self) -> None:
+        self._article("automated", self.cutoff + 1000, "No manual feedback")
+        self.connection.executemany(
+            """INSERT INTO user_interactions VALUES (?, ?, 'thumbs_down', ?, '{"auto":1}')""",
+            [
+                ("auto-only", "automated", self.cutoff + 2000),
+                ("auto-before-open", "new-open", self.cutoff + 20_000),
+                ("auto-in-history", "history-early", self.cutoff - 1000),
+            ],
+        )
+        self.connection.execute(
+            "UPDATE user_interactions SET metadata = ? WHERE article_id = 'new-open' "
+            "AND interaction_type = 'open'",
+            ('{"undone_at":0,"auto":false,"ranking_scores":{"jev":0,"combined":100}}',),
+        )
+        self.connection.commit()
+        result = self._export()
+        rows = {row["id"]: row for row in result["rows"]}
+        self.assertNotIn("automated", rows)
+        self.assertEqual(result["provenance"]["selection"]["mixed_open_and_down"], 1)
+        self.assertEqual(result["provenance"]["profileInteractionTypeCounts"], {"open": 3})
+        self.assertEqual(rows["new-open"]["label"], 1)
+        self.assertEqual(
+            rows["new-open"]["baseline"],
+            {"jevScore": 0, "heuristic": None, "storedCombinedScore": 100, "aiComposite": 0.72},
+        )
+
     def test_ignores_failed_enrichment_auto_hides_and_duplicate_opens(self) -> None:
         self.connection.execute(
             "UPDATE article_ai_metadata SET analysis_status = 'failed' "
@@ -352,7 +459,7 @@ class TemporalExportTests(unittest.TestCase):
         self._interaction("undone-down", "thumbs_down", vote_at)
         self.connection.execute(
             "UPDATE user_interactions SET metadata = ? WHERE article_id = 'undone-down'",
-            (json.dumps({"operation_id": "vote", "undone_at": undone_at}),),
+            (json.dumps({"ranking_scores": {"jev": 0.25}, "undone_at": undone_at}),),
         )
         self.connection.commit()
 
@@ -368,9 +475,9 @@ class TemporalExportTests(unittest.TestCase):
                 current_limit=80,
             )
         )
-        self.assertEqual(
-            next(row["label"] for row in before["rows"] if row["id"] == "undone-down"), 0
-        )
+        vote = next(row for row in before["rows"] if row["id"] == "undone-down")
+        self.assertEqual(vote["label"], 0)
+        self.assertEqual(vote["baseline"]["jevScore"], 0.25)
 
     def test_sanitizes_untitled_feed_fallback_urls_while_preserving_titled_feeds(self) -> None:
         creds = ":".join(("cohortuser", "cohortpass99"))
@@ -1222,6 +1329,11 @@ assert.ok(parsed.rows.some((row) => row.id === 'truncated-wal-live-open'));
             )
         )
         minimal_ids = {row["id"] for row in minimal_current["rows"]}
+        current = next(row for row in minimal_current["rows"] if row["id"] == "cur-clean")
+        self.assertEqual(
+            current["baseline"],
+            {"jevScore": 0.63, "heuristic": 55, "storedCombinedScore": 61, "aiComposite": None},
+        )
         self.assertIn("cur-clean", minimal_ids)
         self.assertIn("cur-undone-boost", minimal_ids)
         self.assertNotIn("cur-boosted-ui", minimal_ids)
