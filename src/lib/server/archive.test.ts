@@ -3666,3 +3666,416 @@ describe('archive fetching safety and challenge detection', () => {
     expect(elapsedMs).toBeLessThan(50);
   });
 });
+
+describe('HTML base[href] resolution in article extraction', () => {
+  beforeEach(() => {
+    linkedomTracker.parseHtmlCalls = 0;
+    vi.spyOn(dns, 'lookup').mockImplementation(async (hostname: string) => {
+      if (hostname.includes('private') || hostname.includes('127.0.0.1')) {
+        return [{ address: '127.0.0.1', family: 4 }] as never;
+      }
+      return [{ address: '93.184.216.34', family: 4 }] as never;
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const buildArticleHtml = (
+    baseTag: string,
+    pageUrl: string,
+  ) => `<!doctype html>
+    <html>
+      <head>
+        <title>Base Href Article</title>
+        ${baseTag}
+        <meta property="og:image" content="images/og-hero.jpg" />
+      </head>
+      <body>
+        <article class="story-body">
+          <h1>Base Href Article</h1>
+          <p>
+            First paragraph with enough prose to satisfy both CSS selector and Readability thresholds,
+            linking to <a href="related/deep-dive.html">a related story</a> and
+            <a href="${pageUrl}#section-2">same-page section</a>.
+          </p>
+          <p>
+            Second paragraph with additional narrative context and an illustration showing how relative
+            assets resolve against the validated document base URL cleanly.
+          </p>
+          <p>
+            <img
+              src="images/chart.png"
+              srcset="images/chart-1x.png 1x, images/chart-2x.png 2x"
+              alt="Chart"
+            />
+          </p>
+          <p id="section-2">
+            Third paragraph wrapping up the story body so Readability scores this container reliably
+            without falling back or dropping media elements.
+          </p>
+        </article>
+      </body>
+    </html>`;
+
+  it('resolves absolute, root-relative, and path-relative base href in previewHtmlWithSelectors and extractWithCssSelector', () => {
+    const pageUrl = 'https://example.com/news/2026/post.html';
+    const cases = [
+      {
+        label: 'absolute base href',
+        baseTag: '<base href="https://cdn.example.org/editorial/2026/" />',
+        expectedPrefix: 'https://cdn.example.org/editorial/2026/',
+      },
+      {
+        label: 'root-relative base href',
+        baseTag: '<base href="/static/articles/" />',
+        expectedPrefix: 'https://example.com/static/articles/',
+      },
+      {
+        label: 'path-relative base href',
+        baseTag: '<base href="../shared/" />',
+        expectedPrefix: 'https://example.com/news/shared/',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const html = buildArticleHtml(testCase.baseTag, pageUrl);
+
+      const selectorExtracted = extractWithCssSelector(
+        html,
+        pageUrl,
+        'article.story-body',
+      );
+      expect(selectorExtracted, testCase.label).not.toBeNull();
+      expect(selectorExtracted?.content, testCase.label).toContain(
+        `href="${testCase.expectedPrefix}related/deep-dive.html"`,
+      );
+      expect(selectorExtracted?.content, testCase.label).toContain(
+        `src="${testCase.expectedPrefix}images/chart.png"`,
+      );
+      expect(selectorExtracted?.content, testCase.label).toContain(
+        `${testCase.expectedPrefix}images/chart-2x.png 2x`,
+      );
+      expect(selectorExtracted?.content, testCase.label).toContain(
+        'href="#user-content-section-2"',
+      );
+
+      const selectorPreview = previewHtmlWithSelectors(html, pageUrl, {
+        cssSelector: 'article.story-body',
+      });
+      expect(selectorPreview?.mode, testCase.label).toBe('selector');
+      expect(selectorPreview?.content, testCase.label).toContain(
+        `href="${testCase.expectedPrefix}related/deep-dive.html"`,
+      );
+      expect(selectorPreview?.content, testCase.label).toContain(
+        `src="${testCase.expectedPrefix}images/chart.png"`,
+      );
+      expect(selectorPreview?.content, testCase.label).toContain(
+        `${testCase.expectedPrefix}images/chart-1x.png 1x`,
+      );
+      expect(selectorPreview?.content, testCase.label).toContain(
+        'href="#user-content-section-2"',
+      );
+
+      const readabilityPreview = previewHtmlWithSelectors(html, pageUrl);
+      expect(readabilityPreview?.mode, testCase.label).toBe('readability');
+      expect(readabilityPreview?.content, testCase.label).toContain(
+        `href="${testCase.expectedPrefix}related/deep-dive.html"`,
+      );
+      expect(readabilityPreview?.content, testCase.label).toContain(
+        `src="${testCase.expectedPrefix}images/chart.png"`,
+      );
+      expect(readabilityPreview?.content, testCase.label).toContain(
+        `${testCase.expectedPrefix}images/chart-2x.png 2x`,
+      );
+      expect(readabilityPreview?.content, testCase.label).toContain(
+        'href="#user-content-section-2"',
+      );
+    }
+  });
+
+  it('resolves validated base href for og:image, CSS selector, and Readability in fetchPublisherArticle', async () => {
+    const pageUrl = 'https://93.184.216.34/news/2026/post.html';
+    const html = buildArticleHtml('<base href="../shared/" />', pageUrl);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(html, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    const readabilityResult = await fetchPublisherArticle(pageUrl);
+    expect(readabilityResult).not.toBeNull();
+    expect(readabilityResult?.finalUrl).toBe(pageUrl);
+    expect(readabilityResult?.imageUrl).toBe(
+      'https://93.184.216.34/news/shared/images/og-hero.jpg',
+    );
+    expect(readabilityResult?.content).toContain(
+      'href="https://93.184.216.34/news/shared/related/deep-dive.html"',
+    );
+    expect(readabilityResult?.content).toContain(
+      'src="https://93.184.216.34/news/shared/images/chart.png"',
+    );
+    expect(readabilityResult?.content).toContain(
+      'https://93.184.216.34/news/shared/images/chart-2x.png 2x',
+    );
+    expect(readabilityResult?.content).toContain(
+      'href="#user-content-section-2"',
+    );
+
+    const selectorResult = await fetchPublisherArticle(
+      pageUrl,
+      undefined,
+      'article.story-body',
+    );
+    expect(selectorResult?.selectorMatched).toBe(true);
+    expect(selectorResult?.imageUrl).toBe(
+      'https://93.184.216.34/news/shared/images/og-hero.jpg',
+    );
+    expect(selectorResult?.content).toContain(
+      'href="https://93.184.216.34/news/shared/related/deep-dive.html"',
+    );
+    expect(selectorResult?.content).toContain(
+      'src="https://93.184.216.34/news/shared/images/chart.png"',
+    );
+    expect(selectorResult?.content).toContain('href="#user-content-section-2"');
+  });
+
+  it('uses only the first head base[href] and ignores body base tags or unsafe base hrefs', async () => {
+    const pageUrl = 'https://93.184.216.34/news/2026/post.html';
+
+    // Multiple <base> tags: first head base[href] wins
+    const multiBaseHtml = buildArticleHtml(
+      '<base target="_blank" /><base href="/first-base/" /><base href="/second-base/" />',
+      pageUrl,
+    );
+    const multiPreview = previewHtmlWithSelectors(multiBaseHtml, pageUrl);
+    expect(multiPreview?.content).toContain(
+      'href="https://93.184.216.34/first-base/related/deep-dive.html"',
+    );
+    expect(multiPreview?.content).not.toContain('/second-base/');
+
+    // <base> outside <head> is ignored
+    const bodyBaseHtml = `<!doctype html>
+      <html>
+        <head><title>Body Base</title></head>
+        <body>
+          <base href="https://cdn.example.org/ignored/" />
+          <article class="story-body">
+            <p>First paragraph with enough narrative prose for Readability extraction and <a href="local.html">a local link</a>.</p>
+            <p>Second paragraph adding more sentences to ensure Readability keeps the full article body intact.</p>
+            <p>Third paragraph concluding the story with an image <img src="pic.png" alt="pic" />.</p>
+          </article>
+        </body>
+      </html>`;
+    const bodyBasePreview = previewHtmlWithSelectors(bodyBaseHtml, pageUrl);
+    expect(bodyBasePreview?.content).toContain(
+      'href="https://93.184.216.34/news/2026/local.html"',
+    );
+    expect(bodyBasePreview?.content).not.toContain('cdn.example.org');
+
+    // Unsafe and empty base href values fall back to pageUrl
+    const unsafeBases = [
+      '<base href="http://127.0.0.1/internal/" />',
+      '<base href="http://localhost:8080/internal/" />',
+      '<base href="http://169.254.169.254/latest/" />',
+      '<base href="javascript:alert(1)" />',
+      '<base href="data:text/html,evil" />',
+      '<base href="   " />',
+    ];
+
+    for (const unsafeBaseTag of unsafeBases) {
+      const html = buildArticleHtml(unsafeBaseTag, pageUrl);
+
+      const selectorPreview = previewHtmlWithSelectors(html, pageUrl, {
+        cssSelector: 'article.story-body',
+      });
+      expect(selectorPreview?.content, unsafeBaseTag).toContain(
+        'href="https://93.184.216.34/news/2026/related/deep-dive.html"',
+      );
+      expect(selectorPreview?.content, unsafeBaseTag).not.toContain(
+        '127.0.0.1',
+      );
+
+      const readabilityPreview = previewHtmlWithSelectors(html, pageUrl);
+      expect(readabilityPreview?.content, unsafeBaseTag).toContain(
+        'href="https://93.184.216.34/news/2026/related/deep-dive.html"',
+      );
+      expect(readabilityPreview?.content, unsafeBaseTag).toContain(
+        'src="https://93.184.216.34/news/2026/images/chart.png"',
+      );
+      expect(readabilityPreview?.content, unsafeBaseTag).not.toContain(
+        '127.0.0.1',
+      );
+      expect(readabilityPreview?.content, unsafeBaseTag).not.toContain(
+        '169.254.169.254',
+      );
+      expect(readabilityPreview?.content, unsafeBaseTag).not.toContain(
+        'localhost',
+      );
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () =>
+            new Response(html, {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            }),
+        ),
+      );
+      const publisherResult = await fetchPublisherArticle(pageUrl);
+      expect(publisherResult?.imageUrl, unsafeBaseTag).toBe(
+        'https://93.184.216.34/news/2026/images/og-hero.jpg',
+      );
+      expect(publisherResult?.content, unsafeBaseTag).not.toContain(
+        '127.0.0.1',
+      );
+    }
+  });
+
+  it('honors validated base href in fetchArchivedArticle direct fallback while isolating archive mirror snapshots', async () => {
+    const originalUrl = 'https://93.184.216.34/news/2026/post.html';
+    const directHtml = buildArticleHtml(
+      '<base href="https://cdn.example.org/direct-base/" />',
+      originalUrl,
+    );
+
+    // 1. Direct-origin fallback honors validated <base href>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === originalUrl) {
+          return new Response(directHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const directFallback = await fetchArchivedArticle(
+      originalUrl,
+      'Fallback Title',
+    );
+    expect(directFallback).not.toBeNull();
+    expect(directFallback?.archiveUrl).toBe(originalUrl);
+    expect(directFallback?.imageUrl).toBe(
+      'https://cdn.example.org/direct-base/images/og-hero.jpg',
+    );
+    expect(directFallback?.content).toContain(
+      'href="https://cdn.example.org/direct-base/related/deep-dive.html"',
+    );
+    expect(directFallback?.content).toContain(
+      'src="https://cdn.example.org/direct-base/images/chart.png"',
+    );
+
+    // 2. Archive mirror snapshots ignore <base href> (both public and private) and resolve against mirror URL
+    const mirrorSnapshotUrl = `https://archive.is/${originalUrl}`;
+    const mirrorHtmlWithPublicBase = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head>
+          <title>Mirror Snapshot</title>
+          <base href="https://origin.example.org/should-not-override/" />
+          <meta property="og:image" content="/mirror-assets/og.jpg" />
+        </head>
+        <body>
+          <article>
+            <h1>Mirror Snapshot</h1>
+            <p>First mirror paragraph with rich prose so Readability extracts this archived snapshot reliably and links to <a href="/mirror-assets/doc.html">mirror doc</a>.</p>
+            <p>Second mirror paragraph with additional sentences and an archived image <img src="/mirror-assets/photo.png" alt="photo" />.</p>
+            <p>Third mirror paragraph wrapping up the archived content cleanly.</p>
+          </article>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('https://archive.is/')) {
+          const response = new Response(mirrorHtmlWithPublicBase, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+          Object.defineProperty(response, 'url', {
+            value: mirrorSnapshotUrl,
+          });
+          return response;
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const mirrorArticle = await fetchArchivedArticle(
+      originalUrl,
+      'Fallback Title',
+    );
+    expect(mirrorArticle).not.toBeNull();
+    expect(mirrorArticle?.archiveUrl).toBe(mirrorSnapshotUrl);
+    expect(mirrorArticle?.imageUrl).toBe(
+      'https://archive.is/mirror-assets/og.jpg',
+    );
+    expect(mirrorArticle?.content).toContain(
+      'href="https://archive.is/mirror-assets/doc.html"',
+    );
+    expect(mirrorArticle?.content).toContain(
+      'src="https://archive.is/mirror-assets/photo.png"',
+    );
+    expect(mirrorArticle?.content).not.toContain('should-not-override');
+
+    // 3. Archive mirror snapshot with unsafe private <base href> still strips <base> before Readability
+    const mirrorHtmlWithPrivateBase = mirrorHtmlWithPublicBase.replace(
+      'https://origin.example.org/should-not-override/',
+      'http://127.0.0.1/internal/',
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('https://archive.is/')) {
+          const response = new Response(mirrorHtmlWithPrivateBase, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+          Object.defineProperty(response, 'url', {
+            value: mirrorSnapshotUrl,
+          });
+          return response;
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const safeMirrorArticle = await fetchArchivedArticle(
+      originalUrl,
+      'Fallback Title',
+    );
+    expect(safeMirrorArticle).not.toBeNull();
+    expect(safeMirrorArticle?.imageUrl).toBe(
+      'https://archive.is/mirror-assets/og.jpg',
+    );
+    expect(safeMirrorArticle?.content).toContain(
+      'href="https://archive.is/mirror-assets/doc.html"',
+    );
+    expect(safeMirrorArticle?.content).not.toContain('127.0.0.1');
+  });
+});
