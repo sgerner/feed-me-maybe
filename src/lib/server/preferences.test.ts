@@ -1,5 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+import { preferenceTerms } from './preference-terms';
+import {
+  createTestDb,
+  insertTestArticle,
+  insertTestFeed,
+  type TestDbHandle,
+} from '#lib/server/db/test-db.ts';
 
 describe('preference learning model', () => {
   let testDb: TestDbHandle;
@@ -179,6 +185,78 @@ describe('preference learning model', () => {
 
     const state = getPreferenceStateForArticle('a-phrase-2');
     expect(state.adjustment).toBeGreaterThan(0);
+  });
+
+  it('learns international and technical title terms from explicit feedback', async () => {
+    const {
+      updatePreferenceMemoryFromInteractions,
+      getPreferenceStateForArticle,
+    } = await import('./preferences');
+    const db = testDb.db;
+    const feedId = insertTestFeed(db);
+    const add = (title: string) => insertTestArticle(db, { feedId, title });
+    const learned = add('C++ Node.js AI café 東京');
+    const related = add('東京 Cafe\u0301 AI Node.js C++');
+    const unrelated = add('F# C# .NET');
+    updatePreferenceMemoryFromInteractions([
+      { articleId: learned, type: 'thumbs_up' },
+    ]);
+    const labels = db
+      .prepare("SELECT label FROM user_preference_memory WHERE type = 'phrase'")
+      .pluck()
+      .all();
+    for (const name of ['c_plus_plus', 'nodejs', 'ai', 'café', '東京']) {
+      expect(labels).toContain('phrase:' + name);
+    }
+    expect(getPreferenceStateForArticle(related).adjustment).toBeGreaterThan(0);
+    expect(getPreferenceStateForArticle(unrelated).adjustment).toBe(0);
+  });
+
+  it('keeps technical and international terms distinct and bounds work on long input', () => {
+    expect(preferenceTerms('C++ Ｃ＃ F# .NET Node.js AI go 42 the', 8)).toEqual(
+      ['c_plus_plus', 'c_sharp', 'f_sharp', 'dotnet', 'nodejs', 'ai'],
+    );
+    expect(preferenceTerms('東京大学 अवकाश κόσμος', 8)).toEqual([
+      '東京',
+      '京大',
+      '大学',
+      'अवकाश',
+      'κόσμος',
+    ]);
+    expect(preferenceTerms('普通文章'.repeat(1000), 2)).toEqual([
+      '普通',
+      '通文',
+    ]);
+    expect(preferenceTerms('x'.repeat(4096) + ' C++', 8)).toEqual([]);
+    expect(preferenceTerms('x'.repeat(100) + ' Rust', 8)).toEqual(['rust']);
+    expect(preferenceTerms('東京AIニュース速報', 8)).toEqual([
+      '東京',
+      'ai',
+      'ニュ',
+      'ュー',
+      'ース',
+      'ス速',
+      '速報',
+    ]);
+  });
+
+  it('ignores HTML and embedded script attributes when inferring a content type', async () => {
+    const { getPreferenceFeatureKeysForArticles } =
+      await import('./preferences');
+    const db = testDb.db;
+    const feedId = insertTestFeed(db);
+    const articleId = insertTestArticle(db, {
+      feedId,
+      title: '<span class="podcast">Geology</span>',
+      summary: '<a href="/video">Details</a>',
+      content: '<script>obituary</script><p>A field guide to minerals</p>',
+    });
+    const keys = getPreferenceFeatureKeysForArticles([articleId]).get(
+      articleId,
+    );
+    expect(keys).toEqual(
+      new Set(['phrase|phrase:geology', 'content_type|content_type:tutorial']),
+    );
   });
 
   it('learns neutral signal and author preferences from article feedback', async () => {

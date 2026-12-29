@@ -993,9 +993,9 @@ describe('ranking freshness after explicit feedback', () => {
   it.each([
     ['save', 'Go 1.24'],
     ['thumbs_up', 'Go 1.24'],
-    ['boost', '東京ニュース速報'],
+    ['boost', '月 🌙'],
     ['reject', 'Go 1.24'],
-    ['thumbs_down', '東京ニュース速報'],
+    ['thumbs_down', '月 🌙'],
     ['hide', 'Go 1.24'],
   ] as const)(
     'bumps revision, clears cohort scores, and excludes paused feeds on zero-feature %s (%s)',

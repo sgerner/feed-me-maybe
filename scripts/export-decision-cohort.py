@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import html
 import json
 import math
 import re
@@ -24,6 +25,7 @@ import sys
 import unicodedata
 from collections import Counter
 from collections.abc import Iterable
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -298,16 +300,51 @@ def is_signal_allowed_for_polarity(label: str, polarity: str) -> bool:
     return True
 
 
+def feature_text(text: str) -> str:
+    text = re.sub(r"<!--.*?-->|<(script|style)\b[^>]*>.*?</\1\s*>", " ", text, flags=re.I | re.S)
+    return html.unescape(re.sub(r"<[^>]*>", " ", text))
+
+
+_TECH_TERM = re.compile(r"(?<![^\W_])(?:c\+\+|c#|f#|\.net|node\.js)(?![^\W_])")
+
+
+def is_cjk_letter(ch: str) -> bool:
+    return ch == "ー" or unicodedata.name(ch, "").startswith(
+        ("CJK UNIFIED IDEOGRAPH", "HIRAGANA LETTER", "KATAKANA LETTER")
+    )
+
+
 def tokenize(text: str) -> list[str]:
-    return [
-        token
-        for token in re.split(r"[^a-z0-9]+", text.lower())
-        if len(token) >= 3 and token not in STOPWORDS
-    ]
+    """Match the bounded title features used in preference-terms.ts."""
+    clean = unicodedata.normalize("NFKC", feature_text(text[:4096])).lower()
+    clean = " ".join("".join(chars) for _, chars in groupby(clean, is_cjk_letter))
+    tokens: list[str] = []
+    index = 0
+    while index < len(clean) and len(tokens) < 8:
+        special = _TECH_TERM.match(clean, index)
+        if special:
+            tokens.append(normalize_token(special.group()))
+            index = special.end()
+            continue
+        start = index
+        index += 1
+        if not clean[start].isalnum():
+            continue
+        while index < len(clean) and (
+            clean[index].isalnum() or unicodedata.category(clean[index]).startswith("M")
+        ):
+            index += 1
+        word = clean[start:index]
+        if is_cjk_letter(word[0]):
+            for i in range(min(len(word) - 1, 8 - len(tokens))):
+                tokens.append(word[i : i + 2])
+        elif (word == "ai" or 3 <= len(word) <= 64) and word not in STOPWORDS:
+            tokens.append(word)
+    return tokens
 
 
 def detect_content_type(title: str, summary: str, content: str) -> str:
-    blob = f"{title} {summary} {content}".lower()
+    blob = " ".join(map(feature_text, [title[:4096], summary[:8000], content[:8000]])).lower()
     patterns = (
         (
             r"\bobituary\b|\bobit\b|\bin memoriam\b|\bpassed away\b|\bdied at\b|\bdeath of\b",
