@@ -33,6 +33,8 @@ import {
 
 type ArticleContext = {
   id: string;
+  url: string;
+  external_url: string | null;
   title: string;
   summary: string;
   content: string;
@@ -423,7 +425,7 @@ function getArticleContext(
   return db
     .prepare(
       `
-    SELECT a.id, a.title, a.summary, substr(a.content, 1, 8000) AS content,
+    SELECT a.id, a.url, a.external_url, a.title, a.summary, substr(a.content, 1, 8000) AS content,
            substr(a.author, 1, 512) AS author, a.categories,
            COALESCE(am.topics, '[]') as ai_topics,
            COALESCE(am.entities, '[]') as ai_entities,
@@ -458,7 +460,7 @@ function getArticleContexts(
     const rows = db
       .prepare(
         `
-        SELECT a.id, a.title, a.summary, substr(a.content, 1, 8000) AS content,
+        SELECT a.id, a.url, a.external_url, a.title, a.summary, substr(a.content, 1, 8000) AS content,
                substr(a.author, 1, 512) AS author, a.categories,
                COALESCE(am.topics, '[]') AS ai_topics,
                COALESCE(am.entities, '[]') AS ai_entities,
@@ -3243,7 +3245,7 @@ export function calculateHeuristicScoresForArticles(
     if (resolvedByKey.size > 0 || interests) {
       const rows = db
         .prepare(
-          `SELECT a.id, a.read, a.saved, a.thumbs_up, a.thumbs_down,
+          `SELECT a.id, a.url, a.external_url, a.read, a.saved, a.thumbs_up, a.thumbs_down,
                   a.title, a.summary, substr(a.content, 1, 8000) AS content,
                   substr(a.author, 1, 512) AS author, a.categories,
                   COALESCE(am.topics, '[]') AS ai_topics,
@@ -3751,7 +3753,7 @@ function loadBatchScoringRows(
     const chunkRows = db
       .prepare(
         `
-        SELECT a.id, a.read, a.saved, COALESCE(a.hidden, 0) AS hidden,
+        SELECT a.id, a.url, a.external_url, a.read, a.saved, COALESCE(a.hidden, 0) AS hidden,
                COALESCE(a.rejected, 0) AS rejected, a.thumbs_up,
                COALESCE(a.boosted, 0) AS boosted, a.thumbs_down,
                a.cleared_at,
@@ -3865,6 +3867,8 @@ export function resolveAutoHideAttributionForArticles(
       row.id,
       extractFeatures({
         id: row.id,
+        url: row.url,
+        external_url: row.external_url,
         title: row.title || '',
         summary: row.summary || '',
         content: row.content || '',

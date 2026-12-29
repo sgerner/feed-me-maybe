@@ -142,6 +142,114 @@ describe('reader-specific interest relative to subscription volume', () => {
     ).toBe(0);
   });
 
+  it('counts syndicated copies as one story in choices and background', () => {
+    const db = library.db;
+    db.prepare(
+      "UPDATE articles SET url = 'https://news.example/Story?utm_source=feed' WHERE id = 'a'",
+    ).run();
+    db.prepare(
+      "UPDATE articles SET external_url = 'https://news.example/Story#comments' WHERE id IN ('b', 'c')",
+    ).run();
+    for (const id of ['a', 'b', 'c']) log(id);
+    expect(buildReadingInterests(db, now)).toBeNull();
+
+    // Distinct paths and significant query values must not collapse.
+    db.prepare(
+      "UPDATE articles SET external_url = 'https://news.example/Story?edition=2' WHERE id = 'b'",
+    ).run();
+    db.prepare(
+      "UPDATE articles SET external_url = 'https://news.example/story' WHERE id = 'c'",
+    ).run();
+    const before = score('Telescope');
+    expect(before).toBeGreaterThan(0);
+    for (let i = 0; i < 10; i++) {
+      const id = article(
+        'copy' + i,
+        'Daily telescope mirror',
+        'galaxy optics',
+        ['Science'],
+      );
+      db.prepare(
+        "UPDATE articles SET external_url = 'https://news.example/Story?ref=feed' WHERE id = ?",
+      ).run(id);
+    }
+    expect(score('Telescope')).toBe(before);
+
+    // Even an out-of-sample copy must not be boosted by its own evidence.
+    const outside = article('outside', 'Telescope');
+    db.prepare(
+      "UPDATE articles SET external_url = 'https://news.example/Story', fetched_at = ? WHERE id = ?",
+    ).run(now + 1, outside);
+    expect(
+      readingInterestAdjustment(
+        { id: outside, title: 'Telescope', summary: '', categories: '' },
+        buildReadingInterests(db, now),
+      ),
+    ).toBe(0);
+    expect(calculateHeuristicScore(outside)).toBe(50);
+    expect(calculateHeuristicScoresForArticles([outside]).get(outside)).toBe(
+      50,
+    );
+  });
+
+  it('preserves the strongest active choice and its timestamp across copies', () => {
+    const db = library.db;
+    const copy = article('copy', 'Daily telescope mirror', 'galaxy optics', [
+      'Science',
+    ]);
+    db.prepare(
+      "UPDATE articles SET external_url = (SELECT url FROM articles WHERE id='a') WHERE id=?",
+    ).run(copy);
+    for (const id of ['a', 'b', 'c']) log(id);
+    const opened = score('Telescope');
+    log(copy, 'save', {}, now - day);
+    expect(score('Telescope')).toBeGreaterThan(opened);
+    log(copy, 'thumbs_down', {}, now);
+    expect(buildReadingInterests(db, now)).toBeNull();
+    db.prepare(
+      "UPDATE user_interactions SET metadata = json_set(metadata, '$.undone_at', ?) WHERE article_id = ? AND interaction_type = 'thumbs_down'",
+    ).run(now, copy);
+    expect(score('Telescope')).toBeGreaterThan(opened);
+    log(copy, 'hide', {}, now);
+    expect(buildReadingInterests(db, now)).toBeNull();
+    log(copy, 'save', { training_reset_at: now }, now + 1);
+    expect(buildReadingInterests(db, now + 1)).not.toBeNull();
+  });
+
+  it('does not let a superseded copy move the catalog cutoff forward', () => {
+    const db = library.db;
+    for (const id of ['a', 'b', 'c']) log(id, 'open', {}, now - 2000);
+    const rejected = article('rejected', 'Transport');
+    const copy = article('rejected-copy', 'Transport');
+    db.prepare(
+      'UPDATE articles SET external_url = (SELECT url FROM articles WHERE id = ?) WHERE id = ?',
+    ).run(rejected, copy);
+    log(rejected, 'thumbs_down', {}, now - 3000);
+    const before = score('Telescope');
+    const late = article('late', 'Telescope');
+    db.prepare(
+      'UPDATE articles SET fetched_at = ?, published_at = ? WHERE id = ?',
+    ).run(now - 1000, now - 1000, late);
+    log(copy, 'open', {}, now - 500);
+    expect(score('Telescope')).toBe(before);
+  });
+
+  it('keeps empty URLs distinct and honors external URL fallback', () => {
+    const db = library.db;
+    db.prepare(
+      "UPDATE articles SET url='', external_url='' WHERE id IN ('a','b','c')",
+    ).run();
+    for (const id of ['a', 'b', 'c']) log(id);
+    expect(buildReadingInterests(db, now)).not.toBeNull();
+    db.prepare(
+      "UPDATE articles SET url='https://example.org/story', external_url='  ' WHERE id='a'",
+    ).run();
+    db.prepare(
+      "UPDATE articles SET external_url='https://example.org/story?utm_source=feed' WHERE id='b'",
+    ).run();
+    expect(buildReadingInterests(db, now)).toBeNull();
+  });
+
   it('requires multiple independent choices and ignores bulk reads, rule actions, withdrawn, reset, malformed and future events', () => {
     log('a');
     log('a', 'save');
