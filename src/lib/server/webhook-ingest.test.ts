@@ -1,0 +1,571 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+import { createReadToken } from '#lib/server/auth/tokens.ts';
+import { getPollableFeeds, stopPolling } from '#lib/server/poller.ts';
+import { dispatchAllFeedsRefresh } from '#lib/server/feed-management.ts';
+import { exportOpml } from '#lib/server/opml.ts';
+import {
+  findWebhookFeedByToken,
+  generateWebhookIngestToken,
+  hashWebhookTokenSecret,
+  MAX_WEBHOOK_INGEST_BODY_BYTES,
+  WEBHOOK_FEED_URL_PREFIX,
+  WEBHOOK_SOURCE_TYPE,
+} from '#lib/server/webhook-ingest.ts';
+import {
+  GET as getFeeds,
+  POST as postFeeds,
+} from '../../routes/api/feeds/+server.ts';
+import {
+  GET as getFeedById,
+  PATCH as patchFeedById,
+  POST as postFeedById,
+} from '../../routes/api/feeds/[id]/+server.ts';
+import { POST as refreshFeedById } from '../../routes/api/feeds/[id]/refresh/+server.ts';
+import { POST as postWebhookIngest } from '../../routes/api/ingest/webhook/[token]/+server.ts';
+import { handle } from '../../hooks.server.ts';
+
+function makeAuthLocals() {
+  return { sessionId: 'test-session', userId: 'admin' };
+}
+
+describe('Per-feed JSON webhook push ingestion', () => {
+  let testDb: TestDbHandle;
+
+  beforeEach(() => {
+    testDb = createTestDb('feed-me-maybe-webhook-ingest-');
+  });
+
+  afterEach(() => {
+    testDb.cleanup();
+  });
+
+  afterAll(() => {
+    stopPolling();
+  });
+
+  it('creates a webhook feed with synthetic URL, hashed token, and redacted list/detail responses', async () => {
+    const createReq = new Request('http://localhost:5173/api/feeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source_type: 'webhook',
+        title: 'Server Alerts',
+        category: 'Ops',
+      }),
+    });
+    const createRes = await postFeeds({
+      request: createReq,
+      locals: makeAuthLocals(),
+      url: new URL(createReq.url),
+    } as Parameters<typeof postFeeds>[0]);
+
+    expect(createRes.status).toBe(201);
+    expect(createRes.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(createRes.headers.get('Referrer-Policy')).toBe('no-referrer');
+
+    const created = (await createRes.json()) as {
+      feed: Record<string, unknown>;
+      webhookToken: string;
+      webhookPath: string;
+      webhookUrl: string;
+    };
+    expect(created.feed.source_type).toBe(WEBHOOK_SOURCE_TYPE);
+    expect(created.feed.url).toBe(
+      `${WEBHOOK_FEED_URL_PREFIX}${created.feed.id}`,
+    );
+    expect(created.feed.title).toBe('Server Alerts');
+    expect(created.feed.category).toBe('Ops');
+    expect(created.feed.webhook_token_hash).toBeUndefined();
+    expect(typeof created.feed.webhook_token_prefix).toBe('string');
+    expect(created.webhookToken.startsWith('fmm_wh_')).toBe(true);
+    expect(created.webhookUrl).toBe(
+      `http://localhost:5173/api/ingest/webhook/${created.webhookToken}`,
+    );
+
+    // Stored in DB as SHA-256 hash, never plaintext
+    const dbRow = testDb.db
+      .prepare(
+        'SELECT webhook_token_prefix, webhook_token_hash FROM feeds WHERE id = ?',
+      )
+      .get(created.feed.id) as {
+      webhook_token_prefix: string;
+      webhook_token_hash: string;
+    };
+    expect(dbRow.webhook_token_hash).toBe(
+      hashWebhookTokenSecret(created.webhookToken),
+    );
+    expect(dbRow.webhook_token_hash).not.toContain(created.webhookToken);
+
+    // List and detail responses never leak token hash or plaintext secret
+    const listRes = await getFeeds({
+      locals: makeAuthLocals(),
+    } as Parameters<typeof getFeeds>[0]);
+    const listJson = (await listRes.json()) as {
+      feeds: Array<Record<string, unknown>>;
+    };
+    expect(listJson.feeds).toHaveLength(1);
+    expect(listJson.feeds[0].webhook_token_hash).toBeUndefined();
+    expect(listJson.feeds[0].webhook_token_prefix).toBe(
+      dbRow.webhook_token_prefix,
+    );
+    expect(JSON.stringify(listJson)).not.toContain(created.webhookToken);
+
+    const detailRes = await getFeedById({
+      params: { id: String(created.feed.id) },
+      locals: makeAuthLocals(),
+    } as Parameters<typeof getFeedById>[0]);
+    const detailJson = (await detailRes.json()) as {
+      feed: Record<string, unknown>;
+    };
+    expect(detailJson.feed.webhook_token_hash).toBeUndefined();
+    expect(detailJson.feed.webhook_token_prefix).toBe(
+      dbRow.webhook_token_prefix,
+    );
+    expect(JSON.stringify(detailJson)).not.toContain(created.webhookToken);
+  });
+
+  it('ingests sanitized articles, applies filter rules and auto-tagging, and deduplicates repeats', async () => {
+    const createReq = new Request('http://localhost:5173/api/feeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source_type: 'webhook',
+        title: 'Deploy Alerts',
+      }),
+    });
+    const createRes = await postFeeds({
+      request: createReq,
+      locals: makeAuthLocals(),
+      url: new URL(createReq.url),
+    } as Parameters<typeof postFeeds>[0]);
+    const { feed, webhookToken } = (await createRes.json()) as {
+      feed: { id: string };
+      webhookToken: string;
+    };
+
+    // Configure block_rules and auto_tag_rules on the webhook feed
+    testDb.db
+      .prepare(
+        `UPDATE feeds
+         SET block_rules = ?, auto_tag_rules = ?
+         WHERE id = ?`,
+      )
+      .run('title:noise', 'incident <= title:outage', feed.id);
+
+    const payload = {
+      title: 'Database outage on db-01',
+      url: 'https://status.example.com/incidents/42',
+      content_html:
+        '<p>Primary replication lag exceeded threshold.</p><script>alert(1)</script>',
+      author: 'Alertmanager',
+      published_at: '2026-12-28T10:00:00Z',
+      tags: ['database', 'critical'],
+      guid: 'inc-42',
+    };
+
+    const ingestRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+
+    expect(ingestRes.status).toBe(201);
+    expect(ingestRes.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(ingestRes.headers.get('Referrer-Policy')).toBe('no-referrer');
+    const ingestJson = (await ingestRes.json()) as {
+      ok: boolean;
+      articlesNew: number;
+      deduplicated: boolean;
+    };
+    expect(ingestJson.ok).toBe(true);
+    expect(ingestJson.articlesNew).toBe(1);
+    expect(ingestJson.deduplicated).toBe(false);
+
+    const article = testDb.db
+      .prepare(
+        'SELECT id, title, url, author, content, categories FROM articles WHERE feed_id = ?',
+      )
+      .get(feed.id) as {
+      id: string;
+      title: string;
+      url: string;
+      author: string;
+      content: string;
+      categories: string;
+    };
+    expect(article.title).toBe('Database outage on db-01');
+    expect(article.url).toBe('https://status.example.com/incidents/42');
+    expect(article.author).toBe('Alertmanager');
+    expect(article.content).toContain('Primary replication lag');
+    expect(article.content).not.toContain('<script>');
+    expect(JSON.parse(article.categories)).toEqual(['database', 'critical']);
+
+    // Verify auto-tag rule fired
+    const autoTags = testDb.db
+      .prepare('SELECT tag FROM article_tags WHERE article_id = ?')
+      .all(article.id) as Array<{ tag: string }>;
+    expect(autoTags.map((row) => row.tag)).toContain('incident');
+
+    // Repeat push deduplicates cleanly
+    const repeatRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(repeatRes.status).toBe(200);
+    const repeatJson = (await repeatRes.json()) as {
+      articlesNew: number;
+      deduplicated: boolean;
+    };
+    expect(repeatJson.articlesNew).toBe(0);
+    expect(repeatJson.deduplicated).toBe(true);
+
+    // Block rule hides matching push via unified filter rules pipeline
+    const blockedRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'Routine noise check',
+            content_text: 'Ignore me',
+          }),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(blockedRes.status).toBe(201);
+    const blockedRow = testDb.db
+      .prepare('SELECT hidden FROM articles WHERE feed_id = ? AND title = ?')
+      .get(feed.id, 'Routine noise check') as { hidden: number };
+    expect(blockedRow.hidden).toBe(1);
+  });
+
+  it('rejects invalid/malformed tokens with 401, paused feeds with 409, unsafe URLs with 400, and oversized payloads with 413', async () => {
+    const { secret: unknownSecret } = generateWebhookIngestToken();
+    for (const badToken of ['', 'not-a-valid-token', unknownSecret]) {
+      const res = await postWebhookIngest({
+        params: { token: badToken },
+        request: new Request(
+          `http://localhost:5173/api/ingest/webhook/${badToken}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'Hello' }),
+          },
+        ),
+      } as Parameters<typeof postWebhookIngest>[0]);
+      expect(res.status).toBe(401);
+      expect(res.headers.get('Cache-Control')).toBe('private, no-store');
+      expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
+    }
+
+    // Create a webhook feed
+    const createReq = new Request('http://localhost:5173/api/feeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source_type: 'webhook', title: 'Security Test' }),
+    });
+    const createRes = await postFeeds({
+      request: createReq,
+      locals: makeAuthLocals(),
+      url: new URL(createReq.url),
+    } as Parameters<typeof postFeeds>[0]);
+    const { feed, webhookToken } = (await createRes.json()) as {
+      feed: { id: string };
+      webhookToken: string;
+    };
+
+    // Unsafe URL scheme rejected with 400
+    const badUrlRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'XSS link',
+            url: 'javascript:alert(1)',
+          }),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(badUrlRes.status).toBe(400);
+
+    // Oversized body rejected with 413
+    const hugeBody = JSON.stringify({
+      title: 'Too big',
+      content_text: 'x'.repeat(MAX_WEBHOOK_INGEST_BODY_BYTES + 1024),
+    });
+    const oversizedRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: hugeBody,
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(oversizedRes.status).toBe(413);
+
+    // Pause the feed -> 409 and no article inserted
+    const pauseRes = await patchFeedById({
+      params: { id: feed.id },
+      request: new Request(`http://localhost:5173/api/feeds/${feed.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      }),
+      locals: makeAuthLocals(),
+    } as Parameters<typeof patchFeedById>[0]);
+    expect(pauseRes.status).toBe(200);
+
+    const pausedRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: 'Should not insert' }),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(pausedRes.status).toBe(409);
+    const count = testDb.db
+      .prepare('SELECT COUNT(*) AS c FROM articles WHERE feed_id = ?')
+      .get(feed.id) as { c: number };
+    expect(count.c).toBe(0);
+  });
+
+  it('rotates ingest token immediately while preserving articles and rules', async () => {
+    const createReq = new Request('http://localhost:5173/api/feeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source_type: 'webhook', title: 'Rotation Test' }),
+    });
+    const createRes = await postFeeds({
+      request: createReq,
+      locals: makeAuthLocals(),
+      url: new URL(createReq.url),
+    } as Parameters<typeof postFeeds>[0]);
+    const { feed, webhookToken: oldToken } = (await createRes.json()) as {
+      feed: { id: string };
+      webhookToken: string;
+    };
+
+    // Push an article with old token
+    const firstPush = await postWebhookIngest({
+      params: { token: oldToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${oldToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'Before rotation',
+            content_text: 'Saved safely',
+          }),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(firstPush.status).toBe(201);
+
+    // Rotate token
+    const rotateReq = new Request(
+      `http://localhost:5173/api/feeds/${feed.id}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'rotate_webhook_token' }),
+      },
+    );
+    const rotateRes = await postFeedById({
+      params: { id: feed.id },
+      request: rotateReq,
+      locals: makeAuthLocals(),
+      url: new URL(rotateReq.url),
+    } as Parameters<typeof postFeedById>[0]);
+    expect(rotateRes.status).toBe(200);
+    expect(rotateRes.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(rotateRes.headers.get('Referrer-Policy')).toBe('no-referrer');
+    const rotated = (await rotateRes.json()) as {
+      feed: Record<string, unknown>;
+      webhookToken: string;
+    };
+    expect(rotated.webhookToken).not.toBe(oldToken);
+    expect(rotated.feed.webhook_token_hash).toBeUndefined();
+
+    // Old token immediately fails with 401
+    expect(findWebhookFeedByToken(oldToken)).toBeNull();
+    const oldPush = await postWebhookIngest({
+      params: { token: oldToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${oldToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: 'Should fail' }),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(oldPush.status).toBe(401);
+
+    // New token succeeds and existing article remains intact
+    const newPush = await postWebhookIngest({
+      params: { token: rotated.webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${rotated.webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'After rotation',
+            content_text: 'Works with new token',
+          }),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(newPush.status).toBe(201);
+
+    const titles = (
+      testDb.db
+        .prepare('SELECT title FROM articles WHERE feed_id = ? ORDER BY title')
+        .all(feed.id) as Array<{ title: string }>
+    ).map((r) => r.title);
+    expect(titles).toEqual(['After rotation', 'Before rotation']);
+  });
+
+  it('excludes webhook feeds from polling, Refresh All, single-feed refresh, and OPML export', async () => {
+    const createReq = new Request('http://localhost:5173/api/feeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source_type: 'webhook',
+        title: 'Push Only Feed',
+        category: 'Alerts',
+      }),
+    });
+    const createRes = await postFeeds({
+      request: createReq,
+      locals: makeAuthLocals(),
+      url: new URL(createReq.url),
+    } as Parameters<typeof postFeeds>[0]);
+    const { feed } = (await createRes.json()) as { feed: { id: string } };
+
+    // Background polling skips webhook feeds
+    expect(getPollableFeeds().some((f) => f.id === feed.id)).toBe(false);
+
+    // Refresh All skips webhook feeds
+    const refreshAll = dispatchAllFeedsRefresh({ force: true });
+    expect(refreshAll.queued).toBe(0);
+    expect(refreshAll.jobs).toHaveLength(0);
+
+    // Single-feed manual refresh skips webhook feeds with 409
+    const singleRefreshRes = await refreshFeedById({
+      params: { id: feed.id },
+      request: new Request(
+        `http://localhost:5173/api/feeds/${feed.id}/refresh`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+      locals: makeAuthLocals(),
+    } as Parameters<typeof refreshFeedById>[0]);
+    expect(singleRefreshRes.status).toBe(409);
+    const singleRefreshJson = (await singleRefreshRes.json()) as {
+      skipped: boolean;
+      reason: string;
+    };
+    expect(singleRefreshJson.skipped).toBe(true);
+    expect(singleRefreshJson.reason).toBe('webhook_feed');
+
+    // OPML export excludes webhook feeds
+    const opml = exportOpml({ status: 'all' });
+    expect(opml).not.toContain('Push Only Feed');
+    expect(opml).not.toContain(WEBHOOK_FEED_URL_PREFIX);
+  });
+
+  it('exempts /api/ingest/webhook/[token] from session/CSRF in hooks while keeping read tokens read-only', async () => {
+    // 1. Webhook ingest route bypasses session/CSRF checks in hooks.server.ts
+    let resolvedCalled = false;
+    const webhookEvent = {
+      request: new Request(
+        'http://localhost:5173/api/ingest/webhook/fmm_wh_exampletoken123',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: 'Hook test' }),
+        },
+      ),
+      url: new URL(
+        'http://localhost:5173/api/ingest/webhook/fmm_wh_exampletoken123',
+      ),
+      cookies: {
+        get: () => undefined,
+        set: () => {},
+        delete: () => {},
+        serialize: () => '',
+      },
+      locals: {},
+    };
+    const webhookRes = await handle({
+      event: webhookEvent as unknown as Parameters<typeof handle>[0]['event'],
+      resolve: async () => {
+        resolvedCalled = true;
+        return new Response(JSON.stringify({ ok: true }), { status: 201 });
+      },
+    });
+    expect(resolvedCalled).toBe(true);
+    expect(webhookRes.status).toBe(201);
+    expect(webhookRes.headers.get('set-cookie')).toBeNull();
+
+    // 2. Read tokens remain strictly read-only on mutating requests
+    const { secret: readTokenSecret } = createReadToken({
+      name: 'CI Reader',
+      scope: 'api',
+    });
+    const readTokenEvent = {
+      request: new Request('http://localhost:5173/api/feeds', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${readTokenSecret}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ source_type: 'webhook', title: 'Blocked' }),
+      }),
+      url: new URL('http://localhost:5173/api/feeds'),
+      cookies: {
+        get: () => undefined,
+        set: () => {},
+        delete: () => {},
+        serialize: () => '',
+      },
+      locals: {},
+    };
+    const readTokenRes = await handle({
+      event: readTokenEvent as unknown as Parameters<typeof handle>[0]['event'],
+      resolve: async () => new Response('should not reach'),
+    });
+    expect(readTokenRes.status).toBe(403);
+  });
+});

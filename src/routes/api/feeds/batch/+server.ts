@@ -30,6 +30,7 @@ import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
+import { excludeWebhookFeedSql } from '#lib/server/webhook-ingest.ts';
 import { MAX_SEARCH_LENGTH, parseSearchQuery } from '#lib/server/search.ts';
 
 type BatchAction =
@@ -520,7 +521,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           db
             .prepare(
               `SELECT id, poll_suspended_reason, auth_password, cookie_header, custom_headers
-               FROM feeds WHERE id IN (${allowedPlaceholders}) AND enabled = 1`,
+               FROM feeds WHERE id IN (${allowedPlaceholders}) AND enabled = 1
+                 AND ${excludeWebhookFeedSql(undefined, db)}`,
             )
             .all(...allowedFeedIds) as Array<{
             id: string;

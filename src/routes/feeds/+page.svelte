@@ -90,6 +90,8 @@
     title?: string | null;
     category?: string | null;
     icon_url?: string | null;
+    source_type?: string | null;
+    webhook_token_prefix?: string | null;
     enabled: boolean | number;
     snoozed_until?: number | null;
     error_count: number;
@@ -236,6 +238,18 @@
   let opmlImportError = $state('');
   let opmlErrorsOpen = $state(false);
   let opmlErrorsDetailsEl = $state<HTMLDetailsElement | null>(null);
+  let showCreateWebhook = $state(false);
+  let webhookFeedTitle = $state('');
+  let webhookFeedCategory = $state('');
+  let creatingWebhookFeed = $state(false);
+  let createWebhookError = $state('');
+  let createdWebhookResult = $state<{
+    feedId: string;
+    title: string;
+    webhookUrl: string;
+    tokenPrefix: string;
+  } | null>(null);
+  let copiedCreatedWebhookUrl = $state(false);
   let editingCategoryFeedId = $state<string | null>(null);
   let editingCategoryValue = $state('');
   let savingCategory = $state(false);
@@ -2615,7 +2629,90 @@
     }
   }
 
+  async function handleCreateWebhookFeed(event: SubmitEvent) {
+    event.preventDefault();
+    if (creatingWebhookFeed) return;
+    const title = webhookFeedTitle.trim();
+    if (!title) {
+      createWebhookError = 'Enter a title for the webhook feed.';
+      return;
+    }
+    creatingWebhookFeed = true;
+    createWebhookError = '';
+    copiedCreatedWebhookUrl = false;
+    try {
+      const res = await fetchWithCsrf('/api/feeds', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source_type: 'webhook',
+          title,
+          category: webhookFeedCategory.trim(),
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        feed?: { id?: string; title?: string; webhook_token_prefix?: string };
+        webhookUrl?: string;
+      };
+      if (res.status === 401) {
+        markSessionExpired();
+        createWebhookError = 'Session expired. Sign in again to create a feed.';
+        return;
+      }
+      if (!res.ok || !payload.webhookUrl || !payload.feed?.id) {
+        createWebhookError = payload.error || 'Failed to create webhook feed.';
+        return;
+      }
+      createdWebhookResult = {
+        feedId: payload.feed.id,
+        title: payload.feed.title || title,
+        webhookUrl: payload.webhookUrl,
+        tokenPrefix: payload.feed.webhook_token_prefix || '',
+      };
+      webhookFeedTitle = '';
+      webhookFeedCategory = '';
+      addToast('Webhook feed created. Copy the ingest URL now.', 'success');
+      await refreshAll();
+    } catch {
+      createWebhookError = 'Failed to create webhook feed.';
+    } finally {
+      creatingWebhookFeed = false;
+    }
+  }
+
+  async function copyCreatedWebhookUrl() {
+    const urlToCopy = createdWebhookResult?.webhookUrl;
+    if (!urlToCopy) return;
+    try {
+      await navigator.clipboard.writeText(urlToCopy);
+      copiedCreatedWebhookUrl = true;
+      addToast('Webhook ingest URL copied.', 'success');
+    } catch {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = urlToCopy;
+        textarea.setAttribute('readonly', 'true');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        textarea.remove();
+        copiedCreatedWebhookUrl = true;
+        addToast('Webhook ingest URL copied.', 'success');
+      } catch {
+        addToast('Copy the URL manually from the field.', 'warning');
+      }
+    }
+  }
+
   function feedHostname(feed: Feed): string {
+    if (feed.source_type === 'webhook') {
+      return feed.webhook_token_prefix
+        ? `Webhook · ${feed.webhook_token_prefix}…`
+        : 'Webhook push feed';
+    }
     if (!feed.url) return '';
     try {
       return new URL(feed.url).hostname;
@@ -2839,6 +2936,21 @@
         onclick={() => openAddFeed?.()}
       >
         Add feed
+      </button>
+      <button
+        type="button"
+        class="btn preset-tonal"
+        aria-expanded={showCreateWebhook}
+        onclick={() => {
+          showCreateWebhook = !showCreateWebhook;
+          createWebhookError = '';
+          if (!showCreateWebhook) {
+            createdWebhookResult = null;
+            copiedCreatedWebhookUrl = false;
+          }
+        }}
+      >
+        New webhook feed
       </button>
       <SpinnerButton
         baseClass="btn preset-tonal"
@@ -3144,6 +3256,150 @@
       </label>
     {/snippet}
   </StreamHeader>
+
+  {#if showCreateWebhook}
+    <section
+      id="create-webhook-feed-panel"
+      class="glass-card mb-6 p-4"
+      aria-labelledby="create-webhook-feed-heading"
+    >
+      <div class="mb-3 flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h2
+            id="create-webhook-feed-heading"
+            class="text-sm font-semibold text-[var(--fmm-ink)]"
+          >
+            New Webhook Push Feed
+          </h2>
+          <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
+            Create a push-only feed with a unique JSON ingest URL for scripts,
+            alerts, and automations.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="btn preset-tonal min-h-8 px-2.5 text-xs"
+          onclick={() => {
+            showCreateWebhook = false;
+            createdWebhookResult = null;
+            createWebhookError = '';
+            copiedCreatedWebhookUrl = false;
+          }}
+        >
+          Close
+        </button>
+      </div>
+
+      {#if createdWebhookResult}
+        <div
+          class="space-y-3 rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] p-3"
+          role="status"
+          aria-live="polite"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <p class="text-sm font-medium text-[var(--fmm-ink)]">
+              Created <strong>{createdWebhookResult.title}</strong>
+            </p>
+            {#if createdWebhookResult.tokenPrefix}
+              <span class="font-mono text-xs text-[var(--fmm-ink-muted)]">
+                Prefix: {createdWebhookResult.tokenPrefix}…
+              </span>
+            {/if}
+          </div>
+          <p class="text-xs text-[var(--fmm-warning-fg)]">
+            Copy this ingest URL now. For security, the full token is shown only
+            once and cannot be retrieved later.
+          </p>
+          <div class="flex flex-wrap items-center gap-2">
+            <label class="sr-only" for="created-webhook-ingest-url">
+              Webhook ingest URL
+            </label>
+            <input
+              id="created-webhook-ingest-url"
+              type="text"
+              readonly
+              class="input glass-input min-w-0 flex-1 font-mono text-xs"
+              value={createdWebhookResult.webhookUrl}
+              onclick={(event) => event.currentTarget.select()}
+            />
+            <button
+              type="button"
+              class="btn preset-filled-primary-500 shrink-0 text-xs"
+              onclick={() => void copyCreatedWebhookUrl()}
+            >
+              {copiedCreatedWebhookUrl ? 'Copied' : 'Copy URL'}
+            </button>
+            <a
+              href="/feeds/{createdWebhookResult.feedId}"
+              class="btn preset-tonal shrink-0 text-xs no-underline"
+            >
+              Open feed
+            </a>
+          </div>
+          <p class="font-mono text-[11px] text-[var(--fmm-ink-muted)]">
+            POST JSON with <code>title</code>, optional <code>url</code>,
+            <code>content_html</code> or <code>content_text</code>,
+            <code>author</code>, <code>published_at</code>, and
+            <code>tags</code>.
+          </p>
+        </div>
+      {:else}
+        <form
+          class="grid grid-cols-1 gap-3 md:grid-cols-[1fr_1fr_auto] md:items-end"
+          onsubmit={(event) => void handleCreateWebhookFeed(event)}
+        >
+          <label class="label">
+            <span class="mb-1 block text-xs font-medium">Feed Title</span>
+            <input
+              id="webhook-feed-title"
+              type="text"
+              class="input glass-input text-sm"
+              bind:value={webhookFeedTitle}
+              placeholder="e.g., Server Alerts"
+              maxlength={200}
+              required
+              readonly={creatingWebhookFeed}
+            />
+          </label>
+          <label class="label">
+            <span class="mb-1 block text-xs font-medium">
+              Category (optional)
+            </span>
+            <input
+              id="webhook-feed-category"
+              type="text"
+              class="input glass-input text-sm"
+              list="feeds-webhook-categories"
+              bind:value={webhookFeedCategory}
+              placeholder="e.g., Ops, Monitoring"
+              readonly={creatingWebhookFeed}
+            />
+          </label>
+          <datalist id="feeds-webhook-categories">
+            {#each existingCategories as cat (cat)}
+              <option value={cat}></option>
+            {/each}
+          </datalist>
+          <SpinnerButton
+            type="submit"
+            baseClass="btn preset-filled-primary-500 min-h-10 px-4 text-sm"
+            busy={creatingWebhookFeed}
+            disabled={creatingWebhookFeed}
+            label="Create webhook feed"
+            busyLabel="Creating…"
+          />
+          {#if createWebhookError}
+            <p
+              class="text-xs text-[var(--fmm-error-fg)] md:col-span-3"
+              role="alert"
+            >
+              {createWebhookError}
+            </p>
+          {/if}
+        </form>
+      {/if}
+    </section>
+  {/if}
 
   <OpmlImportSummary
     result={opmlImportResult}
@@ -4018,41 +4274,43 @@
       <div
         class="mt-3 flex flex-wrap items-center justify-end gap-1.5 border-t border-[var(--fmm-rule)] pt-3"
       >
-        <button
-          id="feed-refresh-{feed.id}"
-          type="button"
-          class="btn preset-tonal inline-flex min-h-6 min-w-6 items-center justify-center gap-1.5 px-2.5 py-1 text-xs {isRefreshing
-            ? 'text-[var(--fmm-accent-fg)]'
-            : ''}"
-          aria-label={isRefreshing
-            ? `Refreshing ${feedLabel(feed)}`
-            : `Refresh ${feedLabel(feed)}`}
-          aria-disabled={refreshDisabled}
-          aria-busy={isRefreshing}
-          onclick={(event) => {
-            if (guardAriaDisabledClick(event, refreshDisabled)) return;
-            void handleRefreshFeed(feed, event.currentTarget);
-          }}
-          onkeydown={(event) =>
-            guardAriaDisabledKeydown(event, refreshDisabled)}
-        >
-          {#if isRefreshing}
-            <svg
-              class="h-3.5 w-3.5 shrink-0 animate-spin"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              aria-hidden="true"
-            >
-              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-              <polyline points="21 3 21 9 15 9" />
-            </svg>
-            <span>Refreshing…</span>
-          {:else}
-            Refresh
-          {/if}
-        </button>
+        {#if feed.source_type !== 'webhook'}
+          <button
+            id="feed-refresh-{feed.id}"
+            type="button"
+            class="btn preset-tonal inline-flex min-h-6 min-w-6 items-center justify-center gap-1.5 px-2.5 py-1 text-xs {isRefreshing
+              ? 'text-[var(--fmm-accent-fg)]'
+              : ''}"
+            aria-label={isRefreshing
+              ? `Refreshing ${feedLabel(feed)}`
+              : `Refresh ${feedLabel(feed)}`}
+            aria-disabled={refreshDisabled}
+            aria-busy={isRefreshing}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, refreshDisabled)) return;
+              void handleRefreshFeed(feed, event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, refreshDisabled)}
+          >
+            {#if isRefreshing}
+              <svg
+                class="h-3.5 w-3.5 shrink-0 animate-spin"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+              <span>Refreshing…</span>
+            {:else}
+              Refresh
+            {/if}
+          </button>
+        {/if}
         <button
           id="feed-toggle-enabled-{feed.id}"
           type="button"

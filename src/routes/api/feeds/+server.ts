@@ -54,6 +54,18 @@ import {
 import { withFallbackIcon } from '#lib/server/feed/favicon.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import {
+  NO_REFERRER_POLICY,
+  PRIVATE_NO_STORE_CACHE_CONTROL,
+} from '#lib/server/auth/tokens.ts';
+import {
+  buildWebhookFeedUrl,
+  buildWebhookIngestPath,
+  buildWebhookIngestUrl,
+  generateWebhookIngestToken,
+  MAX_WEBHOOK_FEED_TITLE_LENGTH,
+  WEBHOOK_SOURCE_TYPE,
+} from '#lib/server/webhook-ingest.ts';
 import crypto from 'node:crypto';
 
 const MAX_MULTI_SUBSCRIBE_URLS = 20;
@@ -246,7 +258,7 @@ export const GET: RequestHandler = async ({ locals }) => {
               f.icon_url, f.enabled, f.hide_globally, f.snoozed_until, f.use_proxy, f.fetch_full_text, f.css_selector, f.remove_selector, f.url_rewrite_rules,
               f.auth_username, f.user_agent, f.auth_password, f.cookie_header, f.custom_headers,
               f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at, f.last_error,
-              f.source_type, f.source_metadata, f.created_at, f.updated_at,
+              f.source_type, f.source_metadata, f.webhook_token_prefix, f.created_at, f.updated_at,
               COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) - ${snoozedUnreadCountSql('f.id')} AS unread_count,
               (SELECT COUNT(*) FROM articles INDEXED BY idx_articles_saved_order
                WHERE saved = 1 AND feed_id = f.id) AS saved_count,
@@ -289,7 +301,11 @@ export const GET: RequestHandler = async ({ locals }) => {
   });
 };
 
-export const POST: RequestHandler = async ({ request, locals }) => {
+export const POST: RequestHandler = async ({
+  request,
+  locals,
+  url: requestUrl,
+}) => {
   if (!locals.sessionId) {
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
   }
@@ -303,6 +319,88 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     typeof body.category === 'string' ? normalizeCategory(body.category) : '';
   const requestedTitle =
     typeof body.title === 'string' ? body.title.trim() : '';
+
+  if (body.source_type === WEBHOOK_SOURCE_TYPE) {
+    if (!requestedTitle) {
+      return Response.json(
+        { error: 'Feed title is required for webhook feeds', field: 'title' },
+        { status: 400 },
+      );
+    }
+    if (requestedTitle.length > MAX_WEBHOOK_FEED_TITLE_LENGTH) {
+      return Response.json(
+        {
+          error: `Feed title must be ${MAX_WEBHOOK_FEED_TITLE_LENGTH} characters or fewer`,
+          field: 'title',
+        },
+        { status: 400 },
+      );
+    }
+
+    let webhookOpenMode: ArticleOpenMode | null = null;
+    if (
+      body.open_mode !== undefined &&
+      body.open_mode !== null &&
+      body.open_mode !== ''
+    ) {
+      if (!isArticleOpenMode(body.open_mode)) {
+        return Response.json(
+          { error: 'Invalid open mode', field: 'open_mode' },
+          { status: 400 },
+        );
+      }
+      webhookOpenMode = body.open_mode;
+    }
+
+    const db = getDb();
+    const nowMs = Date.now();
+    const id = crypto.randomUUID();
+    const syntheticUrl = buildWebhookFeedUrl(id);
+    const { secret, tokenPrefix, tokenHash } = generateWebhookIngestToken();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, custom_title, description, site_url, icon_url,
+        category, source_type, source_metadata, webhook_token_prefix, webhook_token_hash,
+        open_mode, last_fetch_status, last_fetch_at, poll_interval_mins,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, 1, '', '', '', ?, ?, '{}', ?, ?, ?, 'never', NULL, NULL, ?, ?)`,
+    ).run(
+      id,
+      syntheticUrl,
+      requestedTitle,
+      category,
+      WEBHOOK_SOURCE_TYPE,
+      tokenPrefix,
+      tokenHash,
+      webhookOpenMode,
+      nowMs,
+      nowMs,
+    );
+
+    const createdRow = db
+      .prepare('SELECT * FROM feeds WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    const webhookPath = buildWebhookIngestPath(secret);
+    const webhookUrl = buildWebhookIngestUrl(requestUrl.origin, secret);
+
+    return new Response(
+      JSON.stringify({
+        feed: redactFeedSecrets(createdRow),
+        webhookToken: secret,
+        webhookPath,
+        webhookUrl,
+      }),
+      {
+        status: 201,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': PRIVATE_NO_STORE_CACHE_CONTROL,
+          'Referrer-Policy': NO_REFERRER_POLICY,
+        },
+      },
+    );
+  }
   const discover = body.discover !== false;
   const candidateTitle =
     typeof body.candidateTitle === 'string' ? body.candidateTitle.trim() : '';

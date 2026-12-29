@@ -11,6 +11,7 @@ import { validateCssSelector } from './archive.ts';
 import { validateUrlRewriteRule } from './feed/url-rewrite.ts';
 import { getDb } from './db/index.ts';
 import { excludeSavedPagesFeedSql } from './saved-pages.ts';
+import { excludeWebhookFeedSql } from './webhook-ingest.ts';
 import { isRedditUrl, normalizeRedditUrl } from './sources/reddit.ts';
 import {
   mergeWebScrapeSourceMetadata,
@@ -579,7 +580,10 @@ export function exportOpml(options: OpmlExportOptions = {}): string {
         ? 'active'
         : 'all';
 
-  const whereClauses: string[] = [excludeSavedPagesFeedSql(undefined, db)];
+  const whereClauses: string[] = [
+    excludeSavedPagesFeedSql(undefined, db),
+    excludeWebhookFeedSql(undefined, db),
+  ];
   const params: string[] = [];
 
   if (effectiveStatus === 'active') {
