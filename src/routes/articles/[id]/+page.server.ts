@@ -67,11 +67,7 @@ import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
-import {
-  canonicalUrlBucketSqlExpression,
-  computeCanonicalUrlBucket,
-  resolveCanonicalStoryUrl,
-} from '#lib/server/source-url.ts';
+import { resolveCanonicalStoryUrl } from '#lib/server/source-url.ts';
 import {
   resolveArticleDiscussionUrl,
   safeFeedSiteUrl,
@@ -313,7 +309,7 @@ function buildClientArticlePayload(
 export const _buildClientArticlePayload = buildClientArticlePayload;
 
 const MAX_READER_SIBLING_COVERAGE = 10;
-// The bucket drops query strings, so e.g. every youtube.com/watch link shares one.
+// Bound work for heavily syndicated stories.
 const MAX_READER_SIBLING_CANDIDATES = 500;
 
 interface RawSiblingCoverageRow {
@@ -330,7 +326,6 @@ interface RawSiblingCoverageRow {
 }
 
 function buildReaderSiblingCoverageSql(): string {
-  const bucketExpr = canonicalUrlBucketSqlExpression('a');
   return `
     SELECT a.id,
            a.feed_id,
@@ -344,7 +339,7 @@ function buildReaderSiblingCoverageSql(): string {
            f.title AS feed_title
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
-    WHERE ${bucketExpr} = ?
+    WHERE a.story_key = ?
       AND a.id != ?
       AND a.feed_id != ?
       AND COALESCE(a.hidden, 0) = 0
@@ -378,26 +373,21 @@ function queryReaderSiblingCoverage(
       typeof article.external_url === 'string' ? article.external_url : '',
   };
   const targetCanonicalUrl = resolveCanonicalStoryUrl(targetRef);
-  const targetBucket = computeCanonicalUrlBucket(targetRef);
-  if (!targetCanonicalUrl || !targetBucket) return [];
+  if (!targetCanonicalUrl) return [];
 
   const candidates = db
     .prepare(buildReaderSiblingCoverageSql())
-    .all(targetBucket, currentId, currentFeedId) as RawSiblingCoverageRow[];
+    .all(
+      'url:' + targetCanonicalUrl,
+      currentId,
+      currentFeedId,
+    ) as RawSiblingCoverageRow[];
 
   const seenFeeds = new Set<string>();
   const siblings: ReaderSiblingCoverage[] = [];
 
   for (const row of candidates) {
     if (seenFeeds.has(row.feed_id)) continue;
-    if (
-      resolveCanonicalStoryUrl({
-        url: row.url,
-        external_url: row.external_url,
-      }) !== targetCanonicalUrl
-    ) {
-      continue;
-    }
     seenFeeds.add(row.feed_id);
     const discussionUrl = resolveArticleDiscussionUrl({
       url: row.url,

@@ -37,7 +37,6 @@ import {
   buildGlobalStreamFilter,
   buildRankedStoryClustersCte,
   chronologicalStoryFilter,
-  storyClusterKey,
   effectiveTimestampExpression,
   parseArticleSort,
   parseSavedArticleSort,
@@ -229,7 +228,7 @@ function queryGlobalStreamNeighbors(
              a.rejected,
              a.thumbs_down,
              a.cleared_at,
-             ${storyClusterKey('a')} AS cluster_key,
+             a.story_key AS cluster_key,
              a.snoozed_until,
              ${effectiveTimestampExpression('a')} AS effective_ts
       FROM articles a
@@ -271,7 +270,7 @@ function queryGlobalStreamNeighbors(
     return queryKeysetNeighbors(db, {
       fromClause: 'articles a CROSS JOIN feeds f ON f.id = a.feed_id',
       whereClause: `${whereClause}
-        AND ${storyClusterKey('a')} != ?
+        AND a.story_key != ?
         AND ${chronologicalStoryFilter(dup.whereClause)}`,
       whereParams: [...whereParams, target.cluster_key, ...dup.params],
       sortExpr: ts,

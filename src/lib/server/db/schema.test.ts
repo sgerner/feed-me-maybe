@@ -547,6 +547,60 @@ describe('Drizzle schema parity with runtime migrations', () => {
     }
   });
 
+  it('backfills and maintains indexed story identity without changing article state', async () => {
+    const { initializeDatabase } = await import('./migrate');
+    const { db, cleanup } = createTestDb('fmm-story-keys-');
+    try {
+      const feedId = insertTestFeed(db);
+      const id = insertTestArticle(db, {
+        feedId,
+        url: 'https://EXAMPLE.com:443/news/../Path/?utm_campaign=rss&edition=One',
+      });
+      const state = () =>
+        db
+          .prepare(
+            'SELECT updated_at, state_version, read, saved, hidden, heuristic_score FROM articles WHERE id=?',
+          )
+          .get(id);
+      const before = state();
+      db.exec(`
+        DROP TRIGGER articles_story_after_update;
+        DROP TRIGGER articles_story_after_insert;
+        DROP INDEX idx_articles_canonical_url;
+        ALTER TABLE articles DROP COLUMN story_key;
+        CREATE INDEX idx_articles_canonical_url ON articles(lower(url),id);
+        DELETE FROM schema_migrations WHERE version = 264;
+      `);
+      initializeDatabase();
+      initializeDatabase();
+      const key = (articleId: string) =>
+        db
+          .prepare('SELECT story_key FROM articles WHERE id=?')
+          .pluck()
+          .get(articleId);
+      expect(key(id)).toBe('url:https://example.com/Path?edition=One');
+      expect(state()).toEqual(before);
+      db.prepare(
+        "UPDATE articles SET external_url = 'https://example.com/Link?ref=post' WHERE id=?",
+      ).run(id);
+      expect(key(id)).toBe('url:https://example.com/Link');
+      db.prepare(
+        "UPDATE articles SET url = '', external_url = '  ' WHERE id=?",
+      ).run(id);
+      expect(key(id)).toBe('id:' + id);
+      const other = insertTestArticle(db, { feedId, url: 'id:' + id });
+      expect(key(other)).toBe('url:id:' + id);
+      db.prepare(
+        "UPDATE articles SET url = 'https://example.com/new' WHERE id=?",
+      ).run(other);
+      expect(key(other)).toBe('url:https://example.com/new');
+      expect(state()).toEqual(before);
+      expect(db.pragma('integrity_check', { simple: true })).toBe('ok');
+    } finally {
+      cleanup();
+    }
+  });
+
   it('creates idx_articles_unread_visible_fetched in migration 232 matching Drizzle schema DDL and stays idempotent', async () => {
     const emptySnapshot = await generateSQLiteDrizzleJson({});
     const currentSnapshot = await generateSQLiteDrizzleJson(schema);
