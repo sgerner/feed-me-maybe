@@ -1211,6 +1211,180 @@ describe('offline article cache', () => {
     ).toBeNull();
   });
 
+  it('invalidates stale scores after a partial rescore or change in story membership', async () => {
+    const item = {
+      id: 'copy',
+      title: 'Copy',
+      url: 'https://example.com/story',
+    };
+    const snapshot = {
+      ...item,
+      heuristic_score: 60,
+      combined_score: null,
+      offline_story_key: 'shared',
+      offline_story_leader_id: 'leader',
+      offline_rank_score: 96,
+      offline_base_rank_score: 60,
+    };
+    const cached = () => getCachedArticleById('reader', item.id);
+    await cacheArticles('reader', [snapshot]);
+    await cacheArticles('reader', [
+      { ...item, heuristic_score: 60, offline_rank_score: 60 },
+    ]);
+    expect(await cached()).toMatchObject(snapshot);
+    await cacheArticles('reader', [
+      {
+        ...item,
+        heuristic_score: 20,
+        combined_score: 20,
+        offline_rank_score: 20,
+      },
+    ]);
+    expect(await cached()).toMatchObject({
+      offline_rank_score: 20,
+      offline_base_rank_score: null,
+      offline_story_leader_id: null,
+    });
+    await cacheArticles('reader', [snapshot]);
+    await cacheArticles('reader', [{ ...item, heuristic_score: 10 }]);
+    expect(await cached()).toMatchObject({
+      offline_rank_score: null,
+      offline_base_rank_score: null,
+    });
+    await cacheArticles('reader', [snapshot]);
+    await cacheArticles('reader', [
+      { ...item, offline_story_key: null, offline_rank_score: 20 },
+    ]);
+    expect(await cached()).toMatchObject({
+      offline_story_key: null,
+      offline_story_leader_id: null,
+      offline_rank_score: 20,
+    });
+    await cacheArticles('reader', [snapshot]);
+    await cacheArticles('reader', [
+      { ...snapshot, offline_story_leader_id: 'replacement' },
+    ]);
+    expect(await cached()).toMatchObject({
+      offline_story_leader_id: 'replacement',
+      offline_rank_score: 96,
+    });
+  });
+
+  it('uses the global story score for an uncached leader and the copy score when the leader leaves the view', async () => {
+    const copy = {
+      id: 'copy',
+      title: 'Copy',
+      url: 'https://example.com/story',
+      saved: true,
+      feed_category: 'Tech',
+      offline_story_key: 'shared',
+      offline_story_leader_id: 'leader',
+      offline_rank_score: 96,
+      offline_base_rank_score: 60,
+    };
+    const leader = {
+      ...copy,
+      id: 'leader',
+      feed_category: 'News',
+      saved: false,
+      offline_base_rank_score: 99,
+    };
+    const peer = {
+      ...copy,
+      id: 'peer',
+      offline_story_key: 'peer',
+      offline_story_leader_id: 'peer',
+      offline_rank_score: 85,
+      offline_base_rank_score: 100,
+    };
+    const ids = async (category?: string) =>
+      (await getCachedArticles('reader', { visibleOnly: true, category })).map(
+        (item) => item.id,
+      );
+    await cacheArticles('reader', [copy, peer]);
+    expect(await ids()).toEqual(['copy', 'peer']);
+    expect(await ids('Tech')).toEqual(['peer', 'copy']);
+    await cacheArticles('reader', [leader]);
+    expect(await ids()).toEqual(['leader', 'peer']);
+    expect(await ids('Tech')).toEqual(['peer', 'copy']);
+    for (const type of ['read', 'hide']) {
+      await memory.putRecords('outbox', [
+        {
+          id: 'action',
+          scope: 'reader',
+          articleId: 'leader',
+          type,
+          state: 'pending',
+          sequence: 1,
+        },
+      ]);
+      expect(await ids()).toEqual(['peer', 'copy']);
+    }
+    memory.stores.get('outbox')!.delete('action');
+    expect(await ids()).toEqual(['leader', 'peer']);
+    expect(
+      (await getCachedArticleById('reader', 'copy'))?.offline_rank_score,
+    ).toBe(96);
+  });
+
+  it('uses feed and category visibility when prioritizing unread articles in a ranked view', async () => {
+    const article = {
+      title: 'Story',
+      url: 'https://example.com/story',
+      feed_id: 'wire',
+      feed_category: 'Tech',
+      feed_hide_globally: true,
+      feed_snoozed_until: Date.now() + 3_600_000,
+    };
+    await cacheArticles('reader', [
+      {
+        ...article,
+        id: 'read',
+        read: true,
+        offline_story_key: 'read',
+        offline_base_rank_score: 90,
+      },
+      {
+        ...article,
+        id: 'unread',
+        read: false,
+        offline_story_key: 'unread',
+        offline_base_rank_score: 40,
+      },
+      {
+        ...article,
+        id: 'legacy',
+        read: false,
+        offline_base_rank_score: 1,
+        offline_rank_score: 50,
+      },
+    ]);
+    for (const scope of [{ feedId: 'wire' }, { category: 'Tech' }]) {
+      const items = await getCachedArticles('reader', {
+        visibleOnly: true,
+        ...scope,
+      });
+      expect(items.map((a) => a.id)).toEqual(['legacy', 'unread', 'read']);
+    }
+  });
+
+  it('breaks copy ties in descending binary ID order', async () => {
+    const article = {
+      title: 'Story',
+      url: 'https://example.com/story',
+      offline_story_key: 'shared',
+      published_at: 10,
+      offline_base_rank_score: 40,
+    };
+    await cacheArticles('reader', [
+      { ...article, id: 'Z' },
+      { ...article, id: 'a' },
+    ]);
+    expect(
+      await getCachedArticles('reader', { visibleOnly: true }),
+    ).toMatchObject([{ id: 'a' }]);
+  });
+
   it('keeps unique unread stories and their bodies ahead of extra copies under cache limits', async () => {
     const copy = {
       url: 'https://example.com/story',

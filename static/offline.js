@@ -11042,6 +11042,7 @@
           groupStories,
         ) => {
           const nowMs = Date.now();
+          const feed = path.startsWith('/feeds/');
           const chronological =
             sortMode === 'oldest' ||
             sortMode === 'newest' ||
@@ -11055,15 +11056,26 @@
             (chronological && !chooseCopy ? item.updatedAt : 0);
           /** @param {CachedArticle} item */
           const unread = (item) =>
-            Number(!item.read && isVisibleInFeed(item, allowHiddenGlobally));
+            Number(
+              !item.read &&
+                (feed || isVisibleInFeed(item, allowHiddenGlobally)),
+            );
           /**
            * @param {CachedArticle} item
            * @param {boolean} base
            */
-          const rank = (item, base) =>
-            item.offline_story_key && (base || path.startsWith('/feeds/'))
+          const rank = (item, base) => {
+            const leader = item.offline_story_leader_id;
+            // Keep the shared global rank when only the cache limit excludes the leader.
+            const lostLeader =
+              groupStories &&
+              leader &&
+              leader !== item.id &&
+              (item.read || allowHiddenGlobally || cachedIds.has(leader));
+            return item.offline_story_key && (base || feed || lostLeader)
               ? computeOfflineBaseRankScore(item, nowMs)
               : computeOfflinePersonalizedRankScore(item, nowMs);
+          };
           /**
            * @param {CachedArticle} left
            * @param {CachedArticle} right
@@ -11078,7 +11090,13 @@
             }
             const newest =
               timestamp(right, chooseCopy) - timestamp(left, chooseCopy) ||
-              right.id.localeCompare(left.id);
+              (chooseCopy
+                ? left.id < right.id
+                  ? 1
+                  : left.id > right.id
+                    ? -1
+                    : 0
+                : right.id.localeCompare(left.id));
             return !chooseCopy && sortMode === 'oldest' ? -newest : newest;
           };
           if (!groupStories) return [...items].sort(compare);
@@ -11178,6 +11196,7 @@
             );
           }
         }
+        const cachedIds = new Set(ownedArticles.map((item) => item.id));
         const ownArticles = sortStreamArticles(
           ownedArticles,
           resolveEffectiveSort(initialSearchParams.get('sort')),
