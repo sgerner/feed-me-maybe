@@ -1520,9 +1520,12 @@ export function commitFetchedFeedResult(options: {
   migratedRedirect?: { url: string; redirectedFromUrl: string | null };
   recordHttpStatus?: number | null;
   faviconRetryAt?: number | null;
+  archiveMode?: boolean;
+  nextPageUrl?: string | null;
 }): IngestResult {
   const db = getDb();
   const { feedId, fetchResult } = options;
+  const archiveMode = Boolean(options.archiveMode);
   const startedAt = options.startedAt ?? resolveNow(options.now);
   const supportsLifecycleColumns = hasFeedColumn('poll_suspended_reason');
 
@@ -1534,83 +1537,119 @@ export function commitFetchedFeedResult(options: {
     fetchResult.blogrollUrl,
   );
   const supportsFeedBlogrollUrl = hasFeedColumn('blogroll_url');
+  const supportsFeedNextPageUrl = hasFeedColumn('next_page_url');
+  const sanitizedNextPageUrl = (() => {
+    const raw =
+      options.nextPageUrl !== undefined
+        ? options.nextPageUrl
+        : fetchResult.nextPageUrl;
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return null;
+      }
+      if (parsed.username || parsed.password) return null;
+      return parsed.href;
+    } catch {
+      return null;
+    }
+  })();
 
   const metadataUpdates: string[] = [];
   const metadataValues: (string | number | null)[] = [];
-  if (options.migratedRedirect) {
-    metadataUpdates.push('url = ?');
-    metadataValues.push(options.migratedRedirect.url);
-    if (supportsLifecycleColumns) {
-      metadataUpdates.push('redirected_from_url = ?');
-      metadataValues.push(options.migratedRedirect.redirectedFromUrl);
-    }
-  }
-  if (supportsLifecycleColumns) {
-    metadataUpdates.push('poll_suspended_reason = NULL');
-    if (options.recordHttpStatus !== undefined) {
-      metadataUpdates.push('last_http_status = ?');
-      metadataValues.push(options.recordHttpStatus);
-    }
-  }
-  if (hasFeedColumn('source_metadata')) {
-    const currentMetaRow = db
-      .prepare('SELECT source_metadata FROM feeds WHERE id = ?')
-      .get(feedId) as { source_metadata: string | null } | undefined;
-    if (currentMetaRow) {
-      let nextSourceMetadata = currentMetaRow.source_metadata ?? '{}';
-      let sourceMetadataChanged = false;
-      if (extractPendingRedirectUrlFromMetadata(nextSourceMetadata) !== null) {
-        nextSourceMetadata = clearPendingRedirectMetadata(nextSourceMetadata);
-        sourceMetadataChanged = true;
+  if (!archiveMode) {
+    if (options.migratedRedirect) {
+      metadataUpdates.push('url = ?');
+      metadataValues.push(options.migratedRedirect.url);
+      if (supportsLifecycleColumns) {
+        metadataUpdates.push('redirected_from_url = ?');
+        metadataValues.push(options.migratedRedirect.redirectedFromUrl);
       }
-      if (options.faviconRetryAt === null) {
-        if (extractFaviconRetryAtFromMetadata(nextSourceMetadata) !== null) {
-          nextSourceMetadata = clearFaviconRetryMetadata(nextSourceMetadata);
+    }
+    if (supportsLifecycleColumns) {
+      metadataUpdates.push('poll_suspended_reason = NULL');
+      if (options.recordHttpStatus !== undefined) {
+        metadataUpdates.push('last_http_status = ?');
+        metadataValues.push(options.recordHttpStatus);
+      }
+    }
+    if (hasFeedColumn('source_metadata')) {
+      const currentMetaRow = db
+        .prepare('SELECT source_metadata FROM feeds WHERE id = ?')
+        .get(feedId) as { source_metadata: string | null } | undefined;
+      if (currentMetaRow) {
+        let nextSourceMetadata = currentMetaRow.source_metadata ?? '{}';
+        let sourceMetadataChanged = false;
+        if (
+          extractPendingRedirectUrlFromMetadata(nextSourceMetadata) !== null
+        ) {
+          nextSourceMetadata = clearPendingRedirectMetadata(nextSourceMetadata);
           sourceMetadataChanged = true;
         }
-      } else if (typeof options.faviconRetryAt === 'number') {
-        nextSourceMetadata = writeFaviconRetryMetadata(
-          nextSourceMetadata,
-          options.faviconRetryAt,
-        );
-        sourceMetadataChanged = true;
-      }
-      if (sourceMetadataChanged) {
-        metadataUpdates.push('source_metadata = ?');
-        metadataValues.push(nextSourceMetadata);
+        if (options.faviconRetryAt === null) {
+          if (extractFaviconRetryAtFromMetadata(nextSourceMetadata) !== null) {
+            nextSourceMetadata = clearFaviconRetryMetadata(nextSourceMetadata);
+            sourceMetadataChanged = true;
+          }
+        } else if (typeof options.faviconRetryAt === 'number') {
+          nextSourceMetadata = writeFaviconRetryMetadata(
+            nextSourceMetadata,
+            options.faviconRetryAt,
+          );
+          sourceMetadataChanged = true;
+        }
+        if (sourceMetadataChanged) {
+          metadataUpdates.push('source_metadata = ?');
+          metadataValues.push(nextSourceMetadata);
+        }
       }
     }
-  }
-  if (coercedTitle && !options.customTitle) {
-    metadataUpdates.push('title = ?');
-    metadataValues.push(coercedTitle);
-  }
-  if (coercedDescription) {
-    metadataUpdates.push('description = ?');
-    metadataValues.push(coercedDescription);
-  }
-  if (fetchResult.link) {
-    metadataUpdates.push('site_url = ?');
-    metadataValues.push(redactUrlCredentials(fetchResult.link));
-  }
-  if (fetchResult.imageUrl) {
-    metadataUpdates.push('icon_url = ?');
-    metadataValues.push(redactUrlCredentials(fetchResult.imageUrl));
-  }
-  if (supportsFeedLanguage) {
-    metadataUpdates.push('language = ?');
-    metadataValues.push(normalizedFeedLanguage);
-  }
-  if (supportsFeedBlogrollUrl && validatedBlogrollUrl) {
-    metadataUpdates.push('blogroll_url = ?');
-    metadataValues.push(validatedBlogrollUrl);
-  }
+    if (coercedTitle && !options.customTitle) {
+      metadataUpdates.push('title = ?');
+      metadataValues.push(coercedTitle);
+    }
+    if (coercedDescription) {
+      metadataUpdates.push('description = ?');
+      metadataValues.push(coercedDescription);
+    }
+    if (fetchResult.link) {
+      metadataUpdates.push('site_url = ?');
+      metadataValues.push(redactUrlCredentials(fetchResult.link));
+    }
+    if (fetchResult.imageUrl) {
+      metadataUpdates.push('icon_url = ?');
+      metadataValues.push(redactUrlCredentials(fetchResult.imageUrl));
+    }
+    if (supportsFeedLanguage) {
+      metadataUpdates.push('language = ?');
+      metadataValues.push(normalizedFeedLanguage);
+    }
+    if (supportsFeedBlogrollUrl && validatedBlogrollUrl) {
+      metadataUpdates.push('blogroll_url = ?');
+      metadataValues.push(validatedBlogrollUrl);
+    }
+    if (supportsFeedNextPageUrl) {
+      if (options.migratedRedirect) {
+        metadataUpdates.push('next_page_url = ?');
+        metadataValues.push(sanitizedNextPageUrl);
+      } else if (sanitizedNextPageUrl) {
+        metadataUpdates.push(
+          "next_page_url = CASE WHEN next_page_url IS NULL OR TRIM(next_page_url) = '' THEN ? ELSE next_page_url END",
+        );
+        metadataValues.push(sanitizedNextPageUrl);
+      }
+    }
 
-  metadataUpdates.push('etag = ?', 'last_modified_header = ?');
-  metadataValues.push(
-    fetchResult.etag || null,
-    fetchResult.lastModified || null,
-  );
+    metadataUpdates.push('etag = ?', 'last_modified_header = ?');
+    metadataValues.push(
+      fetchResult.etag || null,
+      fetchResult.lastModified || null,
+    );
+  } else if (supportsFeedNextPageUrl && options.nextPageUrl !== undefined) {
+    metadataUpdates.push('next_page_url = ?');
+    metadataValues.push(sanitizedNextPageUrl);
+  }
 
   const newArticleIds: string[] = [];
   const webhookDispatches: Array<{
@@ -1775,8 +1814,8 @@ export function commitFetchedFeedResult(options: {
         );
       }
 
-      const logId = options.logId ?? crypto.randomUUID();
-      if (!options.logId) {
+      const logId = archiveMode ? null : (options.logId ?? crypto.randomUUID());
+      if (!archiveMode && !options.logId && logId) {
         db.prepare(
           'INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at) VALUES (?, ?, ?, ?, ?)',
         ).run(logId, feedId, 'fetching', startedAt, startedAt);
@@ -4203,53 +4242,71 @@ export function commitFetchedFeedResult(options: {
 
       const completedAt = resolveNow(options.now);
       commitTimestamp = completedAt;
-      const fetchCompletedAt = options.logId
-        ? completedAt
-        : (options.startedAt ?? completedAt);
-      const updated = db
-        .prepare(
-          "UPDATE feed_fetch_logs SET status = ?, articles_found = ?, articles_new = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
-        )
-        .run(
-          'success',
-          fetchResult.items.length,
-          articlesNew,
-          completedAt,
-          logId,
-        );
-      if (updated.changes === 0) {
-        return {
-          canceled: true as const,
-          disabled: false,
-          articlesNew: 0,
-        };
-      }
+      if (!archiveMode) {
+        const fetchCompletedAt = options.logId
+          ? completedAt
+          : (options.startedAt ?? completedAt);
+        const updated = db
+          .prepare(
+            "UPDATE feed_fetch_logs SET status = ?, articles_found = ?, articles_new = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
+          )
+          .run(
+            'success',
+            fetchResult.items.length,
+            articlesNew,
+            completedAt,
+            logId,
+          );
+        if (updated.changes === 0) {
+          return {
+            canceled: true as const,
+            disabled: false,
+            articlesNew: 0,
+          };
+        }
 
-      const feedUpdates: string[] = [
-        "last_fetch_status = 'success'",
-        'last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?)',
-        'error_count = 0',
-        "last_error = ''",
-      ];
-      const feedValues: (string | number | null)[] = [fetchCompletedAt];
-      if (articlesNew > 0) {
-        feedUpdates.push('last_changed_at = ?', 'fetch_count_since_change = 0');
-        feedValues.push(completedAt);
-      } else {
-        feedUpdates.push('fetch_count_since_change = ?');
-        feedValues.push((options.fetchCountSinceChange || 0) + 1);
-      }
-      feedUpdates.push(...metadataUpdates, 'updated_at = ?');
-      feedValues.push(...metadataValues, completedAt, feedId);
-      if (options.expectedUrl !== undefined) {
-        feedValues.push(options.expectedUrl);
-        db.prepare(
-          `UPDATE feeds SET ${feedUpdates.join(', ')} WHERE id = ? AND url = ?`,
-        ).run(...feedValues);
-      } else {
-        db.prepare(
-          `UPDATE feeds SET ${feedUpdates.join(', ')} WHERE id = ?`,
-        ).run(...feedValues);
+        const feedUpdates: string[] = [
+          "last_fetch_status = 'success'",
+          'last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?)',
+          'error_count = 0',
+          "last_error = ''",
+        ];
+        const feedValues: (string | number | null)[] = [fetchCompletedAt];
+        if (articlesNew > 0) {
+          feedUpdates.push(
+            'last_changed_at = ?',
+            'fetch_count_since_change = 0',
+          );
+          feedValues.push(completedAt);
+        } else {
+          feedUpdates.push('fetch_count_since_change = ?');
+          feedValues.push((options.fetchCountSinceChange || 0) + 1);
+        }
+        feedUpdates.push(...metadataUpdates, 'updated_at = ?');
+        feedValues.push(...metadataValues, completedAt, feedId);
+        if (options.expectedUrl !== undefined) {
+          feedValues.push(options.expectedUrl);
+          db.prepare(
+            `UPDATE feeds SET ${feedUpdates.join(', ')} WHERE id = ? AND url = ?`,
+          ).run(...feedValues);
+        } else {
+          db.prepare(
+            `UPDATE feeds SET ${feedUpdates.join(', ')} WHERE id = ?`,
+          ).run(...feedValues);
+        }
+      } else if (metadataUpdates.length > 0) {
+        const archiveFeedUpdates = [...metadataUpdates, 'updated_at = ?'];
+        const archiveFeedValues = [...metadataValues, completedAt, feedId];
+        if (options.expectedUrl !== undefined) {
+          archiveFeedValues.push(options.expectedUrl);
+          db.prepare(
+            `UPDATE feeds SET ${archiveFeedUpdates.join(', ')} WHERE id = ? AND url = ?`,
+          ).run(...archiveFeedValues);
+        } else {
+          db.prepare(
+            `UPDATE feeds SET ${archiveFeedUpdates.join(', ')} WHERE id = ?`,
+          ).run(...archiveFeedValues);
+        }
       }
 
       return { canceled: false as const, articlesNew };

@@ -2704,6 +2704,13 @@ const migrations: Migration[] = [
     name: 'active_preference_hide_index',
     apply: ensurePreferenceHideIndex,
   },
+  {
+    version: 263,
+    name: 'feed_next_page_url',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'next_page_url', 'TEXT');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

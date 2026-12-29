@@ -6598,4 +6598,186 @@ describe('Feed Fetcher', () => {
       });
     },
   );
+
+  describe('pagination nextPageUrl extraction', () => {
+    it('extracts Atom rel="next" with priority over rel="prev-archive" and resolves relative URLs', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValueOnce(
+          new Response(
+            `<?xml version="1.0" encoding="utf-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Paged Atom</title>
+              <link rel="prev-archive" href="/archive/2024.atom"/>
+              <link rel="next" href="?page=2"/>
+              <entry><id>1</id><title>Post 1</title><link href="/p1"/></entry>
+            </feed>`,
+            { headers: { 'content-type': 'application/atom+xml' } },
+          ),
+        ),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://example.com/blog/atom.xml');
+      expect(result.success).toBe(true);
+      expect(result.nextPageUrl).toBe(
+        'https://example.com/blog/atom.xml?page=2',
+      );
+    });
+
+    it('extracts Atom rel="prev-archive" in short and IANA URI forms', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn()
+          .mockResolvedValueOnce(
+            new Response(
+              `<?xml version="1.0" encoding="utf-8"?>
+              <feed xmlns="http://www.w3.org/2005/Atom">
+                <title>Archive Atom Short</title>
+                <link rel="prev-archive" href="archive/2024-12.xml"/>
+                <entry><id>1</id><title>Post 1</title><link href="/p1"/></entry>
+              </feed>`,
+              { headers: { 'content-type': 'application/atom+xml' } },
+            ),
+          )
+          .mockResolvedValueOnce(
+            new Response(
+              `<?xml version="1.0" encoding="utf-8"?>
+              <feed xmlns="http://www.w3.org/2005/Atom">
+                <title>Archive Atom IANA</title>
+                <link rel="http://www.iana.org/assignments/relation/prev-archive" href="https://example.com/archive/2024-11.xml"/>
+                <entry><id>2</id><title>Post 2</title><link href="/p2"/></entry>
+              </feed>`,
+              { headers: { 'content-type': 'application/atom+xml' } },
+            ),
+          ),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const shortRes = await fetchFeed('https://example.com/feeds/main.xml');
+      expect(shortRes.nextPageUrl).toBe(
+        'https://example.com/feeds/archive/2024-12.xml',
+      );
+
+      const ianaRes = await fetchFeed('https://example.com/feeds/main.xml');
+      expect(ianaRes.nextPageUrl).toBe(
+        'https://example.com/archive/2024-11.xml',
+      );
+    });
+
+    it('extracts RSS channel <atom:link rel="next"> before the first item and ignores item-level links', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn()
+          .mockResolvedValueOnce(
+            new Response(
+              `<?xml version="1.0" encoding="utf-8"?>
+              <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+                <channel>
+                  <title>Paged RSS</title>
+                  <atom:link rel="next" href="/rss.xml?page=2"/>
+                  <item>
+                    <title>Post 1</title>
+                    <link>https://example.com/post-1</link>
+                    <atom:link rel="next" href="https://example.com/wrong-item-link"/>
+                  </item>
+                </channel>
+              </rss>`,
+              { headers: { 'content-type': 'application/rss+xml' } },
+            ),
+          )
+          .mockResolvedValueOnce(
+            new Response(
+              `<?xml version="1.0" encoding="utf-8"?>
+              <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+                <channel>
+                  <title>Item-only RSS</title>
+                  <item>
+                    <title>Post 1</title>
+                    <link>https://example.com/post-1</link>
+                  </item>
+                  <atom:link rel="next" href="https://example.com/after-item.xml"/>
+                </channel>
+              </rss>`,
+              { headers: { 'content-type': 'application/rss+xml' } },
+            ),
+          ),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const channelRes = await fetchFeed('https://example.com/rss.xml');
+      expect(channelRes.nextPageUrl).toBe('https://example.com/rss.xml?page=2');
+
+      const afterItemRes = await fetchFeed('https://example.com/rss.xml');
+      expect(afterItemRes.nextPageUrl).toBeUndefined();
+    });
+
+    it('extracts JSON Feed 1.1 next_url and resolves relative URLs', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              version: 'https://jsonfeed.org/version/1.1',
+              title: 'Paged JSON Feed',
+              next_url: '/feed.json?cursor=abc',
+              items: [{ id: '1', url: '/post-1', title: 'Post 1' }],
+            }),
+            { headers: { 'content-type': 'application/feed+json' } },
+          ),
+        ),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://example.com/feed.json');
+      expect(result.nextPageUrl).toBe(
+        'https://example.com/feed.json?cursor=abc',
+      );
+    });
+
+    it('falls back to HTTP Link header rel="next" and rejects non-HTTP pagination URLs', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn()
+          .mockResolvedValueOnce(
+            new Response(
+              '<rss version="2.0"><channel><title>Header Paged</title><item><title>A</title><link>https://example.com/a</link></item></channel></rss>',
+              {
+                headers: {
+                  'content-type': 'application/rss+xml',
+                  link: '</archive/2023.xml>; rel="prev-archive", </feed.xml?page=2>; rel="next"',
+                },
+              },
+            ),
+          )
+          .mockResolvedValueOnce(
+            new Response(
+              `<?xml version="1.0" encoding="utf-8"?>
+              <feed xmlns="http://www.w3.org/2005/Atom">
+                <title>Unsafe Links</title>
+                <link rel="next" href="javascript:alert(1)"/>
+                <link rel="prev-archive" href="ftp://example.com/archive.xml"/>
+                <entry><id>1</id><title>Post 1</title><link href="/p1"/></entry>
+              </feed>`,
+              {
+                headers: {
+                  'content-type': 'application/atom+xml',
+                  link: '<mailto:test@example.com>; rel="next"',
+                },
+              },
+            ),
+          ),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const headerRes = await fetchFeed('https://example.com/feed.xml');
+      expect(headerRes.nextPageUrl).toBe('https://example.com/feed.xml?page=2');
+
+      const unsafeRes = await fetchFeed('https://example.com/feed.xml');
+      expect(unsafeRes.nextPageUrl).toBeUndefined();
+    });
+  });
 });
