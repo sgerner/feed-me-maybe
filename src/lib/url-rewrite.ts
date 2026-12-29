@@ -79,28 +79,54 @@ function parseQuotedSegment(
   };
 }
 
+const MAX_REGEX_QUANTIFIER_BOUND = 100;
+const MAX_UNBOUNDED_REPEATING_QUANTIFIERS = 4;
+
 /**
  * Parse a quantifier starting at `index` in a regex pattern.
- * Returns `{ repeating, nextIndex }` where `repeating` is true if the quantifier
- * can match more than once (`*`, `+`, `{m,}` with max > 1 or unbounded).
+ * Returns `{ found, repeating, unbounded, exceedsBoundLimit, nextIndex }`.
  */
 function readRegexQuantifier(
   pattern: string,
   index: number,
-): { found: boolean; repeating: boolean; nextIndex: number } {
+): {
+  found: boolean;
+  repeating: boolean;
+  unbounded: boolean;
+  exceedsBoundLimit: boolean;
+  nextIndex: number;
+} {
   if (index >= pattern.length) {
-    return { found: false, repeating: false, nextIndex: index };
+    return {
+      found: false,
+      repeating: false,
+      unbounded: false,
+      exceedsBoundLimit: false,
+      nextIndex: index,
+    };
   }
   const ch = pattern[index];
   if (ch === '*' || ch === '+') {
     let next = index + 1;
     if (pattern[next] === '?') next += 1;
-    return { found: true, repeating: true, nextIndex: next };
+    return {
+      found: true,
+      repeating: true,
+      unbounded: true,
+      exceedsBoundLimit: false,
+      nextIndex: next,
+    };
   }
   if (ch === '?') {
     let next = index + 1;
     if (pattern[next] === '?') next += 1;
-    return { found: true, repeating: false, nextIndex: next };
+    return {
+      found: true,
+      repeating: false,
+      unbounded: false,
+      exceedsBoundLimit: false,
+      nextIndex: next,
+    };
   }
   if (ch === '{') {
     const match = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(index));
@@ -108,22 +134,36 @@ function readRegexQuantifier(
       const min = Number(match[1]);
       const hasComma = match[0].includes(',');
       const maxStr = match[2];
-      const max = !hasComma
-        ? min
-        : maxStr === '' || maxStr === undefined
-          ? Infinity
-          : Number(maxStr);
+      const unbounded = hasComma && (maxStr === '' || maxStr === undefined);
+      const max = !hasComma ? min : unbounded ? Infinity : Number(maxStr);
+      const exceedsBoundLimit =
+        min > MAX_REGEX_QUANTIFIER_BOUND ||
+        (Number.isFinite(max) && max > MAX_REGEX_QUANTIFIER_BOUND);
       let next = index + match[0].length;
       if (pattern[next] === '?') next += 1;
-      return { found: true, repeating: max > 1, nextIndex: next };
+      return {
+        found: true,
+        repeating: max > 1,
+        unbounded,
+        exceedsBoundLimit,
+        nextIndex: next,
+      };
     }
   }
-  return { found: false, repeating: false, nextIndex: index };
+  return {
+    found: false,
+    repeating: false,
+    unbounded: false,
+    exceedsBoundLimit: false,
+    nextIndex: index,
+  };
 }
 
 /**
  * Static zero-dependency guard against catastrophic backtracking (ReDoS) in user-supplied regexes.
- * Rejects backreferences and nested repeating quantifiers (e.g. `(a+)+`, `([a-z]+)*`, `(a|aa)+`).
+ * Rejects backreferences, lookarounds, excessive `{m,n}` bounds, nested repeating quantifiers
+ * (including wrapped groups like `((a+){1})+` or `((a|aa))+`), consecutive repeating wildcards,
+ * and excessive sequential unbounded repeating quantifiers.
  */
 export function checkRegexSafety(
   pattern: string,
@@ -134,7 +174,31 @@ export function checkRegexSafety(
   };
   const groupStack: GroupFrame[] = [];
   let inCharClass = false;
+  let unboundedRepeatingCount = 0;
+  let prevAtomWasUnboundedWildcard = false;
   let i = 0;
+
+  const validateQuantifier = (
+    q: ReturnType<typeof readRegexQuantifier>,
+  ): { safe: true } | { safe: false; error: string } => {
+    if (q.exceedsBoundLimit) {
+      return {
+        safe: false,
+        error: `URL rewrite regex quantifier bound cannot exceed ${MAX_REGEX_QUANTIFIER_BOUND}`,
+      };
+    }
+    if (q.unbounded) {
+      unboundedRepeatingCount += 1;
+      if (unboundedRepeatingCount > MAX_UNBOUNDED_REPEATING_QUANTIFIERS) {
+        return {
+          safe: false,
+          error:
+            'URL rewrite regex contains too many unbounded repeating quantifiers for safety reasons',
+        };
+      }
+    }
+    return { safe: true };
+  };
 
   while (i < pattern.length) {
     const ch = pattern[i];
@@ -157,8 +221,11 @@ export function checkRegexSafety(
       }
       i += 2;
       if (!inCharClass) {
+        prevAtomWasUnboundedWildcard = false;
         const q = readRegexQuantifier(pattern, i);
         if (q.found) {
+          const check = validateQuantifier(q);
+          if (!check.safe) return check;
           if (q.repeating && groupStack.length > 0) {
             groupStack[groupStack.length - 1].hasRepeatingQuantifier = true;
           }
@@ -171,9 +238,12 @@ export function checkRegexSafety(
     if (inCharClass) {
       if (ch === ']') {
         inCharClass = false;
+        prevAtomWasUnboundedWildcard = false;
         i += 1;
         const q = readRegexQuantifier(pattern, i);
         if (q.found) {
+          const check = validateQuantifier(q);
+          if (!check.safe) return check;
           if (q.repeating && groupStack.length > 0) {
             groupStack[groupStack.length - 1].hasRepeatingQuantifier = true;
           }
@@ -197,27 +267,37 @@ export function checkRegexSafety(
         hasAlternation: false,
       });
       i += 1;
-      // Skip group prefix like (?:, (?=, (?!, (?<=, (?<!, (?<name>
+      // Handle group prefixes: allow (?: and (?<name>, reject lookarounds (?=, (?!, (?<=, (?<!
       if (pattern[i] === '?') {
         i += 1;
-        if (pattern[i] === ':' || pattern[i] === '=' || pattern[i] === '!') {
+        if (pattern[i] === ':') {
           i += 1;
+        } else if (pattern[i] === '=' || pattern[i] === '!') {
+          return {
+            safe: false,
+            error:
+              'URL rewrite regex cannot use lookarounds for safety reasons',
+          };
         } else if (pattern[i] === '<') {
           i += 1;
           if (pattern[i] === '=' || pattern[i] === '!') {
-            i += 1;
-          } else {
-            while (i < pattern.length && pattern[i] !== '>') {
-              i += 1;
-            }
-            if (pattern[i] === '>') i += 1;
+            return {
+              safe: false,
+              error:
+                'URL rewrite regex cannot use lookarounds for safety reasons',
+            };
           }
+          while (i < pattern.length && pattern[i] !== '>') {
+            i += 1;
+          }
+          if (pattern[i] === '>') i += 1;
         }
       }
       continue;
     }
 
     if (ch === '|') {
+      prevAtomWasUnboundedWildcard = false;
       if (groupStack.length > 0) {
         groupStack[groupStack.length - 1].hasAlternation = true;
       }
@@ -230,6 +310,8 @@ export function checkRegexSafety(
       i += 1;
       const q = readRegexQuantifier(pattern, i);
       if (q.found) {
+        const check = validateQuantifier(q);
+        if (!check.safe) return check;
         if (q.repeating && closed) {
           if (closed.hasRepeatingQuantifier) {
             return {
@@ -250,23 +332,42 @@ export function checkRegexSafety(
           groupStack[groupStack.length - 1].hasRepeatingQuantifier = true;
         }
         i = q.nextIndex;
-      } else if (
-        closed &&
-        closed.hasRepeatingQuantifier &&
-        groupStack.length > 0
-      ) {
-        groupStack[groupStack.length - 1].hasRepeatingQuantifier = true;
+      }
+      if (closed && groupStack.length > 0) {
+        if (closed.hasRepeatingQuantifier) {
+          groupStack[groupStack.length - 1].hasRepeatingQuantifier = true;
+        }
+        if (closed.hasAlternation) {
+          groupStack[groupStack.length - 1].hasAlternation = true;
+        }
       }
       continue;
     }
 
+    const isDotWildcard = ch === '.';
     i += 1;
     const q = readRegexQuantifier(pattern, i);
     if (q.found) {
+      const check = validateQuantifier(q);
+      if (!check.safe) return check;
+      if (isDotWildcard && q.unbounded) {
+        if (prevAtomWasUnboundedWildcard) {
+          return {
+            safe: false,
+            error:
+              'URL rewrite regex cannot use consecutive repeating wildcards for safety reasons',
+          };
+        }
+        prevAtomWasUnboundedWildcard = true;
+      } else {
+        prevAtomWasUnboundedWildcard = false;
+      }
       if (q.repeating && groupStack.length > 0) {
         groupStack[groupStack.length - 1].hasRepeatingQuantifier = true;
       }
       i = q.nextIndex;
+    } else {
+      prevAtomWasUnboundedWildcard = false;
     }
   }
 

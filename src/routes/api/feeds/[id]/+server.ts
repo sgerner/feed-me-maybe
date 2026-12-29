@@ -1629,7 +1629,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     !disabledNow &&
     !fullTextDisabledNow &&
     (reloadArticles ||
-      (removeSelectorChanged && nextFetchFullText) ||
+      ((removeSelectorChanged || urlRewriteRulesChanged) &&
+        nextFetchFullText) ||
       selectorBackfillWhenSummaryOnly);
   updates.push('updated_at = ?');
   values.push(now);
@@ -1681,6 +1682,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             {
               cssSelector: existing.css_selector,
               removeSelector: existing.remove_selector,
+              urlRewriteRules: existing.url_rewrite_rules,
               useProxy: existing.use_proxy,
               authUsername: existing.auth_username,
               authPassword: existing.auth_password,
@@ -1907,7 +1909,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       fullTextEnabledNow ||
       fullTextDisabledNow ||
       ((nextFetchFullText || Boolean(nextCssSelector)) && cssSelectorChanged) ||
-      (nextFetchFullText && removeSelectorChanged) ||
+      (nextFetchFullText &&
+        (removeSelectorChanged || urlRewriteRulesChanged)) ||
       shouldForceOverwriteBackfill ||
       queuedCrawls > 0) &&
     nextEnabled

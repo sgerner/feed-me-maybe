@@ -2039,4 +2039,70 @@ describe('POST /api/articles/[id]/content', () => {
         .all(),
     ).toEqual([{ status: 'queued', interactive: 1 }]);
   });
+
+  it('applies url_rewrite_rules in mode=archive and returns SSRF rewrite error instead of missing publisher URL', async () => {
+    const { fetchArchivedArticle } = await import('#lib/server/archive.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, url_rewrite_rules, created_at, updated_at)
+       VALUES
+         ('feed-arch-rw', 'https://www.npr.org/rss', 'NPR Archive', 1, 'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"https://text.npr.org/$1")', ?, ?),
+         ('feed-arch-ssrf', 'https://ssrf.example/rss', 'SSRF Archive', 1, 'rewrite("^https://ssrf\\\\.example/(.+)$"|"http://127.0.0.1/$1")', ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-arch-rw', 'feed-arch-rw', 'https://www.npr.org/2026/story', 'NPR Story', 'Summary', '<p>Summary</p>', ?, ?, ?),
+         ('art-arch-ssrf', 'feed-arch-ssrf', 'https://ssrf.example/secret', 'SSRF Story', 'Summary', '<p>Summary</p>', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    vi.mocked(fetchArchivedArticle).mockResolvedValueOnce({
+      archiveUrl: 'https://archive.is/newest/https://text.npr.org/2026/story',
+      title: 'NPR Story',
+      content: '<p>Archived rewritten NPR story content with full body.</p>',
+    });
+
+    const rwRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-arch-rw' },
+      url: new URL('http://localhost/api/articles/art-arch-rw/content'),
+      request: new Request(
+        'http://localhost/api/articles/art-arch-rw/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'archive' }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(rwRes.status).toBe(200);
+    expect(fetchArchivedArticle).toHaveBeenCalledWith(
+      'https://text.npr.org/2026/story',
+      'NPR Story',
+      undefined,
+    );
+
+    vi.mocked(fetchArchivedArticle).mockClear();
+    const ssrfRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-arch-ssrf' },
+      url: new URL('http://localhost/api/articles/art-arch-ssrf/content'),
+      request: new Request(
+        'http://localhost/api/articles/art-arch-ssrf/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'archive' }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(ssrfRes.status).toBe(422);
+    const ssrfBody = (await ssrfRes.json()) as { error?: string };
+    expect(ssrfBody.error).toContain('Rewritten URL blocked');
+    expect(ssrfBody.error).not.toBe('Article has no publisher URL');
+    expect(fetchArchivedArticle).not.toHaveBeenCalled();
+  });
 });

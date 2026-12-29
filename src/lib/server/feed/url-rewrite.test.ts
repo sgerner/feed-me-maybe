@@ -75,18 +75,51 @@ describe('url-rewrite', () => {
       }
     });
 
-    it('rejects ReDoS-prone nested quantifiers, repeated alternations, and backreferences', () => {
+    it('rejects ReDoS-prone nested quantifiers, wrapped groups, lookarounds, huge bounds, excessive wildcards, and backreferences', () => {
       expect(checkRegexSafety('(a+)+').safe).toBe(false);
       expect(checkRegexSafety('([a-z]+)*').safe).toBe(false);
       expect(checkRegexSafety('(.*a){2,}').safe).toBe(false);
       expect(checkRegexSafety('(a|aa)+').safe).toBe(false);
       expect(checkRegexSafety('(\\w+)\\1').safe).toBe(false);
 
+      // Wrapped nested quantifiers and wrapped alternations
+      expect(checkRegexSafety('((a|aa))+$').safe).toBe(false);
+      expect(checkRegexSafety('((a+)?)+$').safe).toBe(false);
+      expect(checkRegexSafety('((a+){1})+$').safe).toBe(false);
+
+      // Lookarounds
+      expect(checkRegexSafety('(?=a)').safe).toBe(false);
+      expect(checkRegexSafety('(?!a)').safe).toBe(false);
+      expect(checkRegexSafety('(?<=a)').safe).toBe(false);
+      expect(checkRegexSafety('(?<!a)').safe).toBe(false);
+
+      // Excessive numeric bounds
+      expect(checkRegexSafety('a{1,100000}').safe).toBe(false);
+      expect(checkRegexSafety('a{101}').safe).toBe(false);
+      expect(checkRegexSafety('a{1,100}').safe).toBe(true);
+
+      // Consecutive/excessive unbounded repeating wildcards
+      expect(checkRegexSafety('^.*.*.*.*.*.*X$').safe).toBe(false);
+      expect(checkRegexSafety('^.*.*X$').safe).toBe(false);
+
+      // Legitimate URL rewrite regexes still pass
+      expect(
+        checkRegexSafety('^https://(www\\.)?example\\.com/(\\d+)/(.+)$').safe,
+      ).toBe(true);
+      expect(
+        validateUrlRewriteRule(
+          'rewrite("^https://(www\\\\.)?example\\\\.com/(\\\\d+)/(.+)$"|"https://example.com/posts/$2/$3")',
+        ).valid,
+      ).toBe(true);
+
       expect(
         validateUrlRewriteRule('rewrite("(a+)+$"|"https://a.com")').valid,
       ).toBe(false);
       expect(
-        validateUrlRewriteRule('rewrite("(a|aa)+"|"https://a.com")').valid,
+        validateUrlRewriteRule('rewrite("((a|aa))+$"|"https://a.com")').valid,
+      ).toBe(false);
+      expect(
+        validateUrlRewriteRule('rewrite("(?=a)(.+)"|"https://a.com/$1")').valid,
       ).toBe(false);
     });
   });
@@ -220,6 +253,54 @@ describe('url-rewrite', () => {
       if (!localhost.ok) {
         expect(localhost.ssrfBlocked).toBe(true);
       }
+    });
+
+    it('supports Miniflux/Go $0, ${1}, $$ replacement semantics and treats JS-only specials literally', () => {
+      const wholeMatch = applyUrlRewriteRule(
+        'https://example.com/story',
+        'rewrite("^https://example\\\\.com/(.+)$"|"$0?view=full&slug=${1}&price=$$10")',
+      );
+      expect(wholeMatch).toEqual({
+        ok: true,
+        url: 'https://example.com/story?view=full&slug=story&price=$10',
+        rewritten: true,
+      });
+
+      const bracedZeroAndOutOfRange = applyUrlRewriteRule(
+        'https://example.com/a/b',
+        'rewrite("^https://example\\\\.com/([^/]+)/([^/]+)$"|"${0}?x=${1}0&y=$9")',
+      );
+      expect(bracedZeroAndOutOfRange).toEqual({
+        ok: true,
+        url: 'https://example.com/a/b?x=a0&y=',
+        rewritten: true,
+      });
+
+      // JS-only specials ($&, $`, $') are emitted literally instead of expanding
+      // (WHATWG URL normalization percent-encodes `'` to `%27` in query strings)
+      const literalJsSpecials = applyUrlRewriteRule(
+        'https://example.com/slug',
+        'rewrite("^https://example\\\\.com/(.+)$"|"https://text.example.com/$1?a=$&&b=$`&c=$\'")',
+      );
+      expect(literalJsSpecials).toEqual({
+        ok: true,
+        url: 'https://text.example.com/slug?a=$&&b=$`&c=$%27',
+        rewritten: true,
+      });
+    });
+
+    it('caps rewritten URL candidate length to prevent replacement amplification', () => {
+      const longUrl = `https://example.com/${'a'.repeat(500)}`;
+      const amplified = applyUrlRewriteRule(
+        longUrl,
+        `rewrite("^https://example\\\\.com/(.+)$"|"https://example.com/${'$1'.repeat(10)}")`,
+      );
+      expect(amplified).toEqual({
+        ok: false,
+        error: 'Rewritten URL exceeds maximum length',
+        code: 'invalid_url',
+        ssrfBlocked: false,
+      });
     });
   });
 });

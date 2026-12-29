@@ -989,6 +989,7 @@ export async function fetchArticlePublisherOutcome(
     id?: string | null;
     feed_id?: string | null;
     feed_remove_selector?: string | null;
+    feed_url_rewrite_rules?: string | null;
   },
 ): Promise<{
   extracted: PublisherArticleResult | null;

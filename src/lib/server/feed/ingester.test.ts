@@ -6630,6 +6630,7 @@ describe('feed ingester identity and duplicate handling', () => {
         feedId: 'feed-rm-ingest',
         cssSelector: '',
         removeSelector: '.obit-banner, .ad-box',
+        urlRewriteRules: '',
         useProxy: false,
         force: true,
       });
