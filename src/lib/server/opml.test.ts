@@ -10815,4 +10815,502 @@ describe('previewOpml and selective importOpml', () => {
     expect(clearedRes.updated).toBe(1);
     expect(getSort(urls.oldest)).toBeNull();
   });
+
+  describe('remote OPML redirect metadata handling', () => {
+    const makeSimpleOpml = (title: string, feedUrl: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>${title}</title></head>
+  <body>
+    <outline text="Feed" type="rss" xmlUrl="${feedUrl}" />
+  </body>
+</opml>`;
+
+    it('uses fetchSafe finalUrl and migrates opml_subscriptions.url on permanent direct redirects (200 and 304)', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const pollerMod = await import('#lib/server/poller.ts');
+      const { fetchRemoteOpmlWithSource } = await import('./opml');
+      const { createOpmlSubscription, syncOpmlSubscription } =
+        await import('./opml-subscriptions');
+
+      const oldUrl = 'https://old-opml-perm.example/blogroll.opml';
+      const moved200Url = 'https://moved-200-opml.example/blogroll.opml';
+      const moved304Url = 'https://moved-304-opml.example/blogroll.opml';
+      const feedUrl = 'https://perm-redirect-feed.example/rss.xml';
+      const xml = makeSimpleOpml('Moved Blogroll', feedUrl);
+      const now = 1_785_000_000_000;
+
+      const wakePollerSpy = vi
+        .spyOn(pollerMod, 'wakePoller')
+        .mockImplementation(() => {});
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockResolvedValueOnce({
+          response: new Response(xml, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/x-opml',
+              ETag: '"perm-v1"',
+              'Last-Modified': 'Mon, 01 Dec 2025 00:00:00 GMT',
+            },
+          }),
+          finalUrl: moved200Url,
+          permanentRedirect: true,
+          permanentRedirectUrl: moved200Url,
+        })
+        .mockResolvedValueOnce({
+          response: new Response(xml, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/x-opml',
+              ETag: '"perm-v1"',
+              'Last-Modified': 'Mon, 01 Dec 2025 00:00:00 GMT',
+            },
+          }),
+          finalUrl: moved200Url,
+          permanentRedirect: true,
+          permanentRedirectUrl: moved200Url,
+        })
+        .mockResolvedValueOnce({
+          response: new Response(null, {
+            status: 304,
+            headers: {
+              ETag: '"perm-v1"',
+            },
+          }),
+          finalUrl: moved304Url,
+          permanentRedirect: true,
+          permanentRedirectUrl: moved304Url,
+        });
+
+      try {
+        // Direct fetchRemoteOpmlWithSource reports post-redirect finalUrl even though response.url is empty
+        const direct = await fetchRemoteOpmlWithSource(oldUrl);
+        expect(direct.resolvedUrl).toBe(moved200Url);
+        expect(direct.permanentRedirect).toBe(true);
+        expect(direct.subscriptionUrl).toBe(moved200Url);
+
+        // 200 permanent redirect migrates opml_subscriptions.url
+        const created = await createOpmlSubscription({
+          url: oldUrl,
+          syncNow: true,
+          now,
+        });
+        expect(created.sync?.status).toBe('synced');
+        expect(created.subscription.url).toBe(moved200Url);
+        expect(created.subscription.etag).toBe('"perm-v1"');
+        expect(created.subscription.last_modified).toBe(
+          'Mon, 01 Dec 2025 00:00:00 GMT',
+        );
+
+        // 304 permanent redirect migrates opml_subscriptions.url and preserves Last-Modified fallback
+        const notMod = await syncOpmlSubscription(created.subscription.id, {
+          now: now + 60_000,
+        });
+        expect(notMod.status).toBe('not_modified');
+        expect(notMod.subscription.url).toBe(moved304Url);
+        expect(notMod.subscription.etag).toBe('"perm-v1"');
+        expect(notMod.subscription.last_modified).toBe(
+          'Mon, 01 Dec 2025 00:00:00 GMT',
+        );
+      } finally {
+        fetchSafeSpy.mockRestore();
+        wakePollerSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE url IN (?, ?, ?)').run(
+          oldUrl,
+          moved200Url,
+          moved304Url,
+        );
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+      }
+    });
+
+    it('reports finalUrl but preserves stored subscription URL on temporary (302/307) and mixed (301->302) redirects', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const pollerMod = await import('#lib/server/poller.ts');
+      const { fetchRemoteOpmlWithSource } = await import('./opml');
+      const { createOpmlSubscription, syncOpmlSubscription } =
+        await import('./opml-subscriptions');
+
+      const originalUrl = 'https://temp-opml-origin.example/blogroll.opml';
+      const intermediatePermUrl =
+        'https://intermediate-perm.example/blogroll.opml';
+      const temp200Url = 'https://temp-mirror-200.example/blogroll.opml';
+      const temp304Url = 'https://temp-mirror-304.example/blogroll.opml';
+      const feedUrl = 'https://temp-redirect-feed.example/rss.xml';
+      const xml = makeSimpleOpml('Temp Mirror Blogroll', feedUrl);
+      const now = 1_785_100_000_000;
+
+      const wakePollerSpy = vi
+        .spyOn(pollerMod, 'wakePoller')
+        .mockImplementation(() => {});
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockResolvedValueOnce({
+          response: new Response(xml, {
+            status: 200,
+            headers: { 'Content-Type': 'text/x-opml', ETag: '"temp-v1"' },
+          }),
+          finalUrl: temp200Url,
+          permanentRedirect: false,
+          permanentRedirectUrl: intermediatePermUrl,
+        })
+        .mockResolvedValueOnce({
+          response: new Response(xml, {
+            status: 200,
+            headers: { 'Content-Type': 'text/x-opml', ETag: '"temp-v1"' },
+          }),
+          finalUrl: temp200Url,
+          permanentRedirect: false,
+          permanentRedirectUrl: intermediatePermUrl,
+        })
+        .mockResolvedValueOnce({
+          response: new Response(null, {
+            status: 304,
+            headers: { ETag: '"temp-v1"' },
+          }),
+          finalUrl: temp304Url,
+          permanentRedirect: false,
+        });
+
+      try {
+        const direct = await fetchRemoteOpmlWithSource(originalUrl);
+        expect(direct.resolvedUrl).toBe(temp200Url);
+        expect(direct.permanentRedirect).toBe(false);
+        expect(direct.subscriptionUrl).toBeUndefined();
+
+        const created = await createOpmlSubscription({
+          url: originalUrl,
+          syncNow: true,
+          now,
+        });
+        expect(created.sync?.status).toBe('synced');
+        expect(created.subscription.url).toBe(originalUrl);
+
+        const notMod = await syncOpmlSubscription(created.subscription.id, {
+          now: now + 60_000,
+        });
+        expect(notMod.status).toBe('not_modified');
+        expect(notMod.subscription.url).toBe(originalUrl);
+      } finally {
+        fetchSafeSpy.mockRestore();
+        wakePollerSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE url = ?').run(
+          originalUrl,
+        );
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+      }
+    });
+
+    it('resolves relative HTML blogroll links and well-known recommendations against post-redirect finalUrl', async () => {
+      const networkMod = await import('#lib/server/network.ts');
+      const { fetchRemoteOpmlWithSource } = await import('./opml');
+
+      const oldSiteUrl = 'https://old-blog.example/';
+      const newSiteUrl = 'https://new-blog.example/reading/';
+      const expectedRelativeCandidate =
+        'https://new-blog.example/reading/picks.opml';
+      const expectedWellKnown =
+        'https://new-blog.example/.well-known/recommendations.opml';
+      const opmlXml = makeSimpleOpml(
+        'Discovered Blogroll',
+        'https://discovered-feed.example/rss.xml',
+      );
+
+      const requestedUrls: string[] = [];
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async (targetUrl) => {
+          requestedUrls.push(targetUrl);
+          if (targetUrl === oldSiteUrl) {
+            return {
+              response: new Response(
+                '<!doctype html><html><head><link rel="blogroll" type="text/x-opml" href="picks.opml"></head><body>Hi</body></html>',
+                {
+                  status: 200,
+                  headers: { 'Content-Type': 'text/html; charset=utf-8' },
+                },
+              ),
+              finalUrl: newSiteUrl,
+              permanentRedirect: true,
+              permanentRedirectUrl: newSiteUrl,
+            };
+          }
+          if (targetUrl === expectedRelativeCandidate) {
+            return {
+              response: new Response('Not Found', { status: 404 }),
+              finalUrl: expectedRelativeCandidate,
+              permanentRedirect: false,
+            };
+          }
+          if (targetUrl === expectedWellKnown) {
+            return {
+              response: new Response(opmlXml, {
+                status: 200,
+                headers: { 'Content-Type': 'text/x-opml' },
+              }),
+              finalUrl: expectedWellKnown,
+              permanentRedirect: false,
+            };
+          }
+          throw new Error(`Unexpected fetchSafe target: ${targetUrl}`);
+        });
+
+      try {
+        const result = await fetchRemoteOpmlWithSource(oldSiteUrl);
+        expect(requestedUrls).toEqual([
+          oldSiteUrl,
+          expectedRelativeCandidate,
+          expectedWellKnown,
+        ]);
+        expect(result.discoveredFromUrl).toBe(newSiteUrl);
+        expect(result.resolvedUrl).toBe(expectedWellKnown);
+        expect(result.subscriptionUrl).toBe(expectedWellKnown);
+        expect(result.permanentRedirect).toBe(false);
+      } finally {
+        fetchSafeSpy.mockRestore();
+      }
+    });
+
+    it('handles redirected autodiscovered OPML candidates differently for permanent vs temporary redirects', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const pollerMod = await import('#lib/server/poller.ts');
+      const { fetchRemoteOpmlWithSource } = await import('./opml');
+      const { createOpmlSubscription } = await import('./opml-subscriptions');
+
+      const permSiteUrl = 'https://perm-cand-site.example/';
+      const permCandidateUrl = 'https://perm-cand-site.example/blogroll.opml';
+      const permCandidateFinalUrl =
+        'https://cdn-perm-cand.example/blogroll.opml';
+      const tempSiteUrl = 'https://temp-cand-site.example/';
+      const tempCandidateUrl = 'https://temp-cand-site.example/blogroll.opml';
+      const tempCandidateFinalUrl =
+        'https://cdn-temp-cand.example/blogroll.opml';
+      const feedUrl = 'https://cand-redirect-feed.example/rss.xml';
+      const xml = makeSimpleOpml('Candidate Redirect Blogroll', feedUrl);
+      const now = 1_785_200_000_000;
+
+      const wakePollerSpy = vi
+        .spyOn(pollerMod, 'wakePoller')
+        .mockImplementation(() => {});
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async (targetUrl) => {
+          if (targetUrl === permSiteUrl) {
+            return {
+              response: new Response(
+                '<html><head><link rel="blogroll" href="/blogroll.opml"></head></html>',
+                { status: 200, headers: { 'Content-Type': 'text/html' } },
+              ),
+              finalUrl: permSiteUrl,
+              permanentRedirect: false,
+            };
+          }
+          if (targetUrl === permCandidateUrl) {
+            return {
+              response: new Response(xml, {
+                status: 200,
+                headers: { 'Content-Type': 'text/x-opml' },
+              }),
+              finalUrl: permCandidateFinalUrl,
+              permanentRedirect: true,
+              permanentRedirectUrl: permCandidateFinalUrl,
+            };
+          }
+          if (targetUrl === tempSiteUrl) {
+            return {
+              response: new Response(
+                '<html><head><link rel="blogroll" href="/blogroll.opml"></head></html>',
+                { status: 200, headers: { 'Content-Type': 'text/html' } },
+              ),
+              finalUrl: tempSiteUrl,
+              permanentRedirect: false,
+            };
+          }
+          if (targetUrl === tempCandidateUrl) {
+            return {
+              response: new Response(xml, {
+                status: 200,
+                headers: { 'Content-Type': 'text/x-opml' },
+              }),
+              finalUrl: tempCandidateFinalUrl,
+              permanentRedirect: false,
+            };
+          }
+          throw new Error(`Unexpected fetchSafe target: ${targetUrl}`);
+        });
+
+      try {
+        // Permanent redirect on autodiscovered candidate -> persist candidate finalUrl
+        const permDirect = await fetchRemoteOpmlWithSource(permSiteUrl);
+        expect(permDirect.discoveredFromUrl).toBe(permSiteUrl);
+        expect(permDirect.resolvedUrl).toBe(permCandidateFinalUrl);
+        expect(permDirect.permanentRedirect).toBe(true);
+        expect(permDirect.subscriptionUrl).toBe(permCandidateFinalUrl);
+
+        const permSub = await createOpmlSubscription({
+          url: permSiteUrl,
+          syncNow: true,
+          now,
+        });
+        expect(permSub.subscription.url).toBe(permCandidateFinalUrl);
+
+        // Temporary redirect on autodiscovered candidate -> resolvedUrl is temporary finalUrl,
+        // but subscriptionUrl and stored DB row persist the discovered candidateUrl
+        const tempDirect = await fetchRemoteOpmlWithSource(tempSiteUrl);
+        expect(tempDirect.discoveredFromUrl).toBe(tempSiteUrl);
+        expect(tempDirect.resolvedUrl).toBe(tempCandidateFinalUrl);
+        expect(tempDirect.permanentRedirect).toBe(false);
+        expect(tempDirect.subscriptionUrl).toBe(tempCandidateUrl);
+
+        const tempSub = await createOpmlSubscription({
+          url: tempSiteUrl,
+          syncNow: true,
+          now: now + 1000,
+        });
+        expect(tempSub.subscription.url).toBe(tempCandidateUrl);
+      } finally {
+        fetchSafeSpy.mockRestore();
+        wakePollerSpy.mockRestore();
+        db.prepare(
+          'DELETE FROM opml_subscriptions WHERE url IN (?, ?, ?, ?)',
+        ).run(
+          permSiteUrl,
+          permCandidateFinalUrl,
+          tempSiteUrl,
+          tempCandidateUrl,
+        );
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+      }
+    });
+
+    it('skips URL migration when another subscription already owns the redirect target on 200 and 304', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const pollerMod = await import('#lib/server/poller.ts');
+      const { createOpmlSubscription, syncOpmlSubscription } =
+        await import('./opml-subscriptions');
+
+      const existingOwnerUrl = 'https://collision-target.example/blogroll.opml';
+      const redirectingUrl = 'https://collision-source.example/blogroll.opml';
+      const feedUrl = 'https://collision-feed.example/rss.xml';
+      const xml = makeSimpleOpml('Collision Blogroll', feedUrl);
+      const now = 1_785_300_000_000;
+
+      const wakePollerSpy = vi
+        .spyOn(pollerMod, 'wakePoller')
+        .mockImplementation(() => {});
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockResolvedValueOnce({
+          response: new Response(xml, {
+            status: 200,
+            headers: { 'Content-Type': 'text/x-opml', ETag: '"col-v1"' },
+          }),
+          finalUrl: existingOwnerUrl,
+          permanentRedirect: true,
+          permanentRedirectUrl: existingOwnerUrl,
+        })
+        .mockResolvedValueOnce({
+          response: new Response(null, {
+            status: 304,
+            headers: { ETag: '"col-v1"' },
+          }),
+          finalUrl: existingOwnerUrl,
+          permanentRedirect: true,
+          permanentRedirectUrl: existingOwnerUrl,
+        });
+
+      try {
+        await createOpmlSubscription({
+          url: existingOwnerUrl,
+          syncNow: false,
+          now,
+        });
+
+        const sourceSub = await createOpmlSubscription({
+          url: redirectingUrl,
+          syncNow: true,
+          now: now + 1000,
+        });
+        expect(sourceSub.sync?.status).toBe('synced');
+        expect(sourceSub.subscription.url).toBe(redirectingUrl);
+
+        const notMod = await syncOpmlSubscription(sourceSub.subscription.id, {
+          now: now + 60_000,
+        });
+        expect(notMod.status).toBe('not_modified');
+        expect(notMod.subscription.url).toBe(redirectingUrl);
+      } finally {
+        fetchSafeSpy.mockRestore();
+        wakePollerSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE url IN (?, ?)').run(
+          existingOwnerUrl,
+          redirectingUrl,
+        );
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+      }
+    });
+
+    it('redacts embedded credentials on redirected OPML URLs in both return values and storage', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const pollerMod = await import('#lib/server/poller.ts');
+      const { fetchRemoteOpmlWithSource } = await import('./opml');
+      const { createOpmlSubscription } = await import('./opml-subscriptions');
+
+      const sourceUrl = 'https://cred-redirect-source.example/blogroll.opml';
+      const targetWithCreds = new URL(
+        'https://cred-redirect-target.example/blogroll.opml',
+      );
+      targetWithCreds.username = 'reader';
+      targetWithCreds.password = 'secret-redirect-token';
+      const redactedTargetUrl =
+        'https://cred-redirect-target.example/blogroll.opml';
+      const feedUrl = 'https://cred-redirect-feed.example/rss.xml';
+      const xml = makeSimpleOpml('Redacted Redirect Blogroll', feedUrl);
+      const now = 1_785_400_000_000;
+
+      const wakePollerSpy = vi
+        .spyOn(pollerMod, 'wakePoller')
+        .mockImplementation(() => {});
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async () => ({
+          response: new Response(xml, {
+            status: 200,
+            headers: { 'Content-Type': 'text/x-opml' },
+          }),
+          finalUrl: targetWithCreds.href,
+          permanentRedirect: true,
+          permanentRedirectUrl: targetWithCreds.href,
+        }));
+
+      try {
+        const direct = await fetchRemoteOpmlWithSource(sourceUrl);
+        expect(direct.resolvedUrl).toBe(redactedTargetUrl);
+        expect(direct.subscriptionUrl).toBe(redactedTargetUrl);
+        expect(direct.resolvedUrl).not.toContain('secret-redirect-token');
+
+        const created = await createOpmlSubscription({
+          url: sourceUrl,
+          syncNow: true,
+          now,
+        });
+        expect(created.subscription.url).toBe(redactedTargetUrl);
+        expect(created.subscription.url).not.toContain('secret-redirect-token');
+      } finally {
+        fetchSafeSpy.mockRestore();
+        wakePollerSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE url IN (?, ?)').run(
+          sourceUrl,
+          redactedTargetUrl,
+        );
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+      }
+    });
+  });
 });
