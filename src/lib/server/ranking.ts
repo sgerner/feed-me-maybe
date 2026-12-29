@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { canonicalUrlBucketSqlExpression } from '#lib/server/source-url.ts';
 import { normalizeCategory } from '#lib/category.ts';
 import {
   ArticleCursorError,
@@ -969,9 +970,48 @@ function parseClusterMembers(
   }
 }
 
-function canonicalUrlBucketExpression(alias: string): string {
-  const raw = `COALESCE(NULLIF(TRIM(${alias}.external_url), ''), TRIM(${alias}.url))`;
-  return `LOWER(RTRIM(CASE WHEN INSTR(${raw}, '?') > 0 AND (INSTR(${raw}, '#') = 0 OR INSTR(${raw}, '?') < INSTR(${raw}, '#')) THEN SUBSTR(${raw}, 1, INSTR(${raw}, '?') - 1) WHEN INSTR(${raw}, '#') > 0 THEN SUBSTR(${raw}, 1, INSTR(${raw}, '#') - 1) ELSE ${raw} END, '/'))`;
+export function storyClusterKey(alias: string): string {
+  return `COALESCE(NULLIF(canonical_story_url(${alias}.url, ${alias}.external_url), ''), 'id:' || ${alias}.id)`;
+}
+
+// Oldest and newest both show a story at its newest visible copy. Match the
+// expression index before comparing canonical URLs to keep these seeks cheap.
+export function chronologicalStoryFilter(dupWhere: string): string {
+  return `NOT EXISTS (
+        SELECT 1
+        FROM articles dup
+        JOIN feeds df ON df.id = dup.feed_id
+        WHERE ${canonicalUrlBucketSqlExpression('dup')} = ${canonicalUrlBucketSqlExpression('a')}
+          AND canonical_story_url(dup.url, dup.external_url) != ''
+          AND canonical_story_url(dup.url, dup.external_url) = canonical_story_url(a.url, a.external_url)
+          AND ${dupWhere}
+          AND (${effectiveTimestampExpression('dup')}, dup.id) > (${effectiveTimestampExpression('a')}, a.id)
+      )`;
+}
+
+// Share the exact representative order with reader navigation. Materializing
+// evaluates the URL normalizer once per visible article, before the window.
+export function buildRankedStoryClustersCte(visibleWhere = '1'): string {
+  return `visible_scored AS MATERIALIZED (
+        SELECT s.id,
+               ${diversifiedScoreExpression('s')} AS effective_score,
+               ${effectiveTimestampExpression('s')} AS effective_ts,
+               ${storyClusterKey('a')} AS cluster_key
+        FROM ranked_article_ids s
+        JOIN articles a ON a.id = s.id
+        WHERE ${visibleWhere}
+      ),
+      clustered AS (
+        SELECT id,
+               effective_score,
+               effective_ts,
+               cluster_key,
+               ROW_NUMBER() OVER (
+                 PARTITION BY cluster_key
+                 ORDER BY effective_score DESC, effective_ts DESC, id DESC
+               ) AS cluster_rank
+        FROM visible_scored
+      )`;
 }
 
 const CLUSTER_MEMBERS_SELECT_SQL = `(
@@ -1087,21 +1127,12 @@ function executeGlobalArticleQuery(
 
     if (clusterByCanonicalUrl && chronoClusterWhere) {
       const dupTsExpr = effectiveTimestampExpression('dup');
-      const dupBucket = canonicalUrlBucketExpression('dup');
-      const aBucket = canonicalUrlBucketExpression('a');
+      const dupBucket = canonicalUrlBucketSqlExpression('dup');
+      const aBucket = canonicalUrlBucketSqlExpression('a');
       const dupWhere = postWindowUnreadOnly
         ? `(${chronoClusterWhere}) AND dup.read = 0`
         : `(${chronoClusterWhere})`;
-      whereParts.push(`NOT EXISTS (
-        SELECT 1
-        FROM articles dup
-        JOIN feeds df ON df.id = dup.feed_id
-        WHERE ${dupBucket} = ${aBucket}
-          AND canonical_story_url(dup.url, dup.external_url) != ''
-          AND canonical_story_url(dup.url, dup.external_url) = canonical_story_url(a.url, a.external_url)
-          AND ${dupWhere}
-          AND (${dupTsExpr} > ${tsExpr} OR (${dupTsExpr} = ${tsExpr} AND dup.id > a.id))
-      )`);
+      whereParts.push(chronologicalStoryFilter(dupWhere));
       queryParams.push(...chronoClusterParams);
 
       const query = `
@@ -1230,37 +1261,7 @@ function executeGlobalArticleQuery(
     const pageWhereParts = ['cluster_rank = 1', ...cursorWhereParts];
     const query = `
       WITH ${diversityCte},
-      scored_articles AS (
-        SELECT id,
-               read,
-               hidden,
-               cleared_at,
-               rejected,
-               thumbs_down,
-               ${effectiveTimestampExpression('')} AS effective_ts,
-               ${diversifiedScoreExpression()} AS effective_score
-        FROM ranked_article_ids
-      ),
-      visible_scored AS (
-        SELECT s.id,
-               s.effective_score,
-               s.effective_ts,
-               COALESCE(NULLIF(canonical_story_url(a.url, a.external_url), ''), 'id:' || s.id) AS cluster_key
-        FROM scored_articles s
-        JOIN articles a ON a.id = s.id
-        WHERE ${visibleWhere}
-      ),
-      clustered AS (
-        SELECT id,
-               effective_score,
-               effective_ts,
-               cluster_key,
-               ROW_NUMBER() OVER (
-                 PARTITION BY cluster_key
-                 ORDER BY effective_score DESC, effective_ts DESC, id DESC
-               ) AS cluster_rank
-        FROM visible_scored
-      ),
+      ${buildRankedStoryClustersCte(visibleWhere)},
       page AS (
         SELECT id, effective_score, effective_ts, cluster_key
         FROM clustered

@@ -193,6 +193,10 @@ export function queryRankedFeedKeysetNeighbors(
   },
 ): ArticleNeighbors {
   const unreadClause = options.unreadOnly ? 'AND +a.read = 0' : '';
+  const candidateWhere = `a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0
+    AND a.cleared_at IS NULL AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?)
+    AND a.feed_id = target_row.feed_id AND a.id != target_row.id ${unreadClause}`;
+  const now = Date.now();
   let scoreExpr = options.scoreExpr;
   let targetScoreExpr = options.targetScoreExpr;
 
@@ -268,7 +272,7 @@ export function queryRankedFeedKeysetNeighbors(
         (
           SELECT a.id
           FROM articles a
-          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0 AND a.cleared_at IS NULL AND a.feed_id = target_row.feed_id AND a.id != target_row.id ${unreadClause}
+          WHERE ${candidateWhere}
             AND (${scoreExpr}, ${options.timestampExpr}, a.id)
               > (target_row.target_score, target_row.target_ts, target_row.id)
           ORDER BY ${scoreExpr} ASC, ${options.timestampExpr} ASC, a.id ASC
@@ -277,7 +281,7 @@ export function queryRankedFeedKeysetNeighbors(
         (
           SELECT a.id
           FROM articles a
-          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0 AND a.cleared_at IS NULL AND a.feed_id = target_row.feed_id AND a.id != target_row.id ${unreadClause}
+          WHERE ${candidateWhere}
             AND (${scoreExpr}, ${options.timestampExpr}, a.id)
               < (target_row.target_score, target_row.target_ts, target_row.id)
           ORDER BY ${scoreExpr} DESC, ${options.timestampExpr} DESC, a.id DESC
@@ -286,7 +290,7 @@ export function queryRankedFeedKeysetNeighbors(
       FROM target_row
     `,
     )
-    .get(options.articleId, options.feedId) as
+    .get(options.articleId, options.feedId, now, now) as
     | {
         read: number;
         hidden: number;
