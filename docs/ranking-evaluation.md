@@ -42,8 +42,8 @@ IDEA_FEEDBACK="$labels" IDEA_DATASET="$study/IDEA/dataset" IDEA_SPLIT="$split" \
 ```
 
 The output uses hashed identifiers and still groups actions by reader. Keep
-it private and delete it with the temporary study. Only the evaluator receives
-these labels, after scoring. The ranker still learns only from earlier opens.
+it private and delete it with the temporary study. By default these labels
+are for evaluation only and the ranker learns from earlier opens.
 
 - `interesting@5` measures nDCG for articles rated interesting **after** a
   recorded open. Use question 1 in the [codebook](https://github.com/Informfully/Datasets/blob/9a71a3e439daf3e0efc933b1927907235afa0575/IDEA/Codebook.pdf#page=7).
@@ -58,6 +58,36 @@ these labels, after scoring. The ranker still learns only from earlier opens.
 Count actions on new candidates during the same observation window as opens.
 Drop a label if withdrawn before the window ends. A withdrawal in a later window
 cannot alter a past outcome. Ignore actions withdrawn in the same second.
+
+### Testing earlier feedback and reading depth
+
+Keep the same split and candidates while varying the history available before each list.
+After preparing the feedback file, run the four histories separately.
+
+```bash
+for prior in opens progress feedback all; do
+  IDEA_HISTORY="$prior" IDEA_FEEDBACK="$labels" IDEA_DATASET="$study/IDEA/dataset" \
+    IDEA_SPLIT="$split" npx vitest run --silent=false --reporter=verbose \
+    src/lib/server/ranking-replay.test.ts
+done
+```
+
+- `opens` is the default. Every history uses the first eligible open per new story.
+- `progress` adds a checkpoint only when the cumulative scroll ratio was last updated
+  between that open and the end of its observation window. Never backdate later progress.
+- `feedback` adds earlier interest answers as likes or dislikes, favourites as likes
+  and bookmarks as saves. These mappings approximate the application controls.
+  Require a prior open for an interest answer. Use each active action type once.
+  Skip opposing active votes. A rejection suspends the open and save for training.
+- `all` combines progress and feedback. Both feedback modes require `IDEA_FEEDBACK`.
+
+Only actions on newly offered stories in earlier observation windows can train the next
+list. Rebuild the active training history in time order at each cutoff in the feedback
+modes. Exclude actions created at the cutoff and remove withdrawals through that time.
+This allows a withdrawn rejection to release earlier actions without changing past lists.
+The report compares the local rankers within the selected history. Comparing different
+history runs is an observational diagnostic. Current list outcomes always stay out of
+its ranking.
 
 ## What the replay measures
 
@@ -77,7 +107,7 @@ cannot alter a past outcome. Ignore actions withdrawn in the same second.
   whichever comes first. Unopened articles supply no negative feedback.
 - An engaged read requires at least half the article scrolled and 30 seconds to 30 minutes of
   recorded activity. Exclude cumulative engagement updated outside the observation window.
-  Engagement is an evaluation outcome only.
+  Duration and the composite engagement outcome are never used for training.
 - Report binary normalized discounted cumulative gain (nDCG) at the indicated cutoff for opens
   and engaged reads. A value of 1 puts all available positives first, up to the cutoff.
   Skip days with no qualifying positives for that metric. Average days within a reader,
@@ -140,8 +170,7 @@ preference entries.
   headings still qualify for a bonus. A changed number, different wording or
   updated lead can still earn it. This check neither hides nor merges articles.
 
-The study replay tests the open-only path. Explicit feedback, progress, reset,
-withdrawal, and score parity are covered by local database tests.
+Local database tests cover reset, withdrawals and score parity alongside the study replay.
 
 ## DeskDrop workplace reading
 
