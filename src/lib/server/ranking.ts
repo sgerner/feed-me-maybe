@@ -1053,7 +1053,7 @@ export function buildRankedStoryClustersCte(
     : `ROW_NUMBER() OVER (${feedOrder})`;
   // Reuse the same candidate snapshot in both windows.
   return `story_candidates AS MATERIALIZED (
-        SELECT a.id, a.feed_id, a.read, a.hidden, a.cleared_at, a.snoozed_until,
+        SELECT a.id, a.feed_id, a.read, a.saved, a.hidden, a.cleared_at, a.snoozed_until,
                COALESCE(a.rejected, 0) AS rejected, a.thumbs_down,
                ${options.partitionReadExpr ?? 'a.read'} AS rank_read,
                ${score} AS rank_score,

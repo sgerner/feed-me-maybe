@@ -2493,6 +2493,100 @@ describe('/api/offline/articles', () => {
     expect(Number.isFinite(openedHidden?.offline_rank_score)).toBe(true);
   });
 
+  it('reserves offline slots for unique stories and scores every saved or targeted copy at its leader', async () => {
+    const { db } = testDb;
+    const now = Date.now();
+    const a = insertTestFeed(db),
+      b = insertTestFeed(db),
+      c = insertTestFeed(db);
+    const story = 'https://example.org/group?edition=morning';
+    for (const [id, feedId, score, saved, externalUrl] of [
+      ['lead', a, 90, false, story],
+      ['alternate', b, 89, false, story + '&utm_source=rss'],
+      ['bookmark', c, 87, true, story + '#comments'],
+      ['independent', b, 85, false, ''],
+      ['another', c, 84, false, ''],
+    ] as const)
+      insertTestArticle(db, {
+        id,
+        feedId,
+        now,
+        heuristicScore: score,
+        externalUrl,
+        saved,
+      });
+    const limits = DEFAULT_OFFLINE_LIMITS as { articles: number };
+    const snapshot = async (limit: number) => {
+      const prev = limits.articles;
+      try {
+        limits.articles = limit;
+        const response = await GET({ locals: { sessionId: 'test' } } as never);
+        return (await response.json()) as {
+          articles: OfflineArticle[];
+          savedArticles: OfflineArticle[];
+        };
+      } finally {
+        limits.articles = prev;
+      }
+    };
+    const limited = await snapshot(3);
+    expect(limited.articles.map((a) => a.id)).toEqual([
+      'lead',
+      'independent',
+      'another',
+    ]);
+    const full = await snapshot(10);
+    expect(full.articles.map((a) => a.id)).toEqual([
+      'lead',
+      'independent',
+      'another',
+      'alternate',
+    ]);
+    const [lead, independent, another, alternate] = full.articles;
+    const [bookmark] = full.savedArticles;
+    expect(lead.offline_story_key).toBeTruthy();
+    expect(lead.offline_story_key).not.toContain('example.org');
+    expect(alternate.offline_story_key).toBe(lead.offline_story_key);
+    expect(bookmark.offline_story_key).toBe(lead.offline_story_key);
+    expect(independent.offline_story_key).not.toBe(lead.offline_story_key);
+    for (const item of [independent, another])
+      expect(item.offline_rank_score).toBe(item.offline_base_rank_score);
+    for (const copy of [alternate, bookmark]) {
+      expect(copy.offline_rank_score).toBe(lead.offline_rank_score);
+      expect(copy.offline_base_rank_score).toBeLessThan(
+        lead.offline_base_rank_score!,
+      );
+    }
+    expect((await snapshot(0)).savedArticles[0].offline_rank_score).toBeCloseTo(
+      lead.offline_rank_score!,
+      5,
+    );
+    const response = await POST({
+      locals: { sessionId: 'test' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ['alternate', 'independent', 'bookmark'] }),
+      }),
+    } as never);
+    const { articles } = (await response.json()) as {
+      articles: OfflineArticle[];
+    };
+    expect(articles).toHaveLength(3);
+    for (const item of [alternate, independent, bookmark]) {
+      const targeted = articles.find((a) => a.id === item.id)!;
+      expect(targeted.offline_story_key).toBe(item.offline_story_key);
+      expect(targeted.offline_rank_score).toBeCloseTo(
+        item.offline_rank_score!,
+        5,
+      );
+      expect(targeted.offline_base_rank_score).toBeCloseTo(
+        item.offline_base_rank_score!,
+        5,
+      );
+    }
+  });
+
   it('computes diversified offline_rank_score for saved unread articles and finite rankingScoreExpression on all GET and POST payloads', async () => {
     const { GET, POST } = await import('./+server');
     const db = testDb.db;
@@ -3506,9 +3600,9 @@ describe('/api/offline/articles', () => {
     try {
       const case2 = await runInstrumentedGet();
       expect(case2.cteSqls).toHaveLength(1);
-      expect(case2.cteSqls[0]).toContain(
-        'a.feed_id IN (SELECT value FROM json_each(?))',
-      );
+      const targetedPlan = case2.ctePlans.join('\n');
+      expect(targetedPlan).toContain('idx_articles_canonical_url');
+      expect(targetedPlan).toContain('idx_articles_feed_visible_rank');
       expect(case2.body.articles).toEqual([]);
       const c2Saved = new Map(
         case2.body.savedArticles.map((a) => [
