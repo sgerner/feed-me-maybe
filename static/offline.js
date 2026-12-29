@@ -11,7 +11,13 @@
   const THUMBS_DOWN = 'thumbs_down';
   const DATA_ACTION = 'data-action';
   const THUMBS_UP = 'thumbs_up';
-  const isFiniteNum = Number.isFinite;
+  /**
+   * @param {unknown} value
+   * @returns {value is number}
+   */
+  function isFiniteNum(value) {
+    return Number.isFinite(value);
+  }
 
   /** @typedef {import('../src/lib/offline/types.ts').CachedArticle} CachedArticle */
   /** @typedef {import('../src/lib/offline/types.ts').CachedDigest} CachedDigest */
@@ -9570,16 +9576,10 @@
    * @returns {number | null}
    */
   function effectivePublicationTimestamp(article) {
-    if (
-      typeof article.published_at === 'number' &&
-      isFiniteNum(article.published_at)
-    ) {
+    if (isFiniteNum(article.published_at)) {
       return article.published_at;
     }
-    if (
-      typeof article.fetched_at === 'number' &&
-      isFiniteNum(article.fetched_at)
-    ) {
+    if (isFiniteNum(article.fetched_at)) {
       return article.fetched_at;
     }
     return null;
@@ -9597,7 +9597,7 @@
       article.updatedAt,
       article.published_at,
     ]) {
-      if (typeof candidate === 'number' && isFiniteNum(candidate)) {
+      if (isFiniteNum(candidate)) {
         return candidate;
       }
     }
@@ -9610,37 +9610,24 @@
    * @returns {number}
    */
   function computeOfflinePersonalizedRankScore(article, nowMs) {
-    if (
-      typeof article.offline_rank_score === 'number' &&
-      isFiniteNum(article.offline_rank_score)
-    ) {
+    if (isFiniteNum(article.offline_rank_score)) {
       return article.offline_rank_score;
     }
-    if (
-      typeof article.rank_score === 'number' &&
-      isFiniteNum(article.rank_score)
-    ) {
+    if (isFiniteNum(article.rank_score)) {
       return article.rank_score;
     }
     const baseScore =
-      typeof article.combined_score === 'number' &&
-      isFiniteNum(article.combined_score) &&
-      article.combined_score !== 0
+      isFiniteNum(article.combined_score) && article.combined_score !== 0
         ? article.combined_score
-        : typeof article.heuristic_score === 'number' &&
-            isFiniteNum(article.heuristic_score)
+        : isFiniteNum(article.heuristic_score)
           ? article.heuristic_score
           : 0;
     // Mirror scoreWithFreshness in src/lib/publication-freshness.ts.
     const now = Math.floor(nowMs / 1000) * 1000;
     const published = article.published_at;
-    const dated =
-      typeof published === 'number' &&
-      isFiniteNum(published) &&
-      published <= now + 5 * 60_000;
+    const dated = isFiniteNum(published) && published <= now + 5 * 60_000;
     const timestamp = dated ? published : article.fetched_at;
-    if (typeof timestamp !== 'number' || !isFiniteNum(timestamp))
-      return baseScore;
+    if (!isFiniteNum(timestamp)) return baseScore;
     const days = Math.max(0, (now - timestamp) / 86_400_000);
     const bonus = !dated
       ? 0
@@ -9660,10 +9647,7 @@
    * @returns {number}
    */
   function computeOfflineSavedRankScore(article, nowMs) {
-    if (
-      typeof article.offline_base_rank_score === 'number' &&
-      isFiniteNum(article.offline_base_rank_score)
-    ) {
+    if (isFiniteNum(article.offline_base_rank_score)) {
       return article.offline_base_rank_score;
     }
     return computeOfflinePersonalizedRankScore(article, nowMs);
