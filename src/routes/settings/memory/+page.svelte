@@ -93,6 +93,9 @@
   let pending = $state(false);
   let pendingKey = $state<string | null>(null);
   let failed = $state(false);
+  let autoHideStrongDislikes = $derived(
+    pageData?.autoHideStrongDislikes ?? true,
+  );
   let preferences = $derived((pageData?.preferences ?? []) as PreferenceItem[]);
   let archivedPreferences = $derived(
     (pageData?.archivedPreferences ?? []) as ArchivedPreferenceItem[],
@@ -414,6 +417,39 @@
       await refreshAll();
     } catch {
       // Ignore outside SvelteKit client router context.
+    }
+  }
+
+  async function setAutoHideStrongDislikes(input: HTMLInputElement) {
+    if (pending) {
+      input.checked = autoHideStrongDislikes;
+      return;
+    }
+    const enabled = input.checked;
+    pending = true;
+    pendingKey = 'auto_hide_strong_dislikes';
+    msg = '';
+    failed = false;
+    try {
+      const response = await fetchWithCsrf('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: pendingKey, value: String(enabled) }),
+      });
+      if (!response.ok || !(await response.json()).success) {
+        throw new Error('Could not save automatic hiding.');
+      }
+      autoHideStrongDislikes = enabled;
+      msg = enabled
+        ? 'Automatic hiding for strong dislikes is on.'
+        : 'Automatic hiding for strong dislikes is off.';
+    } catch {
+      input.checked = autoHideStrongDislikes;
+      failed = true;
+      msg = 'Could not save automatic hiding. Please try again.';
+    } finally {
+      pending = false;
+      pendingKey = null;
     }
   }
 
@@ -852,6 +888,34 @@
   Learned preferences based on your interactions. Signal strength decays
   automatically with a 45-day half-life unless reinforced.
 </p>
+
+<div class="glass-card mt-5 px-4 py-3">
+  <label class="flex min-h-11 items-center gap-3 text-sm font-medium">
+    <input
+      id="auto-hide-strong-dislikes"
+      type="checkbox"
+      class="checkbox shrink-0"
+      checked={autoHideStrongDislikes}
+      aria-describedby="auto-hide-strong-dislikes-help"
+      aria-disabled={pending}
+      aria-busy={pendingKey === 'auto_hide_strong_dislikes'}
+      onclick={(event) => guardAriaDisabledClick(event, pending)}
+      onkeydown={(event) => guardAriaDisabledKeydown(event, pending)}
+      onchange={(event) => void setAutoHideStrongDislikes(event.currentTarget)}
+    />
+    Automatically hide articles that match strong learned dislikes
+  </label>
+  <p
+    id="auto-hide-strong-dislikes-help"
+    class="text-xs leading-5 text-[var(--fmm-ink-muted)]"
+  >
+    Turning this off only stops future automatic hides. Your preferences still
+    affect ranking, and your filter rules still apply.
+    <a class="underline" href="/recovery?reason=preference_model">
+      Review and restore previously hidden articles
+    </a>
+  </p>
+</div>
 
 {#if msg}
   <div
