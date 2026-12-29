@@ -291,6 +291,19 @@ describe('preference learning model', () => {
       ['Podcast: Audio archives', 'Video: Additional clips', '', 'podcast'],
       ['Review: Apple Watch', 'Podcast: A conversation', '', 'review'],
       ['Obituary: Ava', 'Video: A tribute', '', 'obituary'],
+      [
+        'Policy changes',
+        '',
+        'An opinion followed by a <b>guide</b>',
+        'tutorial',
+      ],
+      ['New project', '', 'Interview about version 23', 'release_note'],
+      ['Official statement', 'Announcement', 'Q&amp;A follows.', 'interview'],
+      ['Public plans', '', 'Analysis of new product launches', 'announcement'],
+      ['Staff report', '', 'An editorial with a deep dive', 'analysis'],
+      ['Weekend paper', '', '<p>A guest essay</p>', 'opinion'],
+      ['Other news', '', 'Analysist, previewing and changelogs', 'news'],
+      ['Podcast: Interview', '', 'In memoriam', 'obituary'],
     ];
     const ids = cases.map(([title, summary, content]) =>
       insertTestArticle(db, { feedId, title, summary, content }),
