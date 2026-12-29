@@ -1,19 +1,19 @@
-import { normalizeArticleTagLabel } from '../article-tags';
-import { normalizeCategory } from '../category';
+import { normalizeArticleTagLabel } from '../article-tags.ts';
+import { normalizeCategory } from '../category.ts';
 import {
   parseHistoryDateRange,
   parseHistorySort,
   resolveHistoryDateBounds,
   sanitizeHistoryDateInput,
-} from '../history-filters';
-import { extractInitialSubscribeUrl } from '../share-target';
+} from '../history-filters.ts';
+import { extractInitialSubscribeUrl } from '../share-target.ts';
 import type {
   CachedArticle,
   CachedLayoutFeedSummary,
   OfflineArticle,
   OfflineArticleSort,
   OfflineFeedFilter,
-} from './types';
+} from './types.ts';
 
 export interface OfflineDataEnvelopeOptions {
   scope?: string;
@@ -230,7 +230,7 @@ function buildOfflineReadingCheckpoint(
   };
 }
 
-const OFFLINE_CAPABLE_STATIC_PATHS = new Set([
+export const OFFLINE_CAPABLE_STATIC_PATHS = new Set([
   '/',
   '/saved',
   '/history',
