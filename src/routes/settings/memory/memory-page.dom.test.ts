@@ -315,6 +315,39 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
     expect(pinned.preferences?.map((item) => item.id)).toContain('p0');
     expect(pinned.preferences).toHaveLength(51);
 
+    const weakMatch = await loadAt('?active=active0');
+    expect(weakMatch.activeMatches).toBe(1);
+    expect(weakMatch.counts?.primary.positive).toBe(60);
+    expect(weakMatch.preferences?.map((item) => item.id)).toEqual(['p0']);
+    const broadMatch = await loadAt('?active=active&archived=gone0');
+    expect(broadMatch.activeMatches).toBe(60);
+    expect(broadMatch.preferences).toHaveLength(50);
+    expect(broadMatch.archivedMatches).toBe(1);
+    const noMatch = await loadAt('?active=not-a-preference');
+    expect(noMatch.activeMatches).toBe(0);
+    expect(noMatch.preferences).toHaveLength(0);
+
+    await unmount(mounted!);
+    mounted = null;
+    mounted = mount(MemoryPage, {
+      target: domEnv.container,
+      props: { data: weakMatch },
+    });
+    flushSync();
+    expect(normalizedText(domEnv.container)).toContain('Found 1 active match');
+    expect(domEnv.document.getElementById('delete-pref-p0')).not.toBeNull();
+    expect(domEnv.document.getElementById('delete-pref-p59')).toBeNull();
+    await unmount(mounted!);
+    mounted = mount(MemoryPage, {
+      target: domEnv.container,
+      props: { data: noMatch },
+    });
+    flushSync();
+    expect(normalizedText(domEnv.container)).toContain(
+      'No active preferences match “not-a-preference”.',
+    );
+    expect(normalizedText(domEnv.container)).toContain('Clear search');
+
     // The oldest archived entry is beyond the loaded page but still searchable.
     const found = await loadAt('?archived=GONE0');
     expect(found.archivedMatches).toBe(1);

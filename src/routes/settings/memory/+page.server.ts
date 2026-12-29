@@ -19,7 +19,11 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const db = getDb();
   const pinnedId = url?.searchParams.get('pref')?.trim();
   const archiveQuery = url?.searchParams.get('archived')?.trim() ?? '';
-  const { preferences, counts } = loadStrongestPreferences(db, { pinnedId });
+  const activeQuery = url?.searchParams.get('active')?.trim() ?? '';
+  const { preferences, counts, matches } = loadStrongestPreferences(db, {
+    pinnedId,
+    query: activeQuery,
+  });
   const archive = loadArchivedPreferences(db, {
     query: archiveQuery,
     pinnedId,
@@ -46,6 +50,8 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   return {
     preferences,
     counts,
+    activeQuery,
+    activeMatches: matches,
     archivedPreferences: archive.archivedPreferences,
     archivedTotal: archive.total,
     archivedMatches: archive.matches,

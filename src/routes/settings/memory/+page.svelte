@@ -105,16 +105,24 @@
       0) as number,
   );
   const serverArchiveQuery = $derived((pageData?.archiveQuery ?? '') as string);
+  const serverActiveQuery = $derived((pageData?.activeQuery ?? '') as string);
   const archivedMatches = $derived(
     (pageData?.archivedMatches ?? archivedTotal) as number,
   );
   let archiveSearchForm = $state<HTMLFormElement | null>(null);
+  let activeSearchForm = $state<HTMLFormElement | null>(null);
   let polarityFilter = $state<'all' | 'positive' | 'negative'>('all');
   let showPhrases = $state(false);
   let phraseLimit = $state(12);
   let archivedLimit = $state(12);
   let archiveSearchQuery = $state(
     untrack(() => (pageData?.archiveQuery ?? '') as string),
+  );
+  let activeSearchQuery = $state(
+    untrack(() => (pageData?.activeQuery ?? '') as string),
+  );
+  const activeMatches = $derived(
+    (pageData?.activeMatches ?? activeTotal) as number,
   );
   let confirmingDeleteId = $state<string | null>(null);
   let confirmingReset = $state(false);
@@ -198,6 +206,7 @@
   $effect(() => {
     if (pageData !== undefined) {
       trainingResetLocally = false;
+      activeSearchQuery = serverActiveQuery;
     }
   });
 
@@ -338,6 +347,17 @@
     if (serverArchiveQuery) archiveSearchForm?.requestSubmit();
     focusGuard.restore([
       () => findElementById('archived-preferences-search'),
+      () => findElementById('memory-preferences-heading'),
+    ]);
+  }
+
+  async function clearActiveSearch(trigger?: HTMLElement | null) {
+    const focusGuard = createFocusGuard(trigger);
+    activeSearchQuery = '';
+    await tick();
+    if (serverActiveQuery) activeSearchForm?.requestSubmit();
+    focusGuard.restore([
+      () => findElementById('active-preferences-search'),
       () => findElementById('memory-preferences-heading'),
     ]);
   }
@@ -870,6 +890,48 @@
     <p class="mt-1">Interact with articles to build your profile.</p>
   </div>
 {:else}
+  <form
+    bind:this={activeSearchForm}
+    method="GET"
+    class="mt-6"
+    data-sveltekit-keepfocus
+    data-sveltekit-noscroll
+    data-sveltekit-replacestate
+  >
+    <input type="hidden" name="archived" value={serverArchiveQuery} />
+    <label
+      for="active-preferences-search"
+      class="mb-1.5 block text-xs font-medium text-[var(--fmm-ink-muted)]"
+    >
+      Search all learned preferences
+    </label>
+    <input
+      id="active-preferences-search"
+      type="search"
+      name="active"
+      bind:value={activeSearchQuery}
+      placeholder="Search topics, phrases, explanations…"
+      class="input glass-input w-full text-xs"
+    />
+    {#if serverActiveQuery}
+      <p class="mt-2 text-xs text-[var(--fmm-ink-muted)]" role="status">
+        {#if activeMatches === 0}
+          No active preferences match “{serverActiveQuery}”.
+        {:else}
+          Found {activeMatches} active {activeMatches === 1
+            ? 'match'
+            : 'matches'}
+          across {activeTotal} learned {activeTotal === 1
+            ? 'preference'
+            : 'preferences'}.
+          {#if preferences.length < activeMatches}
+            Showing up to 50 strongest matches per category and polarity.
+          {/if}
+        {/if}
+      </p>
+    {/if}
+  </form>
+
   <div
     class="mt-6 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--fmm-rule)] pb-4"
   >
@@ -1114,21 +1176,35 @@
       in:fade={{ duration: 220 }}
     >
       <p class="font-medium" style="color: var(--fmm-ink);">
-        No {polarityFilter === 'positive' ? 'preferred' : 'avoided'} preferences match
-        this filter.
+        {#if serverActiveQuery && activeMatches === 0}
+          No active preferences match “{serverActiveQuery}”.
+        {:else}
+          No {polarityFilter === 'positive' ? 'preferred' : 'avoided'} preferences
+          match this filter.
+        {/if}
       </p>
-      <p class="mt-1 text-xs">
-        Switch back to view all {activeTotal} learned {activeTotal === 1
-          ? 'preference'
-          : 'preferences'}.
-      </p>
-      <button
-        type="button"
-        class="btn preset-tonal mt-4 px-3 py-1.5 text-xs font-semibold"
-        onclick={(event) => void resetPolarityFilter(event.currentTarget)}
-      >
-        Show all preferences
-      </button>
+      {#if serverActiveQuery}
+        <button
+          type="button"
+          class="btn preset-tonal mt-4 px-3 py-1.5 text-xs font-semibold"
+          onclick={(event) => void clearActiveSearch(event.currentTarget)}
+        >
+          Clear search
+        </button>
+      {:else}
+        <p class="mt-1 text-xs">
+          Switch back to view all {activeTotal} learned {activeTotal === 1
+            ? 'preference'
+            : 'preferences'}.
+        </p>
+        <button
+          type="button"
+          class="btn preset-tonal mt-4 px-3 py-1.5 text-xs font-semibold"
+          onclick={(event) => void resetPolarityFilter(event.currentTarget)}
+        >
+          Show all preferences
+        </button>
+      {/if}
     </div>
   {/if}
 
@@ -1139,8 +1215,13 @@
       </h3>
       {#if primaryTotal > primaryPreferences.length}
         <p class="mb-3 text-xs text-[var(--fmm-ink-muted)]">
-          Showing {primaryPreferences.length} of {primaryTotal} topics, authors, and
-          signals, strongest first.
+          {#if serverActiveQuery}
+            Showing {primaryPreferences.length} matching topics, authors, and signals,
+            strongest first.
+          {:else}
+            Showing {primaryPreferences.length} of {primaryTotal} topics, authors,
+            and signals, strongest first.
+          {/if}
         </p>
       {/if}
       <div class="space-y-3">
@@ -1162,16 +1243,22 @@
             id="phrase-preferences-heading"
             class="text-sm font-semibold text-[var(--fmm-ink)]"
           >
-            Learned Title Phrases ({phraseTotal})
+            {serverActiveQuery
+              ? `Matching Title Phrases (${phrasePreferences.length})`
+              : `Learned Title Phrases (${phraseTotal})`}
           </h3>
           <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
             Keyword combinations extracted from explicitly liked, saved, or
             disliked article titles.
           </p>
-          {#if phraseTotal > phrasePreferences.length}
+          {#if (serverActiveQuery ? activeMatches : phraseTotal) > phrasePreferences.length}
             <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
-              Showing {phrasePreferences.length} of {phraseTotal}, strongest
-              first.
+              {#if serverActiveQuery}
+                Showing {phrasePreferences.length} matching phrases.
+              {:else}
+                Showing {phrasePreferences.length} of {phraseTotal}, strongest
+                first.
+              {/if}
             </p>
           {/if}
         </div>
@@ -1407,6 +1494,7 @@
       data-sveltekit-noscroll
       data-sveltekit-replacestate
     >
+      <input type="hidden" name="active" value={serverActiveQuery} />
       <input
         id="archived-preferences-search"
         type="search"
