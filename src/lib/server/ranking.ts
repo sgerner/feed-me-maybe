@@ -1680,6 +1680,7 @@ export function queryGlobalArticleRankingByIds(
   articleIds: string[],
   sort: ArticleSort = 'ranked',
   clusterByCanonicalUrl = true,
+  referenceTimeMs = Date.now(),
 ): unknown[] {
   if (articleIds.length === 0) return [];
 
@@ -1697,7 +1698,7 @@ export function queryGlobalArticleRankingByIds(
 
   if (clusterByCanonicalUrl) {
     const query = `
-      WITH ${buildRequestedStoryScoresCte(whereClause, Date.now())}
+      WITH ${buildRequestedStoryScoresCte(whereClause, referenceTimeMs)}
       SELECT ${articleColumnsSql(db)}
       FROM requested_scores r
       JOIN articles a ON a.id = r.id
@@ -1707,7 +1708,7 @@ export function queryGlobalArticleRankingByIds(
     return db.prepare(query).all(JSON.stringify(articleIds), ...whereParams);
   }
   const query = `
-    WITH ${buildFeedDiversityCte(whereClause)}
+    WITH ${buildFeedDiversityCte(whereClause, { referenceTimeMs })}
     SELECT ${articleColumnsSql(db)}
     FROM ranked_article_ids p
     JOIN articles a ON a.id = p.id

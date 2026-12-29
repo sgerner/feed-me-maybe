@@ -624,22 +624,28 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       ).slice(0, 100)
     : [];
 
-  if (isArticleIdRequest && afterSnapshotAt === undefined) {
+  const readRequested = (ids: string[], at: number) => {
     const { whereClause, params } = buildGlobalStreamFilter({
       category,
       unreadOnly,
       feedId,
+      snapshotAt: at,
     });
+    return queryGlobalArticleRankingByIds(
+      db,
+      feedId ? `f.enabled = 1 AND (${whereClause})` : whereClause,
+      params,
+      ids,
+      sort,
+      !feedId,
+      at,
+    );
+  };
 
+  if (isArticleIdRequest && afterSnapshotAt === undefined) {
+    const at = decodedCursor?.snapshotAt ?? snapshotAt ?? Date.now();
     return Response.json({
-      articles: queryGlobalArticleRankingByIds(
-        db,
-        feedId ? `f.enabled = 1 AND (${whereClause})` : whereClause,
-        params,
-        cleanRequestedIds,
-        sort,
-        !feedId,
-      ),
+      articles: readRequested(cleanRequestedIds, at),
       nextCursor: null,
       ...statePayload,
     });
@@ -652,19 +658,8 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     const seen = new Set(baseArticles.map((article) => article.id));
     const missingIds = cleanRequestedIds.filter((id) => !seen.has(id));
     if (missingIds.length === 0) return baseArticles;
-    const { whereClause, params } = buildGlobalStreamFilter({
-      category,
-      unreadOnly,
-      feedId,
-    });
-    const extra = queryGlobalArticleRankingByIds(
-      db,
-      feedId ? `f.enabled = 1 AND (${whereClause})` : whereClause,
-      params,
-      missingIds,
-      sort,
-      !feedId,
-    ) as T[];
+    // Delta requests also refresh older stories against the live stream.
+    const extra = readRequested(missingIds, Date.now()) as T[];
     return extra.length > 0 ? [...baseArticles, ...extra] : baseArticles;
   };
 
