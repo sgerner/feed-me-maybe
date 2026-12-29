@@ -30,6 +30,7 @@ import {
 } from './preferences';
 import { refreshRankingAfterGlobalProfileMutation } from './ranking-freshness';
 import { applySettingsMutation } from './settings';
+import { withScoreHistorySuppressed } from './score-history';
 
 vi.mock('#lib/server/poller.ts', () => ({ wakePoller: vi.fn() }));
 
@@ -260,11 +261,20 @@ describe('reader-specific interest relative to subscription volume', () => {
     } finally {
       spy.mockRestore();
     }
-    const bodies = queries.filter((sql) =>
-      sql.includes('substr(a.content, 1, 8000)'),
+    // Cold preference memory still has an active reading-interest profile.
+    // Don't fetch body excerpts or prepare feature lookups for it.
+    expect(
+      queries.some((sql) => sql.includes('substr(a.content, 1, 8000)')),
+    ).toBe(false);
+    expect(queries.some((sql) => sql.includes('WHERE (type, label) IN'))).toBe(
+      false,
     );
-    expect(bodies.length).toBeGreaterThan(1);
-    for (const sql of bodies) {
+    const loads = queries.filter(
+      (sql) =>
+        sql.includes('AS effective_score') && sql.includes('FROM articles a'),
+    );
+    expect(loads.length).toBeGreaterThan(1);
+    for (const sql of loads) {
       expect(sql).toMatch(/WHERE a\.id IN \(\?/);
       expect(sql.split('?').length - 1).toBeLessThanOrEqual(400);
     }
@@ -289,6 +299,194 @@ describe('reader-specific interest relative to subscription volume', () => {
         )
         .get(),
     ).toEqual({ n: ids.length, marks: 1 });
+  });
+
+  it('writes each group of 400 before loading the next, sharing one profile and history watermark', () => {
+    const db = library.db;
+    for (const id of ['a', 'b', 'c']) log(id);
+    db.prepare(
+      `INSERT INTO user_preference_memory
+        (id,type,label,polarity,strength,raw_mass,evidence_count,last_reinforced,created_at)
+       VALUES ('tutorial','content_type','content_type:tutorial','positive',0.5,0.5,1,?,?)`,
+    ).run(now, now);
+    const ids = db.transaction(() =>
+      Array.from({ length: 801 }, (_, i) =>
+        insertTestArticle(db, {
+          feedId,
+          id: 'batch-' + i,
+          title: 'Telescope observations ' + i,
+          content: i % 2 ? 'Cloud formations' : 'A tutorial on mirror design',
+          read: i % 3 === 0,
+          saved: i % 7 === 0,
+          jevScore: i % 5 === 0 ? 0.7 : null,
+          now,
+        }),
+      ),
+    )();
+    const expected = calculateHeuristicScoresForArticles(ids, { db, now });
+    const prepare = db.prepare.bind(db);
+    const queries: string[] = [];
+    const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      queries.push(sql);
+      return prepare(sql);
+    }) as typeof db.prepare);
+    try {
+      updateHeuristicScores([...ids, ids[0], ''], { now, db });
+    } finally {
+      spy.mockRestore();
+    }
+    // A small set of preferences is resolved once, not looked up per batch.
+    expect(queries.some((sql) => sql.includes('WHERE (type, label) IN'))).toBe(
+      false,
+    );
+    const steps = queries.flatMap((sql) =>
+      sql.includes('substr(a.content, 1, 8000)')
+        ? ['load']
+        : sql.includes('WITH scores(')
+          ? ['write']
+          : [],
+    );
+    expect(steps).toEqual([
+      'load',
+      'write',
+      'write',
+      'load',
+      'write',
+      'write',
+      'load',
+      'write',
+    ]);
+    expect(
+      queries.filter((sql) => sql.includes('WITH recent AS MATERIALIZED')),
+    ).toHaveLength(1);
+    expect(
+      new Map(
+        db
+          .prepare(
+            "SELECT id, heuristic_score FROM articles WHERE id LIKE 'batch-%'",
+          )
+          .raw()
+          .all() as [string, number][],
+      ),
+    ).toEqual(expected);
+    expect(
+      db
+        .prepare(
+          'SELECT count(*) AS n, count(DISTINCT base_watermark) AS marks FROM article_score_history',
+        )
+        .get(),
+    ).toEqual({ n: 801, marks: 1 });
+
+    // The single trailing row also honors the no-op update guard.
+    db.exec(`CREATE TEMP TRIGGER reject_tail BEFORE UPDATE OF heuristic_score ON articles
+      WHEN NEW.id = 'batch-800' BEGIN SELECT RAISE(ABORT, 'unexpected tail update'); END`);
+    try {
+      updateHeuristicScores(ids, { db, now, skipUnchanged: true });
+      db.prepare(
+        "UPDATE articles SET saved=1-saved WHERE id IN ('batch-0','batch-800')",
+      ).run();
+      const before = db
+        .prepare("SELECT heuristic_score FROM articles WHERE id = 'batch-0'")
+        .pluck()
+        .get();
+      expect(() => updateHeuristicScores(ids, { db, now })).toThrow(
+        'unexpected tail update',
+      );
+      expect(
+        db
+          .prepare("SELECT heuristic_score FROM articles WHERE id = 'batch-0'")
+          .pluck()
+          .get(),
+      ).toBe(before);
+      expect(
+        db.prepare('SELECT count(*) FROM article_score_history').pluck().get(),
+      ).toBe(801);
+    } finally {
+      db.exec('DROP TRIGGER reject_tail');
+    }
+  });
+
+  it('keeps matches beyond a large profile and respects outer score suppression', () => {
+    const db = library.db;
+    db.prepare(
+      `
+      WITH RECURSIVE sequence(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM sequence WHERE i < 1100)
+      INSERT INTO user_preference_memory
+        (id,type,label,polarity,strength,raw_mass,evidence_count,last_reinforced,created_at)
+      SELECT 'p-' || i,'topic','topic:channel_' || i,'positive',0.8,0.8,1,?,? FROM sequence
+    `,
+    ).run(now, now);
+    const ids = db.transaction(() =>
+      Array.from({ length: 401 }, (_, i) =>
+        article('channel-' + i, 'A report', '', [
+          i === 400 ? 'Channel 1100' : 'Miscellaneous',
+        ]),
+      ),
+    )();
+    withScoreHistorySuppressed(() => updateHeuristicScores(ids, { db, now }));
+    const score = db
+      .prepare('SELECT heuristic_score FROM articles WHERE id=?')
+      .pluck();
+    expect(score.get(ids[0])).toBe(50);
+    expect(score.get(ids[400])).toBeGreaterThan(50);
+    expect(
+      db.prepare('SELECT count(*) FROM article_score_history').pluck().get(),
+    ).toBe(0);
+  });
+
+  it('still reads bodies for negative filters and flushes sparse matches exactly once', () => {
+    const db = library.db;
+    db.prepare(
+      `INSERT INTO user_preference_memory
+        (id,type,label,polarity,strength,raw_mass,evidence_count,evidence_mass,last_reinforced,created_at)
+       VALUES ('obit','negative_filter','negative_filter:obituary','negative',1,1,4,4,?,?)`,
+    ).run(now, now);
+    const ids = db.transaction(() =>
+      Array.from({ length: 805 }, (_, i) =>
+        insertTestArticle(db, {
+          id: 'story-' + i,
+          feedId,
+          title: 'Bulletin',
+          now,
+          content:
+            i % 2 === 0
+              ? 'An obituary appeared yesterday.'
+              : 'An ordinary story.',
+          saved: i === 0,
+          read: i === 402,
+        }),
+      ),
+    )();
+    const hidden = applyPreferenceModelToArticles([...ids, ids[2]], {
+      db,
+      now,
+      ignoreBodyContentIds: new Set([ids[800]]),
+    });
+    expect(hidden).toEqual(
+      new Set(
+        ids.filter((_, i) => i % 2 === 0 && i !== 0 && i !== 402 && i !== 800),
+      ),
+    );
+    expect(
+      db
+        .prepare(
+          "SELECT count(*) FROM user_interactions WHERE interaction_type='hide'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(400);
+    expect(
+      db
+        .prepare('SELECT heuristic_score FROM articles WHERE id=?')
+        .pluck()
+        .get(ids[800]),
+    ).toBe(50);
+    expect(
+      db
+        .prepare('SELECT heuristic_score FROM articles WHERE id=?')
+        .pluck()
+        .get(ids[804]),
+    ).toBe(30);
   });
 
   it('withholds the interest bonus from exact reprints but leaves new coverage eligible', () => {

@@ -349,51 +349,15 @@ function queryFeedStreamNeighbors(
 ): ArticleNeighbors {
   if (options.showHiddenContent) {
     const now = Date.now();
-    const unreadPredicate = options.unreadOnly ? 'AND a.read = 0' : '';
     const scoreExpr =
       options.sort === 'ranked' ? rankingOrderExpression('a', now) : '0.0';
-    const orderBy =
-      options.sort === 'oldest'
-        ? `effective_ts ASC, a.id ASC`
-        : options.sort === 'newest'
-          ? `effective_ts DESC, a.id DESC`
-          : `effective_score DESC, effective_ts DESC, a.id DESC`;
-
-    const liveRows = db
-      .prepare(
-        `
-        SELECT a.id,
-               ${effectiveTimestampExpression('a')} AS effective_ts,
-               ${scoreExpr} AS effective_score
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE a.feed_id = ?
-          AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?)
-          AND ${buildAutoHiddenWhereClause('a')}
-          ${unreadPredicate}
-        ORDER BY ${orderBy}
-      `,
-      )
-      .all(feedId, now) as Array<{
-      id: string;
-      effective_ts: number;
-      effective_score: number;
-    }>;
-
-    const liveIndex = liveRows.findIndex((row) => row.id === articleId);
-    if (liveIndex >= 0) {
-      return {
-        previous: liveIndex > 0 ? liveRows[liveIndex - 1]!.id : null,
-        next:
-          liveIndex + 1 < liveRows.length ? liveRows[liveIndex + 1]!.id : null,
-      };
-    }
-
+    const timestampExpr = effectiveTimestampExpression('a');
+    // An active preference hide also allows a restored or otherwise removed
+    // article to remain an ordering anchor, as in the original feed lookup.
     const target = db
       .prepare(
         `
-        SELECT a.id,
-               ${effectiveTimestampExpression('a')} AS effective_ts,
+        SELECT ${timestampExpr} AS effective_ts,
                ${scoreExpr} AS effective_score
         FROM articles a
         WHERE a.id = ?
@@ -410,44 +374,52 @@ function queryFeedStreamNeighbors(
       `,
       )
       .get(articleId, feedId) as
-      { id: string; effective_ts: number; effective_score: number } | undefined;
-    if (!target || liveRows.length === 0) {
+      { effective_ts: number; effective_score: number } | undefined;
+    if (!target) {
       return { previous: null, next: null };
     }
 
-    // Returns negative if `left` comes before `right` in the stream order.
-    const compareInStreamOrder = (
-      left: { id: string; effective_ts: number; effective_score: number },
-      right: { id: string; effective_ts: number; effective_score: number },
-    ): number => {
-      if (options.sort === 'ranked') {
-        if (left.effective_score !== right.effective_score) {
-          return right.effective_score - left.effective_score;
-        }
-        if (left.effective_ts !== right.effective_ts) {
-          return right.effective_ts - left.effective_ts;
-        }
-        return left.id < right.id ? 1 : left.id > right.id ? -1 : 0;
-      }
-      const dir = options.sort === 'oldest' ? 1 : -1;
-      if (left.effective_ts !== right.effective_ts) {
-        return dir * (left.effective_ts - right.effective_ts);
-      }
-      return dir * (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
-    };
-
-    let previous: string | null = null;
-    let next: string | null = null;
-    for (const row of liveRows) {
-      const cmp = compareInStreamOrder(row, target);
-      if (cmp < 0) {
-        previous = row.id;
-      } else if (cmp > 0) {
-        next = row.id;
-        break;
-      }
+    const whereClause = `a.feed_id = ?
+      AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?)
+      AND ${buildAutoHiddenWhereClause('a')}
+      ${options.unreadOnly ? 'AND a.read = 0' : ''}`;
+    if (options.sort !== 'ranked') {
+      return queryKeysetNeighbors(db, {
+        fromClause: 'articles a JOIN feeds f ON f.id = a.feed_id',
+        whereClause,
+        whereParams: [feedId, now],
+        sortExpr: timestampExpr,
+        targetSortValue: target.effective_ts,
+        articleId,
+        ascending: options.sort === 'oldest',
+      });
     }
-    return { previous, next };
+
+    // Evaluate the scoring expression and both interaction predicates once,
+    // then keep only the nearest result in each direction.
+    const result = db
+      .prepare(
+        `
+      WITH eligible AS MATERIALIZED (
+        SELECT a.id, ${scoreExpr} AS score, ${timestampExpr} AS stamp
+        FROM articles a JOIN feeds f ON f.id = a.feed_id
+        WHERE ${whereClause}
+      )
+      SELECT (
+        SELECT id FROM eligible WHERE (score, stamp, id) > (@score, @stamp, @id)
+        ORDER BY score, stamp, id LIMIT 1
+      ) AS previous, (
+        SELECT id FROM eligible WHERE (score, stamp, id) < (@score, @stamp, @id)
+        ORDER BY score DESC, stamp DESC, id DESC LIMIT 1
+      ) AS next
+    `,
+      )
+      .get(feedId, now, {
+        score: target.effective_score,
+        stamp: target.effective_ts,
+        id: articleId,
+      }) as ArticleNeighbors;
+    return result;
   }
 
   if (options.sort === 'newest' || options.sort === 'oldest') {

@@ -176,6 +176,41 @@ describe('Drizzle schema parity with runtime migrations', () => {
     }
   });
 
+  it('upgrades hidden feed lookups to seek in chronological order without sorting', async () => {
+    const handle = createTestDb('feed-me-maybe-hidden-order-');
+    const { db } = handle;
+    try {
+      const { runVersionedMigrations } = await import('./migrate');
+      const { buildAutoHiddenWhereClause } = await import('../feed/articles');
+      const { chronologicalOrderByClause, effectiveTimestampExpression } =
+        await import('../ranking');
+      db.exec(`DROP INDEX idx_articles_feed_hidden_order;
+        DELETE FROM schema_migrations WHERE version = 268`);
+      runVersionedMigrations();
+      runVersionedMigrations();
+
+      const now = Date.now();
+      const plan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN SELECT a.id FROM articles a
+           WHERE a.feed_id = ?
+             AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?)
+             AND ${buildAutoHiddenWhereClause('a')}
+             AND ${effectiveTimestampExpression('a')} <= ?
+           ORDER BY ${chronologicalOrderByClause('newest', 'a')}
+           LIMIT 1`,
+        )
+        .all('feed', now, now) as Array<{ detail: string }>;
+      const details = plan.map((row) => row.detail).join('\n');
+      expect(details).toContain(
+        'SEARCH a USING INDEX idx_articles_feed_hidden_order',
+      );
+      expect(details).not.toContain('TEMP B-TREE');
+    } finally {
+      handle.cleanup();
+    }
+  });
+
   it('indexes only active preference hides in existing libraries, including after undo and restore', async () => {
     const handle = createTestDb('feed-me-maybe-auto-hide-index-');
     const { db } = handle;
