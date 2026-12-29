@@ -113,7 +113,10 @@
   let archiveSearchForm = $state<HTMLFormElement | null>(null);
   let activeSearchForm = $state<HTMLFormElement | null>(null);
   let polarityFilter = $state<'all' | 'positive' | 'negative'>('all');
-  let showPhrases = $state(false);
+  // A new search opens matching phrases. Respect a manual collapse until the query changes.
+  let showPhrases = $derived<boolean | undefined>(
+    serverActiveQuery ? true : undefined,
+  );
   let phraseLimit = $state(12);
   let archivedLimit = $state(12);
   let archiveSearchQuery = $state(
@@ -284,7 +287,7 @@
   const archiveTruncated = $derived(archivedTotal > archivedPreferences.length);
 
   const phrasesExpanded = $derived(
-    showPhrases ||
+    showPhrases ??
       (primaryPreferences.length === 0 && phrasePreferences.length > 0),
   );
 

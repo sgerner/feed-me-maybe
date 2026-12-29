@@ -400,7 +400,17 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
     const text = normalizedText(domEnv.container);
     expect(text).toContain('Found 2 active matches');
     expect(text).toContain('Matching Title Phrases (1)');
-    expect.soft(text).not.toContain('Showing 1 matching phrases');
+    expect(text).not.toContain('Showing 1 matching phrases');
+    const phraseToggle = domEnv.document.querySelector<HTMLButtonElement>(
+      '[aria-labelledby="phrase-preferences-heading"] button[aria-expanded]',
+    )!;
+    expect(phraseToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      domEnv.document.getElementById('delete-pref-phrase-found'),
+    ).not.toBeNull();
+    phraseToggle.click();
+    await tick();
+    expect(phraseToggle.getAttribute('aria-expanded')).toBe('false');
 
     const input = domEnv.document.getElementById(
       'active-preferences-search',
@@ -415,6 +425,7 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
     flushSync();
     expect(normalizedText(domEnv.container)).toContain('Found 1 active match');
     expect(input.value).toBe('sky');
+    expect(phraseToggle.getAttribute('aria-expanded')).toBe('false');
     box.current = await loadSearch('moons');
     flushSync();
     expect(input.value).toBe('moons');
