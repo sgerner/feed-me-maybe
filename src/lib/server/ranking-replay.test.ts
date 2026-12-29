@@ -56,6 +56,7 @@ type Slate = {
   positions?: Map<string, number>;
   opened: Map<string, number>;
   engaged: Set<string>;
+  progress?: Map<string, { at: number; ratio: number }>;
 };
 
 function timestamp(value: string): number {
@@ -113,6 +114,7 @@ function makeSlates(
           candidates.map((a) => a.articleId).filter((id) => !promoted.has(id)),
         ),
         positions,
+        progress: new Map<string, { at: number; ratio: number }>(),
         opened: new Map<string, number>(),
         engaged: new Set<string>(),
       };
@@ -129,8 +131,17 @@ function makeSlates(
       slate.opened.set(event.articleId, Math.min(first, when));
       // Duration and max scroll are cumulative. A later session must not supply
       // an earlier day's outcome. Cap idle tabs and require some reading depth.
+      const at = timestamp(event.updatedAt);
+      if (at < when || at >= end) continue;
+      const ratio = event.maxScrolledContent;
       if (
-        timestamp(event.updatedAt) < end &&
+        Number.isFinite(ratio) &&
+        ratio >= 0 &&
+        ratio <= 1 &&
+        at >= (slate.progress.get(event.articleId)?.at ?? -Infinity)
+      )
+        slate.progress.set(event.articleId, { at, ratio });
+      if (
         event.duration >= 30_000 &&
         event.duration <= 1_800_000 &&
         event.maxScrolledContent >= 0.5
@@ -346,11 +357,63 @@ function summarizePairs(groups: Map<string, PairGroup>) {
   };
 }
 
+type History = 'opens' | 'progress' | 'feedback' | 'all';
+type Action = {
+  id: string;
+  type: 'open' | 'save' | 'thumbs_up' | 'thumbs_down';
+  at: number;
+};
+
+// Reconstruct the choices active just before scoring. A later withdrawal
+// must not change an earlier decision. Keep only one endorsement per type.
+function actionsAt(
+  opens: Map<string, number>,
+  earlier: Feedback[],
+  cutoff: number,
+): Action[] {
+  const explicit = new Map<string, Map<Action['type'], number>>();
+  for (const { id, kind, at, removedAt } of earlier) {
+    if (at >= cutoff || (removedAt !== null && removedAt <= cutoff)) continue;
+    if (
+      (kind === 'like' || kind === 'dislike') &&
+      (opens.get(id) ?? Infinity) >= at
+    )
+      continue;
+    const type =
+      kind === 'bookmark'
+        ? 'save'
+        : kind === 'dislike'
+          ? 'thumbs_down'
+          : 'thumbs_up';
+    const choices = explicit.get(id) ?? new Map<Action['type'], number>();
+    choices.set(type, Math.min(at, choices.get(type) ?? Infinity));
+    explicit.set(id, choices);
+  }
+  const events: Action[] = [];
+  for (const [id, choices] of explicit) {
+    if (choices.has('thumbs_down') && choices.has('thumbs_up')) {
+      choices.delete('thumbs_down');
+      choices.delete('thumbs_up');
+    }
+    if (choices.has('thumbs_down')) choices.delete('save');
+    for (const [type, at] of choices) events.push({ id, type, at });
+  }
+  for (const [id, at] of opens)
+    if (at < cutoff && !explicit.get(id)?.has('thumbs_down'))
+      events.push({ id, type: 'open', at });
+  return events.sort(
+    (a, b) =>
+      a.at - b.at || a.id.localeCompare(b.id) || a.type.localeCompare(b.type),
+  );
+}
+
 function replayReader(
   db: Database.Database,
   slates: Slate[],
   pairs?: { opens: Map<string, PairGroup>; engaged: Map<string, PairGroup> },
   decisions: Feedback[] = [],
+  history: History = 'opens',
+  score = replayScores,
 ) {
   if (!db.memory) throw new Error('Replay requires an in-memory database');
   const feed =
@@ -359,15 +422,33 @@ function replayReader(
   const add = db.prepare(`INSERT INTO articles(
       id, url, feed_id, title, summary, author, categories, published_at, fetched_at, created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  const opened =
+  const log =
     db.prepare(`INSERT INTO user_interactions(id, article_id, interaction_type, timestamp, metadata)
-    VALUES (?, ?, 'open', ?, ?)`);
+    VALUES (?, ?, ?, ?, ?)`);
+  const checkpoint = db.prepare(`UPDATE articles
+    SET reading_progress_ratio=?, reading_checkpoint_updated_at=? WHERE id=?`);
+  function learn({ id, type, at }: Action) {
+    vi.setSystemTime(at);
+    const { deltasByItem } = updatePreferenceMemoryFromInteractions([
+      { articleId: id, type },
+    ]);
+    log.run(
+      type + ':' + id,
+      id,
+      type,
+      at,
+      JSON.stringify({ preference_deltas: deltasByItem[0] }),
+    );
+  }
+  const useFeedback = history === 'feedback' || history === 'all';
+  const useProgress = history === 'progress' || history === 'all';
+  const earlier: Feedback[] = [];
+  const opens = new Map<string, number>();
   const seen = new Set<string>();
   const metrics: Observations = new Map();
   // Roll back even on failure. No reader shares a profile or candidate catalog.
   db.exec('SAVEPOINT reader');
   try {
-    let trained = false;
     for (const [index, slate] of slates.entries()) {
       const sourceIds = new Map<string, string>();
       const now = slate.time;
@@ -400,8 +481,18 @@ function replayReader(
           now,
         );
       }
-      if (trained && sourceIds.size >= 5) {
-        const ids = replayScores(db, [...sourceIds.keys()], now);
+      const end = Math.min(now + DAY, slates[index + 1]?.time ?? Infinity);
+      if (opens.size && sourceIds.size >= 5) {
+        if (useFeedback) {
+          // Rebuild only in the opt-in, in-memory experiment. This handles
+          // retractions and releases an open when a rejection is withdrawn.
+          db.exec(
+            'DELETE FROM user_interactions; DELETE FROM user_preference_memory;',
+          );
+          for (const action of actionsAt(opens, earlier, now)) learn(action);
+          vi.setSystemTime(now);
+        }
+        const ids = score(db, [...sourceIds.keys()], now);
         const original = ({ id }: { id: string }) => sourceIds.get(id)!;
         const orders = {
           newest: ids.newest.map(original),
@@ -410,7 +501,6 @@ function replayReader(
         };
         measure(slate, orders, metrics);
         if (decisions.length) {
-          const end = Math.min(now + DAY, slates[index + 1]?.time ?? Infinity);
           measureFeedback(slate, end, decisions, sourceIds, ids, metrics);
         }
         if (pairs) {
@@ -424,6 +514,12 @@ function replayReader(
         }
       }
       // Delay feedback until after ranking. Absence of an open is never a dislike.
+      if (useFeedback) {
+        for (const event of decisions) {
+          if (sourceIds.has(event.id) && event.at >= now && event.at < end)
+            earlier.push(event);
+        }
+      }
       const byOriginal = new Map(
         [...sourceIds].map(([id, original]) => [original, id]),
       );
@@ -432,21 +528,15 @@ function replayReader(
       )) {
         const id = byOriginal.get(original);
         if (!id) continue;
-        vi.setSystemTime(when);
-        const { deltasByItem } = updatePreferenceMemoryFromInteractions([
-          { articleId: id, type: 'open' },
-        ]);
-        opened.run(
-          id,
-          id,
-          when,
-          JSON.stringify({ preference_deltas: deltasByItem[0] }),
-        );
+        opens.set(id, when);
+        if (!useFeedback) learn({ id, type: 'open', at: when });
+        const progress = slate.progress?.get(original);
+        if (useProgress && progress && progress.at >= when && progress.at < end)
+          checkpoint.run(progress.ratio, progress.at, id);
         db.prepare('UPDATE articles SET read=1, read_at=? WHERE id=?').run(
           when,
           id,
         );
-        trained = true;
       }
     }
     return metrics;
@@ -593,6 +683,9 @@ it('deduplicates lists and keeps later feedback out of an earlier evaluation win
   expect(first.unpromoted).toEqual(new Set(['b', 'c']));
   expect([...first.opened.keys()]).toEqual(['b', 'c']);
   expect(first.engaged).toEqual(new Set(['c']));
+  expect(first.progress).toEqual(
+    new Map([['c', { at: timestamp('2023-10-01 10:02:00'), ratio: 0.8 }]]),
+  );
   expect(second.opened.size).toBe(0);
 });
 
@@ -642,6 +735,113 @@ it('distinguishes explicit reading interest from bookmarks, missing ratings and 
   expect(onlyPositive.has('ranked.marked@5')).toBe(false);
 });
 
+it('uses only known endorsements and releases the original open and bookmark after a rejection is withdrawn', () => {
+  const opens = new Map([
+    ['a', 2],
+    ['b', 1],
+  ]);
+  const labels: Feedback[] = [
+    { id: 'a', kind: 'bookmark', at: 1, removedAt: null },
+    { id: 'a', kind: 'dislike', at: 4, removedAt: 6 },
+    { id: 'a', kind: 'like', at: 2, removedAt: null },
+    { id: 'b', kind: 'like', at: 4, removedAt: null },
+    { id: 'b', kind: 'favourite', at: 5, removedAt: null },
+    { id: 'b', kind: 'bookmark', at: 3, removedAt: 4 },
+    { id: 'c', kind: 'like', at: 3, removedAt: null },
+  ];
+  expect(actionsAt(opens, labels, 4)).toEqual([
+    { id: 'a', type: 'save', at: 1 },
+    { id: 'b', type: 'open', at: 1 },
+    { id: 'a', type: 'open', at: 2 },
+  ]);
+  expect(actionsAt(opens, labels, 5)).toEqual([
+    { id: 'b', type: 'open', at: 1 },
+    { id: 'a', type: 'thumbs_down', at: 4 },
+    { id: 'b', type: 'thumbs_up', at: 4 },
+  ]);
+  const restored = actionsAt(opens, labels, 6);
+  expect(restored).toEqual([
+    ...actionsAt(opens, labels, 4),
+    { id: 'b', type: 'thumbs_up', at: 4 },
+  ]);
+  expect(actionsAt(opens, [...labels].reverse(), 6)).toEqual(restored);
+});
+
+it.each(['opens', 'progress', 'feedback', 'all'] as const)(
+  'replays %s history without using current outcomes or future scroll depth',
+  (history) => {
+    const first = timestamp('2023-10-01 06:00:00');
+    const days: Slate[] = ['a', 'b', 'c'].map((prefix, i) => {
+      const time = first + DAY * i;
+      return {
+        time,
+        candidates: Array.from({ length: 5 }, (_, j) => article(prefix + j)),
+        unpromoted: new Set(),
+        opened: new Map([[prefix + '0', time + 1000]]),
+        engaged: new Set(),
+        progress: new Map([
+          [prefix + '0', { at: time + (i === 0 ? 2000 : DAY), ratio: 0.9 }],
+        ]),
+      };
+    });
+    const key = (id: string) =>
+      createHash('sha256').update(id).digest('hex').slice(0, 32);
+    const labels: Feedback[] = [
+      {
+        id: key('a0'),
+        kind: 'like',
+        at: first + 2500,
+        removedAt: first + DAY + 1,
+      },
+      {
+        id: key('b0'),
+        kind: 'dislike',
+        at: first + DAY + 2000,
+        removedAt: null,
+      },
+      { id: key('c0'), kind: 'bookmark', at: first + 2 * DAY, removedAt: null },
+      { id: key('b2'), kind: 'bookmark', at: first + 1, removedAt: null },
+    ];
+    const feedback = history === 'feedback' || history === 'all';
+    const progress = history === 'progress' || history === 'all';
+    let calls = 0;
+    replayReader(getDb(), days, undefined, labels, history, (db, ids, now) => {
+      const earlier = db
+        .prepare(
+          'SELECT interaction_type FROM user_interactions ORDER BY timestamp',
+        )
+        .pluck()
+        .all();
+      expect(earlier).toEqual(
+        ++calls === 1
+          ? feedback
+            ? ['open', 'thumbs_up']
+            : ['open']
+          : ['open', feedback ? 'thumbs_down' : 'open'],
+      );
+      expect(
+        db
+          .prepare(
+            'SELECT id FROM articles WHERE reading_progress_ratio IS NOT NULL',
+          )
+          .pluck()
+          .all(),
+      ).toEqual(progress ? [key('a0')] : []);
+      expect(
+        db
+          .prepare('SELECT MAX(timestamp) FROM user_interactions')
+          .pluck()
+          .get(),
+      ).toBeLessThan(now);
+      return replayScores(db, ids, now);
+    });
+    expect(calls).toBe(2);
+    expect(
+      getDb().prepare('SELECT count(*) FROM user_interactions').pluck().get(),
+    ).toBe(0);
+  },
+);
+
 it('scores before learning, excludes repeats and isolates each reader in SQLite', () => {
   const first = timestamp('2023-10-01 06:00:00');
   const day = (prefix: string, time: number, open: string): Slate => ({
@@ -689,11 +889,28 @@ if (dataset) {
     const feedback = process.env.IDEA_FEEDBACK
       ? readFeedback(process.env.IDEA_FEEDBACK, split)
       : undefined;
-    const readers = Array.from(
-      readIdea(dataset, split, feedback),
-      ({ slates, decisions }) =>
-        replayReader(getDb(), slates, pairs, decisions),
-    );
+    const history = process.env.IDEA_HISTORY ?? 'opens';
+    if (
+      history !== 'opens' &&
+      history !== 'progress' &&
+      history !== 'feedback' &&
+      history !== 'all'
+    )
+      throw new Error('Use IDEA_HISTORY=opens, progress, feedback or all');
+    if ((history === 'feedback' || history === 'all') && !feedback)
+      throw new Error(
+        'IDEA_HISTORY with earlier ratings requires IDEA_FEEDBACK',
+      );
+    const readers: Observations[] = [];
+    for (const { slates, decisions } of readIdea(dataset, split, feedback)) {
+      readers.push(replayReader(getDb(), slates, pairs, decisions, history));
+      // Release prepared statements between readers in long study replays.
+      if (history === 'feedback' || history === 'all') {
+        closeDb();
+        initializeDatabase();
+      }
+    }
+    console.log('IDEA', split, history);
     const report = summarize(readers);
     expect(report.length).toBeGreaterThan(0);
     if (
