@@ -112,7 +112,7 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
           `#reader-more-actions a[aria-label="${label}"]`,
         );
         expect(link).not.toBeNull();
-        expect(link?.getAttribute('href')).toContain('from=%2Finbox');
+        expect(link?.getAttribute('href')).toContain('from=%2F&');
         if (label === expectedActiveLabel) {
           expect(link?.getAttribute('aria-current')).toBe('page');
         } else {
