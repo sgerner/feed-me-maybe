@@ -29,6 +29,13 @@ function ensureFeedRankIndex(db: Database): void {
     WHERE hidden = 0`);
 }
 
+function ensureFeedHiddenOrderIndex(db: Database): void {
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_articles_feed_hidden_order
+    ON articles(feed_id, COALESCE(published_at, fetched_at) DESC, id DESC)
+    WHERE hidden = 1 AND cleared_at IS NULL
+      AND COALESCE(rejected, 0) = 0 AND COALESCE(thumbs_down, 0) = 0`);
+}
+
 const initializedConnections = new WeakSet<Database>();
 
 type Migration = {
@@ -2789,6 +2796,11 @@ const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 268,
+    name: 'feed_hidden_order',
+    apply: ensureFeedHiddenOrderIndex,
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -3020,6 +3032,7 @@ export function initializeDatabase(): void {
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_visible_order ON articles(feed_id, COALESCE(published_at, fetched_at) DESC, id DESC) WHERE hidden = 0',
   ).run();
+  ensureFeedHiddenOrderIndex(db);
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_search_counts ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id) WHERE read = 0',
   ).run();

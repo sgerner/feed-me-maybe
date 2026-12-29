@@ -96,6 +96,111 @@ describe('stream-aware reader server neighbors', () => {
   );
 
   it.each(['ranked', 'newest', 'oldest'] as const)(
+    'orders restored hidden-feed anchors with SQLite text ordering for %s',
+    async (sort) => {
+      const { getFeedArticles } = await import('#lib/server/feed/articles.ts');
+      const { resolveStreamNeighbors } =
+        await import('#lib/server/reader-neighbors.ts');
+      const db = testDb.db;
+      const now = Date.now();
+      const feedId = insertTestFeed(db, { now });
+      const ids = ['\uE000', '\u{10000}'];
+      for (const id of ids) {
+        insertTestArticle(db, {
+          id,
+          feedId,
+          hidden: true,
+          heuristicScore: 50,
+          publishedAt: now,
+          fetchedAt: now,
+          now,
+        });
+        db.prepare(
+          `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+           VALUES (?, ?, 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+        ).run(`hide-${id}`, id, now);
+      }
+      const ordered = getFeedArticles({
+        feedId,
+        showHiddenContent: true,
+        sort,
+      }).articles.map((article) => article.id);
+      expect(ordered).toEqual(sort === 'oldest' ? ids : [...ids].reverse());
+      db.prepare('UPDATE articles SET hidden = 0 WHERE id = ?').run(ids[1]);
+      const neighbors = resolveStreamNeighbors(
+        db,
+        { id: ids[1], feed_id: feedId },
+        `/feeds/${feedId}?sort=${sort}&showHidden=1`,
+      ).neighbors;
+      expect(neighbors).toEqual(
+        sort === 'oldest'
+          ? { previous: ids[0], next: null }
+          : { previous: null, next: ids[0] },
+      );
+    },
+  );
+
+  it.each(['ranked', 'newest', 'oldest'] as const)(
+    'matches hidden feed membership and neighbors for %s',
+    async (sort) => {
+      const { getFeedArticles } = await import('#lib/server/feed/articles.ts');
+      const { resolveStreamNeighbors } =
+        await import('#lib/server/reader-neighbors.ts');
+      const db = testDb.db;
+      const now = Date.now();
+      const feedId = insertTestFeed(db, { now });
+      const ids = ['first', 'read', 'manual', 'rejected', 'cleared', 'last'];
+      for (const [i, id] of ids.entries()) {
+        insertTestArticle(db, {
+          id,
+          feedId,
+          hidden: true,
+          heuristicScore: 90 - i * 5,
+          publishedAt: now - i * 1000,
+          fetchedAt: now - i * 1000,
+          now,
+        });
+        db.prepare(
+          `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+           VALUES (?, ?, 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+        ).run(`hide-${id}`, id, now);
+      }
+      db.prepare("UPDATE articles SET read = 1 WHERE id = 'read'").run();
+      db.prepare(
+        "UPDATE articles SET rejected = 1 WHERE id = 'rejected'",
+      ).run();
+      db.prepare("UPDATE articles SET cleared_at = ? WHERE id = 'cleared'").run(
+        now,
+      );
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('manual-hide', 'manual', 'hide', ?, '{}')`,
+      ).run(now);
+      const ordered = getFeedArticles({
+        feedId,
+        sort,
+        unreadOnly: true,
+        showHiddenContent: true,
+      }).articles.map((article) => article.id);
+      expect(ordered).toEqual(
+        sort === 'oldest' ? ['last', 'first'] : ['first', 'last'],
+      );
+      for (const [index, id] of ordered.entries()) {
+        expect(
+          resolveStreamNeighbors(
+            db,
+            { id, feed_id: feedId },
+            `/feeds/${feedId}?sort=${sort}&unread=1&showHidden=1`,
+          ).neighbors,
+        ).toEqual({
+          previous: ordered[index - 1] ?? null,
+          next: ordered[index + 1] ?? null,
+        });
+      }
+    },
+  );
+
+  it.each(['ranked', 'newest', 'oldest'] as const)(
     'navigates only global %s story representatives, including after hide on open',
     async (sort) => {
       const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
