@@ -624,12 +624,15 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       ).slice(0, 100)
     : [];
 
-  const readRequested = (ids: string[], at: number) => {
+  const readRequested = (ids: string[]) => {
+    // Explicit ID requests refresh live items, including arrivals after the
+    // page snapshot. Freeze the clock for snoozes and freshness only.
+    const at = Date.now();
     const { whereClause, params } = buildGlobalStreamFilter({
       category,
       unreadOnly,
       feedId,
-      snapshotAt: at,
+      referenceTimeMs: at,
     });
     return queryGlobalArticleRankingByIds(
       db,
@@ -643,9 +646,8 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   };
 
   if (isArticleIdRequest && afterSnapshotAt === undefined) {
-    const at = decodedCursor?.snapshotAt ?? snapshotAt ?? Date.now();
     return Response.json({
-      articles: readRequested(cleanRequestedIds, at),
+      articles: readRequested(cleanRequestedIds),
       nextCursor: null,
       ...statePayload,
     });
@@ -658,8 +660,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     const seen = new Set(baseArticles.map((article) => article.id));
     const missingIds = cleanRequestedIds.filter((id) => !seen.has(id));
     if (missingIds.length === 0) return baseArticles;
-    // Delta requests also refresh older stories against the live stream.
-    const extra = readRequested(missingIds, Date.now()) as T[];
+    const extra = readRequested(missingIds) as T[];
     return extra.length > 0 ? [...baseArticles, ...extra] : baseArticles;
   };
 

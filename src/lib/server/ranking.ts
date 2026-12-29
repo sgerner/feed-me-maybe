@@ -781,6 +781,7 @@ type GlobalStreamFilterOptions = {
   includeArticleId?: string;
   anchorVisibility?: boolean;
   feedId?: string | null;
+  referenceTimeMs?: number;
   snapshotAt?: number;
   afterSnapshotAt?: number;
   excludeIds?: readonly string[];
@@ -797,7 +798,8 @@ export function buildGlobalStreamFilter(
   const f = options.feedAlias ?? 'f';
 
   const category = normalizeCategory(options.category);
-  const effectiveNow = options.snapshotAt ?? Date.now();
+  const effectiveNow =
+    options.snapshotAt ?? options.referenceTimeMs ?? Date.now();
   if (!options.feedId) {
     parts.push(`${f}.enabled = 1`);
     if (!category) {

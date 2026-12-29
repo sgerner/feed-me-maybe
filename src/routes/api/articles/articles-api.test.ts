@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { getDb } from '#lib/server/db/index.ts';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { encodeArticleCursor } from '#lib/server/ranking.ts';
@@ -135,7 +143,7 @@ describe('GET /api/articles delta reconciliation and stateIds sync', () => {
   }
 
   it.each(['', '&feedId=feed-1'])(
-    'uses the same freshness boundary for requested IDs and the snapshot page %s',
+    'uses the live freshness boundary for requested IDs even with an older page snapshot %s',
     async (scope) => {
       const at = Date.now() - 3_600_000;
       const db = getDb();
@@ -150,16 +158,23 @@ describe('GET /api/articles delta reconciliation and stateIds sync', () => {
         const page = await (await callGet(params)).json();
         return page.articles.map((a: { id: string }) => a.id);
       };
-      expect(await ids(query)).toEqual(['post-1', 'post-2']);
-      expect(await ids(query + requested)).toEqual(['post-1', 'post-2']);
-      expect(await ids('?sort=ranked' + scope + requested)).toEqual([
-        'post-2',
-        'post-1',
-      ]);
-      db.prepare("UPDATE articles SET fetched_at=? WHERE id='post-2'").run(
-        at + 1,
-      );
-      expect(await ids(query + requested)).toEqual(['post-1']);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(at);
+      try {
+        expect(await ids(query)).toEqual(['post-1', 'post-2']);
+        expect(await ids(query + requested)).toEqual(['post-1', 'post-2']);
+        db.prepare("UPDATE articles SET fetched_at=? WHERE id='post-2'").run(
+          at + 1,
+        );
+        clock.mockReturnValue(at + 3_600_000);
+        expect(await ids(query)).toEqual(['post-1']);
+        expect(await ids(query + requested)).toEqual(['post-2', 'post-1']);
+        db.prepare("UPDATE articles SET snoozed_until=? WHERE id='post-1'").run(
+          at + 7_200_000,
+        );
+        expect(await ids(query + requested)).toEqual(['post-2']);
+      } finally {
+        clock.mockRestore();
+      }
     },
   );
 
