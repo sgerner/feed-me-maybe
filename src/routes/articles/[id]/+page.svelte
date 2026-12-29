@@ -509,7 +509,7 @@
   const article = $derived(offlineHydratedArticle ?? pageData.article);
   const authorSearchHref = $derived(buildAuthorSearchHref(article.author));
   const siblingCoverage = $derived<ReaderSiblingCoverage[]>(
-    offlineHydratedArticle !== null || !Array.isArray(pageData.siblingCoverage)
+    isOfflineReader || !Array.isArray(pageData.siblingCoverage)
       ? []
       : pageData.siblingCoverage,
   );
@@ -10698,6 +10698,7 @@
                   <div class="flex min-w-0 flex-1 items-center gap-2">
                     <a
                       href={siblingHref}
+                      data-sveltekit-preload-data="off"
                       data-sibling-article-link={sibling.id}
                       class="inline-flex min-w-0 items-center gap-1.5 font-medium underline-offset-2 transition-colors hover:text-[var(--fmm-accent)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
                       style="color: var(--fmm-ink);"
