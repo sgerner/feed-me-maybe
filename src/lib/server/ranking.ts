@@ -1037,7 +1037,8 @@ export function buildRankedStoryClustersCte(
     scoreWatermark?: number;
     windowOrderPrefix?: string;
     visibleWhere?: string;
-    excludeAnchorCopies?: boolean;
+    unlistedAnchor?: boolean;
+    preferReadLeader?: boolean;
   } = {},
 ): string {
   const score = rankingScoreExpression(
@@ -1045,6 +1046,15 @@ export function buildRankedStoryClustersCte(
     options.referenceTimeMs,
     options.scoreWatermark,
   );
+  const prefix = options.windowOrderPrefix ?? '';
+  const feedOrder = `PARTITION BY a.feed_id, a.rank_read
+    ORDER BY ${prefix}a.rank_score DESC, a.effective_ts DESC, a.id DESC`;
+  // A hidden reader anchor still participates in choosing the story's
+  // leader. Give it a position without charging its feed another slot.
+  const feedRank = options.unlistedAnchor
+    ? `1 + COUNT(*) FILTER (WHERE a.id != ?) OVER (
+         ${feedOrder} ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)`
+    : `ROW_NUMBER() OVER (${feedOrder})`;
   // Materialize the normalized URL once per candidate before the two windows.
   return `story_candidates AS MATERIALIZED (
         SELECT a.id, a.feed_id, a.read, a.hidden, a.cleared_at, a.snoozed_until,
@@ -1058,20 +1068,16 @@ export function buildRankedStoryClustersCte(
         WHERE ${whereClause}
       ),
       clustered AS (
-        SELECT s.*, (${options.visibleWhere ?? '1'}) AS visible,
+        SELECT a.*, (${options.visibleWhere ?? '1'}) AS visible,
                ROW_NUMBER() OVER (
                  PARTITION BY cluster_key
-                 ORDER BY rank_score DESC, effective_ts DESC, id DESC
+                 ORDER BY ${options.preferReadLeader ? prefix : ''}rank_score DESC, effective_ts DESC, id DESC
                ) AS cluster_rank
-        FROM story_candidates s
-        ${options.excludeAnchorCopies ? 'WHERE s.id = ? OR s.cluster_key != ?' : ''}
+        FROM story_candidates a
       ),
       ranked_article_ids AS (
         SELECT a.id, a.feed_id, a.rank_read, a.rank_score, a.effective_ts, a.cluster_key, a.visible,
-               ROW_NUMBER() OVER (
-                 PARTITION BY a.feed_id, a.rank_read
-                 ORDER BY ${options.windowOrderPrefix ?? ''}a.rank_score DESC, a.effective_ts DESC, a.id DESC
-               ) AS feed_rank
+               ${feedRank} AS feed_rank
         FROM clustered a
         WHERE a.cluster_rank = 1
       ),
@@ -1330,7 +1336,8 @@ function executeGlobalArticleQuery(
       referenceTimeMs,
       scoreWatermark,
       windowOrderPrefix,
-      visibleWhere: visibilityWhere('s.').join(' AND '),
+      preferReadLeader: decodedCursor?.shId === undefined,
+      visibleWhere: visibilityWhere('a.').join(' AND '),
     });
     const query = `
       WITH ${storyCte},
@@ -1642,11 +1649,14 @@ export function queryGlobalArticleRankingByIds(
     // those rows at the position of the story they belong to in the stream.
     // Lower-scoring rows cannot lead any requested story or precede one
     // in its feed. Skip normalizing their URLs, especially for new arrivals.
-    const cutoff = `(SELECT MIN(${rankingScoreExpression('requested')})
-                     FROM articles requested WHERE requested.id IN (${idPlaceholders}))`;
-    const contenders = `(${whereClause}) AND ${rankingScoreExpression('a')} >= ${cutoff}`;
+    const referenceTimeMs = Date.now();
+    const score = rankingScoreExpression('a', referenceTimeMs);
+    const cutoff = `(SELECT MIN(${score})
+                     FROM articles a JOIN feeds f ON f.id = a.feed_id
+                     WHERE (${whereClause}) AND a.id IN (${idPlaceholders}))`;
+    const contenders = `(${whereClause}) AND ${score} >= ${cutoff}`;
     const query = `
-      WITH ${buildRankedStoryClustersCte(contenders)}
+      WITH ${buildRankedStoryClustersCte(contenders, { referenceTimeMs })}
       SELECT ${articleColumnsSql(db)}
       FROM clustered c
       JOIN ranked_stories p ON p.cluster_key = c.cluster_key
@@ -1655,7 +1665,9 @@ export function queryGlobalArticleRankingByIds(
       WHERE c.id IN (${idPlaceholders})
       ORDER BY p.effective_score DESC, p.effective_ts DESC, p.id DESC, c.cluster_rank
     `;
-    return db.prepare(query).all(...whereParams, ...articleIds, ...articleIds);
+    return db
+      .prepare(query)
+      .all(...whereParams, ...whereParams, ...articleIds, ...articleIds);
   }
   const query = `
     WITH ${buildFeedDiversityCte(whereClause)}

@@ -206,6 +206,91 @@ describe('ranking recency boost for undated articles', () => {
     }
   });
 
+  it.each([true, false])(
+    'navigates from a secondary copy at the listed story position with hide-on-open %s',
+    async (hide) => {
+      const db = seedSyndicatedNews();
+      const { resolveStreamNeighbors } = await import('./reader-neighbors');
+      const { applyArticleState } = await import('./article-state');
+      db.prepare(
+        "UPDATE articles SET heuristic_score = 65 WHERE id = 'syndicated'",
+      ).run();
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', ?, ?)",
+      ).run(String(hide), Date.now());
+      const neighbors = () =>
+        resolveStreamNeighbors(
+          db,
+          { id: 'syndicated', feed_id: 'wire' },
+          '/?sort=ranked',
+        ).neighbors;
+      const initial = neighbors();
+      applyArticleState({ action: 'open', articleIds: ['syndicated'] });
+      const after = neighbors();
+      expect([initial, after]).toEqual([
+        { previous: null, next: 'exclusive' },
+        { previous: null, next: 'exclusive' },
+      ]);
+    },
+  );
+
+  it('does not repeat a read leader on an unread continuation with a legacy score cursor', async () => {
+    const db = seedSyndicatedNews();
+    const { queryGlobalArticlePage, decodeArticleCursor } =
+      await import('./ranking');
+    const { applyArticleState } = await import('./article-state');
+    const first = queryGlobalArticlePage<{ id: string }>(db, {
+      limit: 1,
+      unreadOnly: true,
+    });
+    const cursor = decodeArticleCursor(first.nextCursor!, 'ranked');
+    delete cursor.shId;
+    applyArticleState({ action: 'read', articleIds: ['original'] });
+    db.prepare(
+      "UPDATE articles SET heuristic_score = 40, combined_score = 0 WHERE id = 'original'",
+    ).run();
+    const next = queryGlobalArticlePage<{ id: string }>(db, {
+      limit: 10,
+      unreadOnly: true,
+      cursor,
+    });
+    // The legacy cursor has no score history, so later feedback can still
+    // reorder the rest of the list.
+    expect(next.articles.map((a) => a.id).sort()).toEqual([
+      'exclusive',
+      'follow-up',
+      'other',
+    ]);
+  });
+
+  it('keeps ineligible targeted IDs out of canonical scoring work', async () => {
+    const db = seedSyndicatedNews();
+    const { queryGlobalArticleRankingByIds, buildGlobalStreamFilter } =
+      await import('./ranking');
+    const { resolveCanonicalStoryUrl } = await import('./source-url');
+    const { registerDbFunctions } = await import('./db');
+    const outside = insertTestFeed(db, { category: 'Private' });
+    db.prepare("UPDATE feeds SET category = 'Tech' WHERE id != ?").run(outside);
+    insertTestArticle(db, { feedId: outside, id: 'low', heuristicScore: 1 });
+    const filter = buildGlobalStreamFilter({ category: 'Tech' });
+    const canonical = vi.fn((url: string, externalUrl: string) =>
+      resolveCanonicalStoryUrl({ url, external_url: externalUrl }),
+    );
+    db.function('canonical_story_url', { deterministic: true }, canonical);
+    try {
+      const rows = queryGlobalArticleRankingByIds(
+        db,
+        filter.whereClause,
+        filter.params,
+        ['original', 'syndicated', 'low'],
+      ) as { id: string }[];
+      expect(rows.map((row) => row.id)).toEqual(['original', 'syndicated']);
+      expect(canonical).toHaveBeenCalledTimes(2);
+    } finally {
+      registerDbFunctions(db);
+    }
+  });
+
   it('filters newly snoozed alternate links out of a retained story', async () => {
     const db = seedSyndicatedNews();
     const { queryGlobalArticlePage } = await import('./ranking');
