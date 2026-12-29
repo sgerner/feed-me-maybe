@@ -770,6 +770,11 @@ def temporal_profile(
     neg_articles: dict[str, str] = {}
     thumbs_up_articles: set[str] = set()
     seen_opens: set[str] = set()
+    # interaction_features has already applied the cutoff, undo and reset fences. Today's
+    # preference_suppressed marker can reflect a decision that happened after this snapshot.
+    rejected = {
+        str(row["article_id"]) for row in events if row["interaction_type"] == "thumbs_down"
+    }
     used_events = 0
 
     for event in events:
@@ -778,6 +783,8 @@ def temporal_profile(
         interaction_type = str(event["interaction_type"])
         timestamp = int(event["timestamp"])
         article_id = str(event["article_id"])
+        if article_id in rejected and interaction_type in ("save", "open", "read", "hide"):
+            continue
         feed_id = str(event["feed_id"])
         names[feed_id] = event["source"]
         if interaction_type in ("open", "read", "thumbs_up", "boost", "save"):

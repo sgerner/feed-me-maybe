@@ -5,6 +5,10 @@ import { isValidArticleSnoozeTimestamp } from '#lib/article-snooze.ts';
 import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
+import {
+  batchUpdateInteractionMetadata,
+  reconcileRejectionTraining,
+} from '#lib/server/interaction-training.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -326,7 +330,6 @@ function batchMarkInteractionsUndone(
   now: number,
 ): void {
   if (!items.length) return;
-  const db = getDb();
   const updates = items.map((item) => ({
     id: item.id,
     metadata: JSON.stringify({
@@ -335,20 +338,7 @@ function batchMarkInteractionsUndone(
       undo_operation_id: undoOperationId,
     }),
   }));
-  for (let offset = 0; offset < updates.length; offset += 300) {
-    const chunk = updates.slice(offset, offset + 300);
-    const valuesSql = chunk.map(() => '(?, ?)').join(', ');
-    const params = chunk.flatMap((item) => [item.id, item.metadata]);
-    db.prepare(
-      `WITH undone(id, metadata) AS (
-         VALUES ${valuesSql}
-       )
-       UPDATE user_interactions
-       SET metadata = undone.metadata
-       FROM undone
-       WHERE user_interactions.id = undone.id`,
-    ).run(...params);
-  }
+  batchUpdateInteractionMetadata(updates);
 }
 
 function reverseSupersededInteractionsBatch(
@@ -515,7 +505,9 @@ function reverseSupersededInteractionsBatch(
       parseInteractionMetadata(event.metadata),
     );
     const deltaEvents = eventsToReverse.map((event, index) => ({
-      deltas: parsedMetadataByEvent[index].preference_deltas,
+      deltas: parsedMetadataByEvent[index].preference_suppressed
+        ? undefined
+        : parsedMetadataByEvent[index].preference_deltas,
       timestamp: Number(event.timestamp),
     }));
     for (const key of reversePreferenceMemoryDeltasBatch(deltaEvents)) {
@@ -529,6 +521,12 @@ function reverseSupersededInteractionsBatch(
       undoOperationId,
       now,
     );
+    const withdrawn = eventsToReverse
+      .filter((event) => event.interaction_type === 'thumbs_down')
+      .map((event) => event.article_id);
+    for (const key of reconcileRejectionTraining(withdrawn)) {
+      reversedFeatures.add(key);
+    }
   }
 
   return { undoneOperations, reversedFeatures };
@@ -2333,7 +2331,9 @@ function markOperationInteractionsUndoneBatch(
   );
   const reversedKeys = reversePreferenceMemoryDeltasBatch(
     matchedEvents.map((event, index) => ({
-      deltas: parsedMetadataByEvent[index].preference_deltas,
+      deltas: parsedMetadataByEvent[index].preference_suppressed
+        ? undefined
+        : parsedMetadataByEvent[index].preference_deltas,
       timestamp: Number(event.timestamp),
     })),
   );
@@ -2425,6 +2425,7 @@ function restoreInteractionsUndoneByBatch(
       (Boolean(metadata.training_reset_at) && !hasActiveDeltas);
     if (
       !isNonEvidenceMarker &&
+      !metadata.preference_suppressed &&
       reversibleTypes.has(row.interaction_type as InteractionType)
     ) {
       learnableIndices.push(index);
@@ -2466,20 +2467,7 @@ function restoreInteractionsUndoneByBatch(
     };
   });
 
-  for (let offset = 0; offset < metadataUpdates.length; offset += 300) {
-    const chunk = metadataUpdates.slice(offset, offset + 300);
-    const valuesSql = chunk.map(() => '(?, ?)').join(', ');
-    const params = chunk.flatMap((item) => [item.id, item.metadata]);
-    db.prepare(
-      `WITH restored(id, metadata) AS (
-         VALUES ${valuesSql}
-       )
-       UPDATE user_interactions
-       SET metadata = restored.metadata
-       FROM restored
-       WHERE user_interactions.id = restored.id`,
-    ).run(...params);
-  }
+  batchUpdateInteractionMetadata(metadataUpdates);
 
   return changedFeatureKeys;
 }
@@ -2564,6 +2552,7 @@ export function undoArticleState(
       const historyIdsToMarkUndone: string[] = [];
       const pendingArticleRestores: ArticleStateUpdateRow[] = [];
       const operationsByArticle = new Map<string, string>();
+      const rejectionChanges: string[] = [];
       const autoHideArticlesToClear: string[] = [];
       const unreadRestoredArticleIds: string[] = [];
       const reversedFeatures = new Set<string>();
@@ -2803,6 +2792,8 @@ export function undoArticleState(
         ) {
           hasExplicitUndoChange = true;
         }
+        if (before.rejected !== after.rejected)
+          rejectionChanges.push(row.article_id);
         operationsByArticle.set(row.article_id, row.operation_id);
         restored.push(row.article_id);
         changedRestored.push(row.article_id);
@@ -2864,6 +2855,10 @@ export function undoArticleState(
         now,
       );
       for (const key of restoreInteractionsUndoneByBatch(operationsByArticle)) {
+        reversedFeatures.add(key);
+      }
+
+      for (const key of reconcileRejectionTraining(rejectionChanges)) {
         reversedFeatures.add(key);
       }
 
