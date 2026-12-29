@@ -9631,22 +9631,27 @@
             isFiniteNum(article.heuristic_score)
           ? article.heuristic_score
           : 0;
-    const pubTs = effectivePublicationTimestamp(article);
-    if (pubTs === null) {
+    // Mirror scoreWithFreshness in src/lib/publication-freshness.ts.
+    const now = Math.floor(nowMs / 1000) * 1000;
+    const published = article.published_at;
+    const dated =
+      typeof published === 'number' &&
+      isFiniteNum(published) &&
+      published <= now + 5 * 60_000;
+    const timestamp = dated ? published : article.fetched_at;
+    if (typeof timestamp !== 'number' || !isFiniteNum(timestamp))
       return baseScore;
-    }
-    const ageMs = nowMs - pubTs;
-    const recentBoost =
-      ageMs <= 86_400_000
+    const days = Math.max(0, (now - timestamp) / 86_400_000);
+    const bonus = !dated
+      ? 0
+      : days <= 1
         ? 8
-        : ageMs <= 3 * 86_400_000
+        : days <= 3
           ? 4
-          : ageMs <= 7 * 86_400_000
+          : days <= 7
             ? 2
             : 0;
-    const ageDays = Math.max(0, ageMs / 86_400_000);
-    const decay = Math.min(10, ageDays / 45);
-    return baseScore + recentBoost - decay;
+    return baseScore + bonus - Math.min(10, days / 45);
   }
 
   /**
