@@ -36,7 +36,9 @@ import {
 import {
   buildFeedDiversityCte,
   buildGlobalStreamFilter,
-  diversifiedScoreExpression,
+  buildRankedStoryClustersCte,
+  chronologicalStoryFilter,
+  storyClusterKey,
   effectiveTimestampExpression,
   parseArticleSort,
   parseSavedArticleSort,
@@ -53,7 +55,6 @@ import {
   type ParsedSearchQuery,
 } from '#lib/server/search.ts';
 import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
-import { canonicalUrlBucketSqlExpression } from '#lib/server/source-url.ts';
 
 export type { ArticleNeighbors };
 
@@ -205,10 +206,6 @@ function singleFeedNeighbors(
   });
 }
 
-function storyClusterKey(alias: string): string {
-  return `COALESCE(NULLIF(canonical_story_url(${alias}.url, ${alias}.external_url), ''), 'id:' || ${alias}.id)`;
-}
-
 function queryGlobalStreamNeighbors(
   db: Database.Database,
   articleId: string,
@@ -277,14 +274,7 @@ function queryGlobalStreamNeighbors(
       fromClause: 'articles a CROSS JOIN feeds f ON f.id = a.feed_id',
       whereClause: `${whereClause}
         AND ${storyClusterKey('a')} != ?
-        AND NOT EXISTS (
-          SELECT 1 FROM articles dup JOIN feeds df ON df.id = dup.feed_id
-          WHERE ${canonicalUrlBucketSqlExpression('dup')} = ${canonicalUrlBucketSqlExpression('a')}
-            AND canonical_story_url(dup.url, dup.external_url) != ''
-            AND canonical_story_url(dup.url, dup.external_url) = canonical_story_url(a.url, a.external_url)
-            AND ${dup.whereClause}
-            AND (${effectiveTimestampExpression('dup')}, dup.id) > (${ts}, a.id)
-        )`,
+        AND ${chronologicalStoryFilter(dup.whereClause)}`,
       whereParams: [...whereParams, target.cluster_key, ...dup.params],
       sortExpr: ts,
       targetSortValue: target.effective_ts,
@@ -323,23 +313,7 @@ function queryGlobalStreamNeighbors(
     .prepare(
       `
       WITH ${diversityCte},
-      scored_articles AS (
-        SELECT r.id,
-               ${storyClusterKey('a')} AS cluster_key,
-               ${effectiveTimestampExpression('r')} AS effective_ts,
-               ${diversifiedScoreExpression('r')} AS effective_score
-        FROM ranked_article_ids r
-        JOIN articles a ON a.id = r.id
-      ),
-      clustered AS (
-        SELECT id, effective_ts, effective_score,
-               ROW_NUMBER() OVER (
-                 PARTITION BY cluster_key
-                 ORDER BY effective_score DESC, effective_ts DESC, id DESC
-               ) AS cluster_rank
-        FROM scored_articles
-        WHERE cluster_key != ?
-      ),
+      ${buildRankedStoryClustersCte()},
       anchor AS (
         SELECT (? - MIN(COUNT(*) * 2.5, 15.0)) AS anchor_score,
                ? AS anchor_ts
@@ -353,7 +327,7 @@ function queryGlobalStreamNeighbors(
         (
           SELECT s.id
           FROM clustered s, anchor
-          WHERE s.cluster_rank = 1
+          WHERE s.cluster_rank = 1 AND s.cluster_key != ?
             AND (s.effective_score, s.effective_ts, s.id)
               > (anchor.anchor_score, anchor.anchor_ts, ?)
           ORDER BY s.effective_score ASC, s.effective_ts ASC, s.id ASC
@@ -362,7 +336,7 @@ function queryGlobalStreamNeighbors(
         (
           SELECT s.id
           FROM clustered s, anchor
-          WHERE s.cluster_rank = 1
+          WHERE s.cluster_rank = 1 AND s.cluster_key != ?
             AND (s.effective_score, s.effective_ts, s.id)
               < (anchor.anchor_score, anchor.anchor_ts, ?)
           ORDER BY s.effective_score DESC, s.effective_ts DESC, s.id DESC
@@ -374,7 +348,6 @@ function queryGlobalStreamNeighbors(
       articleId,
       preOpenRead,
       ...whereParams,
-      target.cluster_key,
       targetRankScore,
       target.effective_ts,
       target.feed_id,
@@ -383,7 +356,9 @@ function queryGlobalStreamNeighbors(
       targetRankScore,
       target.effective_ts,
       articleId,
+      target.cluster_key,
       articleId,
+      target.cluster_key,
       articleId,
     ) as { previous_id: string | null; next_id: string | null } | undefined;
 

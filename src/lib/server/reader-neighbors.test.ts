@@ -157,6 +157,48 @@ describe('stream-aware reader server neighbors', () => {
     },
   );
 
+  it('normalizes each visible URL at most once per ranked window, plus the reader anchor', async () => {
+    const { registerDbFunctions } = await import('./db/index');
+    const { resolveCanonicalStoryUrl } = await import('./source-url');
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const { resolveStreamNeighbors } = await import('./reader-neighbors');
+    const db = testDb.db;
+    const feedId = insertTestFeed(db);
+    const count = 12;
+    for (let i = 0; i < count; i++) {
+      insertTestArticle(db, {
+        id: String(i),
+        feedId,
+        url: `https://example.com/${Math.floor(i / 2)}?ref=${i}`,
+        heuristicScore: 95 - i,
+      });
+    }
+    let calls = 0;
+    db.function(
+      'canonical_story_url',
+      { deterministic: true },
+      (url: string, external_url: string) => {
+        calls++;
+        return resolveCanonicalStoryUrl({ url, external_url });
+      },
+    );
+    try {
+      const page = queryGlobalArticlePage(db, { sort: 'ranked' });
+      expect(page.articles).toHaveLength(count / 2);
+      expect(calls).toBeLessThanOrEqual(count);
+      calls = 0;
+      const { neighbors } = resolveStreamNeighbors(
+        db,
+        { id: '2', feed_id: feedId },
+        '/?sort=ranked',
+      );
+      expect(neighbors).toEqual({ previous: '0', next: '4' });
+      expect(calls).toBeLessThanOrEqual(count + 1);
+    } finally {
+      registerDbFunctions(db);
+    }
+  });
+
   it('keeps sibling diversity penalties in the pre-open read partition on ranked reload', async () => {
     const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
     const { resolveStreamNeighbors } =
