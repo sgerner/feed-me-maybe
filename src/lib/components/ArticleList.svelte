@@ -65,6 +65,7 @@
   } from '#lib/utils/format.ts';
   import { deduplicateCardSummary } from '#lib/utils/headline.ts';
   import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
+  import RankingSignalsDialog from '#lib/components/RankingSignalsDialog.svelte';
   import ArticleTagEditor from '#lib/components/ArticleTagEditor.svelte';
   import {
     archiveAutoHidePreference,
@@ -3701,6 +3702,7 @@
   }
 
   const brokenThumbnails = new SvelteSet<string>();
+  let rankingArticle = $state<Pick<Article, 'id' | 'title'> | null>(null);
   let openOverflowArticleId = $state<string | null>(null);
   let overflowMenuPlacements = $state<Record<string, OverflowMenuPlacement>>(
     {},
@@ -5181,6 +5183,7 @@
     );
 
     const handlePrivateDataCleared = () => {
+      rankingArticle = null;
       suppressStorageWrites = true;
       fallbackHydrationSeq += 1;
       hydratedFromOfflineShelf = false;
@@ -7081,6 +7084,39 @@
                           Hide
                         </button>
                       {/if}
+                      {#if !browserOffline && !isSyntheticFallback && !article.local_only}
+                        <button
+                          type="button"
+                          class="article-menu-item"
+                          aria-haspopup="dialog"
+                          aria-label="Ranking signals for {article.title}"
+                          onclick={(event) => {
+                            closeDisclosureMenu(event.currentTarget, {
+                              preventScroll: true,
+                            });
+                            rankingArticle = {
+                              id: article.id,
+                              title: article.title,
+                            };
+                          }}
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            width="16"
+                            height="16"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            aria-hidden="true"
+                          >
+                            <circle cx="12" cy="12" r="10" />
+                            <path d="M12 11v5M12 8h.01" />
+                          </svg>
+                          Ranking signals
+                        </button>
+                      {/if}
                       <div
                         class="my-0.5 flex flex-col gap-0.5 border-y border-[var(--fmm-rule)] py-1"
                         role="group"
@@ -7489,6 +7525,13 @@
       </div>
     </div>
   {/if}
+{/if}
+
+{#if rankingArticle}
+  <RankingSignalsDialog
+    article={rankingArticle}
+    onClose={() => (rankingArticle = null)}
+  />
 {/if}
 
 <!-- Keep the sentinel mounted when the current batch is triaged away. -->

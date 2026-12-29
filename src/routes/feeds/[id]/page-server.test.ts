@@ -34,7 +34,7 @@ describe('/feeds/[id] server loader default_sort precedence', () => {
       url: new URL(`http://localhost/feeds/${feedId}${query}`),
     } as Parameters<typeof load>[0])) as {
       sort: string;
-      feed: { default_sort: string | null };
+      feed: { default_sort: string | null; next_page_url: string | null };
       articles: Array<{ id: string; title: string }>;
     };
   }
@@ -128,5 +128,31 @@ describe('/feeds/[id] server loader default_sort precedence', () => {
     expect(data.sort).toBe('newest');
     expect(data.feed.default_sort).toBe('oldest');
     expect(data.articles.map((a) => a.id)).toEqual(['art-2', 'art-1']);
+  });
+
+  it('exposes sanitized next_page_url and drops non-HTTP values', async () => {
+    const validFeedId = insertTestFeed(testDb.db, {
+      id: 'feed-with-cursor',
+      title: 'Paged Blog',
+    });
+    testDb.db
+      .prepare('UPDATE feeds SET next_page_url = ? WHERE id = ?')
+      .run('https://example.com/feed.xml?page=2', validFeedId);
+
+    const validData = await callLoad(validFeedId);
+    expect(validData.feed.next_page_url).toBe(
+      'https://example.com/feed.xml?page=2',
+    );
+
+    const unsafeFeedId = insertTestFeed(testDb.db, {
+      id: 'feed-unsafe-cursor',
+      title: 'Unsafe Cursor Blog',
+    });
+    testDb.db
+      .prepare('UPDATE feeds SET next_page_url = ? WHERE id = ?')
+      .run('javascript:alert(1)', unsafeFeedId);
+
+    const unsafeData = await callLoad(unsafeFeedId);
+    expect(unsafeData.feed.next_page_url).toBeNull();
   });
 });

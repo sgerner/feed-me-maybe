@@ -90,6 +90,7 @@ export interface FetchResult {
   imageUrl?: string;
   language?: string;
   blogrollUrl?: string;
+  nextPageUrl?: string;
   format?: FeedFormat;
   discoveredFeeds?: DiscoveredFeedLinkResult[];
   items: FetchedItem[];
@@ -1819,6 +1820,33 @@ function parseAtom(
     }
     return '';
   };
+  const nextPageLink = (index: ElementIndex) => {
+    let prevArchiveHref = '';
+    for (const element of atomChildren(index, 'link')) {
+      const relation = getAttr(element, 'rel')?.trim().toLowerCase();
+      if (
+        relation !== 'next' &&
+        relation !== 'http://www.iana.org/assignments/relation/next' &&
+        relation !== 'prev-archive' &&
+        relation !== 'http://www.iana.org/assignments/relation/prev-archive'
+      ) {
+        continue;
+      }
+      const resolvedBase = resolveDeclaredXmlBase(element, baseUrl) || baseUrl;
+      const href = safeHttpUrl(getAttr(element, 'href'), resolvedBase);
+      if (!href) continue;
+      if (
+        relation === 'next' ||
+        relation === 'http://www.iana.org/assignments/relation/next'
+      ) {
+        return href;
+      }
+      if (!prevArchiveHref) {
+        prevArchiveHref = href;
+      }
+    }
+    return prevArchiveHref;
+  };
   const enclosureLinks = (index: ElementIndex) =>
     atomChildren(index, 'link').flatMap((element) => {
       const relation = getAttr(element, 'rel')?.trim().toLowerCase();
@@ -1846,6 +1874,7 @@ function parseAtom(
   const feedLanguage = getOwnDeclaredXmlLang(root);
   const feedLink = link(feedIndex);
   const feedSelfUrl = selfLink(feedIndex) || undefined;
+  const feedNextPageUrl = nextPageLink(feedIndex) || undefined;
   const feedHost =
     normalizeFeedHost(feedLink) ||
     normalizeFeedHost(feedSelfUrl) ||
@@ -1855,6 +1884,7 @@ function parseAtom(
     description: atomPlainText(feedIndex, 'subtitle'),
     link: feedLink,
     selfUrl: feedSelfUrl,
+    nextPageUrl: feedNextPageUrl,
     language: feedLanguage,
     image: {
       url: safeHttpUrl(feedImageRaw, feedDeclaredBase) || feedImageRaw,
@@ -1974,7 +2004,7 @@ function parseAtom(
   };
 }
 
-export function parseJsonFeed(source: string) {
+export function parseJsonFeed(source: string, baseUrl?: string) {
   const feed = JSON.parse(source) as Record<string, unknown>;
   if (
     !feed ||
@@ -1989,11 +2019,18 @@ export function parseJsonFeed(source: string) {
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
+  const rawNextUrl = coerceText(feed.next_url).trim();
+  const nextPageUrl = rawNextUrl
+    ? baseUrl
+      ? safeHttpUrl(rawNextUrl, baseUrl) || undefined
+      : rawNextUrl
+    : undefined;
   return {
     title: coerceText(feed.title),
     description: coerceText(feed.description),
     link: coerceText(feed.home_page_url),
     selfUrl: coerceText(feed.feed_url) || undefined,
+    nextPageUrl,
     language: normalizeBcp47Tag(coerceText(feed.language)) ?? undefined,
     image: { url: coerceText(feed.icon) || coerceText(feed.favicon) },
     items: feed.items.flatMap((entry: unknown) => {
@@ -2194,6 +2231,51 @@ export function extractBlogrollCandidatesFromLinkHeader(
   }
 
   return { candidates, blockedPrivateOrInvalid };
+}
+
+const IANA_NEXT_REL = 'http://www.iana.org/assignments/relation/next';
+const IANA_PREV_ARCHIVE_REL =
+  'http://www.iana.org/assignments/relation/prev-archive';
+
+export function extractPaginationUrlFromLinkHeader(
+  linkHeader: string | null,
+  baseUrl: string,
+): string | undefined {
+  if (!linkHeader || !linkHeader.trim()) {
+    return undefined;
+  }
+  let prevArchiveUrl: string | undefined;
+
+  for (const rawEntry of splitLinkHeaderEntries(linkHeader)) {
+    const entry = rawEntry.trim();
+    if (!entry.startsWith('<')) continue;
+    const gtIndex = entry.indexOf('>', 1);
+    if (gtIndex <= 1) continue;
+
+    const rawUri = entry.slice(1, gtIndex).trim();
+    if (!rawUri || /[\s<>]/.test(rawUri)) continue;
+
+    const params = parseLinkHeaderParameters(entry.slice(gtIndex + 1));
+    const relTokens = (params.rel || '')
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    const isNext =
+      relTokens.includes('next') || relTokens.includes(IANA_NEXT_REL);
+    const isPrevArchive =
+      relTokens.includes('prev-archive') ||
+      relTokens.includes(IANA_PREV_ARCHIVE_REL);
+    if (!isNext && !isPrevArchive) continue;
+
+    const resolved = safeHttpUrl(rawUri, baseUrl);
+    if (!resolved) continue;
+    if (isNext) return resolved;
+    if (!prevArchiveUrl) {
+      prevArchiveUrl = resolved;
+    }
+  }
+
+  return prevArchiveUrl;
 }
 
 export function extractRssSourceBlogrollUrl(
@@ -2528,6 +2610,101 @@ function extractRssChannelSelfUrl(
   }
 }
 
+export function extractRssChannelNextPageUrl(
+  xml: string,
+  baseUrl: string,
+): string | undefined {
+  try {
+    const prepared = escapeBareAmpersands(xml);
+    const root = new DOMParser().parseFromString(prepared, 'text/xml')
+      .documentElement as unknown as Element | null;
+    if (!root) return undefined;
+
+    const getAttr = (element: Element, name: string): string | undefined => {
+      const target = name.toLowerCase();
+      for (const attribute of Array.from(element.attributes)) {
+        if (attribute.name.toLowerCase() === target) {
+          return attribute.value;
+        }
+      }
+      return undefined;
+    };
+
+    const resolveXmlBase = (element: Element): string => {
+      let resolved = baseUrl;
+      const chain: Element[] = [];
+      for (
+        let ancestor: Element | null = element;
+        ancestor;
+        ancestor = ancestor.parentElement
+      ) {
+        chain.unshift(ancestor);
+      }
+      for (const ancestor of chain) {
+        const declared = getAttr(ancestor, 'xml:base');
+        if (declared) {
+          const next = safeHttpUrl(declared, resolved);
+          if (next) resolved = next;
+        }
+      }
+      return resolved;
+    };
+
+    let channelEl: Element | null = null;
+    const rootTag = (root.localName || root.tagName)
+      .split(':')
+      .at(-1)
+      ?.toLowerCase();
+    if (rootTag === 'channel') {
+      channelEl = root;
+    } else {
+      for (
+        let child = root.firstElementChild;
+        child;
+        child = child.nextElementSibling
+      ) {
+        const childTag = (child.localName || child.tagName)
+          .split(':')
+          .at(-1)
+          ?.toLowerCase();
+        if (childTag === 'channel') {
+          channelEl = child;
+          break;
+        }
+      }
+    }
+    if (!channelEl) return undefined;
+
+    let prevArchiveHref: string | undefined;
+    for (
+      let child = channelEl.firstElementChild;
+      child;
+      child = child.nextElementSibling
+    ) {
+      const childTag = (child.localName || child.tagName)
+        .split(':')
+        .at(-1)
+        ?.toLowerCase();
+      if (childTag === 'item') break;
+      if (childTag !== 'link') continue;
+      const rel = getAttr(child, 'rel')?.trim().toLowerCase();
+      const isNext = rel === 'next' || rel === IANA_NEXT_REL;
+      const isPrevArchive =
+        rel === 'prev-archive' || rel === IANA_PREV_ARCHIVE_REL;
+      if (!isNext && !isPrevArchive) continue;
+      const href = safeHttpUrl(getAttr(child, 'href'), resolveXmlBase(child));
+      if (!href) continue;
+      if (isNext) return href;
+      if (!prevArchiveHref) {
+        prevArchiveHref = href;
+      }
+    }
+    return prevArchiveHref;
+  } catch {
+    return undefined;
+  }
+}
+
 function preservesQueryParams(source: URL, candidate: URL): boolean {
   const checkedKeys = new Set<string>();
   for (const key of source.searchParams.keys()) {
@@ -2656,6 +2833,7 @@ type ParsedFeedResult = {
   description?: unknown;
   link?: unknown;
   selfUrl?: unknown;
+  nextPageUrl?: unknown;
   language?: unknown;
   dcLanguage?: unknown;
   'dc:language'?: unknown;
@@ -2670,7 +2848,7 @@ async function parseDirectSyndicationFeed(
 ): Promise<{ result: ParsedFeedResult; format: FeedFormat } | null> {
   if (xml.trimStart().startsWith('{')) {
     return {
-      result: parseJsonFeed(xml),
+      result: parseJsonFeed(xml, finalUrl),
       format: 'json',
     };
   }
@@ -2690,6 +2868,7 @@ async function parseDirectSyndicationFeed(
       result: {
         ...rssParsed,
         selfUrl: extractRssChannelSelfUrl(xml, finalUrl),
+        nextPageUrl: extractRssChannelNextPageUrl(xml, finalUrl),
       },
       format: 'rss',
     };
@@ -3344,7 +3523,7 @@ export async function fetchFeed(
     } else {
       try {
         if (xml.trimStart().startsWith('{')) {
-          result = parseJsonFeed(xml);
+          result = parseJsonFeed(xml, finalUrl);
           format = 'json';
         } else {
           const atomRoot = readAtomRootTag(xml);
@@ -3411,6 +3590,7 @@ export async function fetchFeed(
               result = {
                 ...rssParsed,
                 selfUrl: extractRssChannelSelfUrl(xml, finalUrl),
+                nextPageUrl: extractRssChannelNextPageUrl(xml, finalUrl),
               };
               format = 'rss';
             }
@@ -3679,6 +3859,13 @@ export async function fetchFeed(
         finalUrl,
       ).candidates[0] ??
       discoveredFallbackBlogrollUrl;
+    const feedNextPageUrl =
+      safeHttpUrl(result.nextPageUrl, finalUrl) ||
+      extractPaginationUrlFromLinkHeader(
+        response.headers.get('link'),
+        finalUrl,
+      ) ||
+      undefined;
 
     let effectiveSubscriptionUrl = subscriptionUrl;
     if (options.discover || options.adoptSelfLink) {
@@ -3753,6 +3940,7 @@ export async function fetchFeed(
       imageUrl: safeHttpUrl(channelImageUrl, finalUrl) || undefined,
       ...(feedLanguage ? { language: feedLanguage } : {}),
       ...(feedBlogrollUrl ? { blogrollUrl: feedBlogrollUrl } : {}),
+      ...(feedNextPageUrl ? { nextPageUrl: feedNextPageUrl } : {}),
       format,
       items,
       etag: newEtag,

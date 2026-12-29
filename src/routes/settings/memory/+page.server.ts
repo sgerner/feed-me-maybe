@@ -19,7 +19,11 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const db = getDb();
   const pinnedId = url?.searchParams.get('pref')?.trim();
   const archiveQuery = url?.searchParams.get('archived')?.trim() ?? '';
-  const { preferences, counts } = loadStrongestPreferences(db, { pinnedId });
+  // An explicit deep link takes precedence over a stale search filter.
+  const activeQuery = pinnedId
+    ? ''
+    : (url?.searchParams.get('active')?.trim() ?? '');
+  const active = loadStrongestPreferences(db, { pinnedId, query: activeQuery });
   const archive = loadArchivedPreferences(db, {
     query: archiveQuery,
     pinnedId,
@@ -44,8 +48,10 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   );
 
   return {
-    preferences,
-    counts,
+    preferences: active.preferences,
+    counts: active.counts,
+    activeQuery,
+    activeMatches: active.matches,
     archivedPreferences: archive.archivedPreferences,
     archivedTotal: archive.total,
     archivedMatches: archive.matches,

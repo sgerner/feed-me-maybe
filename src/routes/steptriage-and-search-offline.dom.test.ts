@@ -296,10 +296,10 @@ describe('Reader stepped scroll restoration state and offline /search snapshot r
     env.cleanup();
   });
 
-  it('updates feed-me-maybe:article-list-scroll:/inbox as reader stepping prefetches pages 2 and 3 to item 55 and returns to stream', async () => {
+  it('updates feed-me-maybe:article-list-scroll:/ as reader stepping prefetches pages 2 and 3 to item 55 and returns to stream', async () => {
     const page1Ids = Array.from({ length: 25 }, (_, i) => `art-${i + 1}`);
     sessionStorageMock.setItem(
-      'feed-me-maybe:article-list-scroll:/inbox',
+      'feed-me-maybe:article-list-scroll:/',
       JSON.stringify({ scrollTop: 120, page: 1 }),
     );
     sessionStorageMock.setItem(
@@ -395,9 +395,8 @@ describe('Reader stepped scroll restoration state and offline /search snapshot r
     // Near end of page 1 (art-24) -> prefetches page 2 -> scroll state updated to page 2
     await vi.waitFor(() => {
       const saved = JSON.parse(
-        sessionStorageMock.getItem(
-          'feed-me-maybe:article-list-scroll:/inbox',
-        ) ?? '{}',
+        sessionStorageMock.getItem('feed-me-maybe:article-list-scroll:/') ??
+          '{}',
       ) as { page?: number; targetArticleId?: string };
       expect(saved.page).toBe(2);
       expect(saved.targetArticleId).toBe('art-24');
@@ -412,9 +411,8 @@ describe('Reader stepped scroll restoration state and offline /search snapshot r
 
     await vi.waitFor(() => {
       const saved = JSON.parse(
-        sessionStorageMock.getItem(
-          'feed-me-maybe:article-list-scroll:/inbox',
-        ) ?? '{}',
+        sessionStorageMock.getItem('feed-me-maybe:article-list-scroll:/') ??
+          '{}',
       ) as { page?: number; targetArticleId?: string };
       expect(saved.page).toBe(3);
       expect(saved.targetArticleId).toBe('art-49');
@@ -441,12 +439,11 @@ describe('Reader stepped scroll restoration state and offline /search snapshot r
     });
 
     await vi.waitFor(() => {
-      expect(navMocks.goto).toHaveBeenCalledWith('/inbox', { replace: true });
+      expect(navMocks.goto).toHaveBeenCalledWith('/', { replace: true });
     });
 
     const finalSaved = JSON.parse(
-      sessionStorageMock.getItem('feed-me-maybe:article-list-scroll:/inbox') ??
-        '{}',
+      sessionStorageMock.getItem('feed-me-maybe:article-list-scroll:/') ?? '{}',
     ) as { scrollTop?: number; page?: number; targetArticleId?: string };
     expect(finalSaved).toEqual({
       scrollTop: 120,

@@ -1012,10 +1012,17 @@
           >
             Background AI processing
           </h3>
-          <p class="mt-1 max-w-2xl text-sm opacity-70">
-            Pause or resume article enrichment. Existing article data stays
-            available while processing is paused. Personalized ranking uses the
-            separate Jev or SubQ provider and local heuristic scores.
+          <p
+            id="ai-processing-description"
+            class="mt-1 max-w-2xl text-sm opacity-70"
+          >
+            Pause new summaries and metadata without losing existing data. If
+            selected, Jev or SubQ can still receive articles and reading
+            preferences. Choose Local under
+            <a class="underline" href="/settings#ranking-provider-heading">
+              Article ranking provider
+            </a>
+            to stop external ranking requests.
           </p>
         </div>
         <label class="flex cursor-pointer items-center gap-3 text-sm">
@@ -1033,6 +1040,7 @@
             }}
             onchange={setAiEnabled}
             aria-label="Enable background AI processing"
+            aria-describedby="ai-processing-description"
           />
           <span>{aiEnabled ? 'Enabled' : 'Paused'}</span>
         </label>
@@ -2080,9 +2088,7 @@
         </div>
         <p class="max-w-xs text-sm opacity-50">
           Select a model above or configure a custom OpenAI-compatible endpoint
-          for article enrichment, including summaries and metadata. Personalized
-          feed ranking uses the separate Jev or SubQ provider together with
-          local heuristic scores.
+          for article enrichment, including summaries and metadata.
         </p>
         <button
           type="button"

@@ -671,6 +671,106 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     );
   });
 
+  it('confirms Local separately from AI and explains what switching back shares', async () => {
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: true },
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    const root = domEnv.container;
+    const select = root.querySelector<HTMLSelectElement>(
+      'select[aria-describedby="ranking-provider-status"]',
+    )!;
+    const save = root.querySelector<HTMLButtonElement>(
+      '#save-ranking-provider-trigger',
+    )!;
+    const status = root.querySelector('#ranking-provider-status')!;
+    const choose = async (value: string) => {
+      select.value = value;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      flushSync();
+      save.click();
+      flushSync();
+      const group = root.querySelector<HTMLElement>(
+        '[aria-label="Confirm ranking provider switch"]',
+      )!;
+      const reveal = vi.fn();
+      group.scrollIntoView = reveal;
+      await tick();
+      expect(reveal).toHaveBeenCalledWith({ block: 'center' });
+      return root.querySelector<HTMLButtonElement>(
+        '#confirm-ranking-provider-switch',
+      )!;
+    };
+    const confirm = await choose('local');
+    expect(domEnv.document.activeElement).toBe(confirm);
+    expect(confirm.getAttribute('aria-describedby')).toBe(
+      'ranking-switch-effects',
+    );
+    const effects = () =>
+      root
+        .querySelector('#ranking-switch-effects')
+        ?.textContent?.replace(/\s+/g, ' ');
+    expect(effects()).toContain('Switch to Local?');
+    expect(effects()).toContain('AI processing stays unchanged');
+    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true, provider: 'local', configured: false }),
+    );
+    confirm.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(status.textContent).toContain('Saved provider is Local');
+    });
+    expect(status.textContent).not.toContain('key');
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/settings',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ key: 'ranking_provider', value: 'local' }),
+      }),
+    );
+    await choose('subq');
+    const disclosure = effects();
+    expect(disclosure).toContain('Switch to SubQ Snap?');
+    expect(disclosure).toContain('article excerpts');
+    expect(disclosure).toContain('reading preferences');
+    expect(status.textContent).toContain('Saved provider is Local');
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledOnce();
+  });
+
+  it('shows Local without missing scores, credential warnings or external retries on /settings/status', async () => {
+    mounted = mount(SettingsStatusPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          aiCooldownUntil: Date.now() + 60_000,
+          jev: {
+            configured: true,
+            subqConfigured: true,
+            activeProvider: 'local',
+            activeProviderConfigured: false,
+            scored: 0,
+            missing: 21,
+            jobs: [],
+            recentJobs: [],
+          },
+        },
+      },
+    });
+    flushSync();
+    expect(domEnv.container.textContent).toContain('Local ranking is active');
+    expect(domEnv.container.textContent).toContain('AI enrichment cooldown');
+    expect(domEnv.container.textContent).not.toMatch(/missing scores|API key/);
+    expect(domEnv.container.querySelector('#retry-failed-jev-jobs')).toBeNull();
+  });
+
   it('triggers POST /api/feeds/jev-retry from #retry-failed-jev-jobs and refreshes status data on /settings/status', async () => {
     csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
       Response.json({ success: true, retried: 2 }, { status: 200 }),

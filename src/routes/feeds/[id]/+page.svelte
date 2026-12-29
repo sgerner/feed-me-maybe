@@ -36,6 +36,7 @@
     isFeedSnoozed,
   } from '#lib/feed-snooze.ts';
   import {
+    backfillFeedOlderPosts,
     buildFeedFirstPageHref,
     cancelFeedSync,
     formatClearFeedResultToast,
@@ -124,6 +125,7 @@
     description?: string | null;
     site_url?: string | null;
     blogroll_url?: string | null;
+    next_page_url?: string | null;
     category?: string | null;
     enabled?: boolean | number;
     error_count: number;
@@ -869,6 +871,9 @@
   }
 
   let syncing = $state(false);
+  let backfilling = $state(false);
+  let activeBackfillRunId = 0;
+  let backfillButtonEl = $state<HTMLButtonElement | null>(null);
   let retryingCrawls = $state(false);
   let retryCrawlsButtonEl = $state<HTMLButtonElement | null>(null);
   let syncStatusAnnouncement = $state('');
@@ -936,6 +941,9 @@
   );
   const validatedBlogrollUrl = $derived(
     sanitizeExternalHttpUrl(feed.blogroll_url ?? pageData.feed?.blogroll_url),
+  );
+  const validatedNextPageUrl = $derived(
+    sanitizeExternalHttpUrl(feed.next_page_url),
   );
   let importingBlogroll = $state(false);
   let followingBlogroll = $state(false);
@@ -1166,6 +1174,53 @@
       if (focusGuard.shouldRestore()) {
         await tick();
         focusGuard.restore([() => retryCrawlsButtonEl, () => refreshButtonEl]);
+      }
+    }
+  }
+
+  async function handleBackfill() {
+    if (backfilling || !feed.enabled || !validatedNextPageUrl) return;
+    const targetFeedId = pageData.feedId;
+    const runId = ++activeBackfillRunId;
+    const focusGuard = createFocusGuard(backfillButtonEl);
+    backfilling = true;
+    try {
+      const result = await backfillFeedOlderPosts(targetFeedId, {
+        onCursorUpdate: (nextPageUrl) => {
+          if (runId !== activeBackfillRunId || pageData.feedId !== targetFeedId)
+            return;
+          feed = {
+            ...feed,
+            next_page_url: nextPageUrl,
+          };
+        },
+      });
+      if (runId !== activeBackfillRunId || pageData.feedId !== targetFeedId)
+        return;
+      if (result !== false) {
+        feed = {
+          ...feed,
+          next_page_url: result.nextPageUrl,
+        };
+        if (result.articlesNew > 0) {
+          try {
+            await refreshAll();
+          } catch {
+            // Preserve backfill toast if background reload fails.
+          }
+        }
+      }
+    } finally {
+      if (runId === activeBackfillRunId) {
+        backfilling = false;
+      }
+      if (
+        runId === activeBackfillRunId &&
+        pageData.feedId === targetFeedId &&
+        focusGuard.shouldRestore()
+      ) {
+        await tick();
+        focusGuard.restore([() => backfillButtonEl, () => refreshButtonEl]);
       }
     }
   }
@@ -1598,6 +1653,8 @@
         cancelActiveClientSync(previousFeedId);
         syncStatusAnnouncement = '';
       }
+      activeBackfillRunId += 1;
+      backfilling = false;
       urlCandidates = [];
       selectedCandidateUrl = '';
       submittedDiscoveryUrl = '';
@@ -3933,6 +3990,17 @@
         />
       {/if}
       {#if !isWebhookFeed}
+        {#if Boolean(feed.enabled) && Boolean(validatedNextPageUrl)}
+          <SpinnerButton
+            bind:buttonEl={backfillButtonEl}
+            baseClass="btn preset-tonal inline-flex h-10 items-center justify-center gap-2 px-3 text-xs"
+            busy={backfilling}
+            disabled={syncing}
+            label="Fetch older posts"
+            busyLabel="Fetching older posts…"
+            onclick={() => void handleBackfill()}
+          />
+        {/if}
         <SpinnerButton
           bind:buttonEl={refreshButtonEl}
           baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3 {Boolean(

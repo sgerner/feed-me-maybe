@@ -2776,6 +2776,19 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 267,
+    name: 'feed_next_page_url',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'next_page_url', 'TEXT');
+      ensureColumn(
+        db,
+        'feeds',
+        'next_page_offset',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

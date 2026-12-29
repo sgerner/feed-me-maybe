@@ -33,7 +33,7 @@ const SPECIAL_TOKENS: Record<string, string> = {
 
 function formatWord(word: string): string {
   const lower = word.toLowerCase();
-  if (SPECIAL_TOKENS[lower]) return SPECIAL_TOKENS[lower];
+  if (Object.hasOwn(SPECIAL_TOKENS, lower)) return SPECIAL_TOKENS[lower];
   return lower.charAt(0).toUpperCase() + lower.slice(1);
 }
 
@@ -70,7 +70,7 @@ export function formatPreferenceLabel(rawLabel: string, type = ''): string {
     if (parts.length > 0) return parts.join(' · ');
   }
 
-  if (SPECIAL_TOKENS[stripped.toLowerCase()]) {
+  if (Object.hasOwn(SPECIAL_TOKENS, stripped.toLowerCase())) {
     return SPECIAL_TOKENS[stripped.toLowerCase()];
   }
 
@@ -113,4 +113,27 @@ export function formatPreferenceType(
           .join(' ') || 'Preference'
       );
   }
+}
+
+/** Keep optimistic restores in the same search results as a page reload. */
+export function matchesActivePreference(
+  item: {
+    label: string;
+    type: string;
+    polarity: 'positive' | 'negative';
+    explanation?: string;
+  },
+  normalizedQuery: string,
+): boolean {
+  return (
+    !normalizedQuery ||
+    [
+      formatPreferenceLabel(item.label, item.type),
+      item.label,
+      formatPreferenceType(item.type, item.polarity),
+      item.type,
+      item.polarity,
+      item.explanation ?? '',
+    ].some((field) => field.toLowerCase().includes(normalizedQuery))
+  );
 }

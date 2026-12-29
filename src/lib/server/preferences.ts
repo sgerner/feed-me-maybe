@@ -1,3 +1,5 @@
+import type { ArticleRankingReasons } from '#lib/article-ranking-reasons.ts';
+import { publicationFreshness } from '#lib/publication-freshness.ts';
 import { isArticleSnoozed } from '#lib/article-snooze.ts';
 import {
   buildReadingInterests,
@@ -21,6 +23,8 @@ import {
 import { sqlArticleCrawlUnsettled } from '#lib/server/feed/enrichment-sql.ts';
 import {
   MAX_PERSISTED_MATCHED_FEATURES,
+  formatPreferenceLabel,
+  formatPreferenceType,
   type AutoHideAttributionFeature,
   type MatchedAutoHideFeature,
 } from '#lib/utils/preference-format.ts';
@@ -1876,9 +1880,15 @@ function preferenceRankAdjustment(signal: number): number {
   return 3 + Math.round((1000 * (3 * excess)) / (3 + excess)) / 1000;
 }
 
+type OnPreferenceMatch = (
+  item: ResolvedNetPreference,
+  weightedImpact: number,
+) => void;
+
 function computePreferenceStateFromFeatures(
   features: Feature[],
   resolvedByKey: Map<string, ResolvedNetPreference>,
+  onMatch?: OnPreferenceMatch,
 ): PreferenceState {
   if (!features.length || !resolvedByKey.size) {
     return emptyPreferenceState();
@@ -1895,6 +1905,7 @@ function computePreferenceStateFromFeatures(
     if (!item) continue;
     const weightedImpact = feature.weight * item.signedStrength;
     signal += weightedImpact;
+    onMatch?.(item, weightedImpact);
     // Rank with every match. A negative feature needs its own support to
     // hide a story, while even a weak positive can keep it visible.
     if (item.signedStrength < 0) {
@@ -3282,6 +3293,7 @@ function computePreferenceStatesBatch(
   db: Database.Database,
   now: number,
   ignoreBodyContentIds?: ReadonlySet<string>,
+  onMatch?: OnPreferenceMatch,
 ): Map<string, PreferenceState> {
   const preferenceStates = new Map<string, PreferenceState>();
   if (!contexts.length) return preferenceStates;
@@ -3331,7 +3343,7 @@ function computePreferenceStatesBatch(
     const features = featuresByArticle.get(ctx.id) || [];
     preferenceStates.set(
       ctx.id,
-      computePreferenceStateFromFeatures(features, resolvedByKey),
+      computePreferenceStateFromFeatures(features, resolvedByKey, onMatch),
     );
   }
 
@@ -3344,12 +3356,13 @@ function computeBatchArticleScore(
   isExplicitlyHidden: boolean,
   interests: ReadingInterests | null,
   ignoreSummary = false,
+  interestMatches?: Map<string, number>,
 ): { heuristicScore: number; combinedScore: number | null } {
   const localScore = heuristicScore(
     row,
     isExplicitlyHidden,
     (preferenceState?.adjustment ?? 0) +
-      readingInterestAdjustment(row, interests, ignoreSummary),
+      readingInterestAdjustment(row, interests, ignoreSummary, interestMatches),
   );
   const aiComposite =
     Number(row.ai_relevance_score || 0) * 0.7 +
@@ -3365,6 +3378,96 @@ function computeBatchArticleScore(
     hasAiAnalysis: row.has_ai_analysis === 1,
   });
   return { heuristicScore: localScore, combinedScore };
+}
+
+/** Explain one article on demand using the same evidence, blend and exclusions
+ * as local scoring. Never record an open, refresh a score or contact a provider. */
+export function getArticleRankingReasons(
+  articleId: string,
+  db: Database.Database = getDb(),
+  now = Date.now(),
+): ArticleRankingReasons | null {
+  const [row] = loadBatchScoringRows([articleId], db);
+  if (!row) return null;
+  const info = db
+    .prepare(
+      `
+    SELECT a.published_at,
+           (EXISTS (SELECT 1 FROM ranking_refresh_queue q WHERE q.article_id = a.id)
+            OR EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'jev_process' AND j.status IN ('queued', 'processing')
+                AND CASE WHEN json_valid(j.payload) = 1
+                         THEN json_extract(j.payload, '$.articleId') END = +a.id
+            )) AS refresh_pending,
+           CASE WHEN a.read = 0 AND a.saved = 0 AND ${sqlArticleCrawlUnsettled('a', 'f')}
+                THEN 1 ELSE 0 END AS unsettled
+      FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?
+  `,
+    )
+    .get(articleId) as
+    | {
+        published_at: number | null;
+        unsettled: number;
+        refresh_pending: number;
+      }
+    | undefined;
+  if (!info) return null;
+
+  const matches: { item: ResolvedNetPreference; impact: number }[] = [];
+  const prefs = computePreferenceStatesBatch(
+    [row],
+    db,
+    now,
+    info.unsettled ? new Set([articleId]) : undefined,
+    (item, impact) => {
+      if (item.id && impact) matches.push({ item, impact });
+    },
+  ).get(articleId);
+  const hidden = hasExplicitHide(articleId, db, { excludeTrainingReset: true });
+  const terms = new Map<string, number>();
+  const { heuristicScore, combinedScore } = computeBatchArticleScore(
+    row,
+    prefs,
+    hidden,
+    buildReadingInterests(db, now),
+    Boolean(info.unsettled),
+    terms,
+  );
+
+  const feedback: ArticleRankingReasons['feedback'] = [];
+  if (row.thumbs_up) feedback.push('liked');
+  if (row.saved) feedback.push('saved');
+  if (row.thumbs_down) feedback.push('disliked');
+  if (row.read) feedback.push('read');
+  if (hidden) feedback.push('hidden');
+
+  return {
+    freshness: publicationFreshness(info.published_at, now),
+    feedback,
+    preferences: matches
+      .sort((a, b) => Math.abs(b.impact) - Math.abs(a.impact))
+      .slice(0, 3)
+      .map(({ item }) => ({
+        id: item.id,
+        label: formatPreferenceLabel(item.label, item.type).slice(0, 100),
+        type: formatPreferenceType(item.type, item.polarity),
+        polarity: item.polarity,
+      })),
+    recentTerms: [
+      ...new Set(
+        [...terms]
+          .sort((a, b) => b[1] - a[1])
+          .map(([term]) => formatPreferenceLabel(term)),
+      ),
+    ].slice(0, 3),
+    hasArticleAnalysis: row.has_ai_analysis === 1,
+    hasProviderScore: row.jev_score != null && Number.isFinite(row.jev_score),
+    pending:
+      Boolean(info.refresh_pending) ||
+      computeEffectiveArticleScore(heuristicScore, combinedScore) !==
+        row.effective_score,
+  };
 }
 
 function writeArticleScores(

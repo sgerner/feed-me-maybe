@@ -1627,10 +1627,10 @@ export function applyArticleContentUpgrade(
       }
 
       const shouldRefreshRanking =
-        !isRead && isVisible && (rankingExcerptChanged || shouldQueueAi);
-      if (shouldRefreshRanking) {
+        !isRead &&
+        isVisible &&
+        (rankingExcerptChanged || shouldQueueAi) &&
         markArticleForRankingRefresh(articleId, undefined, commitNow);
-      }
 
       return {
         outcome: {

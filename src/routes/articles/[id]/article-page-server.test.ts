@@ -404,7 +404,7 @@ describe('/articles/[id]/+page.server load', () => {
     );
     expect(neighborSpy).not.toHaveBeenCalled();
     expect(loaded.neighbors).toEqual({ previous: null, next: null });
-    expect(loaded.returnPath).toBe('/inbox');
+    expect(loaded.returnPath).toBe('/');
   });
 
   it('signals markedReadOnOpen when opening an unread article transitions it to read and updates layout unread counts', async () => {

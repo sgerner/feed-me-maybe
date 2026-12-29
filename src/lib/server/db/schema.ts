@@ -96,6 +96,8 @@ export const feeds = sqliteTable(
     lastError: text('last_error').default(''),
     etag: text('etag'),
     lastModifiedHeader: text('last_modified_header'),
+    nextPageUrl: text('next_page_url'),
+    nextPageOffset: integer('next_page_offset').notNull().default(0),
     pollIntervalMins: integer('poll_interval_mins').default(15),
     openMode: text('open_mode'), // null = use global, 'app', 'iframe', 'tab'
     defaultSort: text('default_sort'), // null = use global, 'ranked', 'newest', 'oldest'

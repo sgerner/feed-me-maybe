@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import type { RankingProvider } from '#lib/server/ranking-provider.ts';
   import { SvelteSet } from 'svelte/reactivity';
   import { refreshAll } from '$app/navigation';
   import { fly } from 'svelte/transition';
@@ -98,7 +99,7 @@
       };
       jev?: {
         configured: boolean;
-        activeProvider?: 'jev' | 'subq';
+        activeProvider?: RankingProvider;
         activeProviderConfigured?: boolean;
         subqConfigured?: boolean;
         cooldownUntil?: number | null;
@@ -923,6 +924,15 @@
 
 {#if pageData.jev}
   <h3 class="mb-3 mt-8 text-sm font-semibold">Article Ranking</h3>
+{/if}
+{#if pageData.jev?.activeProvider === 'local'}
+  <p class="glass-card p-3 text-xs">
+    Local ranking is active. No ranking requests go to Jev or SubQ.
+    <a class="underline" href="/settings#ranking-provider-heading">
+      Change ranking provider
+    </a>
+  </p>
+{:else if pageData.jev}
   <div class="glass-card space-y-2 p-3 text-xs">
     {#if pageData.jev.activeProvider}
       <p>
@@ -952,21 +962,11 @@
           : 'Paused: API key not configured'}
       {/if} · {pageData.jev.scored} scored · {pageData.jev.missing ?? 0} missing scores
     </p>
-    {#if pageData.aiCooldownUntil || pageData.jev.oldestQueuedJobAt}
+    {#if pageData.jev.oldestQueuedJobAt}
       <p>
-        {#if pageData.aiCooldownUntil}
-          AI enrichment cooldown until {new Date(
-            pageData.aiCooldownUntil,
-          ).toLocaleString()}
-        {/if}
-        {#if pageData.aiCooldownUntil && pageData.jev.oldestQueuedJobAt}
-          ·
-        {/if}
-        {#if pageData.jev.oldestQueuedJobAt}
-          Oldest queued job {new Date(
-            pageData.jev.oldestQueuedJobAt,
-          ).toLocaleString()}
-        {/if}
+        Oldest queued job {new Date(
+          pageData.jev.oldestQueuedJobAt,
+        ).toLocaleString()}
       </p>
     {/if}
     <div class="flex flex-wrap items-center justify-between gap-3">
@@ -1040,6 +1040,14 @@
       </div>
     {/if}
   </div>
+{/if}
+
+{#if pageData.aiCooldownUntil}
+  <p class="mt-2 text-xs">
+    AI enrichment cooldown until {new Date(
+      pageData.aiCooldownUntil,
+    ).toLocaleString()}
+  </p>
 {/if}
 
 {#if (pageData.recentJobs ?? []).length > 0}

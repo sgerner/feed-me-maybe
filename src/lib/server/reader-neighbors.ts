@@ -1208,7 +1208,7 @@ export function resolveStreamNeighbors(
   const fromUrl = new URL(validFrom, INTERNAL_ORIGIN);
   const pathname = fromUrl.pathname;
 
-  if (pathname === '/' || pathname === '/today') {
+  if (pathname === '/' || pathname === '/today' || pathname === '/inbox') {
     const rawSort = fromUrl.searchParams.get('sort');
     const fallbackSort =
       rawSort === null
