@@ -121,7 +121,7 @@ study=/path/to/private/directory
 split=dev
 python3 -B scripts/prepare_deskdrop.py "$study/deskdrop-v5.zip" "$study/$split.json" --split "$split"
 export APP_SECRET="$(openssl rand -hex 32)"
-for history in views catalog; do
+for history in views views+feedback catalog catalog+feedback; do
   DESKDROP_DATASET="$study/$split.json" DESKDROP_HISTORY="$history" \
     npx vitest run --silent=false --reporter=verbose src/lib/server/deskdrop-replay.test.ts
 done
@@ -138,7 +138,7 @@ published aggregate, so future test results cannot count as wholly independent e
 DeskDrop has views and explicit feedback, with no impression list. Among stories a
 reader **viewed**, how often does the ranker put a later like or bookmark above a story
 with neither action? This is a conditional preference check. It cannot measure recall
-of unread stories or establish causal lift. Both history modes score the same sessions
+of unread stories or establish causal lift. All four history modes score the same sessions
 and candidates in a separate in-memory library per reader.
 
 - Use the first event per reader and session as its cutoff. Replay only actions strictly
@@ -152,16 +152,16 @@ and candidates in a separate in-memory library per reader.
   of text after removing links and normalizing whitespace. Hash article IDs. The prepared
   data omits reader and session IDs, profile details, URL columns and device information.
   Treat the output as private because it still groups reading histories.
-- Hide candidate view times, actions and order from the ranker. In `views` mode (the
-  default), replay only first views. The catalog consists of these past views, with
-  candidates added temporarily for scoring.
-- In `catalog` mode, add stories at share time, strictly before each cutoff. Remove
-  stories and their interaction rows at or before the cutoff. Previously learned
-  preference weights persist. Alongside first views, replay the first LIKE as
-  `thumbs_up` and first BOOKMARK as `save` per story at their actual timestamps.
-  Each requires a strictly earlier eligible view, which may be in another session.
-  The shared catalog is a proxy for available stories. Exposure is unknown, and
-  this mode changes both feedback and background, so it cannot isolate either effect.
+- Hide candidate view times, actions and order from the ranker. Both `views` (the
+  default) and `catalog` replay only first views. In `views`, the catalog consists
+  of past views, with candidates added temporarily for scoring. In `catalog`, add
+  stories at share time strictly before each cutoff. Apply removals through the
+  cutoff, deleting the story and its interaction rows. Previously learned weights
+  persist. The shared catalog approximates availability. Actual exposure is unknown.
+- Append `+feedback` to either mode to replay the first LIKE as `thumbs_up` and first
+  BOOKMARK as `save` per story at their actual timestamps. Each requires a strictly
+  earlier eligible view, which may be in another session. Compare modes that differ
+  in one setting to separate the effects of feedback and catalog history.
 - Compare positive and other viewed stories within a session, giving half credit for
   equal scores. Average the pairs within each session, then sessions per reader,
   then readers equally. Use the same paired bootstrap as IDEA.

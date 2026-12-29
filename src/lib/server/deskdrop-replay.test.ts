@@ -19,7 +19,13 @@ type Article = {
   removed: number | null;
 };
 
-type History = 'views' | 'catalog';
+const histories = [
+  'views',
+  'views+feedback',
+  'catalog',
+  'catalog+feedback',
+] as const;
+type History = (typeof histories)[number];
 type Action = {
   id: string;
   type: 'open' | 'thumbs_up' | 'save';
@@ -81,10 +87,12 @@ function replay(
   const opened = new Map(
     reader.history.filter((a) => a.type === 'open').map((a) => [a.id, a.at]),
   );
+  const includeCatalog = mode.startsWith('catalog');
+  const includeFeedback = mode.endsWith('+feedback');
   const timeline: (
     Action | { id: string; type: 'share' | 'remove'; at: number }
-  )[] = reader.history.filter((a) => mode === 'catalog' || a.type === 'open');
-  if (mode === 'catalog') {
+  )[] = reader.history.filter((a) => includeFeedback || a.type === 'open');
+  if (includeCatalog) {
     for (const { id, published, removed } of catalog) {
       if (own.has(id)) continue;
       timeline.push({ id, type: 'share', at: published });
@@ -145,7 +153,7 @@ function replay(
         )
           throw new Error('Interaction outside share lifetime');
         vi.setSystemTime(time);
-        if (mode === 'views') insert(article, time);
+        if (!includeCatalog && type === 'open') insert(article, time);
         const { deltasByItem } = updatePreferenceMemoryFromInteractions([
           { articleId: id, type },
         ]);
@@ -174,7 +182,7 @@ function replay(
           throw new Error('Ineligible candidate');
         // Catalog stories already exist by share time. In views-only mode,
         // expose candidates just for scoring, even if sessions overlap.
-        if (mode === 'views') insert(a, at);
+        if (!includeCatalog) insert(a, at);
       }
       const scores = score(db, ids, at);
       db.exec('ROLLBACK TO candidates; RELEASE candidates');
@@ -327,16 +335,17 @@ it('replays only available shares and earlier actions across overlapping session
       { at: 20, ids: ['c', 'd'], positives: ['c'] },
     ],
   };
-  for (const mode of ['views', 'catalog'] as const) {
+  for (const mode of histories) {
     replay(reader, catalog, mode, (db, ids, at) => {
       const first = at === 10;
-      const rich = mode === 'catalog';
+      const shared = mode === 'catalog' || mode === 'catalog+feedback';
+      const explicit = mode === 'views+feedback' || mode === 'catalog+feedback';
       const available = db
         .prepare('SELECT id FROM articles ORDER BY id')
         .pluck()
         .all();
       expect(available).toEqual(
-        rich
+        shared
           ? first
             ? ['a', 'b', 'c', 'd', 'past', 'removed']
             : ['a', 'b', 'background', 'c', 'd', 'past']
@@ -352,11 +361,11 @@ it('replays only available shares and earlier actions across overlapping session
         .all();
       expect(actions).toEqual([
         ['past', 'open', 3],
-        ...(rich ? [['past', 'save', 8]] : []),
+        ...(explicit ? [['past', 'save', 8]] : []),
         ...(first ? [] : [['a', 'open', 11]]),
-        ...(!first && rich ? [['a', 'thumbs_up', 19]] : []),
+        ...(!first && explicit ? [['a', 'thumbs_up', 19]] : []),
       ]);
-      if (rich) {
+      if (explicit) {
         expect(
           db
             .prepare(
@@ -364,7 +373,7 @@ it('replays only available shares and earlier actions across overlapping session
             )
             .raw()
             .get(),
-        ).toEqual([8, 0, 1]);
+        ).toEqual([8, 0, shared ? 1 : 3]);
         expect(
           db
             .prepare("SELECT thumbs_up, saved FROM articles WHERE id='a'")
@@ -386,9 +395,13 @@ it('replays only available shares and earlier actions across overlapping session
 const dataset = process.env.DESKDROP_DATASET;
 if (dataset) {
   it('replays DeskDrop v5 sessions', { timeout: 600_000 }, () => {
-    const mode = process.env.DESKDROP_HISTORY ?? 'views';
-    if (mode !== 'views' && mode !== 'catalog')
-      throw new Error('Use DESKDROP_HISTORY=views or catalog');
+    const mode = histories.find(
+      (value) => value === (process.env.DESKDROP_HISTORY ?? 'views'),
+    );
+    if (!mode)
+      throw new Error(
+        'Use DESKDROP_HISTORY with one of ' + histories.join(', '),
+      );
     const {
       split,
       catalog,
