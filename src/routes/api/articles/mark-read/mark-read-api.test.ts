@@ -8,6 +8,7 @@ import {
   markArticlesReadByScope,
   undoArticleState,
 } from '#lib/server/article-state.ts';
+import { createSavedSearch } from '#lib/server/saved-searches.ts';
 import { getRankingFeedbackRevision } from '#lib/server/ranking-freshness.ts';
 import { POST as markReadPost } from './+server.ts';
 import { POST as undoPost } from '../../article-state/undo/+server.ts';
@@ -71,6 +72,8 @@ describe('POST /api/articles/mark-read and markArticlesReadByScope', () => {
   function insertArticle(options: {
     id: string;
     feedId?: string;
+    title?: string;
+    summary?: string;
     publishedAt?: number | null;
     fetchedAt: number;
     read?: boolean;
@@ -97,8 +100,8 @@ describe('POST /api/articles/mark-read and markArticlesReadByScope', () => {
       options.feedId ?? 'feed-tech',
       `guid-${options.id}`,
       `https://example.com/${options.id}`,
-      `Story ${options.id}`,
-      `Summary ${options.id}`,
+      options.title ?? `Story ${options.id}`,
+      options.summary ?? `Summary ${options.id}`,
       options.publishedAt ?? null,
       options.fetchedAt,
       options.read ? 1 : 0,
@@ -612,5 +615,247 @@ describe('POST /api/articles/mark-read and markArticlesReadByScope', () => {
       expect(row.heuristic_score).toBe(Number((0.4 + index * 0.01).toFixed(2)));
       expect(row.combined_score).toBe(Number((0.55 + index * 0.01).toFixed(2)));
     }
+  });
+
+  it('supports FTS5 keyword queries, operator queries, olderThanDays, is:read, idempotency, and undo', async () => {
+    const now = Date.now();
+    const locals = { sessionId: 'sess-1' };
+
+    insertArticle({
+      id: 'rust-old-unread',
+      feedId: 'feed-tech',
+      title: 'Rust compiler release notes',
+      summary: 'Detailed Rust release summary',
+      publishedAt: now - 10 * MS_PER_DAY,
+      fetchedAt: now - 10 * MS_PER_DAY,
+      saved: true,
+    });
+    insertArticle({
+      id: 'rust-recent-unread',
+      feedId: 'feed-tech',
+      title: 'Rust async ecosystem',
+      summary: 'Recent Rust update',
+      publishedAt: now - 12 * 60 * 60 * 1000,
+      fetchedAt: now - 12 * 60 * 60 * 1000,
+    });
+    insertArticle({
+      id: 'rust-already-read',
+      feedId: 'feed-tech',
+      title: 'Rust memory safety',
+      summary: 'Already read Rust story',
+      publishedAt: now - 10 * MS_PER_DAY,
+      fetchedAt: now - 10 * MS_PER_DAY,
+      read: true,
+    });
+    insertArticle({
+      id: 'rust-hidden',
+      feedId: 'feed-tech',
+      title: 'Rust hidden story',
+      summary: 'Should stay untouched',
+      publishedAt: now - 10 * MS_PER_DAY,
+      fetchedAt: now - 10 * MS_PER_DAY,
+      hidden: true,
+    });
+    insertArticle({
+      id: 'python-unread',
+      feedId: 'feed-news',
+      title: 'Python packaging guide',
+      summary: 'Non-matching topic',
+      publishedAt: now - 10 * MS_PER_DAY,
+      fetchedAt: now - 10 * MS_PER_DAY,
+    });
+
+    // is:read query returns zero unread matches
+    const readOnlyDry = await callMarkRead(
+      makePostRequest({ searchQuery: 'rust is:read', dryRun: true }),
+      locals,
+    );
+    expect(readOnlyDry.status).toBe(200);
+    expect((await readOnlyDry.json()) as Record<string, unknown>).toMatchObject(
+      {
+        dryRun: true,
+        matchingCount: 0,
+        markedCount: 0,
+      },
+    );
+
+    // Dry-run FTS5 query with olderThanDays: 7 matches only rust-old-unread
+    const dryOlder = await callMarkRead(
+      makePostRequest({
+        searchQuery: 'rust',
+        olderThanDays: 7,
+        dryRun: true,
+      }),
+      locals,
+    );
+    expect(dryOlder.status).toBe(200);
+    expect((await dryOlder.json()) as Record<string, unknown>).toMatchObject({
+      dryRun: true,
+      matchingCount: 1,
+      markedCount: 0,
+    });
+
+    // Mark matching FTS5 query older than 7 days with idempotency key
+    const markOlderRes = await callMarkRead(
+      makePostRequest({
+        searchQuery: 'rust',
+        olderThanDays: 7,
+        idempotencyKey: 'search-rust-7d',
+        loadedArticleIds: ['rust-old-unread', 'python-unread'],
+      }),
+      locals,
+    );
+    expect(markOlderRes.status).toBe(200);
+    const markOlderBody = (await markOlderRes.json()) as {
+      operationId: string;
+      markedCount: number;
+      matchingCount: number;
+      affectedArticleIds: string[];
+      loadedAffectedArticleIds: string[];
+      idempotent: boolean;
+    };
+    expect(markOlderBody.markedCount).toBe(1);
+    expect(markOlderBody.affectedArticleIds).toEqual(['rust-old-unread']);
+    expect(markOlderBody.loadedAffectedArticleIds).toEqual(['rust-old-unread']);
+    expect(markOlderBody.idempotent).toBe(false);
+
+    // Saved flag preserved, recent & non-matching & hidden articles untouched
+    expect(getArticleState('rust-old-unread')?.read).toBe(true);
+    expect(getArticleState('rust-old-unread')?.saved).toBe(true);
+    expect(getArticleState('rust-recent-unread')?.read).toBe(false);
+    expect(getArticleState('python-unread')?.read).toBe(false);
+    expect(getArticleState('rust-hidden')?.read).toBe(false);
+
+    // Idempotent retry returns the same operation without re-mutating
+    const retryRes = await callMarkRead(
+      makePostRequest({
+        searchQuery: 'rust',
+        olderThanDays: 7,
+        idempotencyKey: 'search-rust-7d',
+      }),
+      locals,
+    );
+    expect(retryRes.status).toBe(200);
+    const retryBody = (await retryRes.json()) as {
+      operationId: string;
+      idempotent: boolean;
+      markedCount: number;
+    };
+    expect(retryBody.operationId).toBe(markOlderBody.operationId);
+    expect(retryBody.idempotent).toBe(true);
+    expect(retryBody.markedCount).toBe(1);
+
+    // Undo restores rust-old-unread to unread
+    const undoRes = await callUndo(
+      new Request('http://localhost/api/article-state/undo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationId: markOlderBody.operationId }),
+      }),
+      locals,
+    );
+    expect(undoRes.status).toBe(200);
+    expect(getArticleState('rust-old-unread')?.read).toBe(false);
+    expect(getArticleState('rust-old-unread')?.saved).toBe(true);
+
+    // Operator query category:News matches only python-unread
+    const operatorRes = await callMarkRead(
+      makePostRequest({ searchQuery: 'category:News is:unread' }),
+      locals,
+    );
+    expect(operatorRes.status).toBe(200);
+    const operatorBody = (await operatorRes.json()) as {
+      markedCount: number;
+      affectedArticleIds: string[];
+    };
+    expect(operatorBody.markedCount).toBe(1);
+    expect(operatorBody.affectedArticleIds).toEqual(['python-unread']);
+    expect(getArticleState('python-unread')?.read).toBe(true);
+    expect(getArticleState('rust-old-unread')?.read).toBe(false);
+  });
+
+  it('supports savedSearchId lookup and validates conflicting, invalid, and missing search scopes', async () => {
+    const now = Date.now();
+    const locals = { sessionId: 'sess-1' };
+
+    insertArticle({
+      id: 'saved-match-1',
+      feedId: 'feed-tech',
+      title: 'WebAssembly runtime benchmarks',
+      summary: 'Wasm performance deep dive',
+      publishedAt: now - 3 * MS_PER_DAY,
+      fetchedAt: now - 3 * MS_PER_DAY,
+    });
+    insertArticle({
+      id: 'saved-other-1',
+      feedId: 'feed-news',
+      title: 'Local transit updates',
+      summary: 'Unrelated news item',
+      publishedAt: now - 3 * MS_PER_DAY,
+      fetchedAt: now - 3 * MS_PER_DAY,
+    });
+
+    const saved = createSavedSearch({
+      name: 'Wasm Watch',
+      query: 'WebAssembly is:unread',
+      pinned: true,
+    });
+
+    // Reject both searchQuery and savedSearchId
+    const bothRes = await callMarkRead(
+      makePostRequest({
+        searchQuery: 'WebAssembly',
+        savedSearchId: saved.id,
+      }),
+      locals,
+    );
+    expect(bothRes.status).toBe(400);
+
+    // Reject invalid search query
+    const invalidRes = await callMarkRead(
+      makePostRequest({ searchQuery: 'is:notavalidstate' }),
+      locals,
+    );
+    expect(invalidRes.status).toBe(400);
+
+    // Reject whitespace-only searchQuery
+    const blankRes = await callMarkRead(
+      makePostRequest({ searchQuery: '   ' }),
+      locals,
+    );
+    expect(blankRes.status).toBe(400);
+
+    // Reject missing savedSearchId with 404
+    const missingRes = await callMarkRead(
+      makePostRequest({ savedSearchId: 'missing-saved-search-id' }),
+      locals,
+    );
+    expect(missingRes.status).toBe(404);
+
+    // Dry run + real mark-read via savedSearchId
+    const dryRes = await callMarkRead(
+      makePostRequest({ savedSearchId: saved.id, dryRun: true }),
+      locals,
+    );
+    expect(dryRes.status).toBe(200);
+    expect((await dryRes.json()) as Record<string, unknown>).toMatchObject({
+      dryRun: true,
+      matchingCount: 1,
+    });
+
+    const applyRes = await callMarkRead(
+      makePostRequest({ savedSearchId: saved.id }),
+      locals,
+    );
+    expect(applyRes.status).toBe(200);
+    const applyBody = (await applyRes.json()) as {
+      operationId: string;
+      markedCount: number;
+      affectedArticleIds: string[];
+    };
+    expect(applyBody.markedCount).toBe(1);
+    expect(applyBody.affectedArticleIds).toEqual(['saved-match-1']);
+    expect(getArticleState('saved-match-1')?.read).toBe(true);
+    expect(getArticleState('saved-other-1')?.read).toBe(false);
   });
 });
