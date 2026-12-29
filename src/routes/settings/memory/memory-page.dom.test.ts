@@ -353,6 +353,23 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
     expect(found.archivedMatches).toBe(1);
     expect(found.archivedTotal).toBe(60);
     expect(found.archivedPreferences?.map((item) => item.id)).toEqual(['a0']);
+
+    // Restoring a different label updates the library count and keeps the
+    // current search scoped to the original match, even before a reload.
+    await unmount(mounted!);
+    mounted = mount(MemoryPage, {
+      target: domEnv.container,
+      props: { data: await loadAt('?active=active0&archived=gone0') },
+    });
+    flushSync();
+    domEnv.document.getElementById('restore-pref-a0')?.click();
+    await vi.waitFor(() => {
+      expect(normalizedText(domEnv.container)).toContain(
+        'Found 1 active match across 61 learned preferences',
+      );
+    });
+    expect(domEnv.document.getElementById('delete-pref-p0')).not.toBeNull();
+    expect(domEnv.document.getElementById('delete-pref-a0')).toBeNull();
   });
 
   it('exposes keyboard usable search and clear actions while matches are shown', async () => {

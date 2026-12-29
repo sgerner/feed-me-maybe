@@ -10,6 +10,7 @@ import { USER_ARCHIVED_PREFERENCE_WHERE } from '#lib/server/settings.ts';
 import {
   formatPreferenceLabel,
   formatPreferenceType,
+  matchesActivePreference,
 } from '#lib/utils/preference-format.ts';
 
 type GroupKey = { type: string; label: string };
@@ -65,18 +66,8 @@ export function loadStrongestPreferences(
     buckets.set(key, top);
     const isPinned = group.some((row) => row.id === options.pinnedId);
     if (isPinned) pinned = ranked;
-    const isMatch =
-      !query ||
-      [
-        formatPreferenceLabel(item.label, item.type),
-        item.label,
-        formatPreferenceType(item.type, item.polarity),
-        item.type,
-        item.polarity,
-        item.explanation,
-      ].some((field) => field.toLowerCase().includes(query));
-    if (isMatch) matches += 1;
-    if (!isMatch) return;
+    if (!matchesActivePreference(item, query)) return;
+    matches += 1;
     if (top.length === limit && compare(ranked, top[limit - 1]!) > 0) return;
     top.push(ranked);
     top.sort(compare);

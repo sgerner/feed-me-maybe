@@ -19,21 +19,11 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const db = getDb();
   const pinnedId = url?.searchParams.get('pref')?.trim();
   const archiveQuery = url?.searchParams.get('archived')?.trim() ?? '';
-  let activeQuery = url?.searchParams.get('active')?.trim() ?? '';
-  let active = loadStrongestPreferences(db, {
-    pinnedId,
-    query: activeQuery,
-  });
-  // Deep links can carry a stale search term from the page they came from. Keep
-  // the requested preference reachable and drop the stale filter when it hides it.
-  if (
-    pinnedId &&
-    (!active.preferences.some((item) => item.id === pinnedId) ||
-      active.matches === 0)
-  ) {
-    activeQuery = '';
-    active = loadStrongestPreferences(db, { pinnedId });
-  }
+  // An explicit deep link takes precedence over a stale search filter.
+  const activeQuery = pinnedId
+    ? ''
+    : (url?.searchParams.get('active')?.trim() ?? '');
+  const active = loadStrongestPreferences(db, { pinnedId, query: activeQuery });
   const archive = loadArchivedPreferences(db, {
     query: archiveQuery,
     pinnedId,

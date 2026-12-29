@@ -16,6 +16,7 @@
   import {
     formatPreferenceLabel,
     formatPreferenceType,
+    matchesActivePreference,
   } from '#lib/utils/preference-format.ts';
 
   type PreferenceItem = {
@@ -44,19 +45,6 @@
     b: { type: string; label: string },
   ): boolean {
     return a.type === b.type && a.label === b.label;
-  }
-
-  function matchesActiveQuery(item: PreferenceItem, query: string): boolean {
-    const normalized = query.trim().toLowerCase();
-    if (!normalized) return true;
-    return [
-      item.displayLabel || formatPreferenceLabel(item.label, item.type),
-      item.label,
-      item.displayType || formatPreferenceType(item.type, item.polarity),
-      item.type,
-      item.polarity,
-      item.explanation || '',
-    ].some((field) => field.toLowerCase().includes(normalized));
   }
 
   function formatReinforcedAgo(timestamp?: number): string {
@@ -134,16 +122,16 @@
   let activeSearchQuery = $state(
     untrack(() => (pageData?.activeQuery ?? '') as string),
   );
-  let activeMatchesAdjustment = $state(0);
-  const serverActiveMatches = $derived(
-    (pageData?.activeMatches ??
-      counts.primary.positive +
-        counts.primary.negative +
-        counts.phrase.positive +
-        counts.phrase.negative) as number,
-  );
+  const normalizedActiveQuery = $derived(serverActiveQuery.toLowerCase());
   const activeMatches = $derived(
-    Math.max(0, serverActiveMatches + activeMatchesAdjustment),
+    trainingResetLocally
+      ? preferences.length
+      : preferences.length +
+          Math.max(
+            0,
+            (pageData?.activeMatches ?? 0) -
+              (pageData?.preferences?.length ?? 0),
+          ),
   );
   let confirmingDeleteId = $state<string | null>(null);
   let confirmingReset = $state(false);
@@ -228,7 +216,6 @@
     if (pageData !== undefined) {
       trainingResetLocally = false;
       activeSearchQuery = serverActiveQuery;
-      activeMatchesAdjustment = 0;
     }
   });
 
@@ -473,9 +460,6 @@
             !(removedItem && samePreferenceGroup(preference, removedItem)),
         );
         if (removedItem) {
-          if (matchesActiveQuery(removedItem, serverActiveQuery)) {
-            activeMatchesAdjustment -= 1;
-          }
           adjustCount(removedItem, -1);
           archivedTotal += 1;
           archivedPreferences = [
@@ -493,7 +477,6 @@
           ];
         }
       } else {
-        activeMatchesAdjustment = -serverActiveMatches;
         const newlyArchived = previousPreferences
           .filter(
             (item, index, arr) =>
@@ -619,16 +602,15 @@
         ) {
           adjustCount(restoredActive, 1);
         }
-        if (matchesActiveQuery(restoredActive, serverActiveQuery)) {
-          activeMatchesAdjustment += 1;
-        }
         preferences = [
           ...preferences.filter(
             (preference) =>
               preference.id !== restoredActive.id &&
               !samePreferenceGroup(preference, restoredActive),
           ),
-          restoredActive,
+          ...(matchesActivePreference(restoredActive, normalizedActiveQuery)
+            ? [restoredActive]
+            : []),
         ].sort((a, b) => b.strength - a.strength);
       }
       msg = 'Preference restored.';
@@ -723,7 +705,9 @@
             !restoredIds.has(preference.id) &&
             !restoredGroups.has(`${preference.type}|${preference.label}`),
         ),
-        ...restorableActive,
+        ...restorableActive.filter((item) =>
+          matchesActivePreference(item, normalizedActiveQuery),
+        ),
       ].sort((a, b) => b.strength - a.strength);
       archivedPreferences = [];
       archivedTotal = 0;
@@ -941,7 +925,7 @@
         name="active"
         bind:value={activeSearchQuery}
         placeholder="Search topics, phrases, explanations…"
-        class="input glass-input min-w-0 flex-1 text-xs"
+        class="input glass-input min-w-0 flex-1 basis-44 text-xs"
       />
       <button
         type="submit"
@@ -949,7 +933,7 @@
       >
         Search
       </button>
-      {#if activeSearchQuery}
+      {#if activeSearchQuery || serverActiveQuery}
         <button
           type="button"
           class="btn preset-tonal px-3 py-2 text-xs font-semibold"
@@ -1222,9 +1206,6 @@
       <p class="font-medium" style="color: var(--fmm-ink);">
         {#if serverActiveQuery && activeMatches === 0}
           No active preferences match “{serverActiveQuery}”.
-        {:else if serverActiveQuery}
-          No {polarityFilter === 'positive' ? 'preferred' : 'avoided'} preferences
-          match this filter.
         {:else}
           No {polarityFilter === 'positive' ? 'preferred' : 'avoided'} preferences
           match this filter.
