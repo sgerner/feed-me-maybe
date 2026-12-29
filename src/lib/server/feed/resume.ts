@@ -77,8 +77,7 @@ export type ResumeFeedsResult = {
 
 type StaleScoreCandidateRow = {
   id: string;
-  jev_processed_at: number | null;
-  ranking_refreshed_at: number | null;
+  prior_scored_at: number | null;
   created_at: number | null;
   fetched_at: number | null;
   scored_at_current_state: number;
@@ -134,16 +133,17 @@ function collectStaleScoredArticleIds(
   feedbackRevision: number,
   latestFeedbackAt: number,
 ): string[] {
+  // Failed attempts update jev_processed_at without replacing the cached score.
+  // Legacy rows without a success timestamp cannot reliably date their score.
   const candidates = db
     .prepare(
       `
         SELECT a.id,
-               a.jev_processed_at,
-               a.ranking_refreshed_at,
+               a.ranking_refreshed_at AS prior_scored_at,
                a.created_at,
                a.fetched_at,
                CASE
-                 WHEN COALESCE(a.jev_processed_at, a.ranking_refreshed_at) = ?
+                 WHEN a.ranking_refreshed_at = ?
                   AND EXISTS (
                     SELECT 1 FROM jobs j
                     WHERE j.type = 'jev_process'
@@ -156,7 +156,7 @@ function collectStaleScoredArticleIds(
                       AND CASE WHEN json_valid(j.result) = 1
                                THEN COALESCE(json_extract(j.result, '$.processed'), 1)
                                ELSE 1 END != 0
-                      AND COALESCE(j.completed_at, 0) >= COALESCE(a.jev_processed_at, a.ranking_refreshed_at, 0)
+                      AND COALESCE(j.completed_at, 0) >= COALESCE(a.ranking_refreshed_at, 0)
                       AND CASE WHEN json_valid(j.result) = 1
                                THEN CAST(COALESCE(json_extract(j.result, '$.feedbackRevision'), -1) AS INTEGER)
                                ELSE -1 END >= ?
@@ -176,7 +176,7 @@ function collectStaleScoredArticleIds(
           AND COALESCE(a.rejected, 0) = 0
           AND COALESCE(a.thumbs_down, 0) = 0
           AND a.jev_score IS NOT NULL
-          AND COALESCE(a.jev_processed_at, a.ranking_refreshed_at, a.created_at, a.fetched_at, 0) <= ?
+          AND COALESCE(a.ranking_refreshed_at, a.created_at, a.fetched_at, 0) <= ?
       `,
     )
     .all(
@@ -189,7 +189,7 @@ function collectStaleScoredArticleIds(
 
   const staleIds: string[] = [];
   for (const row of candidates) {
-    const priorScoredAt = row.jev_processed_at ?? row.ranking_refreshed_at;
+    const priorScoredAt = row.prior_scored_at;
     if (priorScoredAt == null) {
       const baselineAt = row.created_at ?? row.fetched_at ?? 0;
       if (latestFeedbackAt >= baselineAt) {
