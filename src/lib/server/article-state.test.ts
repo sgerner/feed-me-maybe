@@ -6482,6 +6482,68 @@ describe('article state foundation', () => {
     );
   });
 
+  it('refreshes withdrawn cluster evidence even when no copy supplies new feedback', async () => {
+    const { applyArticleState } = await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const db = testDb.db;
+    const now = Date.now();
+    const insert = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, categories, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-state', ?, 'Shared chip launch', '["Technology"]', ?, ?, ?)`,
+    );
+    for (const id of ['voted', 'candidate', 'lead']) {
+      insert.run(id, `https://example.com/${id}`, now, now, now);
+    }
+    const score = () =>
+      (
+        db
+          .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+          .get('candidate') as {
+          heuristic_score: number;
+        }
+      ).heuristic_score;
+
+    applyArticleState({ articleIds: ['voted'], action: 'thumbs_up' });
+    const boostedScore = score();
+    const before = getRankingFeedbackRevision();
+    applyArticleState({
+      articleIds: ['voted'],
+      action: 'reject',
+      feedbackArticleIds: [],
+    });
+    expect(getRankingFeedbackRevision()).toBe(before + 1);
+    expect(score()).toBeLessThan(boostedScore);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM user_interactions WHERE article_id = 'voted' AND interaction_type = 'thumbs_down'",
+        )
+        .get(),
+    ).toEqual({ n: 0 });
+
+    // A mixed batch already refreshes both withdrawn and newly learned features once.
+    applyArticleState({ articleIds: ['voted'], action: 'restore' });
+    applyArticleState({ articleIds: ['voted'], action: 'thumbs_up' });
+    const mixedBefore = getRankingFeedbackRevision();
+    applyArticleState({
+      articleIds: ['voted', 'lead'],
+      action: 'reject',
+      feedbackArticleIds: ['lead'],
+    });
+    expect(getRankingFeedbackRevision()).toBe(mixedBefore + 1);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM user_interactions WHERE article_id = 'lead' AND interaction_type = 'thumbs_down'",
+        )
+        .get(),
+    ).toEqual({ n: 1 });
+    const mixedScore = score();
+    const { updateHeuristicScores } = await import('./preferences');
+    updateHeuristicScores(['candidate']);
+    expect(score()).toBe(mixedScore);
+  });
+
   it('skips preference feedback, score wipes, queue rows, and undo refresh waves when skipFeedback is true on read batches', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState, undoArticleState } =
