@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { ACTIVE_PREFERENCE_HIDE } from './preference-hide.ts';
 import { getDb, registerDbFunctions } from './index.ts';
 import { refreshTrackedPromptSnapshotForEquivalentChurn } from '#lib/server/ai/prompt-snapshots.ts';
 import {
@@ -16,6 +17,11 @@ import {
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
 type Database = ReturnType<typeof getDb>;
+
+function ensurePreferenceHideIndex(db: Database): void {
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_interactions_preference_hide
+    ON user_interactions(article_id) WHERE ${ACTIVE_PREFERENCE_HIDE}`);
+}
 
 const initializedConnections = new WeakSet<Database>();
 
@@ -2693,6 +2699,11 @@ const migrations: Migration[] = [
       ensureColumn(db, 'feeds', 'url_rewrite_rules', "TEXT DEFAULT ''");
     },
   },
+  {
+    version: 262,
+    name: 'active_preference_hide_index',
+    apply: ensurePreferenceHideIndex,
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -3040,6 +3051,7 @@ export function initializeDatabase(): void {
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_user_interactions_type_article ON user_interactions(interaction_type, article_id)',
   ).run();
+  ensurePreferenceHideIndex(db);
   const safeInteractionMeta =
     "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
   db.prepare(
