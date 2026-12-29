@@ -11,6 +11,20 @@ import {
 } from './source-url';
 
 describe('source URL normalization', () => {
+  it('preserves repeated functional parameters when collapsing syndicated links', () => {
+    const url =
+      'https://NEWS.Example:443/B///?z=9&src=x&a=b+b&utm_campaign=x&a=c&%72ef=1#thread';
+    expect(canonicalizeArticleUrl(url)).toBe(
+      'https://news.example/B?a=b+b&a=c&z=9',
+    );
+    expect(normalizeSourceUrl(url, true, true)).toBe(
+      'https://news.example/B?a=b+b&a=c&ref=1&src=x&z=9#thread',
+    );
+    expect(canonicalizeArticleUrl('https://example.test/Topic/?#')).toBe(
+      'https://example.test/Topic',
+    );
+  });
+
   it('prepends https:// to bare domains and host:port inputs', () => {
     expect(normalizeFeedInputUrl('example.com')).toBe('https://example.com');
     expect(normalizeFeedInputUrl('  blog.example.com/feed.xml  ')).toBe(

@@ -638,6 +638,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         params,
         cleanRequestedIds,
         sort,
+        !feedId,
       ),
       nextCursor: null,
       ...statePayload,
@@ -662,6 +663,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       params,
       missingIds,
       sort,
+      !feedId,
     ) as T[];
     return extra.length > 0 ? [...baseArticles, ...extra] : baseArticles;
   };
