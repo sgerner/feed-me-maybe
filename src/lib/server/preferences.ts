@@ -1,3 +1,4 @@
+import { isArticleSnoozed } from '#lib/article-snooze.ts';
 import {
   buildReadingInterests,
   readingInterestAdjustment,
@@ -50,6 +51,7 @@ type Feature = {
 
 type PreferenceState = {
   adjustment: number;
+  shouldAutoHide: boolean;
   totalNegativeEvidence: number;
   matchedFeatures: MatchedAutoHideFeature[];
 };
@@ -1928,15 +1930,31 @@ export function restorePreferenceMemoryDeltasBatch(
   return { changedFeatureKeys: [...changedFeatureKeys], restoredDeltasByEvent };
 }
 
+const AUTO_HIDE_MIN_NEGATIVE_EVIDENCE = 2.5;
+
+function emptyPreferenceState(): PreferenceState {
+  return {
+    adjustment: 0,
+    shouldAutoHide: false,
+    totalNegativeEvidence: 0,
+    matchedFeatures: [],
+  };
+}
+
+function preferenceAdjustment(signal: number): number {
+  return Math.max(-25, Math.min(25, Math.round(signal * 8)));
+}
+
 function computePreferenceStateFromFeatures(
   features: Feature[],
   resolvedByKey: Map<string, ResolvedNetPreference>,
 ): PreferenceState {
   if (!features.length || !resolvedByKey.size) {
-    return { adjustment: 0, totalNegativeEvidence: 0, matchedFeatures: [] };
+    return emptyPreferenceState();
   }
 
   let signal = 0;
+  let autoHideSignal = 0;
   let totalNegativeEvidence = 0;
   const negativeMatchesByKey = new Map<string, MatchedAutoHideFeature>();
   for (const feature of features) {
@@ -1946,6 +1964,8 @@ function computePreferenceStateFromFeatures(
     if (!item) continue;
     const weightedImpact = feature.weight * item.signedStrength;
     signal += weightedImpact;
+    // Rank with every match. A negative feature needs its own support to
+    // hide a story, while even a weak positive can keep it visible.
     if (item.signedStrength < 0) {
       const effectiveNegativeEvidence = Math.max(
         0,
@@ -1955,6 +1975,9 @@ function computePreferenceStateFromFeatures(
         totalNegativeEvidence,
         effectiveNegativeEvidence,
       );
+      if (effectiveNegativeEvidence >= AUTO_HIDE_MIN_NEGATIVE_EVIDENCE) {
+        autoHideSignal += weightedImpact;
+      }
       const contribution = Number(weightedImpact.toFixed(4));
       const existing = negativeMatchesByKey.get(key);
       if (!existing || contribution < existing.contribution) {
@@ -1965,6 +1988,8 @@ function computePreferenceStateFromFeatures(
           contribution,
         });
       }
+    } else {
+      autoHideSignal += weightedImpact;
     }
   }
 
@@ -1979,8 +2004,12 @@ function computePreferenceStateFromFeatures(
     })
     .slice(0, MAX_PERSISTED_MATCHED_FEATURES);
 
-  const adjustment = Math.max(-25, Math.min(25, Math.round(signal * 8)));
-  return { adjustment, totalNegativeEvidence, matchedFeatures };
+  return {
+    adjustment: preferenceAdjustment(signal),
+    shouldAutoHide: preferenceAdjustment(autoHideSignal) <= -18,
+    totalNegativeEvidence,
+    matchedFeatures,
+  };
 }
 
 function serializeAutoHideMetadata(
@@ -2012,7 +2041,7 @@ export function getPreferenceStateForArticle(
   const db = options.db ?? getDb();
   const ctx = getArticleContext(articleId, db);
   if (!ctx) {
-    return { adjustment: 0, totalNegativeEvidence: 0, matchedFeatures: [] };
+    return emptyPreferenceState();
   }
 
   const now = options.now ?? Date.now();
@@ -2020,7 +2049,7 @@ export function getPreferenceStateForArticle(
     options.ignoreBodyContent ? { ...ctx, summary: '', content: '' } : ctx,
   );
   if (!features.length) {
-    return { adjustment: 0, totalNegativeEvidence: 0, matchedFeatures: [] };
+    return emptyPreferenceState();
   }
 
   const placeholders = features.map(() => '(?, ?)').join(', ');
@@ -2043,17 +2072,6 @@ export function getPreferenceStateForArticle(
   );
 
   return computePreferenceStateFromFeatures(features, resolvedByKey);
-}
-
-const AUTO_HIDE_MIN_NEGATIVE_EVIDENCE = 2.5;
-
-function shouldAutoHideFromPreferenceState(
-  prefState: PreferenceState,
-): boolean {
-  return (
-    prefState.adjustment <= -18 &&
-    prefState.totalNegativeEvidence >= AUTO_HIDE_MIN_NEGATIVE_EVIDENCE
-  );
 }
 
 export function isArticleExemptFromAutoHide(
@@ -2136,12 +2154,17 @@ export function applyPreferenceModelToArticle(
     ignoreBodyContent,
   });
 
-  if (shouldAutoHideFromPreferenceState(prefState)) {
+  if (prefState.shouldAutoHide) {
+    // Guard model writes here so explicit feed rules keep their own semantics.
     const updated = db
       .prepare(
-        'UPDATE articles SET hidden = 1, hidden_at = COALESCE(hidden_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0',
+        `UPDATE articles
+         SET hidden = 1, hidden_at = COALESCE(hidden_at, ?),
+             state_version = state_version + 1, updated_at = ?
+         WHERE id = ? AND hidden = 0
+           AND (snoozed_until IS NULL OR snoozed_until <= ?)`,
       )
-      .run(now, now, articleId);
+      .run(now, now, articleId, now);
     if (updated.changes > 0) {
       db.prepare(
         `UPDATE user_interactions
@@ -2418,6 +2441,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
     COALESCE(a.read, 0) AS read,
     COALESCE(a.saved, 0) AS saved,
     0 AS hidden,
+    a.snoozed_until,
     COALESCE(a.rejected, 0) AS rejected,
     COALESCE(a.thumbs_up, 0) AS thumbs_up,
     COALESCE(a.boosted, 0) AS boosted,
@@ -2509,7 +2533,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
           `,
           )
           .all(...recencyParams)
-  ) as BatchScoringRow[];
+  ) as Array<BatchScoringRow & { snoozed_until: number | null }>;
 
   if (!candidates.length) {
     return { unhiddenArticleIds: [], remainingAutoHiddenIds: [] };
@@ -2559,12 +2583,9 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
     if (isUnread) {
       unreadIdsToRetractStrandedOpenHide.push(id);
     }
-    const prefState = prefStates.get(id) || {
-      adjustment: 0,
-      totalNegativeEvidence: 0,
-      matchedFeatures: [],
-    };
-    const shouldStayModelHidden = shouldAutoHideFromPreferenceState(prefState);
+    const shouldStayModelHidden =
+      prefStates.get(id)?.shouldAutoHide &&
+      !isArticleSnoozed(row.snoozed_until, now);
     const isOpenHidden = !isUnread && openHidden.has(id);
 
     if (cleared_at != null || explicitlyHidden.has(id) || isOpenHidden) {
@@ -3575,7 +3596,7 @@ function autoHideScoredArticlesBatch(
       continue;
     }
     const prefState = preferenceStates.get(row.id);
-    if (prefState && shouldAutoHideFromPreferenceState(prefState)) {
+    if (prefState?.shouldAutoHide) {
       autoHideCandidates.push(row.id);
     }
   }
@@ -3644,9 +3665,10 @@ function autoHideScoredArticlesBatch(
              updated_at = ?
          WHERE id IN (${chunk.map(() => '?').join(', ')})
            AND hidden = 0
+           AND (snoozed_until IS NULL OR snoozed_until <= ?)
          RETURNING id`,
       )
-      .all(now, now, ...chunk) as Array<{ id: string }>;
+      .all(now, now, ...chunk, now) as Array<{ id: string }>;
     for (const row of updatedRows) {
       newlyHiddenIds.push(row.id);
       hiddenIds.add(row.id);

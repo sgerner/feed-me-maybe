@@ -1896,4 +1896,96 @@ describe('preference learning model', () => {
     );
     expect([...hiddenIds]).toEqual(['nu-already-visible']);
   });
+
+  it('keeps weak negative matches in ranking without borrowing evidence from another feature to hide', async () => {
+    const {
+      applyPreferenceModelToArticle,
+      applyPreferenceModelToArticles,
+      getPreferenceStateForArticle,
+      reconcileAutoHiddenArticlesWithDetails,
+      updatePreferenceMemoryFromInteractions,
+    } = await import('./preferences');
+    testDb.reset();
+    const db = testDb.db;
+    const feedId = insertTestFeed(db, {});
+    const science = '["Science"]';
+    const add = (title: string, categories = '[]') =>
+      insertTestArticle(db, { feedId, title, categories, jevScore: 0.5 });
+    const target = add('The death of Moore’s Law', science);
+    const targetState = db.prepare(
+      'SELECT hidden, heuristic_score, combined_score FROM articles WHERE id = ?',
+    );
+
+    // Three weak category matches, but both strong obituary features
+    // come from just one rejection.
+    updatePreferenceMemoryFromInteractions([
+      ...['Solar forecasts', 'Gemstone origins', 'Ancient shipping'].map(
+        (title) => ({
+          articleId: add(title, science),
+          type: 'hide' as const,
+        }),
+      ),
+      { articleId: add('Obituary: Researcher'), type: 'thumbs_down' },
+    ]);
+    const state = getPreferenceStateForArticle(target);
+    expect(state.totalNegativeEvidence).toBeCloseTo(3);
+    expect(state.adjustment).toBe(-24);
+    const visible = { hidden: 0, heuristic_score: 26, combined_score: 45 };
+    applyPreferenceModelToArticle(target);
+    expect(targetState.get(target)).toEqual(visible);
+    expect(applyPreferenceModelToArticles([target])).toEqual(new Set());
+    expect(targetState.get(target)).toEqual(visible);
+
+    // The third rejection makes the obituary matches independently eligible.
+    updatePreferenceMemoryFromInteractions([
+      { articleId: add('Obituary: Author'), type: 'thumbs_down' },
+      { articleId: add('Obituary: Teacher'), type: 'thumbs_down' },
+    ]);
+    expect(applyPreferenceModelToArticles([target])).toEqual(new Set([target]));
+
+    // Opposing evidence reduces support back below the threshold while
+    // the category still has three matches and the ranking remains low.
+    updatePreferenceMemoryFromInteractions([
+      { articleId: add('Obituary: Architect'), type: 'open' },
+    ]);
+    expect(reconcileAutoHiddenArticlesWithDetails().unhiddenArticleIds).toEqual(
+      [target],
+    );
+    expect(targetState.get(target)).toEqual({
+      hidden: 0,
+      heuristic_score: 25,
+      combined_score: 45,
+    });
+  });
+
+  it('counts even a single positive match against supported negative features when deciding to hide', async () => {
+    const {
+      applyPreferenceModelToArticles,
+      updatePreferenceMemoryFromInteractions,
+    } = await import('./preferences');
+    testDb.reset();
+    const db = testDb.db;
+    const feedId = insertTestFeed(db, {});
+    const add = (title: string, categories: string) =>
+      insertTestArticle(db, { feedId, title, categories });
+    const topics = '["Cars","Ships"]';
+    updatePreferenceMemoryFromInteractions([
+      ...['Ferries', 'Tunnels', 'Bridges', 'Harbors'].map((title) => ({
+        articleId: add(title, topics),
+        type: 'thumbs_down' as const,
+      })),
+      { articleId: add('Railways', '["Trains"]'), type: 'save' },
+      { articleId: add('Obituary: Artist', '[]'), type: 'thumbs_down' },
+    ]);
+    const control = add('Travel', topics);
+    const offset = add('In memoriam', '["Cars","Ships","Trains"]');
+    expect(applyPreferenceModelToArticles([control, offset])).toEqual(
+      new Set([control]),
+    );
+    expect(
+      db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get(offset),
+    ).toEqual({ hidden: 0, heuristic_score: 25 });
+  });
 });
