@@ -673,6 +673,133 @@ describe('ranking recency boost for undated articles', () => {
     expect(page2FullUndo.articles.map((a) => a.id)).toEqual(['ph-6', 'ph-7']);
   });
 
+  it('preserves ranked cursor diversity when a page-one article is snoozed between pages', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('./article-state');
+    const { getFeedArticles } = await import('./feed/articles');
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'snooze-rank-feed-a',
+      'https://snooze-rank-a.example/rss',
+      'A',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'snooze-rank-feed-b',
+      'https://snooze-rank-b.example/rss',
+      'B',
+      now,
+      now,
+    );
+
+    const insert = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, heuristic_score, published_at, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const [id, feedId, score] of [
+      ['snooze-rank-a', 'snooze-rank-feed-a', 90],
+      ['snooze-rank-b', 'snooze-rank-feed-a', 89],
+      ['snooze-rank-c', 'snooze-rank-feed-b', 88],
+      ['snooze-rank-d', 'snooze-rank-feed-a', 80],
+      ['snooze-rank-e', 'snooze-rank-feed-a', 70],
+    ] as const) {
+      const ts = now - 10_000;
+      insert.run(
+        id,
+        feedId,
+        `https://snooze-rank.example/${id}`,
+        id,
+        score,
+        ts,
+        ts,
+        now,
+        now,
+      );
+    }
+
+    applyArticleState({
+      articleIds: ['snooze-rank-e'],
+      action: 'snooze',
+      snoozedUntil: now + 60 * 60 * 1000,
+    });
+    const page1 = queryGlobalArticlePage<{ id: string }>(db, {
+      snapshotAt: now,
+      limit: 2,
+    });
+    expect(page1.articles.map((article) => article.id)).toEqual([
+      'snooze-rank-a',
+      'snooze-rank-c',
+    ]);
+    const feedPage1 = getFeedArticles({
+      feedId: 'snooze-rank-feed-a',
+      limit: 1,
+      sort: 'ranked',
+    });
+    expect(feedPage1.articles.map((article) => article.id)).toEqual([
+      'snooze-rank-a',
+    ]);
+
+    applyArticleState({
+      articleIds: ['snooze-rank-a', 'snooze-rank-d'],
+      action: 'snooze',
+      snoozedUntil: now + 60 * 60 * 1000,
+    });
+    applyArticleState({ articleIds: ['snooze-rank-e'], action: 'unsnooze' });
+    const page2 = queryGlobalArticlePage<{ id: string }>(db, {
+      cursor: page1.nextCursor!,
+      limit: 2,
+    });
+    expect(page2.articles.map((article) => article.id)).toEqual([
+      'snooze-rank-b',
+    ]);
+
+    expect(
+      queryGlobalArticlePage<{ id: string }>(db, {
+        cursor: page1.nextCursor!,
+        limit: 10,
+        clusterByCanonicalUrl: false,
+      }).articles.map((article) => article.id),
+    ).toEqual(['snooze-rank-b']);
+    const freshGlobalPage = queryGlobalArticlePage<{ id: string }>(db, {
+      snapshotAt: Date.now(),
+      limit: 10,
+    });
+    expect(freshGlobalPage.articles.map((article) => article.id)).toEqual([
+      'snooze-rank-b',
+      'snooze-rank-c',
+      'snooze-rank-e',
+    ]);
+
+    const feedPage2 = getFeedArticles({
+      feedId: 'snooze-rank-feed-a',
+      limit: 1,
+      sort: 'ranked',
+      cursor: feedPage1.nextCursor!,
+    });
+    expect(feedPage2.nextCursor).toBeNull();
+    expect(feedPage2.articles.map((article) => article.id)).toEqual([
+      'snooze-rank-b',
+    ]);
+    const freshFeedPage = getFeedArticles({
+      feedId: 'snooze-rank-feed-a',
+      limit: 10,
+      sort: 'ranked',
+    });
+    expect(freshFeedPage.articles.map((article) => article.id)).toEqual([
+      'snooze-rank-b',
+      'snooze-rank-e',
+    ]);
+  });
+
   it('enforces revision-bound cursor scope across live, saved, and history streams, blocks backdated post-snapshot replays, pins legacy NULL timestamps, and keeps index-backed keyset query plans pre/post ANALYZE', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState, undoArticleState } =
