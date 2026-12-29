@@ -8,18 +8,12 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { type Observations, summarize } from './replay-metrics';
 import type Database from 'better-sqlite3';
 import { closeDb, getDb } from '#lib/server/db/index.ts';
 import { initializeDatabase } from '#lib/server/db/migrate.ts';
-import {
-  calculateHeuristicScoresForArticles,
-  updatePreferenceMemoryFromInteractions,
-} from '#lib/server/preferences.ts';
-import {
-  buildFeedDiversityCte,
-  diversifiedOrderByClause,
-  chronologicalOrderByClause,
-} from '#lib/server/ranking.ts';
+import { updatePreferenceMemoryFromInteractions } from '#lib/server/preferences.ts';
+import { replayScores } from './replay-scores';
 
 type Article = {
   articleId: string;
@@ -166,11 +160,6 @@ function* readIdea(
 }
 
 type Ordering = { newest: string[]; baseline: string[]; ranked: string[] };
-type Observations = Map<string, number[]>;
-
-function mean(values: number[]): number {
-  return values.reduce((a, b) => a + b, 0) / values.length;
-}
 
 /** Binary gain. Days with no recorded positive cannot identify a better order. */
 function ndcg(order: string[], relevant: Set<string>, k = 5): number | null {
@@ -276,46 +265,6 @@ function summarizePairs(groups: Map<string, PairGroup>) {
   };
 }
 
-function rankedIds(
-  db: Database.Database,
-  ids: string[],
-  time: number,
-): Ordering {
-  const candidates = 'a.id IN (SELECT value FROM json_each(?))';
-  const json = JSON.stringify(ids);
-  const scores = calculateHeuristicScoresForArticles(ids, { db, now: time });
-  const baseline = calculateHeuristicScoresForArticles(ids, {
-    db,
-    now: time,
-    readingInterests: null,
-  });
-  const update = db.prepare(
-    'UPDATE articles SET heuristic_score = ? WHERE id = ?',
-  );
-  const newest = db
-    .prepare(
-      `
-    SELECT a.id FROM articles a WHERE ${candidates}
-    ORDER BY ${chronologicalOrderByClause('newest')}
-  `,
-    )
-    .pluck()
-    .all(json) as string[];
-  const order = db
-    .prepare(
-      `
-    WITH ${buildFeedDiversityCte(candidates, { referenceTimeMs: time })}
-    SELECT id FROM ranked_article_ids ORDER BY ${diversifiedOrderByClause()}
-  `,
-    )
-    .pluck();
-  function rank(values: Map<string, number>) {
-    for (const [id, score] of values) update.run(score, id);
-    return order.all(json) as string[];
-  }
-  return { newest, baseline: rank(baseline), ranked: rank(scores) };
-}
-
 function replayReader(
   db: Database.Database,
   slates: Slate[],
@@ -370,8 +319,8 @@ function replayReader(
         );
       }
       if (trained && sourceIds.size >= 5) {
-        const ids = rankedIds(db, [...sourceIds.keys()], now);
-        const original = (id: string) => sourceIds.get(id)!;
+        const ids = replayScores(db, [...sourceIds.keys()], now);
+        const original = ({ id }: { id: string }) => sourceIds.get(id)!;
         const orders = {
           newest: ids.newest.map(original),
           baseline: ids.baseline.map(original),
@@ -418,56 +367,6 @@ function replayReader(
   } finally {
     db.exec('ROLLBACK TO reader; RELEASE reader');
   }
-}
-
-// The same readers and slates appear on both sides. Resample readers,
-// retaining all their days together instead of treating days as independent.
-function pairedInterval(differences: number[]) {
-  let seed = 0x1dea;
-  function randomIndex() {
-    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
-    return Math.floor((seed / 2 ** 32) * differences.length);
-  }
-  const means = Array.from({ length: 2000 }, () => {
-    let sum = 0;
-    for (let i = 0; i < differences.length; i++)
-      sum += differences[randomIndex()];
-    return sum / differences.length;
-  }).sort((a, b) => a - b);
-  return {
-    difference: Number(mean(differences).toFixed(5)),
-    lower95: Number(means[49].toFixed(5)),
-    upper95: Number(means[1949].toFixed(5)),
-  };
-}
-
-function summarize(readers: Observations[]) {
-  const keys = new Set(readers.flatMap((r) => [...r.keys()]));
-  return [...keys].sort().map((metric) => {
-    const values = readers.flatMap((r) =>
-      r.has(metric) ? [mean(r.get(metric)!)] : [],
-    );
-    const slates = readers.reduce(
-      (n, r) => n + (r.get(metric)?.length ?? 0),
-      0,
-    );
-    const deltas = metric.startsWith('ranked.')
-      ? readers.flatMap((r) => {
-          const full = r.get(metric);
-          const base = r.get(metric.replace('ranked.', 'baseline.'));
-          if (full?.length !== base?.length)
-            throw new Error('Unpaired observations');
-          return full && base ? [mean(full) - mean(base)] : [];
-        })
-      : [];
-    return {
-      metric,
-      readers: values.length,
-      slates,
-      mean: Number(mean(values).toFixed(5)),
-      ...(deltas.length ? pairedInterval(deltas) : {}),
-    };
-  });
 }
 
 beforeAll(() => {
