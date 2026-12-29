@@ -133,6 +133,34 @@ class TitleFeaturesTests(unittest.TestCase):
             ["東京", "ai", "ニュ", "ュー", "ース", "ス速", "速報"],
         )
 
+    def test_editorial_format_labels(self) -> None:
+        cases = [
+            ("Weather service issues alert", "", "Watch the weather before setting out.", "news"),
+            ("Apple Watch sales rise", "Market update", "", "news"),
+            ("Video-game developers unite", "", "", "news"),
+            ("Video games gain ground", "", "Audio quality also improved.", "news"),
+            ("Lakeside homes", "", "The stream runs through town.", "news"),
+            ("New ozone regulations", "", "The rules are under review.", "news"),
+            ("Apple Watch: New colors", "", "", "news"),
+            ("The history of podcast advertising", "", "", "news"),
+            ("A painful episode for lenders", "", "", "news"),
+            ("Gaming update", "A preview of the fall schedule", "", "news"),
+            ("<b>Watch:</b> Otters at play", "", "", "video"),
+            ("Watch live: Parliament reconvenes", "", "", "video"),
+            ("[Video] Deep ocean discoveries", "", "", "video"),
+            ("The rescue (VIDEO)", "", "", "video"),
+            ("The daily show", "<p>Podcast: Volcano season</p>", "", "podcast"),
+            ("Episode #42 — Satellites", "", "", "podcast"),
+            ("<b>Review</b>: The new sofa", "", "", "review"),
+            ("Hands-on with the newest tablet", "", "", "review"),
+            ("Podcast: Audio archives", "Video: Additional clips", "", "podcast"),
+            ("Review: Apple Watch", "Podcast: A conversation", "", "review"),
+            ("Obituary: Ava", "Video: A tribute", "", "obituary"),
+        ]
+        for title, summary, content, expected in cases:
+            with self.subTest(title=title):
+                self.assertEqual(exporter.detect_content_type(title, summary, content), expected)
+
     def test_ignores_html_attributes_and_script_text(self) -> None:
         self.assertEqual(
             exporter.detect_content_type(

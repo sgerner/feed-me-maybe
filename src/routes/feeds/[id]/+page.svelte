@@ -164,6 +164,8 @@
     auto_tag_rules?: string | null;
     source_type?: string | null;
     source_metadata?: string | null;
+    webhook_token_prefix?: string | null;
+    has_webhook_token?: boolean;
   };
 
   type FeedFetchLogItem = {
@@ -336,6 +338,12 @@
   let feed = $state<FeedData>(
     untrack(() => pageData.feed ?? { error_count: 0 }),
   );
+  const isWebhookFeed = $derived(feed.source_type === 'webhook');
+  let rotatingWebhookToken = $state(false);
+  let confirmingWebhookRotate = $state(false);
+  let rotatedWebhookUrl = $state('');
+  let rotatedWebhookCopied = $state(false);
+  let webhookRotateError = $state('');
   let showSettings = $state(
     untrack(() => pageStore.url?.searchParams?.get('settings') === '1'),
   );
@@ -355,6 +363,73 @@
     article: FeedArticle;
     index: number;
   }> = [];
+
+  async function rotateWebhookToken() {
+    if (rotatingWebhookToken || !feed.id) return;
+    rotatingWebhookToken = true;
+    webhookRotateError = '';
+    rotatedWebhookCopied = false;
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${feed.id}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'rotate_webhook_token' }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        feed?: FeedData;
+        webhookUrl?: string;
+      };
+      if (res.status === 401) {
+        markSessionExpired();
+        webhookRotateError = 'Session expired. Sign in again to rotate token.';
+        return;
+      }
+      if (!res.ok || !payload.webhookUrl) {
+        webhookRotateError =
+          payload.error || 'Failed to rotate webhook ingest token.';
+        return;
+      }
+      if (payload.feed) {
+        feed = { ...feed, ...payload.feed };
+      }
+      rotatedWebhookUrl = payload.webhookUrl;
+      confirmingWebhookRotate = false;
+      addToast(
+        'Webhook ingest token rotated. Copy the new URL now.',
+        'success',
+      );
+    } catch {
+      webhookRotateError = 'Failed to rotate webhook ingest token.';
+    } finally {
+      rotatingWebhookToken = false;
+    }
+  }
+
+  async function copyRotatedWebhookUrl() {
+    if (!rotatedWebhookUrl) return;
+    try {
+      await navigator.clipboard.writeText(rotatedWebhookUrl);
+      rotatedWebhookCopied = true;
+      addToast('New webhook ingest URL copied.', 'success');
+    } catch {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = rotatedWebhookUrl;
+        textarea.setAttribute('readonly', 'true');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        textarea.remove();
+        rotatedWebhookCopied = true;
+        addToast('New webhook ingest URL copied.', 'success');
+      } catch {
+        addToast('Copy the URL manually from the field.', 'warning');
+      }
+    }
+  }
 
   function handleScopedMarkReadApplied(result: ScopedMarkReadResponse): void {
     const affected = new Set(
@@ -2480,20 +2555,22 @@
       const existingUserAgent = String(feed.user_agent ?? '').trim();
 
       let nextPollInterval: number | null = null;
-      const trimmedInterval = String(pollInterval ?? '').trim();
-      if (trimmedInterval !== '') {
-        const parsedInterval = Number(trimmedInterval);
-        if (
-          !Number.isInteger(parsedInterval) ||
-          parsedInterval < 1 ||
-          parsedInterval > 1440
-        ) {
-          saveErrorField = 'poll_interval_mins';
-          throw new Error(
-            'Poll interval must be a whole number from 1 to 1440 minutes.',
-          );
+      if (!isWebhookFeed) {
+        const trimmedInterval = String(pollInterval ?? '').trim();
+        if (trimmedInterval !== '') {
+          const parsedInterval = Number(trimmedInterval);
+          if (
+            !Number.isInteger(parsedInterval) ||
+            parsedInterval < 1 ||
+            parsedInterval > 1440
+          ) {
+            saveErrorField = 'poll_interval_mins';
+            throw new Error(
+              'Poll interval must be a whole number from 1 to 1440 minutes.',
+            );
+          }
+          nextPollInterval = parsedInterval;
         }
-        nextPollInterval = parsedInterval;
       }
 
       let nextAutoMarkReadDays: number | null = null;
@@ -2516,7 +2593,10 @@
       }
 
       const payload: Record<string, unknown> = {};
-      if (submittingCandidate || targetUrl !== existingUrl) {
+      if (
+        !isWebhookFeed &&
+        (submittingCandidate || targetUrl !== existingUrl)
+      ) {
         payload.url = targetUrl;
       }
       if (title.trim() !== existingTitle) {
@@ -2540,25 +2620,28 @@
       if (dedupStrategy !== existingDedupStrategy) {
         payload.dedup_strategy = dedupStrategy;
       }
-      if (nextPollInterval !== existingPollInterval) {
+      if (!isWebhookFeed && nextPollInterval !== existingPollInterval) {
         payload.poll_interval_mins = nextPollInterval;
       }
       if (nextAutoMarkReadDays !== existingAutoMarkReadDays) {
         payload.auto_mark_read_days = nextAutoMarkReadDays;
       }
-      if (useProxy !== existingUseProxy) {
+      if (!isWebhookFeed && useProxy !== existingUseProxy) {
         payload.use_proxy = useProxy;
       }
-      if (fetchFullText !== existingFetchFullText) {
+      if (!isWebhookFeed && fetchFullText !== existingFetchFullText) {
         payload.fetch_full_text = fetchFullText;
       }
-      if (cssSelector.trim() !== existingCssSelector) {
+      if (!isWebhookFeed && cssSelector.trim() !== existingCssSelector) {
         payload.css_selector = cssSelector.trim();
       }
-      if (removeSelector.trim() !== existingRemoveSelector) {
+      if (!isWebhookFeed && removeSelector.trim() !== existingRemoveSelector) {
         payload.remove_selector = removeSelector.trim();
       }
-      if (urlRewriteRules.trim() !== existingUrlRewriteRules) {
+      if (
+        !isWebhookFeed &&
+        urlRewriteRules.trim() !== existingUrlRewriteRules
+      ) {
         const rewriteValidation = validateUrlRewriteRule(urlRewriteRules);
         if (!rewriteValidation.valid) {
           saveErrorField = 'url_rewrite_rules';
@@ -3606,7 +3689,14 @@
                   <span aria-hidden="true">↗</span>
                 </a>
               {/if}
-              {#if hasPollDiagnostics}
+              {#if isWebhookFeed}
+                {#if diagnosticLastCheckAt}
+                  <span>
+                    Last push: {formatDiagnosticPastTime(diagnosticLastCheckAt)}
+                  </span>
+                {/if}
+                <span>Push-only webhook</span>
+              {:else if hasPollDiagnostics}
                 <span>
                   Last check: {formatDiagnosticPastTime(diagnosticLastCheckAt)}
                 </span>
@@ -3899,35 +3989,37 @@
           onclick={handleRetryCrawls}
         />
       {/if}
-      {#if Boolean(feed.enabled) && Boolean(validatedNextPageUrl)}
+      {#if !isWebhookFeed}
+        {#if Boolean(feed.enabled) && Boolean(validatedNextPageUrl)}
+          <SpinnerButton
+            bind:buttonEl={backfillButtonEl}
+            baseClass="btn preset-tonal inline-flex h-10 items-center justify-center gap-2 px-3 text-xs"
+            busy={backfilling}
+            disabled={syncing}
+            label="Fetch older posts"
+            busyLabel="Fetching older posts…"
+            onclick={() => void handleBackfill()}
+          />
+        {/if}
         <SpinnerButton
-          bind:buttonEl={backfillButtonEl}
-          baseClass="btn preset-tonal inline-flex h-10 items-center justify-center gap-2 px-3 text-xs"
-          busy={backfilling}
-          disabled={syncing}
-          label="Fetch older posts"
-          busyLabel="Fetching older posts…"
-          onclick={() => void handleBackfill()}
+          bind:buttonEl={refreshButtonEl}
+          baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3 {Boolean(
+            feed.enabled,
+          ) && Boolean(feed.poll_suspended_reason)
+            ? 'opacity-70'
+            : ''}"
+          busy={syncing}
+          disabled={!feed.enabled}
+          label="Refresh feed"
+          busyLabel="Refreshing…"
+          onclick={() => void handleSync()}
+          title={!feed.enabled
+            ? 'Feed is paused. Enable it in Settings to refresh.'
+            : feed.poll_suspended_reason
+              ? 'Automatic polling is suspended. Review the recovery banner or refresh manually.'
+              : undefined}
         />
       {/if}
-      <SpinnerButton
-        bind:buttonEl={refreshButtonEl}
-        baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3 {Boolean(
-          feed.enabled,
-        ) && Boolean(feed.poll_suspended_reason)
-          ? 'opacity-70'
-          : ''}"
-        busy={syncing}
-        disabled={!feed.enabled}
-        label="Refresh feed"
-        busyLabel="Refreshing…"
-        onclick={() => void handleSync()}
-        title={!feed.enabled
-          ? 'Feed is paused. Enable it in Settings to refresh.'
-          : feed.poll_suspended_reason
-            ? 'Automatic polling is suspended. Review the recovery banner or refresh manually.'
-            : undefined}
-      />
       <ToggleButton
         class="btn flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
         pressedClass="border border-primary-400/45 bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]"
@@ -4699,6 +4791,109 @@
               </p>
             {/if}
           </div>
+        {:else if isWebhookFeed}
+          <div
+            id="webhook-ingest-settings"
+            class="rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] p-4 md:col-span-2"
+          >
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 class="text-sm font-semibold text-[var(--fmm-ink)]">
+                  Webhook Push Ingest
+                </h2>
+                <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
+                  Push JSON items via <code>
+                    POST /api/ingest/webhook/&lt;token&gt;
+                  </code>.
+                  {#if feed.webhook_token_prefix}
+                    Active token prefix:
+                    <code class="font-mono text-[var(--fmm-ink)]">
+                      {feed.webhook_token_prefix}…
+                    </code>
+                  {/if}
+                </p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                {#if confirmingWebhookRotate}
+                  <SpinnerButton
+                    type="button"
+                    baseClass="btn preset-filled-warning-500 min-h-8 px-3 text-xs"
+                    busy={rotatingWebhookToken}
+                    disabled={rotatingWebhookToken}
+                    label="Confirm rotate"
+                    busyLabel="Rotating…"
+                    onclick={() => void rotateWebhookToken()}
+                  />
+                  <button
+                    type="button"
+                    class="btn preset-tonal min-h-8 px-3 text-xs"
+                    disabled={rotatingWebhookToken}
+                    onclick={() => {
+                      confirmingWebhookRotate = false;
+                      webhookRotateError = '';
+                    }}
+                  >
+                    Cancel
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    id="rotate-webhook-token-btn"
+                    class="btn preset-tonal min-h-8 px-3 text-xs"
+                    disabled={saving || rotatingWebhookToken}
+                    onclick={() => {
+                      confirmingWebhookRotate = true;
+                      webhookRotateError = '';
+                    }}
+                  >
+                    Rotate ingest token
+                  </button>
+                {/if}
+              </div>
+            </div>
+            {#if confirmingWebhookRotate}
+              <p class="mt-2 text-xs text-[var(--fmm-warning-fg)]">
+                Rotating immediately invalidates the previous webhook URL.
+                Existing articles and filter rules remain intact.
+              </p>
+            {/if}
+            {#if webhookRotateError}
+              <p class="mt-2 text-xs text-[var(--fmm-error-fg)]" role="alert">
+                {webhookRotateError}
+              </p>
+            {/if}
+            {#if rotatedWebhookUrl}
+              <div
+                class="mt-3 space-y-2 border-t border-[var(--fmm-rule)] pt-3"
+                role="status"
+                aria-live="polite"
+              >
+                <p class="text-xs font-medium text-[var(--fmm-warning-fg)]">
+                  New ingest URL (shown once — copy now):
+                </p>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="sr-only" for="rotated-webhook-ingest-url">
+                    Rotated webhook ingest URL
+                  </label>
+                  <input
+                    id="rotated-webhook-ingest-url"
+                    type="text"
+                    readonly
+                    class="input glass-input min-w-0 flex-1 font-mono text-xs"
+                    value={rotatedWebhookUrl}
+                    onclick={(event) => event.currentTarget.select()}
+                  />
+                  <button
+                    type="button"
+                    class="btn preset-filled-primary-500 shrink-0 text-xs"
+                    onclick={() => void copyRotatedWebhookUrl()}
+                  >
+                    {rotatedWebhookCopied ? 'Copied' : 'Copy URL'}
+                  </button>
+                </div>
+              </div>
+            {/if}
+          </div>
         {:else}
           <div>
             <label class="label">
@@ -4843,35 +5038,37 @@
             {selectedDedupStrategyInfo.description}
           </span>
         </label>
-        <label class="label">
-          <span class="mb-1 block text-sm font-medium">
-            Poll Interval (minutes){@render dirtyBadge(pollIntervalDirty)}
-          </span>
-          <input
-            class="input glass-input"
-            type="number"
-            min="1"
-            max="1440"
-            bind:value={pollInterval}
-            oninput={() => {
-              if (saveErrorField === 'poll_interval_mins') {
-                saveError = '';
-                saveErrorField = null;
-              }
-            }}
-            placeholder="Use global default"
-            readonly={saving}
-            aria-disabled={saving ? 'true' : undefined}
-            aria-invalid={saveErrorField === 'poll_interval_mins'
-              ? 'true'
-              : undefined}
-            aria-describedby={saveErrorField === 'poll_interval_mins' &&
-            saveError &&
-            !showPreviewDrawer
-              ? 'feed-settings-error'
-              : undefined}
-          />
-        </label>
+        {#if !isWebhookFeed}
+          <label class="label">
+            <span class="mb-1 block text-sm font-medium">
+              Poll Interval (minutes){@render dirtyBadge(pollIntervalDirty)}
+            </span>
+            <input
+              class="input glass-input"
+              type="number"
+              min="1"
+              max="1440"
+              bind:value={pollInterval}
+              oninput={() => {
+                if (saveErrorField === 'poll_interval_mins') {
+                  saveError = '';
+                  saveErrorField = null;
+                }
+              }}
+              placeholder="Use global default"
+              readonly={saving}
+              aria-disabled={saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'poll_interval_mins'
+                ? 'true'
+                : undefined}
+              aria-describedby={saveErrorField === 'poll_interval_mins' &&
+              saveError &&
+              !showPreviewDrawer
+                ? 'feed-settings-error'
+                : undefined}
+            />
+          </label>
+        {/if}
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
             Auto-Mark Read Override (days){@render dirtyBadge(
@@ -5009,901 +5206,914 @@
             {/if}
           </div>
         </div>
-        <div class="flex flex-col gap-2 pt-5">
-          <label class="flex items-center gap-3">
-            <input
-              type="checkbox"
-              bind:checked={useProxy}
-              class="checkbox"
-              disabled={!pageData.proxyAvailable}
-              aria-disabled={pageData.proxyAvailable && saving
-                ? 'true'
-                : undefined}
-              onclick={(event) => {
-                if (pageData.proxyAvailable) {
-                  guardAriaDisabledClick(event, saving);
-                }
-              }}
-              onkeydown={(event) => {
-                if (pageData.proxyAvailable) {
-                  guardAriaDisabledKeydown(event, saving);
-                }
-              }}
-            />
-            <span class="text-sm">
-              Fetch through proxy{@render dirtyBadge(useProxyDirty)}
-            </span>
-          </label>
-          {#if !pageData.proxyAvailable}
+        {#if !isWebhookFeed}
+          <div class="flex flex-col gap-2 pt-5">
+            <label class="flex items-center gap-3">
+              <input
+                type="checkbox"
+                bind:checked={useProxy}
+                class="checkbox"
+                disabled={!pageData.proxyAvailable}
+                aria-disabled={pageData.proxyAvailable && saving
+                  ? 'true'
+                  : undefined}
+                onclick={(event) => {
+                  if (pageData.proxyAvailable) {
+                    guardAriaDisabledClick(event, saving);
+                  }
+                }}
+                onkeydown={(event) => {
+                  if (pageData.proxyAvailable) {
+                    guardAriaDisabledKeydown(event, saving);
+                  }
+                }}
+              />
+              <span class="text-sm">
+                Fetch through proxy{@render dirtyBadge(useProxyDirty)}
+              </span>
+            </label>
+            {#if !pageData.proxyAvailable}
+              <p class="text-xs" style="color: var(--fmm-ink-muted);">
+                Proxy fetching is not enabled on this server.
+              </p>
+            {:else if useProxy && hasConfiguredSensitiveHeaders}
+              <p class="text-xs" style="color: var(--fmm-warning-fg);">
+                Direct requests are used automatically while Basic Auth or
+                Cookie headers are configured so credentials are not stripped by
+                the proxy.
+              </p>
+            {/if}
+          </div>
+          <div class="flex flex-col gap-2 pt-5">
+            <label class="flex items-center gap-3">
+              <input
+                type="checkbox"
+                bind:checked={fetchFullText}
+                class="checkbox"
+                aria-disabled={saving ? 'true' : undefined}
+                onclick={(event) => guardAriaDisabledClick(event, saving)}
+                onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+              />
+              <span class="text-sm">
+                Fetch full text automatically{@render dirtyBadge(
+                  fetchFullTextDirty,
+                )}
+              </span>
+            </label>
             <p class="text-xs" style="color: var(--fmm-ink-muted);">
-              Proxy fetching is not enabled on this server.
+              Queue background publisher extraction for summary-only articles.
             </p>
-          {:else if useProxy && hasConfiguredSensitiveHeaders}
-            <p class="text-xs" style="color: var(--fmm-warning-fg);">
-              Direct requests are used automatically while Basic Auth or Cookie
-              headers are configured so credentials are not stripped by the
-              proxy.
-            </p>
-          {/if}
-        </div>
-        <div class="flex flex-col gap-2 pt-5">
-          <label class="flex items-center gap-3">
-            <input
-              type="checkbox"
-              bind:checked={fetchFullText}
-              class="checkbox"
-              aria-disabled={saving ? 'true' : undefined}
-              onclick={(event) => guardAriaDisabledClick(event, saving)}
-              onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
-            />
-            <span class="text-sm">
-              Fetch full text automatically{@render dirtyBadge(
-                fetchFullTextDirty,
+          </div>
+          <label class="label">
+            <span class="mb-1 block text-sm font-medium">
+              CSS Selector Rules (optional){@render dirtyBadge(
+                cssSelectorDirty,
               )}
             </span>
+            <input
+              class="input glass-input font-mono text-sm"
+              type="text"
+              bind:value={cssSelector}
+              oninput={() => {
+                if (saveErrorField === 'css_selector') {
+                  saveError = '';
+                  saveErrorField = null;
+                }
+              }}
+              placeholder="e.g., article .post-body, [itemprop=&quot;articleBody&quot;]"
+              readonly={saving}
+              aria-disabled={saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'css_selector'
+                ? 'true'
+                : undefined}
+              aria-describedby={saveErrorField === 'css_selector' &&
+              saveError &&
+              !showPreviewDrawer
+                ? 'feed-css-selector-help feed-settings-error'
+                : 'feed-css-selector-help'}
+            />
+            <span
+              id="feed-css-selector-help"
+              class="mt-1 block text-xs"
+              style="color: var(--fmm-ink-muted);"
+            >
+              Tried before Readability when extracting publisher pages. Leave
+              blank to use automatic Readability extraction.
+            </span>
           </label>
-          <p class="text-xs" style="color: var(--fmm-ink-muted);">
-            Queue background publisher extraction for summary-only articles.
-          </p>
-        </div>
-        <label class="label">
-          <span class="mb-1 block text-sm font-medium">
-            CSS Selector Rules (optional){@render dirtyBadge(cssSelectorDirty)}
-          </span>
-          <input
-            class="input glass-input font-mono text-sm"
-            type="text"
-            bind:value={cssSelector}
-            oninput={() => {
-              if (saveErrorField === 'css_selector') {
-                saveError = '';
-                saveErrorField = null;
-              }
-            }}
-            placeholder="e.g., article .post-body, [itemprop=&quot;articleBody&quot;]"
-            readonly={saving}
-            aria-disabled={saving ? 'true' : undefined}
-            aria-invalid={saveErrorField === 'css_selector'
-              ? 'true'
-              : undefined}
-            aria-describedby={saveErrorField === 'css_selector' &&
-            saveError &&
-            !showPreviewDrawer
-              ? 'feed-css-selector-help feed-settings-error'
-              : 'feed-css-selector-help'}
-          />
-          <span
-            id="feed-css-selector-help"
-            class="mt-1 block text-xs"
-            style="color: var(--fmm-ink-muted);"
-          >
-            Tried before Readability when extracting publisher pages. Leave
-            blank to use automatic Readability extraction.
-          </span>
-        </label>
 
-        {#if feed.source_type === 'web_scrape'}
-          <div
-            class="rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] p-4 md:col-span-2"
-          >
-            <div class="mb-4 flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <h2 class="text-sm font-semibold text-[var(--fmm-ink)]">
-                  Web Page Scrape Selectors
-                </h2>
-                <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
-                  CSS selectors used to extract items from this HTML page on
-                  each poll.
-                </p>
+          {#if feed.source_type === 'web_scrape'}
+            <div
+              class="rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] p-4 md:col-span-2"
+            >
+              <div
+                class="mb-4 flex flex-wrap items-start justify-between gap-2"
+              >
+                <div>
+                  <h2 class="text-sm font-semibold text-[var(--fmm-ink)]">
+                    Web Page Scrape Selectors
+                  </h2>
+                  <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
+                    CSS selectors used to extract items from this HTML page on
+                    each poll.
+                  </p>
+                </div>
+                <SpinnerButton
+                  type="button"
+                  baseClass="btn preset-tonal min-h-9 px-3 text-xs"
+                  busy={scrapePreviewLoading}
+                  disabled={saving || scrapePreviewLoading}
+                  label="Preview selectors"
+                  busyLabel="Previewing..."
+                  onclick={() => void previewWebScrapeSelectors()}
+                />
               </div>
-              <SpinnerButton
-                type="button"
-                baseClass="btn preset-tonal min-h-9 px-3 text-xs"
-                busy={scrapePreviewLoading}
-                disabled={saving || scrapePreviewLoading}
-                label="Preview selectors"
-                busyLabel="Previewing..."
-                onclick={() => void previewWebScrapeSelectors()}
-              />
+
+              <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <label class="label block md:col-span-2">
+                  <span class="mb-1 block text-sm font-medium">
+                    Item selector{@render dirtyBadge(scrapeItemSelectorDirty)}
+                  </span>
+                  <input
+                    class="input glass-input font-mono text-sm"
+                    type="text"
+                    bind:value={scrapeItemSelector}
+                    oninput={() => {
+                      scrapePreviewError = '';
+                      if (saveErrorField === 'item_selector') {
+                        saveError = '';
+                        saveErrorField = null;
+                      }
+                    }}
+                    placeholder="e.g., article, .changelog-entry"
+                    readonly={saving}
+                    aria-disabled={saving ? 'true' : undefined}
+                    aria-invalid={saveErrorField === 'item_selector'
+                      ? 'true'
+                      : undefined}
+                  />
+                </label>
+
+                <label class="label block">
+                  <span class="mb-1 block text-sm font-medium">
+                    Title selector{@render dirtyBadge(scrapeTitleSelectorDirty)}
+                  </span>
+                  <input
+                    class="input glass-input font-mono text-sm"
+                    type="text"
+                    bind:value={scrapeTitleSelector}
+                    oninput={() => {
+                      scrapePreviewError = '';
+                      if (saveErrorField === 'title_selector') {
+                        saveError = '';
+                        saveErrorField = null;
+                      }
+                    }}
+                    placeholder="e.g., h2, .entry-title"
+                    readonly={saving}
+                    aria-disabled={saving ? 'true' : undefined}
+                    aria-invalid={saveErrorField === 'title_selector'
+                      ? 'true'
+                      : undefined}
+                  />
+                </label>
+
+                <label class="label block">
+                  <span class="mb-1 block text-sm font-medium">
+                    Link selector{@render dirtyBadge(scrapeLinkSelectorDirty)}
+                  </span>
+                  <input
+                    class="input glass-input font-mono text-sm"
+                    type="text"
+                    bind:value={scrapeLinkSelector}
+                    oninput={() => {
+                      scrapePreviewError = '';
+                      if (saveErrorField === 'link_selector') {
+                        saveError = '';
+                        saveErrorField = null;
+                      }
+                    }}
+                    placeholder="e.g., a, h2 a"
+                    readonly={saving}
+                    aria-disabled={saving ? 'true' : undefined}
+                    aria-invalid={saveErrorField === 'link_selector'
+                      ? 'true'
+                      : undefined}
+                  />
+                </label>
+
+                <label class="label block">
+                  <span class="mb-1 block text-sm font-medium">
+                    Summary selector (optional){@render dirtyBadge(
+                      scrapeSummarySelectorDirty,
+                    )}
+                  </span>
+                  <input
+                    class="input glass-input font-mono text-sm"
+                    type="text"
+                    bind:value={scrapeSummarySelector}
+                    oninput={() => {
+                      scrapePreviewError = '';
+                      if (saveErrorField === 'summary_selector') {
+                        saveError = '';
+                        saveErrorField = null;
+                      }
+                    }}
+                    placeholder="e.g., p, .excerpt"
+                    readonly={saving}
+                    aria-disabled={saving ? 'true' : undefined}
+                    aria-invalid={saveErrorField === 'summary_selector'
+                      ? 'true'
+                      : undefined}
+                  />
+                </label>
+
+                <label class="label block">
+                  <span class="mb-1 block text-sm font-medium">
+                    Date selector (optional){@render dirtyBadge(
+                      scrapeDateSelectorDirty,
+                    )}
+                  </span>
+                  <input
+                    class="input glass-input font-mono text-sm"
+                    type="text"
+                    bind:value={scrapeDateSelector}
+                    oninput={() => {
+                      scrapePreviewError = '';
+                      if (saveErrorField === 'date_selector') {
+                        saveError = '';
+                        saveErrorField = null;
+                      }
+                    }}
+                    placeholder="e.g., time, .date"
+                    readonly={saving}
+                    aria-disabled={saving ? 'true' : undefined}
+                    aria-invalid={saveErrorField === 'date_selector'
+                      ? 'true'
+                      : undefined}
+                  />
+                </label>
+              </div>
+
+              {#if scrapePreviewError}
+                <p
+                  role="alert"
+                  class="mt-3 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] px-3 py-2 text-xs text-[var(--fmm-error-fg)]"
+                >
+                  {scrapePreviewError}
+                </p>
+              {/if}
+
+              {#if scrapePreviewCandidate}
+                <div
+                  class="mt-3 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] p-3 text-xs"
+                >
+                  <p class="font-medium text-[var(--fmm-accent-fg)]">
+                    Preview: {scrapePreviewCandidate.totalItems} item{scrapePreviewCandidate.totalItems ===
+                    1
+                      ? ''
+                      : 's'} extracted{#if scrapePreviewCandidate.matchedCount !== undefined}
+                      ({scrapePreviewCandidate.matchedCount} matched){/if}
+                  </p>
+                  {#if scrapePreviewCandidate.sampleItems.length > 0}
+                    <ul class="mt-2 space-y-1">
+                      {#each scrapePreviewCandidate.sampleItems as sampleItem, sampleIdx (`${sampleItem.url}-${sampleIdx}`)}
+                        <li class="flex items-baseline justify-between gap-2">
+                          <a
+                            href={sampleItem.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="min-w-0 flex-1 truncate text-[var(--fmm-ink)] hover:text-primary-300 hover:underline"
+                            title={sampleItem.title}
+                          >
+                            {sampleItem.title}
+                          </a>
+                          {#if sampleItem.publishedAt !== null}
+                            <span
+                              class="shrink-0 text-[11px] text-[var(--fmm-ink-muted)]"
+                            >
+                              {formatPreviewPostDate(sampleItem.publishedAt)}
+                            </span>
+                          {/if}
+                        </li>
+                      {/each}
+                    </ul>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          <div
+            class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-4 md:col-span-2"
+          >
+            <div class="mb-4">
+              <h2 class="text-sm font-semibold text-[var(--fmm-ink)]">
+                Authentication &amp; Request Headers
+              </h2>
+              <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
+                Passwords and cookies are encrypted at rest and omitted from
+                OPML exports. Leave secret fields blank to keep saved values.
+              </p>
             </div>
 
             <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <label class="label block md:col-span-2">
-                <span class="mb-1 block text-sm font-medium">
-                  Item selector{@render dirtyBadge(scrapeItemSelectorDirty)}
-                </span>
-                <input
-                  class="input glass-input font-mono text-sm"
-                  type="text"
-                  bind:value={scrapeItemSelector}
-                  oninput={() => {
-                    scrapePreviewError = '';
-                    if (saveErrorField === 'item_selector') {
-                      saveError = '';
-                      saveErrorField = null;
-                    }
-                  }}
-                  placeholder="e.g., article, .changelog-entry"
-                  readonly={saving}
-                  aria-disabled={saving ? 'true' : undefined}
-                  aria-invalid={saveErrorField === 'item_selector'
-                    ? 'true'
-                    : undefined}
-                />
-              </label>
-
               <label class="label block">
                 <span class="mb-1 block text-sm font-medium">
-                  Title selector{@render dirtyBadge(scrapeTitleSelectorDirty)}
-                </span>
-                <input
-                  class="input glass-input font-mono text-sm"
-                  type="text"
-                  bind:value={scrapeTitleSelector}
-                  oninput={() => {
-                    scrapePreviewError = '';
-                    if (saveErrorField === 'title_selector') {
-                      saveError = '';
-                      saveErrorField = null;
-                    }
-                  }}
-                  placeholder="e.g., h2, .entry-title"
-                  readonly={saving}
-                  aria-disabled={saving ? 'true' : undefined}
-                  aria-invalid={saveErrorField === 'title_selector'
-                    ? 'true'
-                    : undefined}
-                />
-              </label>
-
-              <label class="label block">
-                <span class="mb-1 block text-sm font-medium">
-                  Link selector{@render dirtyBadge(scrapeLinkSelectorDirty)}
-                </span>
-                <input
-                  class="input glass-input font-mono text-sm"
-                  type="text"
-                  bind:value={scrapeLinkSelector}
-                  oninput={() => {
-                    scrapePreviewError = '';
-                    if (saveErrorField === 'link_selector') {
-                      saveError = '';
-                      saveErrorField = null;
-                    }
-                  }}
-                  placeholder="e.g., a, h2 a"
-                  readonly={saving}
-                  aria-disabled={saving ? 'true' : undefined}
-                  aria-invalid={saveErrorField === 'link_selector'
-                    ? 'true'
-                    : undefined}
-                />
-              </label>
-
-              <label class="label block">
-                <span class="mb-1 block text-sm font-medium">
-                  Summary selector (optional){@render dirtyBadge(
-                    scrapeSummarySelectorDirty,
+                  HTTP Basic Auth Username{@render dirtyBadge(
+                    authUsernameDirty,
                   )}
                 </span>
                 <input
-                  class="input glass-input font-mono text-sm"
+                  class="input glass-input"
                   type="text"
-                  bind:value={scrapeSummarySelector}
+                  maxlength={256}
+                  autocomplete="off"
+                  bind:value={authUsername}
                   oninput={() => {
-                    scrapePreviewError = '';
-                    if (saveErrorField === 'summary_selector') {
+                    clearConnectionTestResult();
+                    if (saveErrorField === 'auth_username') {
                       saveError = '';
                       saveErrorField = null;
                     }
                   }}
-                  placeholder="e.g., p, .excerpt"
+                  placeholder="Optional username"
                   readonly={saving}
                   aria-disabled={saving ? 'true' : undefined}
-                  aria-invalid={saveErrorField === 'summary_selector'
+                  aria-invalid={saveErrorField === 'auth_username'
                     ? 'true'
                     : undefined}
-                />
-              </label>
-
-              <label class="label block">
-                <span class="mb-1 block text-sm font-medium">
-                  Date selector (optional){@render dirtyBadge(
-                    scrapeDateSelectorDirty,
-                  )}
-                </span>
-                <input
-                  class="input glass-input font-mono text-sm"
-                  type="text"
-                  bind:value={scrapeDateSelector}
-                  oninput={() => {
-                    scrapePreviewError = '';
-                    if (saveErrorField === 'date_selector') {
-                      saveError = '';
-                      saveErrorField = null;
-                    }
-                  }}
-                  placeholder="e.g., time, .date"
-                  readonly={saving}
-                  aria-disabled={saving ? 'true' : undefined}
-                  aria-invalid={saveErrorField === 'date_selector'
-                    ? 'true'
-                    : undefined}
-                />
-              </label>
-            </div>
-
-            {#if scrapePreviewError}
-              <p
-                role="alert"
-                class="mt-3 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] px-3 py-2 text-xs text-[var(--fmm-error-fg)]"
-              >
-                {scrapePreviewError}
-              </p>
-            {/if}
-
-            {#if scrapePreviewCandidate}
-              <div
-                class="mt-3 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] p-3 text-xs"
-              >
-                <p class="font-medium text-[var(--fmm-accent-fg)]">
-                  Preview: {scrapePreviewCandidate.totalItems} item{scrapePreviewCandidate.totalItems ===
-                  1
-                    ? ''
-                    : 's'} extracted{#if scrapePreviewCandidate.matchedCount !== undefined}
-                    ({scrapePreviewCandidate.matchedCount} matched){/if}
-                </p>
-                {#if scrapePreviewCandidate.sampleItems.length > 0}
-                  <ul class="mt-2 space-y-1">
-                    {#each scrapePreviewCandidate.sampleItems as sampleItem, sampleIdx (`${sampleItem.url}-${sampleIdx}`)}
-                      <li class="flex items-baseline justify-between gap-2">
-                        <a
-                          href={sampleItem.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          class="min-w-0 flex-1 truncate text-[var(--fmm-ink)] hover:text-primary-300 hover:underline"
-                          title={sampleItem.title}
-                        >
-                          {sampleItem.title}
-                        </a>
-                        {#if sampleItem.publishedAt !== null}
-                          <span
-                            class="shrink-0 text-[11px] text-[var(--fmm-ink-muted)]"
-                          >
-                            {formatPreviewPostDate(sampleItem.publishedAt)}
-                          </span>
-                        {/if}
-                      </li>
-                    {/each}
-                  </ul>
-                {/if}
-              </div>
-            {/if}
-          </div>
-        {/if}
-
-        <div
-          class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-4 md:col-span-2"
-        >
-          <div class="mb-4">
-            <h2 class="text-sm font-semibold text-[var(--fmm-ink)]">
-              Authentication &amp; Request Headers
-            </h2>
-            <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
-              Passwords and cookies are encrypted at rest and omitted from OPML
-              exports. Leave secret fields blank to keep saved values.
-            </p>
-          </div>
-
-          <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <label class="label block">
-              <span class="mb-1 block text-sm font-medium">
-                HTTP Basic Auth Username{@render dirtyBadge(authUsernameDirty)}
-              </span>
-              <input
-                class="input glass-input"
-                type="text"
-                maxlength={256}
-                autocomplete="off"
-                bind:value={authUsername}
-                oninput={() => {
-                  clearConnectionTestResult();
-                  if (saveErrorField === 'auth_username') {
-                    saveError = '';
-                    saveErrorField = null;
-                  }
-                }}
-                placeholder="Optional username"
-                readonly={saving}
-                aria-disabled={saving ? 'true' : undefined}
-                aria-invalid={saveErrorField === 'auth_username'
-                  ? 'true'
-                  : undefined}
-                aria-describedby={saveErrorField === 'auth_username' &&
-                saveError &&
-                !showPreviewDrawer
-                  ? 'feed-settings-error'
-                  : undefined}
-              />
-            </label>
-
-            <div class="label block">
-              <div
-                class="mb-1 flex flex-wrap items-center justify-between gap-2"
-              >
-                <label
-                  for="feed-settings-auth-password"
-                  class="text-sm font-medium"
-                >
-                  HTTP Basic Auth Password{@render dirtyBadge(
-                    authPasswordDirty,
-                  )}
-                </label>
-                {#if feed.has_auth_password || feed.auth_password_unreadable}
-                  <div class="flex items-center gap-2">
-                    <span
-                      class="rounded-none px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                      style={clearAuthPassword || feed.auth_password_unreadable
-                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--fmm-warning-fg);'
-                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--fmm-success-fg);'}
-                    >
-                      {clearAuthPassword
-                        ? 'Will clear on save'
-                        : feed.auth_password_unreadable
-                          ? 'Password unreadable'
-                          : 'Saved ••••••••'}
-                    </span>
-                    <ToggleButton
-                      class="rounded-none border px-2 py-0.5 text-xs font-medium transition"
-                      pressedClass="border-warning-400/45 bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]"
-                      unpressedClass="border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)] hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
-                      pressed={clearAuthPassword}
-                      label="Clear password"
-                      disabled={saving}
-                      contextKey={feed.id}
-                      title={clearAuthPassword
-                        ? feed.auth_password_unreadable
-                          ? 'Undo clear password'
-                          : 'Keep saved password'
-                        : 'Clear saved password on save'}
-                      onclick={() => {
-                        clearConnectionTestResult();
-                        clearAuthPassword = !clearAuthPassword;
-                        if (clearAuthPassword) {
-                          authPassword = '';
-                        }
-                      }}
-                    />
-                  </div>
-                {/if}
-              </div>
-              <input
-                id="feed-settings-auth-password"
-                class="input glass-input"
-                type="password"
-                maxlength={512}
-                autocomplete="new-password"
-                bind:value={authPassword}
-                oninput={() => {
-                  clearConnectionTestResult();
-                  if (authPassword.length > 0) clearAuthPassword = false;
-                  if (saveErrorField === 'auth_password') {
-                    saveError = '';
-                    saveErrorField = null;
-                  }
-                }}
-                placeholder={clearAuthPassword
-                  ? 'Password will be removed on save'
-                  : feed.auth_password_unreadable
-                    ? 'Enter a new password to replace unreadable password'
-                    : feed.has_auth_password
-                      ? 'Leave blank to keep saved password'
-                      : 'Optional password'}
-                readonly={saving}
-                aria-disabled={saving ? 'true' : undefined}
-                aria-invalid={saveErrorField === 'auth_password'
-                  ? 'true'
-                  : undefined}
-                aria-describedby={saveErrorField === 'auth_password' &&
-                saveError &&
-                !showPreviewDrawer
-                  ? 'feed-settings-error'
-                  : undefined}
-              />
-            </div>
-
-            <div class="label block">
-              <div
-                class="mb-1 flex flex-wrap items-center justify-between gap-2"
-              >
-                <label
-                  for="feed-settings-cookie-header"
-                  class="text-sm font-medium"
-                >
-                  Cookie Header{@render dirtyBadge(cookieHeaderDirty)}
-                </label>
-                {#if feed.has_cookie_header || feed.cookie_header_unreadable}
-                  <div class="flex items-center gap-2">
-                    <span
-                      class="rounded-none px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                      style={clearCookieHeader || feed.cookie_header_unreadable
-                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--fmm-warning-fg);'
-                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--fmm-success-fg);'}
-                    >
-                      {clearCookieHeader
-                        ? 'Will clear on save'
-                        : feed.cookie_header_unreadable
-                          ? 'Cookie unreadable'
-                          : 'Saved ••••••••'}
-                    </span>
-                    <ToggleButton
-                      class="rounded-none border px-2 py-0.5 text-xs font-medium transition"
-                      pressedClass="border-warning-400/45 bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]"
-                      unpressedClass="border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)] hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
-                      pressed={clearCookieHeader}
-                      label="Clear cookie"
-                      disabled={saving}
-                      contextKey={feed.id}
-                      title={clearCookieHeader
-                        ? feed.cookie_header_unreadable
-                          ? 'Undo clear cookie'
-                          : 'Keep saved cookie'
-                        : 'Clear saved cookie on save'}
-                      onclick={() => {
-                        clearConnectionTestResult();
-                        clearCookieHeader = !clearCookieHeader;
-                        if (clearCookieHeader) {
-                          cookieHeader = '';
-                        }
-                      }}
-                    />
-                  </div>
-                {/if}
-              </div>
-              <input
-                id="feed-settings-cookie-header"
-                class="input glass-input"
-                type="password"
-                maxlength={4096}
-                autocomplete="off"
-                bind:value={cookieHeader}
-                oninput={() => {
-                  clearConnectionTestResult();
-                  if (cookieHeader.length > 0) clearCookieHeader = false;
-                  if (saveErrorField === 'cookie_header') {
-                    saveError = '';
-                    saveErrorField = null;
-                  }
-                }}
-                placeholder={clearCookieHeader
-                  ? 'Cookie will be removed on save'
-                  : feed.cookie_header_unreadable
-                    ? 'Enter a new cookie to replace unreadable cookie'
-                    : feed.has_cookie_header
-                      ? 'Leave blank to keep saved cookie'
-                      : 'e.g., session=...; tier=subscriber'}
-                readonly={saving}
-                aria-disabled={saving ? 'true' : undefined}
-                aria-invalid={saveErrorField === 'cookie_header'
-                  ? 'true'
-                  : undefined}
-                aria-describedby={saveErrorField === 'cookie_header' &&
-                saveError &&
-                !showPreviewDrawer
-                  ? 'feed-settings-error'
-                  : undefined}
-              />
-            </div>
-
-            <div class="label block">
-              <div
-                class="mb-1 flex flex-wrap items-center justify-between gap-2"
-              >
-                <label
-                  for="feed-settings-custom-headers"
-                  class="text-sm font-medium"
-                >
-                  Custom HTTP Headers{@render dirtyBadge(customHeadersDirty)}
-                </label>
-                {#if feed.has_custom_headers || feed.custom_headers_unreadable}
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span
-                      class="rounded-none px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                      style={clearCustomHeaders ||
-                      feed.custom_headers_unreadable
-                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--fmm-warning-fg);'
-                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--fmm-success-fg);'}
-                    >
-                      {clearCustomHeaders
-                        ? 'Will clear on save'
-                        : feed.custom_headers_unreadable
-                          ? 'Headers unreadable'
-                          : feed.custom_header_names &&
-                              feed.custom_header_names.length > 0
-                            ? `Saved (${feed.custom_header_names.length}): ${feed.custom_header_names.join(', ')}`
-                            : 'Saved ••••••••'}
-                    </span>
-                    <ToggleButton
-                      class="rounded-none border px-2 py-0.5 text-xs font-medium transition"
-                      pressedClass="border-warning-400/45 bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]"
-                      unpressedClass="border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)] hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
-                      pressed={clearCustomHeaders}
-                      label="Clear headers"
-                      disabled={saving}
-                      contextKey={feed.id}
-                      title={clearCustomHeaders
-                        ? feed.custom_headers_unreadable
-                          ? 'Undo clear headers'
-                          : 'Keep saved headers'
-                        : 'Clear saved custom headers on save'}
-                      onclick={() => {
-                        clearConnectionTestResult();
-                        clearCustomHeaders = !clearCustomHeaders;
-                        if (clearCustomHeaders) {
-                          customHeaders = '';
-                        }
-                      }}
-                    />
-                  </div>
-                {/if}
-              </div>
-              <textarea
-                id="feed-settings-custom-headers"
-                class="textarea glass-input w-full font-mono text-xs"
-                rows={3}
-                maxlength={8192}
-                autocomplete="off"
-                spellcheck={false}
-                bind:value={customHeaders}
-                oninput={() => {
-                  clearConnectionTestResult();
-                  if (customHeaders.length > 0) clearCustomHeaders = false;
-                  if (saveErrorField === 'custom_headers') {
-                    saveError = '';
-                    saveErrorField = null;
-                  }
-                }}
-                placeholder={clearCustomHeaders
-                  ? 'Custom headers will be removed on save'
-                  : feed.custom_headers_unreadable
-                    ? 'Enter new headers to replace unreadable headers'
-                    : feed.has_custom_headers
-                      ? 'Leave blank to keep saved headers, or enter new Name: Value lines to replace all'
-                      : 'Authorization: Bearer ...\nX-API-Key: ...'}
-                readonly={saving}
-                aria-disabled={saving ? 'true' : undefined}
-                aria-invalid={saveErrorField === 'custom_headers'
-                  ? 'true'
-                  : undefined}
-                aria-describedby={saveErrorField === 'custom_headers' &&
-                saveError &&
-                !showPreviewDrawer
-                  ? 'feed-settings-error'
-                  : undefined}></textarea>
-              <span class="mt-1 block text-[11px] text-[var(--fmm-ink-muted)]">
-                One <code>Name: Value</code> per line. Encrypted at rest, never exported
-                in OPML, and sent only to this feed's origin.
-              </span>
-            </div>
-
-            <label class="label block">
-              <span class="mb-1 block text-sm font-medium">
-                Custom User-Agent{@render dirtyBadge(userAgentDirty)}
-              </span>
-              <input
-                class="input glass-input"
-                type="text"
-                maxlength={512}
-                autocomplete="off"
-                bind:value={userAgent}
-                oninput={() => {
-                  clearConnectionTestResult();
-                  if (saveErrorField === 'user_agent') {
-                    saveError = '';
-                    saveErrorField = null;
-                  }
-                }}
-                placeholder="Use default Feed Me Maybe User-Agent"
-                readonly={saving}
-                aria-disabled={saving ? 'true' : undefined}
-                aria-invalid={saveErrorField === 'user_agent'
-                  ? 'true'
-                  : undefined}
-                aria-describedby={saveErrorField === 'user_agent' &&
-                saveError &&
-                !showPreviewDrawer
-                  ? 'feed-settings-error'
-                  : undefined}
-              />
-            </label>
-          </div>
-
-          <div class="mt-4 flex flex-wrap items-center gap-3">
-            <button
-              bind:this={testConnectionButtonEl}
-              id="feed-test-connection-btn"
-              type="button"
-              class="btn preset-filled-surface-200-800 shrink-0 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
-              aria-disabled={testingConnection || saving}
-              aria-busy={testingConnection}
-              onclick={(event) => {
-                if (
-                  guardAriaDisabledClick(event, testingConnection || saving)
-                ) {
-                  return;
-                }
-                void testConnection();
-              }}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(event, testingConnection || saving)}
-            >
-              {testingConnection ? 'Testing…' : 'Test connection'}
-            </button>
-            {#if connectionTestResult}
-              {#if connectionTestResult.ok}
-                <div
-                  id="feed-connection-test-status"
-                  role="status"
-                  class="flex min-w-0 flex-1 items-center gap-2 rounded-none border px-3 py-1.5 text-xs"
-                  style="border-color: color-mix(in oklch, var(--color-success-500) 35%, transparent); background: color-mix(in oklch, var(--color-success-500) 12%, transparent); color: var(--fmm-success-fg);"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2.2"
-                    class="shrink-0"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M20 6 9 17l-5-5"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                    />
-                  </svg>
-                  <span class="truncate">
-                    Connection verified: HTTP {connectionTestResult.httpStatus}
-                    {connectionTestResult.httpStatus === 200 ? ' OK' : ''} · {formatConnectionTestFormatLabel(
-                      connectionTestResult.format,
-                    )} · {connectionTestResult.itemCount} recent {connectionTestResult.itemCount ===
-                    1
-                      ? 'article'
-                      : 'articles'} ({formatConnectionTestTransportNote(
-                      connectionTestResult,
-                    )})
-                  </span>
-                </div>
-              {:else}
-                <div
-                  id="feed-connection-test-status"
-                  role="alert"
-                  class="flex min-w-0 flex-1 items-center gap-2 rounded-none border px-3 py-1.5 text-xs"
-                  style="border-color: color-mix(in oklch, var(--color-error-500) 35%, transparent); background: color-mix(in oklch, var(--color-error-500) 12%, transparent); color: var(--fmm-error-fg);"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    class="shrink-0"
-                    aria-hidden="true"
-                  >
-                    <circle cx="12" cy="12" r="10" />
-                    <line x1="12" y1="8" x2="12" y2="12" />
-                    <line x1="12" y1="16" x2="12.01" y2="16" />
-                  </svg>
-                  <span class="truncate">
-                    Connection failed{connectionTestResult.httpStatus !== null
-                      ? ` (HTTP ${connectionTestResult.httpStatus})`
-                      : ''}: {connectionTestResult.error}
-                  </span>
-                </div>
-              {/if}
-            {/if}
-          </div>
-        </div>
-        <label class="label">
-          <span class="mb-1 block text-sm font-medium">
-            Remove Elements Selector (optional){@render dirtyBadge(
-              removeSelectorDirty,
-            )}
-          </span>
-          <input
-            class="input glass-input font-mono text-sm"
-            type="text"
-            bind:value={removeSelector}
-            oninput={() => {
-              if (saveErrorField === 'remove_selector') {
-                saveError = '';
-                saveErrorField = null;
-              }
-            }}
-            placeholder="e.g., .ads, #sidebar, .newsletter-signup"
-            readonly={saving}
-            aria-disabled={saving ? 'true' : undefined}
-            aria-invalid={saveErrorField === 'remove_selector'
-              ? 'true'
-              : undefined}
-            aria-describedby={saveErrorField === 'remove_selector' &&
-            saveError &&
-            !showPreviewDrawer
-              ? 'feed-remove-selector-help feed-settings-error'
-              : 'feed-remove-selector-help'}
-          />
-          <span
-            id="feed-remove-selector-help"
-            class="mt-1 block text-xs"
-            style="color: var(--fmm-ink-muted);"
-          >
-            Strips matching nodes before HTML sanitization in both selector and
-            Readability modes.
-          </span>
-        </label>
-        <label class="label">
-          <span class="mb-1 block text-sm font-medium">
-            URL Rewrite Rule (optional){@render dirtyBadge(
-              urlRewriteRulesDirty,
-            )}
-          </span>
-          <input
-            class="input glass-input font-mono text-sm"
-            type="text"
-            bind:value={urlRewriteRules}
-            oninput={() => {
-              if (saveErrorField === 'url_rewrite_rules') {
-                saveError = '';
-                saveErrorField = null;
-              }
-            }}
-            placeholder="rewrite(&quot;^https://www\\.npr\\.org/(.+)$&quot;|&quot;https://text.npr.org/$1&quot;)"
-            readonly={saving}
-            aria-disabled={saving ? 'true' : undefined}
-            aria-invalid={saveErrorField === 'url_rewrite_rules' ||
-            Boolean(urlRewriteRulesInlineError)
-              ? 'true'
-              : undefined}
-            aria-describedby={urlRewriteRulesInlineError
-              ? 'feed-url-rewrite-rules-inline-error feed-url-rewrite-rules-help'
-              : saveErrorField === 'url_rewrite_rules' &&
+                  aria-describedby={saveErrorField === 'auth_username' &&
                   saveError &&
                   !showPreviewDrawer
-                ? 'feed-url-rewrite-rules-help feed-settings-error'
-                : 'feed-url-rewrite-rules-help'}
-          />
-          {#if urlRewriteRulesInlineError}
-            <span
-              id="feed-url-rewrite-rules-inline-error"
-              role="alert"
-              class="mt-1 block text-xs text-error-500"
-            >
-              {urlRewriteRulesInlineError}
-            </span>
-          {/if}
-          <span
-            id="feed-url-rewrite-rules-help"
-            class="mt-1 block text-xs"
-            style="color: var(--fmm-ink-muted);"
-          >
-            Miniflux syntax: <code>rewrite("pattern"|"replacement")</code>.
-            Rewrites the fetched URL during full-text crawling and preview
-            without changing stored article links.
-          </span>
-        </label>
-        <div
-          class="flex flex-col gap-3 rounded-none border p-4 md:col-span-2 md:flex-row md:items-end md:justify-between"
-          style="border-color: var(--fmm-rule); background: var(--fmm-surface);"
-        >
-          <div class="min-w-0 flex-1">
-            <label class="label block">
-              <span
-                class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
-              >
-                Sample article for selector preview
-              </span>
-              {#if previewSampleArticles.length > 0}
-                <select
-                  class="select glass-input text-sm"
-                  bind:value={selectedPreviewArticleId}
-                  aria-disabled={saving ? 'true' : undefined}
-                  onmousedown={(event) => guardAriaDisabledClick(event, saving)}
-                  onclick={(event) => guardAriaDisabledClick(event, saving)}
-                  onkeydown={(event) =>
-                    guardAriaDisabledKeydown(event, saving, {
-                      keys: SELECT_ACTIVATION_KEYS,
-                    })}
+                    ? 'feed-settings-error'
+                    : undefined}
+                />
+              </label>
+
+              <div class="label block">
+                <div
+                  class="mb-1 flex flex-wrap items-center justify-between gap-2"
                 >
-                  {#each previewSampleArticles as sample (sample.id)}
-                    <option value={sample.id}>
-                      {sample.title || sample.url}
-                    </option>
-                  {/each}
-                </select>
-              {:else}
-                <p class="text-xs text-[var(--fmm-warning-fg)]">
-                  No stored articles available yet. Refresh this feed to fetch
-                  at least one article before previewing selectors.
-                </p>
+                  <label
+                    for="feed-settings-auth-password"
+                    class="text-sm font-medium"
+                  >
+                    HTTP Basic Auth Password{@render dirtyBadge(
+                      authPasswordDirty,
+                    )}
+                  </label>
+                  {#if feed.has_auth_password || feed.auth_password_unreadable}
+                    <div class="flex items-center gap-2">
+                      <span
+                        class="rounded-none px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style={clearAuthPassword ||
+                        feed.auth_password_unreadable
+                          ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--fmm-warning-fg);'
+                          : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--fmm-success-fg);'}
+                      >
+                        {clearAuthPassword
+                          ? 'Will clear on save'
+                          : feed.auth_password_unreadable
+                            ? 'Password unreadable'
+                            : 'Saved ••••••••'}
+                      </span>
+                      <ToggleButton
+                        class="rounded-none border px-2 py-0.5 text-xs font-medium transition"
+                        pressedClass="border-warning-400/45 bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]"
+                        unpressedClass="border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)] hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
+                        pressed={clearAuthPassword}
+                        label="Clear password"
+                        disabled={saving}
+                        contextKey={feed.id}
+                        title={clearAuthPassword
+                          ? feed.auth_password_unreadable
+                            ? 'Undo clear password'
+                            : 'Keep saved password'
+                          : 'Clear saved password on save'}
+                        onclick={() => {
+                          clearConnectionTestResult();
+                          clearAuthPassword = !clearAuthPassword;
+                          if (clearAuthPassword) {
+                            authPassword = '';
+                          }
+                        }}
+                      />
+                    </div>
+                  {/if}
+                </div>
+                <input
+                  id="feed-settings-auth-password"
+                  class="input glass-input"
+                  type="password"
+                  maxlength={512}
+                  autocomplete="new-password"
+                  bind:value={authPassword}
+                  oninput={() => {
+                    clearConnectionTestResult();
+                    if (authPassword.length > 0) clearAuthPassword = false;
+                    if (saveErrorField === 'auth_password') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder={clearAuthPassword
+                    ? 'Password will be removed on save'
+                    : feed.auth_password_unreadable
+                      ? 'Enter a new password to replace unreadable password'
+                      : feed.has_auth_password
+                        ? 'Leave blank to keep saved password'
+                        : 'Optional password'}
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'auth_password'
+                    ? 'true'
+                    : undefined}
+                  aria-describedby={saveErrorField === 'auth_password' &&
+                  saveError &&
+                  !showPreviewDrawer
+                    ? 'feed-settings-error'
+                    : undefined}
+                />
+              </div>
+
+              <div class="label block">
+                <div
+                  class="mb-1 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <label
+                    for="feed-settings-cookie-header"
+                    class="text-sm font-medium"
+                  >
+                    Cookie Header{@render dirtyBadge(cookieHeaderDirty)}
+                  </label>
+                  {#if feed.has_cookie_header || feed.cookie_header_unreadable}
+                    <div class="flex items-center gap-2">
+                      <span
+                        class="rounded-none px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style={clearCookieHeader ||
+                        feed.cookie_header_unreadable
+                          ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--fmm-warning-fg);'
+                          : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--fmm-success-fg);'}
+                      >
+                        {clearCookieHeader
+                          ? 'Will clear on save'
+                          : feed.cookie_header_unreadable
+                            ? 'Cookie unreadable'
+                            : 'Saved ••••••••'}
+                      </span>
+                      <ToggleButton
+                        class="rounded-none border px-2 py-0.5 text-xs font-medium transition"
+                        pressedClass="border-warning-400/45 bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]"
+                        unpressedClass="border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)] hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
+                        pressed={clearCookieHeader}
+                        label="Clear cookie"
+                        disabled={saving}
+                        contextKey={feed.id}
+                        title={clearCookieHeader
+                          ? feed.cookie_header_unreadable
+                            ? 'Undo clear cookie'
+                            : 'Keep saved cookie'
+                          : 'Clear saved cookie on save'}
+                        onclick={() => {
+                          clearConnectionTestResult();
+                          clearCookieHeader = !clearCookieHeader;
+                          if (clearCookieHeader) {
+                            cookieHeader = '';
+                          }
+                        }}
+                      />
+                    </div>
+                  {/if}
+                </div>
+                <input
+                  id="feed-settings-cookie-header"
+                  class="input glass-input"
+                  type="password"
+                  maxlength={4096}
+                  autocomplete="off"
+                  bind:value={cookieHeader}
+                  oninput={() => {
+                    clearConnectionTestResult();
+                    if (cookieHeader.length > 0) clearCookieHeader = false;
+                    if (saveErrorField === 'cookie_header') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder={clearCookieHeader
+                    ? 'Cookie will be removed on save'
+                    : feed.cookie_header_unreadable
+                      ? 'Enter a new cookie to replace unreadable cookie'
+                      : feed.has_cookie_header
+                        ? 'Leave blank to keep saved cookie'
+                        : 'e.g., session=...; tier=subscriber'}
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'cookie_header'
+                    ? 'true'
+                    : undefined}
+                  aria-describedby={saveErrorField === 'cookie_header' &&
+                  saveError &&
+                  !showPreviewDrawer
+                    ? 'feed-settings-error'
+                    : undefined}
+                />
+              </div>
+
+              <div class="label block">
+                <div
+                  class="mb-1 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <label
+                    for="feed-settings-custom-headers"
+                    class="text-sm font-medium"
+                  >
+                    Custom HTTP Headers{@render dirtyBadge(customHeadersDirty)}
+                  </label>
+                  {#if feed.has_custom_headers || feed.custom_headers_unreadable}
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span
+                        class="rounded-none px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style={clearCustomHeaders ||
+                        feed.custom_headers_unreadable
+                          ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--fmm-warning-fg);'
+                          : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--fmm-success-fg);'}
+                      >
+                        {clearCustomHeaders
+                          ? 'Will clear on save'
+                          : feed.custom_headers_unreadable
+                            ? 'Headers unreadable'
+                            : feed.custom_header_names &&
+                                feed.custom_header_names.length > 0
+                              ? `Saved (${feed.custom_header_names.length}): ${feed.custom_header_names.join(', ')}`
+                              : 'Saved ••••••••'}
+                      </span>
+                      <ToggleButton
+                        class="rounded-none border px-2 py-0.5 text-xs font-medium transition"
+                        pressedClass="border-warning-400/45 bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]"
+                        unpressedClass="border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)] hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
+                        pressed={clearCustomHeaders}
+                        label="Clear headers"
+                        disabled={saving}
+                        contextKey={feed.id}
+                        title={clearCustomHeaders
+                          ? feed.custom_headers_unreadable
+                            ? 'Undo clear headers'
+                            : 'Keep saved headers'
+                          : 'Clear saved custom headers on save'}
+                        onclick={() => {
+                          clearConnectionTestResult();
+                          clearCustomHeaders = !clearCustomHeaders;
+                          if (clearCustomHeaders) {
+                            customHeaders = '';
+                          }
+                        }}
+                      />
+                    </div>
+                  {/if}
+                </div>
+                <textarea
+                  id="feed-settings-custom-headers"
+                  class="textarea glass-input w-full font-mono text-xs"
+                  rows={3}
+                  maxlength={8192}
+                  autocomplete="off"
+                  spellcheck={false}
+                  bind:value={customHeaders}
+                  oninput={() => {
+                    clearConnectionTestResult();
+                    if (customHeaders.length > 0) clearCustomHeaders = false;
+                    if (saveErrorField === 'custom_headers') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder={clearCustomHeaders
+                    ? 'Custom headers will be removed on save'
+                    : feed.custom_headers_unreadable
+                      ? 'Enter new headers to replace unreadable headers'
+                      : feed.has_custom_headers
+                        ? 'Leave blank to keep saved headers, or enter new Name: Value lines to replace all'
+                        : 'Authorization: Bearer ...\nX-API-Key: ...'}
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'custom_headers'
+                    ? 'true'
+                    : undefined}
+                  aria-describedby={saveErrorField === 'custom_headers' &&
+                  saveError &&
+                  !showPreviewDrawer
+                    ? 'feed-settings-error'
+                    : undefined}></textarea>
+                <span
+                  class="mt-1 block text-[11px] text-[var(--fmm-ink-muted)]"
+                >
+                  One <code>Name: Value</code> per line. Encrypted at rest, never
+                  exported in OPML, and sent only to this feed's origin.
+                </span>
+              </div>
+
+              <label class="label block">
+                <span class="mb-1 block text-sm font-medium">
+                  Custom User-Agent{@render dirtyBadge(userAgentDirty)}
+                </span>
+                <input
+                  class="input glass-input"
+                  type="text"
+                  maxlength={512}
+                  autocomplete="off"
+                  bind:value={userAgent}
+                  oninput={() => {
+                    clearConnectionTestResult();
+                    if (saveErrorField === 'user_agent') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder="Use default Feed Me Maybe User-Agent"
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'user_agent'
+                    ? 'true'
+                    : undefined}
+                  aria-describedby={saveErrorField === 'user_agent' &&
+                  saveError &&
+                  !showPreviewDrawer
+                    ? 'feed-settings-error'
+                    : undefined}
+                />
+              </label>
+            </div>
+
+            <div class="mt-4 flex flex-wrap items-center gap-3">
+              <button
+                bind:this={testConnectionButtonEl}
+                id="feed-test-connection-btn"
+                type="button"
+                class="btn preset-filled-surface-200-800 shrink-0 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+                aria-disabled={testingConnection || saving}
+                aria-busy={testingConnection}
+                onclick={(event) => {
+                  if (
+                    guardAriaDisabledClick(event, testingConnection || saving)
+                  ) {
+                    return;
+                  }
+                  void testConnection();
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(event, testingConnection || saving)}
+              >
+                {testingConnection ? 'Testing…' : 'Test connection'}
+              </button>
+              {#if connectionTestResult}
+                {#if connectionTestResult.ok}
+                  <div
+                    id="feed-connection-test-status"
+                    role="status"
+                    class="flex min-w-0 flex-1 items-center gap-2 rounded-none border px-3 py-1.5 text-xs"
+                    style="border-color: color-mix(in oklch, var(--color-success-500) 35%, transparent); background: color-mix(in oklch, var(--color-success-500) 12%, transparent); color: var(--fmm-success-fg);"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2.2"
+                      class="shrink-0"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M20 6 9 17l-5-5"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                    <span class="truncate">
+                      Connection verified: HTTP {connectionTestResult.httpStatus}
+                      {connectionTestResult.httpStatus === 200 ? ' OK' : ''} · {formatConnectionTestFormatLabel(
+                        connectionTestResult.format,
+                      )} · {connectionTestResult.itemCount} recent {connectionTestResult.itemCount ===
+                      1
+                        ? 'article'
+                        : 'articles'} ({formatConnectionTestTransportNote(
+                        connectionTestResult,
+                      )})
+                    </span>
+                  </div>
+                {:else}
+                  <div
+                    id="feed-connection-test-status"
+                    role="alert"
+                    class="flex min-w-0 flex-1 items-center gap-2 rounded-none border px-3 py-1.5 text-xs"
+                    style="border-color: color-mix(in oklch, var(--color-error-500) 35%, transparent); background: color-mix(in oklch, var(--color-error-500) 12%, transparent); color: var(--fmm-error-fg);"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      class="shrink-0"
+                      aria-hidden="true"
+                    >
+                      <circle cx="12" cy="12" r="10" />
+                      <line x1="12" y1="8" x2="12" y2="12" />
+                      <line x1="12" y1="16" x2="12.01" y2="16" />
+                    </svg>
+                    <span class="truncate">
+                      Connection failed{connectionTestResult.httpStatus !== null
+                        ? ` (HTTP ${connectionTestResult.httpStatus})`
+                        : ''}: {connectionTestResult.error}
+                    </span>
+                  </div>
+                {/if}
               {/if}
-            </label>
+            </div>
           </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <button
-              bind:this={previewTriggerEl}
-              type="button"
-              class="btn preset-filled-surface-200-800 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
-              aria-disabled={previewTriggerDisabled}
-              aria-busy={previewLoading && !showPreviewDrawer}
-              aria-haspopup="dialog"
-              aria-expanded={showPreviewDrawer}
-              title={!hasPreviewSamples
-                ? 'Refresh this feed to fetch at least one stored article before previewing selectors.'
-                : undefined}
-              onclick={(event) => {
-                if (guardAriaDisabledClick(event, previewTriggerDisabled)) {
-                  return;
+          <label class="label">
+            <span class="mb-1 block text-sm font-medium">
+              Remove Elements Selector (optional){@render dirtyBadge(
+                removeSelectorDirty,
+              )}
+            </span>
+            <input
+              class="input glass-input font-mono text-sm"
+              type="text"
+              bind:value={removeSelector}
+              oninput={() => {
+                if (saveErrorField === 'remove_selector') {
+                  saveError = '';
+                  saveErrorField = null;
                 }
-                openPreviewDrawer();
               }}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(event, previewTriggerDisabled)}
+              placeholder="e.g., .ads, #sidebar, .newsletter-signup"
+              readonly={saving}
+              aria-disabled={saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'remove_selector'
+                ? 'true'
+                : undefined}
+              aria-describedby={saveErrorField === 'remove_selector' &&
+              saveError &&
+              !showPreviewDrawer
+                ? 'feed-remove-selector-help feed-settings-error'
+                : 'feed-remove-selector-help'}
+            />
+            <span
+              id="feed-remove-selector-help"
+              class="mt-1 block text-xs"
+              style="color: var(--fmm-ink-muted);"
             >
-              {previewLoading && !showPreviewDrawer
-                ? 'Previewing…'
-                : 'Preview Selectors'}
-            </button>
-            <button
-              bind:this={reloadButtonEl}
-              type="button"
-              class="btn preset-tonal"
-              aria-disabled={reloadingArticles || saving || !enabled}
-              aria-busy={reloadingArticles}
-              onclick={(event) => {
-                if (
-                  guardAriaDisabledClick(
+              Strips matching nodes before HTML sanitization in both selector
+              and Readability modes.
+            </span>
+          </label>
+          <label class="label">
+            <span class="mb-1 block text-sm font-medium">
+              URL Rewrite Rule (optional){@render dirtyBadge(
+                urlRewriteRulesDirty,
+              )}
+            </span>
+            <input
+              class="input glass-input font-mono text-sm"
+              type="text"
+              bind:value={urlRewriteRules}
+              oninput={() => {
+                if (saveErrorField === 'url_rewrite_rules') {
+                  saveError = '';
+                  saveErrorField = null;
+                }
+              }}
+              placeholder="rewrite(&quot;^https://www\\.npr\\.org/(.+)$&quot;|&quot;https://text.npr.org/$1&quot;)"
+              readonly={saving}
+              aria-disabled={saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'url_rewrite_rules' ||
+              Boolean(urlRewriteRulesInlineError)
+                ? 'true'
+                : undefined}
+              aria-describedby={urlRewriteRulesInlineError
+                ? 'feed-url-rewrite-rules-inline-error feed-url-rewrite-rules-help'
+                : saveErrorField === 'url_rewrite_rules' &&
+                    saveError &&
+                    !showPreviewDrawer
+                  ? 'feed-url-rewrite-rules-help feed-settings-error'
+                  : 'feed-url-rewrite-rules-help'}
+            />
+            {#if urlRewriteRulesInlineError}
+              <span
+                id="feed-url-rewrite-rules-inline-error"
+                role="alert"
+                class="mt-1 block text-xs text-error-500"
+              >
+                {urlRewriteRulesInlineError}
+              </span>
+            {/if}
+            <span
+              id="feed-url-rewrite-rules-help"
+              class="mt-1 block text-xs"
+              style="color: var(--fmm-ink-muted);"
+            >
+              Miniflux syntax: <code>rewrite("pattern"|"replacement")</code>.
+              Rewrites the fetched URL during full-text crawling and preview
+              without changing stored article links.
+            </span>
+          </label>
+          <div
+            class="flex flex-col gap-3 rounded-none border p-4 md:col-span-2 md:flex-row md:items-end md:justify-between"
+            style="border-color: var(--fmm-rule); background: var(--fmm-surface);"
+          >
+            <div class="min-w-0 flex-1">
+              <label class="label block">
+                <span
+                  class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+                >
+                  Sample article for selector preview
+                </span>
+                {#if previewSampleArticles.length > 0}
+                  <select
+                    class="select glass-input text-sm"
+                    bind:value={selectedPreviewArticleId}
+                    aria-disabled={saving ? 'true' : undefined}
+                    onmousedown={(event) =>
+                      guardAriaDisabledClick(event, saving)}
+                    onclick={(event) => guardAriaDisabledClick(event, saving)}
+                    onkeydown={(event) =>
+                      guardAriaDisabledKeydown(event, saving, {
+                        keys: SELECT_ACTIVATION_KEYS,
+                      })}
+                  >
+                    {#each previewSampleArticles as sample (sample.id)}
+                      <option value={sample.id}>
+                        {sample.title || sample.url}
+                      </option>
+                    {/each}
+                  </select>
+                {:else}
+                  <p class="text-xs text-[var(--fmm-warning-fg)]">
+                    No stored articles available yet. Refresh this feed to fetch
+                    at least one article before previewing selectors.
+                  </p>
+                {/if}
+              </label>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                bind:this={previewTriggerEl}
+                type="button"
+                class="btn preset-filled-surface-200-800 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+                aria-disabled={previewTriggerDisabled}
+                aria-busy={previewLoading && !showPreviewDrawer}
+                aria-haspopup="dialog"
+                aria-expanded={showPreviewDrawer}
+                title={!hasPreviewSamples
+                  ? 'Refresh this feed to fetch at least one stored article before previewing selectors.'
+                  : undefined}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, previewTriggerDisabled)) {
+                    return;
+                  }
+                  openPreviewDrawer();
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(event, previewTriggerDisabled)}
+              >
+                {previewLoading && !showPreviewDrawer
+                  ? 'Previewing…'
+                  : 'Preview Selectors'}
+              </button>
+              <button
+                bind:this={reloadButtonEl}
+                type="button"
+                class="btn preset-tonal"
+                aria-disabled={reloadingArticles || saving || !enabled}
+                aria-busy={reloadingArticles}
+                onclick={(event) => {
+                  if (
+                    guardAriaDisabledClick(
+                      event,
+                      reloadingArticles || saving || !enabled,
+                    )
+                  ) {
+                    return;
+                  }
+                  void reloadUnreadArticles();
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(
                     event,
                     reloadingArticles || saving || !enabled,
-                  )
-                ) {
-                  return;
-                }
-                void reloadUnreadArticles();
-              }}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(
-                  event,
-                  reloadingArticles || saving || !enabled,
-                )}
-            >
-              {reloadingArticles ? 'Queueing…' : 'Reload Unread Articles'}
-            </button>
+                  )}
+              >
+                {reloadingArticles ? 'Queueing…' : 'Reload Unread Articles'}
+              </button>
+            </div>
           </div>
-        </div>
+        {/if}
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
             Block rules (optional){@render dirtyBadge(blockRulesDirty)}

@@ -2256,6 +2256,10 @@
               image_url: matched.image_url || article.image_url || null,
               feed_id: matched.feed_id || article.feed_id || null,
               feed_title: matched.feed_title || article.feed_title || null,
+              note:
+                matched.note !== undefined
+                  ? matched.note
+                  : (article.note ?? null),
               read: Boolean(cachedArticle.read || article.read || matched.read),
               hidden: Boolean(
                 cachedArticle.hidden || article.hidden || matched.hidden,
@@ -5685,6 +5689,10 @@
       {#if cachedArticle}
         {@const offlineBody =
           cachedArticle.content?.trim() || cachedArticle.summary?.trim() || ''}
+        {@const cachedArticleNote =
+          typeof cachedArticle.note === 'string'
+            ? cachedArticle.note.trim()
+            : ''}
         {@const cachedHeroBaseUrl =
           cachedArticleSourceHref || cachedArticle.url || ''}
         {@const cachedHeroSrc =
@@ -5774,6 +5782,25 @@
               >
                 Streaming {cachedEnclosure.kind} requires a connection — media files
                 are not cached offline.
+              </p>
+            </section>
+          {/if}
+          {#if cachedArticleNote}
+            <section
+              data-offline-article-note="true"
+              data-tts-ignore
+              aria-label="Article note"
+              class="mb-4 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3 text-sm text-[var(--fmm-ink-secondary)]"
+            >
+              <div
+                class="text-xs font-medium tracking-wide text-[var(--fmm-ink-secondary)] uppercase"
+              >
+                Article note
+              </div>
+              <p
+                class="mt-1.5 text-sm leading-relaxed whitespace-pre-wrap break-words text-[var(--fmm-ink)]"
+              >
+                {cachedArticleNote}
               </p>
             </section>
           {/if}

@@ -677,4 +677,84 @@ describe('FeedToolbar scoped mark-all-read control and Shift+A', () => {
       });
     }
   });
+
+  it('forwards searchQuery/savedSearchId, confirms over 100 matches with active scope label, and resets confirmation when query changes', async () => {
+    const fetchCalls: Array<{ url: string; body: Record<string, unknown> }> =
+      [];
+
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        const body = init?.body
+          ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+          : {};
+        fetchCalls.push({ url, body });
+        if (url === '/api/articles/mark-read' && body.dryRun) {
+          return jsonResponse({
+            dryRun: true,
+            matchingCount: 125,
+            markedCount: 0,
+            operationId: null,
+            affectedArticleIds: [],
+          });
+        }
+        return jsonResponse({ error: 'unexpected' }, 500);
+      },
+    );
+
+    const reactiveProps = (
+      await import('#lib/test-utils/reactive-props.svelte.ts')
+    ).createReactiveProps({
+      children: emptyChildren,
+      markAllRead: {
+        savedSearchId: 'saved-1',
+        scopeLabel: '“Wasm Watch”',
+      } as {
+        savedSearchId?: string | null;
+        searchQuery?: string | null;
+        scopeLabel?: string;
+      },
+    });
+
+    mounted = mount(FeedToolbar, {
+      target: env.container,
+      props: reactiveProps,
+    });
+    flushSync();
+
+    const triggerBtn = env.container.querySelector<HTMLButtonElement>(
+      '[data-mark-all-read-trigger]',
+    );
+    expect(triggerBtn).toBeTruthy();
+    triggerBtn!.click();
+    await tick();
+
+    await vi.waitFor(() => {
+      expect(
+        env.container.querySelector('#confirm-scoped-mark-read-heading'),
+      ).toBeTruthy();
+    });
+
+    expect(fetchCalls[0]).toEqual({
+      url: '/api/articles/mark-read',
+      body: {
+        savedSearchId: 'saved-1',
+        dryRun: true,
+      },
+    });
+    expect(env.container.textContent).toContain(
+      'Mark all 125 unread articles in “Wasm Watch” as read?',
+    );
+
+    // Changing the search query resets the pending confirmation dialog
+    reactiveProps.markAllRead = {
+      searchQuery: 'rust is:unread',
+      scopeLabel: '“rust is:unread”',
+    };
+    flushSync();
+    await tick();
+
+    expect(
+      env.container.querySelector('#confirm-scoped-mark-read-heading'),
+    ).toBeNull();
+  });
 });

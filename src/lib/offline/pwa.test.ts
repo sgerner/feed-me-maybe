@@ -4777,7 +4777,7 @@ describe('offline PWA contract', () => {
 
       expect(swSource).toContain("matchPrecache('/offline')");
       expect(viteConfig).toMatch(
-        /export const OFFLINE_SHELL_ROUTES = \[\s*'\/',\s*'\/saved',\s*'\/search',\s*'\/history',\s*'\/digest',\s*'\/recovery',\s*'\/feeds',\s*'\/feeds\/\[id\]',\s*'\/articles\/\[id\]',\s*\] as const;/,
+        /export const OFFLINE_SHELL_ROUTES = \[\s*'\/',\s*'\/saved',\s*'\/search',\s*'\/history',\s*'\/digest',\s*'\/recovery',\s*'\/feeds',\s*'\/feeds\/\[id\]',\s*'\/articles\/\[id\]',\s*'\/highlights',\s*'\/snoozed',\s*\] as const;/,
       );
       expect(viteConfig).toMatch(
         /const OFFLINE_STATIC_URLS = \[\s*'offline',\s*'offline\.js',\s*'brand-mark\.svg',\s*'favicon-32x32\.png',\s*'favicon-16x16\.png',\s*'favicon\.ico',\s*\] as const;/,

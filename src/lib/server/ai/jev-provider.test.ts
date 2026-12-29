@@ -7,6 +7,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import Database from 'better-sqlite3';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
@@ -444,6 +445,14 @@ describe('selected ranking provider', () => {
       { source: 'Manual Hide Feed', interactions: 1 },
       { source: 'Provider feed', interactions: 1 },
     ]);
+
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    await insertArticle('earlier-candidate');
+    await processJevArticle('earlier-candidate');
+    const earlier = JSON.parse(String(fetchSpy.mock.calls[2][1]?.body)).state
+      .reader_profile;
+    expect(earlier.preferred_sources).toEqual(profile.preferred_sources);
+    expect(earlier.avoided_sources).toEqual(profile.avoided_sources);
   });
 
   it('ranks distinctive sources above prolific mixed feeds and shrinks sparse evidence', async () => {
@@ -1134,14 +1143,39 @@ describe('selected ranking provider', () => {
     ).length;
     expect(interactionScansAfterFirst).toBe(1);
 
+    const nextEventQuery = prepareSpy.mock.calls
+      .map(([sql]) => String(sql))
+      .find((sql) => /FROM user_interactions\s+WHERE timestamp > \?/.test(sql));
+    expect(nextEventQuery).toBeDefined();
+    const plan = db
+      .prepare('EXPLAIN QUERY PLAN ' + nextEventQuery)
+      .all(Date.now()) as { detail: string }[];
+    expect(
+      plan.some((row) =>
+        row.detail.includes('idx_user_interactions_manual_watermark'),
+      ),
+    ).toBe(true);
+
+    // A rejected write must not invalidate the profile or leak into the next payload.
+    expect(
+      db.transaction(() => {
+        db.prepare(
+          "INSERT INTO user_interactions (id,article_id,interaction_type,timestamp) VALUES ('abort','cache-art-1','save',?)",
+        ).run(Date.now());
+        throw new Error('roll back');
+      }),
+    ).toThrow('roll back');
+
+    prepareSpy.mockClear();
     expect(await processJevArticle('cache-art-2')).toEqual({
       model: 'jev-latest',
     });
-    const interactionScansAfterSecond = prepareSpy.mock.calls.filter(([sql]) =>
-      String(sql).includes('WITH source_decisions AS'),
-    ).length;
-    // Cached profile must not re-run the user_interactions GROUP BY scan
-    expect(interactionScansAfterSecond).toBe(1);
+    // Only the indexed feedback watermark should touch interactions on a hit.
+    const interactionReads = prepareSpy.mock.calls
+      .map(([sql]) => String(sql))
+      .filter((sql) => /\buser_interactions\b/i.test(sql));
+    expect(interactionReads).toHaveLength(1);
+    expect(interactionReads[0]).toMatch(/ORDER BY timestamp DESC\s+LIMIT 1/i);
     expect(
       db
         .prepare(
@@ -1151,6 +1185,107 @@ describe('selected ranking provider', () => {
     ).toEqual([
       { id: 'cache-art-1', jev_score: 0.75 },
       { id: 'cache-art-2', jev_score: 0.75 },
+    ]);
+  });
+
+  it('invalidates the provider profile when decisions change in place at the same revision', async () => {
+    const { processJevArticle } = await import('./jev');
+    const db = testDb.db;
+    const now = Date.now() - 100;
+    await insertArticle('changed-choice');
+    db.prepare(
+      "INSERT INTO user_interactions (id,article_id,interaction_type,timestamp) VALUES ('choice','changed-choice','save',?)",
+    ).run(now);
+    db.prepare(
+      `INSERT INTO user_preference_memory (id,label,type,polarity,strength,evidence_count,last_reinforced,created_at)
+       VALUES ('changing','topic:forests','topic','positive',0.9,3,?,?)`,
+    ).run(now, now);
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({ answers: { would_open: { noul: 0.75 } } }),
+            { status: 200 },
+          ),
+      );
+    const inspect = async (id: string) => {
+      await insertArticle(id);
+      await processJevArticle(id);
+      return JSON.parse(String(fetchSpy.mock.calls.at(-1)?.[1]?.body)).state
+        .reader_profile;
+    };
+    const first = await inspect('initial-profile');
+    expect(first.preferred_sources).toEqual([
+      { source: 'Provider feed', interactions: 1 },
+    ]);
+    expect(first.positive_preferences[0].value).toBe('forests');
+
+    db.prepare(
+      "UPDATE user_interactions SET interaction_type = 'thumbs_down' WHERE id='choice'",
+    ).run();
+    const changed = await inspect('changed-profile');
+    expect.soft(changed.preferred_sources ?? []).toEqual([]);
+    expect
+      .soft(changed.avoided_sources)
+      .toEqual([{ source: 'Provider feed', interactions: 1 }]);
+
+    db.prepare(
+      "UPDATE user_preference_memory SET polarity = 'negative' WHERE id='changing'",
+    ).run();
+    const reversed = await inspect('reversed-profile');
+    expect.soft(reversed.positive_preferences ?? []).toEqual([]);
+    expect.soft(reversed.negative_preferences[0]?.value).toBe('forests');
+
+    db.prepare(
+      "UPDATE feeds SET title='Renamed feed' WHERE id='provider-feed'",
+    ).run();
+    expect
+      .soft((await inspect('renamed-source')).avoided_sources)
+      .toEqual([{ source: 'Renamed feed', interactions: 1 }]);
+    db.prepare(
+      "UPDATE articles SET thumbs_up=1 WHERE id='changed-choice'",
+    ).run();
+    expect
+      .soft((await inspect('conflicting-choice')).avoided_sources ?? [])
+      .toEqual([]);
+  });
+
+  it('observes another connection editing a reader profile without a revision bump', async () => {
+    const { processJevArticle } = await import('./jev');
+    const db = testDb.db;
+    await insertArticle('across-connections');
+    await insertArticle('before-change');
+    await insertArticle('after-change');
+    db.prepare(
+      "INSERT INTO user_interactions (id,article_id,interaction_type,timestamp) VALUES ('save','across-connections','save',?)",
+    ).run(Date.now());
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({ answers: { would_open: { noul: 0.75 } } }),
+            { status: 200 },
+          ),
+      );
+    await processJevArticle('before-change');
+    const other = new Database(testDb.dbPath);
+    try {
+      other
+        .prepare(
+          "UPDATE user_interactions SET interaction_type = 'hide' WHERE id = 'save'",
+        )
+        .run();
+    } finally {
+      other.close();
+    }
+    await processJevArticle('after-change');
+    const profile = JSON.parse(String(fetchSpy.mock.calls[1][1]?.body)).state
+      .reader_profile;
+    expect(profile.preferred_sources ?? []).toEqual([]);
+    expect(profile.avoided_sources).toEqual([
+      { source: 'Provider feed', interactions: 1 },
     ]);
   });
 

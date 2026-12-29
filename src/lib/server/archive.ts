@@ -5,6 +5,7 @@ import {
   MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
 } from '#lib/constants/article-extraction.ts';
 import {
+  decodeHtmlBytes,
   decodeHtmlEntities,
   findTagEnd,
   formatContent,
@@ -33,6 +34,7 @@ import {
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
+  validatePublicUrl,
 } from './network.ts';
 import { stripHtml } from './normalization.ts';
 import {
@@ -456,7 +458,12 @@ async function fetchPage(
         ...(retryAt !== undefined ? { retryAt } : {}),
       };
     }
-    const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
+    const responseContentType = response.headers.get('content-type') || '';
+    const html = await readResponseText(
+      response,
+      MAX_HTML_RESPONSE_BYTES,
+      (bytes) => decodeHtmlBytes(bytes, responseContentType),
+    );
     return {
       ok: true,
       url: finalUrl,
@@ -1815,6 +1822,31 @@ function normalizeContent(
   return sanitizeContent(html, baseUrl, originalUrl);
 }
 
+function resolveDocumentBaseUrl(
+  document: ParsedDocument,
+  pageUrl: string,
+): string {
+  const rawBaseHref =
+    document.querySelector('head base[href]')?.getAttribute('href')?.trim() ??
+    '';
+  if (!rawBaseHref) {
+    return pageUrl;
+  }
+
+  let resolved: URL;
+  try {
+    resolved = new URL(rawBaseHref, pageUrl);
+  } catch {
+    return pageUrl;
+  }
+
+  try {
+    return validatePublicUrl(resolved).href;
+  } catch {
+    return pageUrl;
+  }
+}
+
 function filterTopLevelMatches<T extends { parentNode: unknown }>(
   matches: T[],
 ): T[] {
@@ -2439,13 +2471,16 @@ export function extractWithCssSelector(
       return null;
     }
     const { document } = parseHTML(domHtml);
+    const effectiveBaseUrl = resolveDocumentBaseUrl(document, pageUrl);
+    const originalUrl = effectiveBaseUrl !== pageUrl ? pageUrl : undefined;
     stripRemovedElements(document, removeSelector);
     prepareDocumentMediaForExtraction(document);
     return extractFromDocumentWithCssSelector(
       document,
-      pageUrl,
+      effectiveBaseUrl,
       validation.normalized,
       () => extractTitleFromHtml(domHtml, ''),
+      originalUrl,
     );
   } catch {
     return null;
@@ -2464,6 +2499,13 @@ function extractFromDocumentWithReadability(
 } | null {
   try {
     prepareDocumentMediaForExtraction(document);
+    for (const baseElement of Array.from(document.querySelectorAll('base'))) {
+      if (typeof baseElement.remove === 'function') {
+        baseElement.remove();
+      } else {
+        baseElement.parentNode?.removeChild(baseElement);
+      }
+    }
     const reader = new Readability(document);
     const article = reader.parse();
     if (!article || !article.content) return null;
@@ -2531,6 +2573,8 @@ export function previewHtmlWithSelectors(
     return null;
   }
 
+  const effectiveBaseUrl = resolveDocumentBaseUrl(document, pageUrl);
+  const originalUrl = effectiveBaseUrl !== pageUrl ? pageUrl : undefined;
   const cleanedHtml = stripHtmlComments(domHtml);
   const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const removedMatches = stripRemovedElements(document, trimmedRemove);
@@ -2541,8 +2585,9 @@ export function previewHtmlWithSelectors(
   if (normalizedCss) {
     const evaluated = evaluateCssSelectorOnDocument(
       document,
-      pageUrl,
+      effectiveBaseUrl,
       normalizedCss,
+      originalUrl,
     );
     if (!evaluated) {
       return null;
@@ -2567,7 +2612,11 @@ export function previewHtmlWithSelectors(
     };
   }
 
-  const readability = extractFromDocumentWithReadability(document, pageUrl);
+  const readability = extractFromDocumentWithReadability(
+    document,
+    effectiveBaseUrl,
+    originalUrl,
+  );
   if (
     !readability ||
     !readability.content.trim() ||
@@ -2723,18 +2772,25 @@ export async function fetchPublisherArticle(
     return null;
   }
 
+  const effectiveBaseUrl = resolveDocumentBaseUrl(document, page.url);
+  const originalUrl = effectiveBaseUrl !== page.url ? page.url : undefined;
   const removedMatches = stripRemovedElements(document, removeSelector);
   prepareDocumentMediaForExtraction(document);
   const cleanedHtml = stripHtmlComments(domHtml);
   const lowerHtml = toAsciiLowerCase(cleanedHtml);
-  const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, page.url);
+  const imageUrl = extractImageFromLower(
+    cleanedHtml,
+    lowerHtml,
+    effectiveBaseUrl,
+  );
   const trimmedSelector = cssSelector?.trim() || '';
   const selectorParsed = trimmedSelector
     ? extractFromDocumentWithCssSelector(
         document,
-        page.url,
+        effectiveBaseUrl,
         trimmedSelector,
         () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
+        originalUrl,
       )
     : null;
   if (selectorParsed) {
@@ -2749,7 +2805,8 @@ export async function fetchPublisherArticle(
 
   const readabilityParsed = extractFromDocumentWithReadability(
     document,
-    page.url,
+    effectiveBaseUrl,
+    originalUrl,
   );
   if (!readabilityParsed || !readabilityParsed.content.trim()) {
     recordPublisherFailure({
@@ -2858,15 +2915,16 @@ function extractFromSnapshotPage(
   useHtmlTitleFallback = true,
   cssSelector?: string | null,
   removeSelector?: string | null,
+  options: { respectBaseHref?: boolean } = {},
 ): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
+  const respectBaseHref = options.respectBaseHref !== false;
   const domHtml = stripDoctypeDeclarations(html);
   const cleanedHtml = stripHtmlComments(domHtml);
   const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const readabilityFallbackTitle = useHtmlTitleFallback
     ? extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle)
     : fallbackTitle;
-  const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, pageUrl);
 
   let document: ParsedDocument | null;
   try {
@@ -2874,6 +2932,18 @@ function extractFromSnapshotPage(
   } catch {
     document = null;
   }
+
+  const effectiveBaseUrl =
+    respectBaseHref && document
+      ? resolveDocumentBaseUrl(document, pageUrl)
+      : pageUrl;
+  const effectiveOriginalUrl =
+    originalUrl ?? (effectiveBaseUrl !== pageUrl ? pageUrl : undefined);
+  const imageUrl = extractImageFromLower(
+    cleanedHtml,
+    lowerHtml,
+    effectiveBaseUrl,
+  );
 
   let removedCount = 0;
   if (document) {
@@ -2885,10 +2955,10 @@ function extractFromSnapshotPage(
   if (document && trimmedSelector) {
     const selectorParsed = extractFromDocumentWithCssSelector(
       document,
-      pageUrl,
+      effectiveBaseUrl,
       trimmedSelector,
       () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
-      originalUrl,
+      effectiveOriginalUrl,
     );
     if (selectorParsed?.content && !isGarbageContent(selectorParsed.content)) {
       return {
@@ -2902,7 +2972,11 @@ function extractFromSnapshotPage(
 
   // Try Readability for clean extraction (including when cssSelector misses mirror markup)
   const readability = document
-    ? extractFromDocumentWithReadability(document, pageUrl, originalUrl)
+    ? extractFromDocumentWithReadability(
+        document,
+        effectiveBaseUrl,
+        effectiveOriginalUrl,
+      )
     : null;
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
@@ -2929,10 +3003,10 @@ function extractFromSnapshotPage(
   const fallback = extractWithFallbackFromLower(
     fallbackSourceHtml,
     fallbackLowerHtml,
-    pageUrl,
+    effectiveBaseUrl,
     fallbackTitle,
     imageUrl,
-    originalUrl,
+    effectiveOriginalUrl,
     useHtmlTitleFallback ? readabilityFallbackTitle : fallbackTitle,
   );
   if (fallback && !isGarbageContent(fallback.content)) {
@@ -2992,6 +3066,7 @@ async function tryArchiveMirror(
       true,
       cssSelector,
       removeSelector,
+      { respectBaseHref: false },
     );
     if (result) {
       callbacks.onFound(result);
@@ -3079,6 +3154,7 @@ async function tryArchiveMirror(
             true,
             cssSelector,
             removeSelector,
+            { respectBaseHref: false },
           );
           if (result) {
             foundArticle ??= result;

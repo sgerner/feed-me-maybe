@@ -46,6 +46,7 @@ import {
   captureEffectiveScores,
   recordScoreChangesFromBeforeMap,
 } from '#lib/server/score-history.ts';
+import { excludeWebhookFeedSql } from '#lib/server/webhook-ingest.ts';
 
 const RECENT_RESUME_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
 const JOB_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -840,10 +841,22 @@ export function reconcileResumedFeeds(
       }
     }
 
+    const pollableFeedIds = new Set(
+      (
+        db
+          .prepare(
+            `SELECT id FROM feeds
+             WHERE id IN (SELECT value FROM json_each(?))
+               AND ${excludeWebhookFeedSql(undefined, db)}`,
+          )
+          .all(serializedFeedIds) as Array<{ id: string }>
+      ).map((row) => row.id),
+    );
     const jobIdsToWake: string[] = [];
     const jobsToWakeWithRetryFloor: Array<{ id: string; retryFloor: number }> =
       [];
     for (const feedId of uniqueFeedIds) {
+      if (!pollableFeedIds.has(feedId)) continue;
       const existingQueued = queuedJobByFeedId.get(feedId);
       const mergedFloor = Math.max(
         failedRetryFloorByFeedId.get(feedId) ?? 0,

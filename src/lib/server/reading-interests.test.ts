@@ -15,6 +15,7 @@ import {
 } from './db/test-db';
 import {
   buildReadingInterests,
+  nextReadingInterestExpiry,
   readingInterestAdjustment,
   withReadingInterestSnapshot,
 } from './reading-interests';
@@ -218,6 +219,78 @@ describe('reader-specific interest relative to subscription volume', () => {
     ).toBe(50);
   });
 
+  it('scores a large resumed feed in bounded batches with one profile and score watermark', () => {
+    const db = library.db;
+    for (const id of ['a', 'b', 'c']) log(id);
+    const other = insertTestFeed(db, { now });
+    insertTestArticle(db, { id: 'other', feedId: other, now });
+    db.transaction(() => {
+      for (let i = 0; i < 900; i++) {
+        insertTestArticle(db, {
+          id: 'resumed-' + i,
+          feedId,
+          title: i % 4 ? 'Another bulletin' : 'Telescope observations',
+          saved: i % 31 === 0,
+          hidden: i % 31 === 0,
+          read: i % 17 === 0,
+          now: now - 2 * day,
+          content: 'Article '.repeat(500),
+        });
+      }
+    })();
+    const ids = db
+      .prepare('SELECT id FROM articles WHERE feed_id=? ORDER BY id')
+      .pluck()
+      .all(feedId) as string[];
+    const expected = calculateHeuristicScoresForArticles(ids, { db, now });
+    const prepare = db.prepare.bind(db);
+    const queries: string[] = [];
+    const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      queries.push(sql);
+      return prepare(sql);
+    }) as typeof db.prepare);
+    try {
+      const result = db.transaction(() =>
+        reconcileFeedArticlesPreferences([feedId, feedId], { now, db }),
+      )();
+      expect(result).toEqual({
+        reconciledCount: ids.length,
+        hiddenIds: new Set(),
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    const bodies = queries.filter((sql) =>
+      sql.includes('substr(a.content, 1, 8000)'),
+    );
+    expect(bodies.length).toBeGreaterThan(1);
+    for (const sql of bodies) {
+      expect(sql).toMatch(/WHERE a\.id IN \(\?/);
+      expect(sql.split('?').length - 1).toBeLessThanOrEqual(400);
+    }
+    expect(
+      queries.filter((sql) => sql.includes('WITH recent AS MATERIALIZED')),
+    ).toHaveLength(1);
+    const actual = db
+      .prepare('SELECT id, heuristic_score FROM articles WHERE feed_id=?')
+      .raw()
+      .all(feedId) as [string, number][];
+    expect(new Map(actual)).toEqual(expected);
+    expect(
+      db
+        .prepare('SELECT heuristic_score FROM articles WHERE id=?')
+        .pluck()
+        .get('other'),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT count(*) AS n, count(DISTINCT base_watermark) AS marks FROM article_score_history',
+        )
+        .get(),
+    ).toEqual({ n: ids.length, marks: 1 });
+  });
+
   it('withholds the interest bonus from exact reprints but leaves new coverage eligible', () => {
     const title = 'Telescope observatory releases 15 galaxy images';
     const lead = 'Scientists publish an infrared map of the sky.';
@@ -375,6 +448,73 @@ describe('reader-specific interest relative to subscription volume', () => {
     expect(score('Telescope')).toBe(original);
   });
 
+  it('retains older explicit choices across a burst of opens without growing the active window', () => {
+    const db = library.db;
+    db.transaction(() => {
+      log('a', 'thumbs_up', {}, now - day);
+      log('b', 'save', {}, now - day);
+      log('c', 'boost', {}, now - day);
+      log('background0', 'thumbs_down', {}, now - day);
+      for (let i = 0; i < 320; i++) {
+        const id = article('burst-' + i, 'Sports results');
+        log(id, 'open', {}, now - 1000 + i);
+      }
+    })();
+    const profile = buildReadingInterests(db, now)!;
+    expect(profile.evidence.size).toBe(320);
+    for (const id of ['a', 'b', 'c', 'background0', 'burst-319', 'burst-4'])
+      expect(profile.evidence.has(id)).toBe(true);
+    expect(profile.evidence.has('burst-3')).toBe(false);
+    expect(score('Telescope')).toBeGreaterThan(0);
+  });
+
+  it('counts active history after filtering reversals while preserving deletion barriers', () => {
+    const db = library.db;
+    const excluded = article('excluded', 'Travel');
+    db.transaction(() => {
+      for (const id of ['a', 'b', 'c', excluded])
+        log(id, 'open', {}, now - day);
+      log(
+        excluded,
+        'open',
+        { reading_interest_exclusions: ['deleted'] },
+        now - 5000,
+      );
+      for (let i = 0; i < 320; i++) {
+        const meta = [
+          { undone_at: now },
+          { preference_suppressed: true },
+          { preference_deltas: [{ reversed: true }] },
+          { preference_deltas: null },
+        ][i % 4];
+        log('background0', 'open', meta, now - 1000 + i);
+      }
+    })();
+    expect(buildReadingInterests(db, now)?.evidence).toEqual(
+      new Set(['a', 'b', 'c']),
+    );
+    expect(nextReadingInterestExpiry(db, now)).toBe(now + 89 * day + 1);
+    // Lookback work remains bounded even with thousands of inactive actions.
+    db.transaction(() => {
+      for (let i = 0; i < 320; i++)
+        log('background0', 'open', { undone_at: now }, now);
+    })();
+    expect(buildReadingInterests(db, now)).toBeNull();
+  });
+
+  it('does not cross an older reset when scanning for reserved feedback', () => {
+    const db = library.db;
+    db.transaction(() => {
+      for (const id of ['a', 'b', 'c']) log(id, 'thumbs_up', {}, now - day);
+      log('b', 'open', { training_reset_at: now - 3000 }, now - 3000);
+      for (let i = 0; i < 320; i++)
+        log('background1', 'open', {}, now - 2000 + i);
+    })();
+    expect(buildReadingInterests(db, now)?.evidence).toEqual(
+      new Set(['a', 'c', 'background1']),
+    );
+  });
+
   it('respects deleted interests already archived before this scorer was installed', () => {
     for (const id of ['a', 'b', 'c']) log(id);
     expect(score('Telescope')).toBeGreaterThan(0);
@@ -431,6 +571,81 @@ describe('reader-specific interest relative to subscription volume', () => {
     ).toHaveLength(1);
     db.prepare('DELETE FROM user_interactions').run();
     expect(buildReadingInterests(db, now)).toBeNull();
+  });
+
+  it.each(['save', 'thumbs_up', 'boost'])(
+    'gives %s the same bounded recent support as a deep read',
+    (action) => {
+      for (const id of ['a', 'b', 'c']) log(id);
+      const before = score('Telescope');
+      library.db
+        .prepare(
+          "UPDATE articles SET reading_progress_ratio=.80, reading_checkpoint_updated_at=? WHERE id='a'",
+        )
+        .run(now);
+      const deep = score('Telescope');
+      expect(deep).toBeGreaterThan(before);
+      log('a', action);
+      expect(score('Telescope')).toBe(deep);
+      library.db
+        .prepare("UPDATE articles SET reading_progress_ratio=NULL WHERE id='a'")
+        .run();
+      expect(score('Telescope')).toBe(deep);
+    },
+  );
+
+  it('limits transfer from overlapping preferences while keeping direct feedback and net negatives intact', () => {
+    const db = library.db;
+    const id = article('candidate', 'News today', '', [
+      'Science',
+      'Health',
+      'Policy',
+    ]);
+    const add = db.prepare(`INSERT INTO user_preference_memory
+      (id,label,type,polarity,strength,evidence_count,last_reinforced,created_at)
+      VALUES (?,?,'topic',?,?,4,?,?)`);
+    const adjustment = () => getPreferenceStateForArticle(id).adjustment;
+    add.run('one', 'topic:science', 'positive', 0.3, now, now);
+    expect(adjustment()).toBe(3);
+    add.run('two', 'topic:health', 'positive', 1, now, now);
+    const related = adjustment();
+    expect(related).toBeGreaterThan(3);
+    expect(related).toBeGreaterThan(4);
+    add.run('three', 'topic:policy', 'positive', 1, now, now);
+    const strong = adjustment();
+    expect(strong).toBeGreaterThan(related);
+    expect(strong).toBeLessThan(6);
+    db.prepare('UPDATE articles SET jev_score=0.5 WHERE id=?').run(id);
+    updateHeuristicScores([id]);
+    expect(
+      db
+        .prepare('SELECT combined_score FROM articles WHERE id=?')
+        .pluck()
+        .get(id),
+    ).toBe(51);
+    const changes = db.prepare('SELECT total_changes()').pluck();
+    const before = changes.get();
+    updateHeuristicScores([id], { skipUnchanged: true });
+    expect(changes.get()).toBe(before);
+    db.prepare('UPDATE articles SET saved=1,thumbs_up=1 WHERE id=?').run(id);
+    const expected = 50 + 10 + 25 + strong;
+    expect(calculateHeuristicScore(id)).toBe(expected);
+    expect(calculateHeuristicScoresForArticles([id]).get(id)).toBe(expected);
+    updateHeuristicScores([id]);
+    expect(
+      db
+        .prepare('SELECT heuristic_score FROM articles WHERE id=?')
+        .pluck()
+        .get(id),
+    ).toBe(expected);
+    db.prepare(
+      "UPDATE user_preference_memory SET polarity='negative' WHERE id='two' OR id='three'",
+    ).run();
+    const negative = getPreferenceStateForArticle(id);
+    expect(negative.adjustment).toBe(-15);
+    expect(negative.shouldAutoHide).toBe(false);
+    db.prepare("DELETE FROM user_preference_memory WHERE id='one'").run();
+    expect(getPreferenceStateForArticle(id).shouldAutoHide).toBe(true);
   });
 
   it('only counts progress following a qualifying open and uses a bounded boost', () => {

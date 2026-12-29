@@ -90,6 +90,29 @@ const progress = () =>
     .prepare("SELECT value FROM app_settings WHERE key='local_ranking_pass'")
     .pluck()
     .get();
+it('refreshes a completed pass once after a local scoring change without revising provider feedback', () => {
+  items('story', 1);
+  revision(4);
+  handle.db
+    .prepare(
+      `INSERT INTO app_settings(key,value,updated_at) VALUES ('local_ranking_pass',?,?)`,
+    )
+    .run(JSON.stringify({ generation: '2/4/0', reviewAt: now + day }), now);
+  handle.db
+    .prepare("UPDATE articles SET heuristic_score=77 WHERE id='story0000'")
+    .run();
+  expect(refreshLocalRankingBatch(now).scored).toBe(1);
+  expect(stored('story0000')).toBe(50);
+  expect(refreshLocalRankingBatch(now).scanned).toBe(0);
+  expect(getRankingFeedbackRevision()).toBe(4);
+  expect(
+    handle.db
+      .prepare('SELECT COUNT(*) FROM ranking_refresh_queue')
+      .pluck()
+      .get(),
+  ).toBe(0);
+});
+
 it('seeks through tied timestamps and catches up after a burst without starving older articles', () => {
   const { db } = handle;
   items('tied', 150);

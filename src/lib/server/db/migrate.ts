@@ -2764,6 +2764,19 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 266,
+    name: 'feed_webhook_ingest_tokens',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'webhook_token_prefix', 'TEXT');
+      ensureColumn(db, 'feeds', 'webhook_token_hash', 'TEXT');
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_feeds_webhook_token_hash
+          ON feeds(webhook_token_hash)
+          WHERE webhook_token_hash IS NOT NULL;
+      `);
+    },
+  },
+  {
     version: 267,
     name: 'feed_next_page_url',
     apply: (db) => {

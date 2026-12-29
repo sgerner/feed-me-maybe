@@ -345,18 +345,38 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
+# Keep the editorial cues in sync with preferences.ts.
+def editorial_format(text: str) -> str | None:
+    if re.search(r"^podcast(?:\s*[:|–—]| - )|\[podcast\]|\(podcast\)|^episode #?\d+\b", text):
+        return "podcast"
+    if re.search(
+        r"^(?:video|watch(?: live)?|live ?stream)(?:\s*[:|–—]| - )|\[video\]|\(video\)", text
+    ):
+        return "video"
+    if re.search(
+        r"^(?:review|preview|first look|hands[- ]on)(?:\s*[:|–—]| - )|\[review\]|\(review\)"
+        r"|^hands[- ]on with\b|^first look at\b",
+        text,
+    ):
+        return "review"
+    return None
+
+
 def detect_content_type(title: str, summary: str, content: str) -> str:
-    blob = " ".join(map(feature_text, [title[:4096], summary[:8000], content[:8000]])).lower()
+    headline, lead, body = (
+        " ".join(feature_text(part).lower().split())
+        for part in (title[:4096], summary[:8000], content[:8000])
+    )
+    blob = " ".join((headline, lead, body))
+    if re.search(
+        r"\bobituary\b|\bobit\b|\bin memoriam\b|\bpassed away\b|\bdied at\b|\bdeath of\b", blob
+    ):
+        return "obituary"
+    if label := editorial_format(headline) or editorial_format(lead):
+        return label
     patterns = (
-        (
-            r"\bobituary\b|\bobit\b|\bin memoriam\b|\bpassed away\b|\bdied at\b|\bdeath of\b",
-            "obituary",
-        ),
-        (r"\bpodcast\b|\bepisode\b|\baudio\b", "podcast"),
-        (r"\bvideo\b|\bwatch\b|\bstream\b", "video"),
         (r"\btutorial\b|\bguide\b|\bhow to\b|\bwalkthrough\b|\bexplainer\b", "tutorial"),
         (r"\brelease notes?\b|\bchangelog\b|\bwhat'?s new\b|\bversion \d+", "release_note"),
-        (r"\breview\b|\bhands[- ]on\b|\bfirst look\b|\bpreview\b", "review"),
         (r"\binterview\b|\bq&a\b|\bquestions and answers\b", "interview"),
         (
             r"\bannouncement\b|\bannounces?\b|\blaunches?\b|\bintroduces?\b|\bdebuts?\b",

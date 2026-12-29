@@ -40,6 +40,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const result = markArticlesReadByScope({
       feedId: body.feedId as string | null | undefined,
       category: body.category as string | null | undefined,
+      searchQuery: body.searchQuery as string | null | undefined,
+      savedSearchId: body.savedSearchId as string | null | undefined,
       olderThanDays: body.olderThanDays as number | null | undefined,
       snapshotAt: body.snapshotAt as number | null | undefined,
       dryRun: body.dryRun as boolean | undefined,

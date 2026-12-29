@@ -1399,7 +1399,12 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
   async function mountSearchPage(
     options: {
       initialUrl?: string;
+      savedSearches?: unknown[];
       onSearchFetch?: (
+        url: string,
+        init?: RequestInit,
+      ) => Promise<Response> | Response;
+      onSearchesFetch?: (
         url: string,
         init?: RequestInit,
       ) => Promise<Response> | Response;
@@ -1567,7 +1572,7 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
           { id: 'feed-beta', title: 'Beta Science', category: 'Science' },
         ],
         feedCategories: ['Science', 'Tech'],
-        savedSearches: [],
+        savedSearches: options.savedSearches ?? [],
       } as Record<string, unknown>,
     });
     Object.defineProperty(pageState, 'page', {
@@ -1603,7 +1608,10 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
           });
         }
         if (url.startsWith('/api/searches')) {
-          return Response.json({ searches: [] });
+          if (options.onSearchesFetch) {
+            return await options.onSearchesFetch(url, init);
+          }
+          return Response.json({ searches: options.savedSearches ?? [] });
         }
         return Response.json({});
       },
@@ -1624,7 +1632,7 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
 
     const instance = mount(SearchPage, {
       target: container,
-      props: { data: { savedSearches: [] } as any },
+      props: { data: { savedSearches: options.savedSearches ?? [] } as any },
     });
     cleanupFns.push(() => unmount(instance));
     flushSync();
@@ -2868,5 +2876,218 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
       document.querySelector('[data-article-id="art-hidden-search-sync-2"]'),
     ).not.toBeNull();
     expect(document.body.textContent).toContain('2 matches');
+  });
+
+  it('wires MarkAllReadControl on /search for active saved searches, updates results and saved search counts on apply/undo, and hides it for is:read queries', async () => {
+    const savedSearch = {
+      id: 'saved-wasm',
+      name: 'Wasm Watch',
+      query: 'wasm is:unread',
+      description: '',
+      sort: 'recent' as const,
+      pinned: true,
+      unreadCount: 2,
+      totalCount: 2,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+    const articleOne = makeSearchArticle({
+      id: 'art-wasm-1',
+      feedId: 'feed-alpha',
+      feedTitle: 'Alpha Tech',
+      title: 'Wasm Story One',
+    });
+    const articleTwo = makeSearchArticle({
+      id: 'art-wasm-2',
+      feedId: 'feed-alpha',
+      feedTitle: 'Alpha Tech',
+      title: 'Wasm Story Two',
+    });
+
+    const markReadBodies: Array<Record<string, unknown>> = [];
+    let searchesFetchCount = 0;
+
+    const ctx = await mountSearchPage({
+      initialUrl: 'http://localhost/search?q=wasm%20is%3Aunread&sort=recent',
+      savedSearches: [savedSearch],
+      onSearchFetch: () =>
+        Response.json({
+          articles: [articleOne, articleTwo],
+          total: 2,
+          nextCursor: null,
+          sort: 'recent',
+        }),
+      onSearchesFetch: () => {
+        searchesFetchCount += 1;
+        return Response.json({
+          searches: [
+            {
+              ...savedSearch,
+              unreadCount: searchesFetchCount === 1 ? 0 : 2,
+            },
+          ],
+        });
+      },
+    });
+    const { document, flushUi } = ctx;
+    await flushUi();
+
+    const triggerBtn = document.querySelector<HTMLButtonElement>(
+      '[data-mark-all-read-trigger]',
+    );
+    expect(triggerBtn).not.toBeNull();
+    expect(
+      Array.from(
+        document.querySelectorAll<HTMLButtonElement>('[data-mark-read-option]'),
+      ).map((btn) => btn.textContent?.trim()),
+    ).toEqual([
+      'Mark all read',
+      'Older than 1 day',
+      'Older than 7 days',
+      'Older than 30 days',
+    ]);
+
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        const body = init?.body
+          ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+          : {};
+        if (url === '/api/articles/mark-read') {
+          markReadBodies.push(body);
+          if (body.dryRun) {
+            return Response.json({
+              dryRun: true,
+              matchingCount: 2,
+              markedCount: 0,
+              operationId: null,
+              affectedArticleIds: [],
+            });
+          }
+          return Response.json({
+            dryRun: false,
+            matchingCount: 2,
+            markedCount: 2,
+            operationId: 'op-wasm-read',
+            idempotencyKey: body.idempotencyKey,
+            idempotent: false,
+            affectedArticleIds: ['art-wasm-1', 'art-wasm-2'],
+            loadedAffectedArticleIds: ['art-wasm-1', 'art-wasm-2'],
+            serverRevision: 10,
+            previousServerRevision: 9,
+            serverStateAt: 2000,
+          });
+        }
+        if (url === '/api/article-state/undo') {
+          return Response.json({
+            operationId: 'op-wasm-read',
+            restoredArticleIds: ['art-wasm-1', 'art-wasm-2'],
+            conflicts: [],
+            serverRevision: 11,
+          });
+        }
+        return Response.json({ error: 'unexpected' }, { status: 500 });
+      },
+    );
+
+    navMocks.invalidate.mockClear();
+    triggerBtn!.click();
+    await flushUi();
+
+    expect(markReadBodies).toHaveLength(2);
+    expect(markReadBodies[0]).toEqual({
+      savedSearchId: 'saved-wasm',
+      dryRun: true,
+    });
+    expect(markReadBodies[1]).toMatchObject({
+      savedSearchId: 'saved-wasm',
+      loadedArticleIds: ['art-wasm-1', 'art-wasm-2'],
+    });
+    expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    expect(searchesFetchCount).toBe(1);
+
+    const undoToast = getToasts().find(
+      (toast) => toast.action?.label === 'Undo',
+    );
+    expect(undoToast?.action?.run).toBeTypeOf('function');
+
+    navMocks.invalidate.mockClear();
+    await undoToast!.action!.run();
+    await flushUi();
+
+    expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    expect(searchesFetchCount).toBe(2);
+  });
+
+  it('hides MarkAllReadControl for is:read queries', async () => {
+    const readOnlyCtx = await mountSearchPage({
+      initialUrl: 'http://localhost/search?q=rust%20is%3Aread',
+      onSearchFetch: () =>
+        Response.json({
+          articles: [
+            {
+              ...makeSearchArticle({
+                id: 'art-read-1',
+                feedId: 'feed-alpha',
+                feedTitle: 'Alpha Tech',
+                title: 'Read Rust Story',
+              }),
+              read: 1,
+            },
+          ],
+          total: 1,
+          nextCursor: null,
+          sort: 'recent',
+        }),
+    });
+    await readOnlyCtx.flushUi();
+    expect(
+      readOnlyCtx.document.querySelector('[data-mark-all-read-trigger]'),
+    ).toBeNull();
+  });
+
+  it('shows offline message when triggering MarkAllReadControl offline on /search', async () => {
+    const offlineCtx = await mountSearchPage({
+      initialUrl: 'http://localhost/search?q=rust',
+      onSearchFetch: () =>
+        Response.json({
+          articles: [
+            makeSearchArticle({
+              id: 'art-rust-1',
+              feedId: 'feed-alpha',
+              feedTitle: 'Alpha Tech',
+              title: 'Unread Rust Story',
+            }),
+          ],
+          total: 1,
+          nextCursor: null,
+          sort: 'relevance',
+        }),
+    });
+    await offlineCtx.flushUi();
+
+    const originalNavigator = globalThis.navigator;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { onLine: false },
+    });
+    try {
+      const triggerBtn = offlineCtx.document.querySelector<HTMLButtonElement>(
+        '[data-mark-all-read-trigger]',
+      );
+      expect(triggerBtn).not.toBeNull();
+      triggerBtn!.click();
+      await offlineCtx.flushUi();
+      expect(
+        getToasts().some(
+          (toast) =>
+            toast.message === 'Mark all as read requires a server connection',
+        ),
+      ).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: originalNavigator,
+      });
+    }
   });
 });

@@ -50,8 +50,7 @@ function getJevEndpoint(): string {
   );
 }
 const SUBQ_MODEL = 'subq-snap-preview';
-// Feedback and preference changes invalidate by signature. Expiry only picks up 45-day decay drift
-// and source renames, so a short lifetime just repeats a costly rebuild.
+// Expiry also picks up gradual changes in the 45-day preference decay.
 const READER_PROFILE_CACHE_TTL_MS = 60 * 60 * 1000;
 const MIN_PROFILE_STRENGTH = 0.08;
 
@@ -59,6 +58,7 @@ type ReaderProfileCacheEntry = {
   db: ReturnType<typeof getDb>;
   revision: number;
   signature: string;
+  createdAt: number;
   expiresAt: number;
   profile: Record<string, unknown>;
 };
@@ -259,78 +259,105 @@ function rankSources(rows: SourceCounts[]) {
   return { preferred_sources: top(true), avoided_sources: top(false) };
 }
 
+const SOURCE_DECISIONS =
+  "'open', 'read', 'thumbs_up', 'boost', 'save', 'thumbs_down', 'hide'";
+
+function manualDecision(row: string): string {
+  const metadata = `CASE WHEN json_valid(${row}.metadata) THEN ${row}.metadata ELSE '{}' END`;
+  return `${row}.interaction_type IN (${SOURCE_DECISIONS})
+    AND COALESCE(json_extract(${metadata}, '$.auto'), 0) = 0
+    AND COALESCE(json_extract(${metadata}, '$.training_reset_at'), 0) = 0`;
+}
+
+// Install only on a connection that uses a ranking provider. TEMP triggers
+// follow local writes and roll back with them. SQLite data_version catches
+// commits on other connections. Neither has to scan the interaction log.
+function watchProfileInputs(db: ReturnType<typeof getDb>): void {
+  const changes = [
+    `INSERT ON main.user_interactions WHEN ${manualDecision('NEW')}`,
+    `DELETE ON main.user_interactions WHEN ${manualDecision('OLD')}`,
+    `UPDATE OF article_id, interaction_type, timestamp, metadata ON main.user_interactions
+       WHEN (${manualDecision('OLD')}) OR (${manualDecision('NEW')})`,
+    'INSERT ON main.user_preference_memory',
+    'DELETE ON main.user_preference_memory',
+    'UPDATE ON main.user_preference_memory',
+    `UPDATE OF thumbs_up, thumbs_down, rejected, feed_id ON main.articles
+       WHEN OLD.thumbs_up IS NOT NEW.thumbs_up OR OLD.thumbs_down IS NOT NEW.thumbs_down
+         OR OLD.rejected IS NOT NEW.rejected OR OLD.feed_id IS NOT NEW.feed_id`,
+    `UPDATE OF title, url ON main.feeds
+       WHEN OLD.title IS NOT NEW.title OR OLD.url IS NOT NEW.url`,
+  ];
+  db.exec(`
+    CREATE TEMP TABLE IF NOT EXISTS reader_profile_clock (tick INTEGER NOT NULL);
+    INSERT INTO temp.reader_profile_clock SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM temp.reader_profile_clock);
+    ${changes
+      .map(
+        (change, index) => `
+      CREATE TEMP TRIGGER IF NOT EXISTS reader_profile_change_${index}
+      AFTER ${change} BEGIN
+        UPDATE reader_profile_clock SET tick = tick + 1;
+      END;`,
+      )
+      .join('\n')}
+  `);
+}
+
 function getReaderProfile(): Record<string, unknown> {
   const db = getDb();
   const now = Date.now();
-  const revision = getRankingFeedbackRevision();
-  const notResetMeta = (column: string) =>
-    `COALESCE(json_extract(CASE WHEN json_valid(${column}) THEN ${column} ELSE '{}' END, '$.training_reset_at'), 0) = 0`;
-  const notAutoMeta = (column: string) =>
-    `COALESCE(json_extract(CASE WHEN json_valid(${column}) THEN ${column} ELSE '{}' END, '$.auto'), 0) = 0`;
-  const stats = db
+  // Never publish a profile using uncommitted choices or a rolled-back clock.
+  if (db.inTransaction) return buildReaderProfile(db, now);
+  if (readerProfileCache?.db !== db) watchProfileInputs(db);
+  const revision = getRankingFeedbackRevision(db);
+  const signature = db
     .prepare(
-      `SELECT
-         ui.interaction_count,
-         ui.interaction_max_rowid,
-         ui.undone_count,
-         ui.undone_max_at,
-         ui.undone_sum_at,
-         pm.pref_count,
-         pm.pref_last_reinforced
-       FROM (
-         SELECT
-           COUNT(*) AS interaction_count,
-           COALESCE(MAX(rowid), 0) AS interaction_max_rowid,
-           COALESCE(SUM(CASE WHEN undone_at != 0 THEN 1 ELSE 0 END), 0) AS undone_count,
-           COALESCE(MAX(CASE WHEN undone_at != 0 THEN undone_at ELSE 0 END), 0) AS undone_max_at,
-           COALESCE(SUM(CASE WHEN undone_at != 0 THEN undone_at ELSE 0 END), 0) AS undone_sum_at
-         FROM (
-           SELECT
-             rowid,
-             CAST(
-               COALESCE(
-                 json_extract(
-                   CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-                   '$.undone_at'
-                 ),
-                 0
-               ) AS INTEGER
-             ) AS undone_at
-           FROM user_interactions
-           WHERE timestamp <= ?
-             AND ${notResetMeta('metadata')}
-             AND ${notAutoMeta('metadata')}
-         )
-       ) ui,
-       (
-         SELECT
-           COUNT(*) AS pref_count,
-           COALESCE(MAX(last_reinforced), 0) AS pref_last_reinforced
-         FROM user_preference_memory
-         WHERE evidence_count > 0
-       ) pm`,
+      "SELECT tick || '/' || data_version FROM temp.reader_profile_clock CROSS JOIN pragma_data_version",
     )
-    .get(now) as {
-    interaction_count: number;
-    interaction_max_rowid: number;
-    undone_count: number;
-    undone_max_at: number;
-    undone_sum_at: number;
-    pref_count: number;
-    pref_last_reinforced: number;
-  };
-  const signature = `${stats.interaction_count}:${stats.interaction_max_rowid}:${stats.undone_count}:${stats.undone_max_at}:${stats.undone_sum_at}:${stats.pref_count}:${stats.pref_last_reinforced}`;
-
+    .pluck()
+    .get() as string;
   if (
     readerProfileCache &&
     readerProfileCache.db === db &&
     readerProfileCache.revision === revision &&
     readerProfileCache.signature === signature &&
+    now >= readerProfileCache.createdAt &&
     now < readerProfileCache.expiresAt
   ) {
     return readerProfileCache.profile;
   }
 
+  // Use idx_user_interactions_manual_watermark to expire before a future
+  // decision becomes eligible even if nothing writes to the database.
+  const nextDecision = db
+    .prepare(
+      `
+    SELECT timestamp FROM user_interactions
+    WHERE timestamp > ? AND +interaction_type IN (${SOURCE_DECISIONS})
+      AND CASE WHEN json_valid(metadata) = 1 AND (metadata ->> '$.auto') IS NOT NULL
+               THEN (metadata ->> '$.auto') ELSE 0 END = 0
+    ORDER BY timestamp LIMIT 1`,
+    )
+    .pluck()
+    .get(now) as number | undefined;
+  const profile = buildReaderProfile(db, now);
+  readerProfileCache = {
+    db,
+    revision,
+    signature,
+    createdAt: now,
+    expiresAt: Math.min(
+      now + READER_PROFILE_CACHE_TTL_MS,
+      nextDecision ?? Infinity,
+    ),
+    profile,
+  };
+  return profile;
+}
+
+function buildReaderProfile(
+  db: ReturnType<typeof getDb>,
+  now: number,
+): Record<string, unknown> {
   // A net strength never exceeds the decayed strengths summed over its (type, label), so only load
   // rows for features that can reach the cutoff, skipping tens of thousands of faded ones.
   // compactText cuts labels at 120 characters, which can merge several stored labels into one
@@ -404,12 +431,8 @@ function getReaderProfile(): Record<string, unknown> {
                  MAX(ui.interaction_type IN ('thumbs_down', 'hide')) AS negative,
                  MAX(ui.interaction_type IN ('thumbs_up', 'boost')) AS endorsed
           FROM user_interactions ui
-          WHERE ui.interaction_type IN (
-            'open', 'read', 'thumbs_up', 'boost', 'save', 'thumbs_down', 'hide'
-          )
+          WHERE ${manualDecision('ui')}
             AND ui.timestamp <= ?
-            AND ${notResetMeta('ui.metadata')}
-            AND ${notAutoMeta('ui.metadata')}
             AND COALESCE(json_extract(
               CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.undone_at'
             ), 0) = 0
@@ -428,20 +451,11 @@ function getReaderProfile(): Record<string, unknown> {
     )
     .all(now) as SourceCounts[];
 
-  const profile = {
+  return {
     positive_preferences: positivePreferences,
     negative_preferences: negativePreferences,
     ...rankSources(sourceRows),
   };
-
-  readerProfileCache = {
-    db,
-    revision,
-    signature,
-    expiresAt: now + READER_PROFILE_CACHE_TTL_MS,
-    profile,
-  };
-  return profile;
 }
 
 function getArticle(

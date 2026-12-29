@@ -53,7 +53,9 @@ function generation(db: Database.Database, revision: number): string {
     .prepare('SELECT value FROM app_settings WHERE key=?')
     .pluck()
     .get(PROGRESS);
-  return [revision, progress ?? 0].join('/');
+  // Include the local scoring version so old libraries converge through
+  // the usual bounded pass without invalidating provider scores.
+  return [3, revision, progress ?? 0].join('/');
 }
 
 function persist(db: Database.Database, state: Pass, now: number) {

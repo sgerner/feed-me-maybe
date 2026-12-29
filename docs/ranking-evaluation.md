@@ -42,8 +42,8 @@ IDEA_FEEDBACK="$labels" IDEA_DATASET="$study/IDEA/dataset" IDEA_SPLIT="$split" \
 ```
 
 The output uses hashed identifiers and still groups actions by reader. Keep
-it private and delete it with the temporary study. Only the evaluator receives
-these labels, after scoring. The ranker still learns only from earlier opens.
+it private and delete it with the temporary study. By default these labels
+are for evaluation only and the ranker learns from earlier opens.
 
 - `interesting@5` measures nDCG for articles rated interesting **after** a
   recorded open. Use question 1 in the [codebook](https://github.com/Informfully/Datasets/blob/9a71a3e439daf3e0efc933b1927907235afa0575/IDEA/Codebook.pdf#page=7).
@@ -58,6 +58,36 @@ these labels, after scoring. The ranker still learns only from earlier opens.
 Count actions on new candidates during the same observation window as opens.
 Drop a label if withdrawn before the window ends. A withdrawal in a later window
 cannot alter a past outcome. Ignore actions withdrawn in the same second.
+
+### Testing earlier feedback and reading depth
+
+Keep the same split and candidates while varying the history available before each list.
+After preparing the feedback file, run the four histories separately.
+
+```bash
+for prior in opens progress feedback all; do
+  IDEA_HISTORY="$prior" IDEA_FEEDBACK="$labels" IDEA_DATASET="$study/IDEA/dataset" \
+    IDEA_SPLIT="$split" npx vitest run --silent=false --reporter=verbose \
+    src/lib/server/ranking-replay.test.ts
+done
+```
+
+- `opens` is the default. Every history uses the first eligible open per new story.
+- `progress` adds a checkpoint only when the cumulative scroll ratio was last updated
+  between that open and the end of its observation window. Never backdate later progress.
+- `feedback` adds earlier interest answers as likes or dislikes, favourites as likes
+  and bookmarks as saves. These mappings approximate the application controls.
+  Require a prior open for an interest answer. Use each active action type once.
+  Skip opposing active votes. A rejection suspends the open and save for training.
+- `all` combines progress and feedback. Both feedback modes require `IDEA_FEEDBACK`.
+
+Only actions on newly offered stories in earlier observation windows can train the next
+list. Rebuild the active training history in time order at each cutoff in the feedback
+modes. Exclude actions created at the cutoff and remove withdrawals through that time.
+This allows a withdrawn rejection to release earlier actions without changing past lists.
+The report compares the local rankers within the selected history. Comparing different
+history runs is an observational diagnostic. Current list outcomes always stay out of
+its ranking.
 
 ## What the replay measures
 
@@ -77,7 +107,7 @@ cannot alter a past outcome. Ignore actions withdrawn in the same second.
   whichever comes first. Unopened articles supply no negative feedback.
 - An engaged read requires at least half the article scrolled and 30 seconds to 30 minutes of
   recorded activity. Exclude cumulative engagement updated outside the observation window.
-  Engagement is an evaluation outcome only.
+  Duration and the composite engagement outcome are never used for training.
 - Report binary normalized discounted cumulative gain (nDCG) at the indicated cutoff for opens
   and engaged reads. A value of 1 puts all available positives first, up to the cutoff.
   Skip days with no qualifying positives for that metric. Average days within a reader,
@@ -110,6 +140,16 @@ See [Heitz et al., IDEA](https://ceur-ws.org/Vol-3898/paper1.pdf) for the datase
 [Mattis et al., Nudges for News Recommenders](https://doi.org/10.1093/joc/jqaf019)
 for the field experiment.
 
+## How feedback transfers to another article
+
+A liked article can share an author, several overlapping phrases and a
+category with the next article. Those matches often come from the same
+action. Keep the first three positive points of the net preference adjustment.
+For an excess of `x` points above three, add `3x / (3 + x)`. Stronger matches
+still rank higher, with less than six points in total from this adjustment.
+Negative adjustments, direct actions on the article, stored preferences and
+the evidence used for automatic hiding keep their existing scales.
+
 ## Recent reading interests
 
 For ranking, compare terms in a reader's deliberate choices with their prevalence
@@ -118,15 +158,20 @@ operation. It adds at most six points to the heuristic before the existing blend
 and diversity penalty. It cannot trigger hiding or create provider-bound
 preference entries.
 
-- Use up to 320 recent manual events over 90 days. Require at least three distinct
+- Score up to 320 active manual events over 90 days. Look through at most 640 recent
+  actions to skip inactive evidence and reserve up to 64 slots for saves, likes,
+  boosts, hides and dislikes when opens would crowd them out. An event outside this
+  scan can still contribute to persistent preferences. Require at least three distinct
   positive stories. Collapse repeat interactions, prefer explicit positive feedback,
   and let active dismissals cancel support. Skip automatic events, bulk read markers,
   undone or reset evidence, and events affected by a forgotten preference.
   Deleting a preference excludes earlier choices on matching stories from this
   profile, including delta-free opens. An opaque exclusion ID supports restore.
   Permanent deletion keeps the exclusion. New choices can teach the term again.
-- Use a 45-day half-life. A reading checkpoint past three quarters adds modest
-  support only if it follows a qualifying open. Missing progress has no penalty.
+- Use a 45-day half-life. An open starts with weight 1. A save, like, boost
+  or qualifying read to at least three quarters of the article gives a story
+  weight 1.3. These signals never stack in the recent profile. A checkpoint
+  must follow an eligible open. Missing progress has no penalty.
 - Estimate term prevalence from a bounded sample of recent articles available
   by the most recent positive choice, including the acted-on articles. Count
   a term once per story. A title match has more weight than a lead match.
@@ -140,8 +185,7 @@ preference entries.
   headings still qualify for a bonus. A changed number, different wording or
   updated lead can still earn it. This check neither hides nor merges articles.
 
-The study replay tests the open-only path. Explicit feedback, progress, reset,
-withdrawal, and score parity are covered by local database tests.
+Local database tests cover reset, withdrawals and score parity alongside the study replay.
 
 ## DeskDrop workplace reading
 
@@ -207,6 +251,52 @@ and candidates in a separate in-memory library per reader.
 - Compare positive and other viewed stories within a session, giving half credit for
   equal scores. Average the pairs within each session, then sessions per reader,
   then readers equally. Use the same paired bootstrap as IDEA.
+
+## First-list ratings in Portuguese
+
+[NewsREC v1](https://doi.org/10.5281/zenodo.4604008) by Gabriel Machado Lunardi
+and José Palazzo Moreira de Oliveira is available under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+See [Lunardi et al.](https://doi.org/10.1016/j.asoc.2020.106771) for the study design.
+Its election coverage includes false stories. A vote records a reader's preference.
+It says nothing about whether an article is accurate. This test measures how well
+the ranker orders a reader's opposite ratings on new headlines after initial feedback.
+
+Download the original `news.csv`, `ratings.csv`, `news_ratings.csv` and `recLists.csv`
+from [the archive](https://zenodo.org/records/4604008) into a private directory outside
+this repository. The command verifies all four checksums, selects the reader split as
+in IDEA, normalizes headline spacing and hashes article IDs. It omits reader IDs, article
+bodies and demographics. Keep the derived histories private too. Use a new output path
+for each split.
+
+```bash
+umask 077
+study=/path/to/private/directory
+split=dev
+python3 -B scripts/prepare_newsrec.py "$study" "$study/$split.json" --split "$split"
+export APP_SECRET="$(openssl rand -hex 32)"
+NEWSREC_DATASET="$study/$split.json" \
+  npx vitest run --silent=false --reporter=verbose src/lib/server/newsrec-replay.test.ts
+```
+
+- Use only the first recorded generation time per reader. Accept a single 20-item
+  list or a 20-item diversified list contained in its 100-item input pool. Exclude
+  ambiguous batches and never score the unseen pool as impressions.
+- Train on the reader's unambiguous earlier +1 and −1 votes as likes and dislikes.
+  Require at least one prior vote and all 20 headlines to be new to that history.
+  Ignore the generation millisecond. End evaluation at the next generation or after
+  24 hours, whichever is earlier. Drop zeros and conflicting votes on the same story
+  within a window. Resolve the training and outcome windows independently.
+- Score the original headline (`titulo_original`) using the local heuristic. The study
+  lacks article publication times, so compare scores before freshness and outlet
+  penalties. No source, recommendation policy, predicted score, veracity label or
+  current-list vote enters the scorer.
+- Use only readers with both positive and negative votes on this list. For each reader,
+  count the fraction of positive versus negative pairs ordered correctly, giving half
+  credit to ties. Unrated headlines have no outcome. Average readers equally. Report
+  the same reader bootstrap against preference memory alone and against 0.5.
+- This is a narrow test of explicit feedback transfer. The original recommendation
+  policies influenced exposure, and most activity occurred in short sessions. These
+  data cannot establish long-term effects, factual quality or live engagement.
 
 ## Initial results for the recent interest adjustment
 

@@ -2,6 +2,7 @@ import { isArticleSnoozed } from '#lib/article-snooze.ts';
 import {
   buildReadingInterests,
   readingInterestAdjustment,
+  withReadingInterestSnapshot,
   type ReadingInterests,
 } from '#lib/server/reading-interests.ts';
 import type Database from 'better-sqlite3';
@@ -29,6 +30,7 @@ import {
   computeEffectiveArticleScore,
   recordScoreChangesFromBeforeMap,
   withScoreHistorySuppressed,
+  withScoreMutationContext,
 } from '#lib/server/score-history.ts';
 
 type ArticleContext = {
@@ -233,20 +235,42 @@ function extractNGrams(tokens: string[], n: number): string[] {
   return ngrams;
 }
 
+// Words such as "watch" and "review" often describe the subject of a story.
+// Only transfer a format preference from an editorial label or a clear heading.
+// Keep the exporter in scripts/export-decision-cohort.py in sync.
+function editorialFormat(text: string): string | undefined {
+  if (
+    /^podcast(?:\s*[:|–—]| - )|\[podcast\]|\(podcast\)|^episode #?\d+\b/.test(
+      text,
+    )
+  ) {
+    return 'podcast';
+  }
+  if (
+    /^(?:video|watch(?: live)?|live ?stream)(?:\s*[:|–—]| - )|\[video\]|\(video\)/.test(
+      text,
+    )
+  ) {
+    return 'video';
+  }
+  if (
+    /^(?:review|preview|first look|hands[- ]on)(?:\s*[:|–—]| - )|\[review\]|\(review\)|^hands[- ]on with\b|^first look at\b/.test(
+      text,
+    )
+  ) {
+    return 'review';
+  }
+}
+
 function detectContentType(
   title: string,
   summary: string,
   content: string,
 ): string {
-  // A class name such as "video-player" tells us little about the article.
-  const blob = [
-    title.slice(0, 4096),
-    summary.slice(0, 8000),
-    content.slice(0, 8000),
-  ]
-    .map(stripHtml)
-    .join(' ')
-    .toLowerCase();
+  const headline = stripHtml(title.slice(0, 4096)).toLowerCase();
+  const lead = stripHtml(summary.slice(0, 8000)).toLowerCase();
+  const body = stripHtml(content.slice(0, 8000)).toLowerCase();
+  const blob = [headline, lead, body].join(' ');
   if (
     /\bobituary\b|\bobit\b|\bin memoriam\b|\bpassed away\b|\bdied at\b|\bdeath of\b/.test(
       blob,
@@ -254,12 +278,8 @@ function detectContentType(
   ) {
     return 'obituary';
   }
-  if (/\bpodcast\b|\bepisode\b|\baudio\b/.test(blob)) {
-    return 'podcast';
-  }
-  if (/\bvideo\b|\bwatch\b|\bstream\b/.test(blob)) {
-    return 'video';
-  }
+  const format = editorialFormat(headline) ?? editorialFormat(lead);
+  if (format) return format;
   if (
     /\btutorial\b|\bguide\b|\bhow to\b|\bwalkthrough\b|\bexplainer\b/.test(blob)
   ) {
@@ -269,9 +289,6 @@ function detectContentType(
     /\brelease notes?\b|\bchangelog\b|\bwhat'?s new\b|\bversion \d+/.test(blob)
   ) {
     return 'release_note';
-  }
-  if (/\breview\b|\bhands[- ]on\b|\bfirst look\b|\bpreview\b/.test(blob)) {
-    return 'review';
   }
   if (/\binterview\b|\bq&a\b|\bquestions and answers\b/.test(blob)) {
     return 'interview';
@@ -1849,6 +1866,17 @@ function preferenceAdjustment(signal: number): number {
   return Math.max(-25, Math.min(25, Math.round(signal * 8)));
 }
 
+// A single endorsement can match the next story's author, category and
+// several overlapping phrases. Keep the first three net points, then let
+// stronger matches approach six without tying every well-supported story.
+// Direct actions, negative feedback and the auto-hide decision stay separate.
+function preferenceRankAdjustment(signal: number): number {
+  const points = preferenceAdjustment(signal);
+  const excess = points - 3;
+  if (excess <= 0) return points;
+  return 3 + Math.round((1000 * (3 * excess)) / (3 + excess)) / 1000;
+}
+
 function computePreferenceStateFromFeatures(
   features: Feature[],
   resolvedByKey: Map<string, ResolvedNetPreference>,
@@ -1909,7 +1937,7 @@ function computePreferenceStateFromFeatures(
     .slice(0, MAX_PERSISTED_MATCHED_FEATURES);
 
   return {
-    adjustment: preferenceAdjustment(signal),
+    adjustment: preferenceRankAdjustment(signal),
     shouldAutoHide: preferenceAdjustment(autoHideSignal) <= -18,
     totalNegativeEvidence,
     matchedFeatures,
@@ -2149,7 +2177,7 @@ export function applyPreferenceModelToArticles(
       now,
       options.ignoreBodyContentIds,
     );
-    return autoHideScoredArticlesBatch(rows, preferenceStates, db, now);
+    return applyAutoHides(selectAutoHides(rows, preferenceStates), db, now);
   }
 
   const { rows, preferenceStates } = scoreArticlesBatch(
@@ -2160,12 +2188,14 @@ export function applyPreferenceModelToArticles(
   );
   if (!rows.length) return new Set();
 
-  return autoHideScoredArticlesBatch(
-    rows,
-    preferenceStates,
+  return applyAutoHides(
+    selectAutoHides(
+      rows,
+      preferenceStates,
+      options.unreadOnlyAutoHide !== false,
+    ),
     db,
     now,
-    options.unreadOnlyAutoHide !== false,
   );
 }
 
@@ -2187,29 +2217,13 @@ export function reconcileFeedArticlesPreferences(
   const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
 
-  const rows = db
+  // Freeze eligibility and body availability before any auto-hides. Keep
+  // only IDs and crawl flags for the full feed, loading bodies and their
+  // matching preference features one batch at a time.
+  const candidates = db
     .prepare(
       `
-        SELECT a.id, a.story_key,
-               COALESCE(a.read, 0) AS read,
-               COALESCE(a.saved, 0) AS saved,
-               COALESCE(a.hidden, 0) AS hidden,
-               COALESCE(a.rejected, 0) AS rejected,
-               COALESCE(a.thumbs_up, 0) AS thumbs_up,
-               COALESCE(a.boosted, 0) AS boosted,
-               COALESCE(a.thumbs_down, 0) AS thumbs_down,
-               a.cleared_at,
-               a.jev_score,
-               a.title, a.summary, substr(a.content, 1, 8000) AS content,
-               substr(a.author, 1, 512) AS author, a.categories,
-               CASE WHEN am.analysis_status = 'ready' THEN 1 ELSE 0 END AS has_ai_analysis,
-               COALESCE(am.ai_relevance_score, 0) AS ai_relevance_score,
-               COALESCE(am.quality_score, 0) AS quality_score,
-               COALESCE(am.novelty_score, 0) AS novelty_score,
-               COALESCE(am.topics, '[]') AS ai_topics,
-               COALESCE(am.entities, '[]') AS ai_entities,
-               COALESCE(am.content_type, '') AS ai_content_type,
-               COALESCE(am.signals, '[]') AS ai_signals,
+        SELECT a.id,
                CASE
                  WHEN COALESCE(a.read, 0) = 0
                   AND COALESCE(a.saved, 0) = 0
@@ -2218,7 +2232,6 @@ export function reconcileFeedArticlesPreferences(
                END AS crawl_unsettled
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
-        LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
         WHERE a.feed_id IN (SELECT value FROM json_each(?))
           AND f.enabled = 1
           AND a.cleared_at IS NULL
@@ -2227,31 +2240,45 @@ export function reconcileFeedArticlesPreferences(
           AND COALESCE(a.thumbs_down, 0) = 0
       `,
     )
-    .all(JSON.stringify(uniqueFeedIds)) as BatchScoringRow[];
+    .all(JSON.stringify(uniqueFeedIds)) as Array<{
+    id: string;
+    crawl_unsettled: number;
+  }>;
+  const hiddenIds = new Set<string>();
+  if (!candidates.length) return { reconciledCount: 0, hiddenIds };
 
-  if (!rows.length) {
-    return { reconciledCount: 0, hiddenIds: new Set() };
-  }
-
-  const unsettledCrawlIds = new Set<string>();
-  for (const row of rows) {
-    if (row.crawl_unsettled === 1) {
-      unsettledCrawlIds.add(row.id);
-    }
-  }
-  const preferenceStates = scoreLoadedArticlesBatch(
-    rows,
-    db,
-    now,
-    unsettledCrawlIds.size > 0 ? unsettledCrawlIds : undefined,
+  // Flush hides across scoring batches, including sparse matches, without
+  // retaining article bodies or a preference state for every item.
+  const pending: AutoHideCandidate[] = [];
+  const flush = () => {
+    for (const id of applyAutoHides(
+      pending.splice(0, SQLITE_IN_CHUNK_SIZE),
+      db,
+      now,
+    ))
+      hiddenIds.add(id);
+  };
+  withScoreMutationContext({ db, reason: '' }, () =>
+    withReadingInterestSnapshot(db, () => {
+      for (
+        let offset = 0;
+        offset < candidates.length;
+        offset += SQLITE_IN_CHUNK_SIZE
+      ) {
+        const batch = candidates.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+        const ids = batch.map((row) => row.id);
+        const unsettled = new Set(
+          batch.filter((row) => row.crawl_unsettled === 1).map((row) => row.id),
+        );
+        const rows = loadBatchScoringRows(ids, db);
+        const states = scoreLoadedArticlesBatch(rows, db, now, unsettled);
+        pending.push(...selectAutoHides(rows, states));
+        if (pending.length >= SQLITE_IN_CHUNK_SIZE) flush();
+      }
+      if (pending.length) flush();
+    }),
   );
-  const hiddenIds = autoHideScoredArticlesBatch(
-    rows,
-    preferenceStates,
-    db,
-    now,
-  );
-  return { reconciledCount: rows.length, hiddenIds };
+  return { reconciledCount: candidates.length, hiddenIds };
 }
 
 export type ReconcileAutoHiddenResult = {
@@ -3295,7 +3322,6 @@ type BatchScoringRow = ArticleContext & {
   ai_relevance_score: number;
   quality_score: number;
   novelty_score: number;
-  crawl_unsettled?: number;
 };
 
 function computePreferenceStatesBatch(
@@ -3389,7 +3415,7 @@ function computeBatchArticleScore(
 }
 
 function scoreLoadedArticlesBatch(
-  rows: BatchScoringRow[],
+  rows: LoadedScoringRow[],
   db: Database.Database,
   now: number,
   ignoreBodyContentIds?: ReadonlySet<string>,
@@ -3409,9 +3435,9 @@ function scoreLoadedArticlesBatch(
     ignoreBodyContentIds,
   );
 
-  const beforeScores = captureEffectiveScores(
-    db,
-    rows.map((row) => row.id),
+  // The load query already captured the score before this batch's writes.
+  const beforeScores = new Map(
+    rows.map((row) => [row.id, Number(row.effective_score)]),
   );
   const afterScores = new Map<string, number>();
   const updates: Array<{
@@ -3460,15 +3486,15 @@ function scoreLoadedArticlesBatch(
   return preferenceStates;
 }
 
-function autoHideScoredArticlesBatch(
+type AutoHideCandidate = Pick<BatchScoringRow, 'id' | 'read'> &
+  Pick<PreferenceState, 'matchedFeatures'>;
+
+function selectAutoHides(
   rows: BatchScoringRow[],
   preferenceStates: Map<string, PreferenceState>,
-  db: Database.Database,
-  now: number,
   unreadOnly = true,
-): Set<string> {
-  const hiddenIds = new Set<string>();
-  const autoHideCandidates: string[] = [];
+): AutoHideCandidate[] {
+  const candidates: AutoHideCandidate[] = [];
   for (const row of rows) {
     if (
       (unreadOnly && row.read) ||
@@ -3484,11 +3510,26 @@ function autoHideScoredArticlesBatch(
     }
     const prefState = preferenceStates.get(row.id);
     if (prefState?.shouldAutoHide) {
-      autoHideCandidates.push(row.id);
+      candidates.push({
+        id: row.id,
+        read: row.read,
+        matchedFeatures: prefState.matchedFeatures,
+      });
     }
   }
 
-  if (!autoHideCandidates.length) return hiddenIds;
+  return candidates;
+}
+
+function applyAutoHides(
+  candidates: AutoHideCandidate[],
+  db: Database.Database,
+  now: number,
+): Set<string> {
+  const hiddenIds = new Set<string>();
+  if (!candidates.length) return hiddenIds;
+  const autoHideCandidates = candidates.map((row) => row.id);
+  const byId = new Map(candidates.map((row) => [row.id, row]));
 
   const exemptIds = new Set<string>();
   for (
@@ -3562,11 +3603,8 @@ function autoHideScoredArticlesBatch(
     }
   }
 
-  const unreadRowIds = new Set(
-    rows.filter((row) => Number(row.read) === 0).map((row) => row.id),
-  );
-  const newlyHiddenUnreadIds = newlyHiddenIds.filter((id) =>
-    unreadRowIds.has(id),
+  const newlyHiddenUnreadIds = newlyHiddenIds.filter(
+    (id) => byId.get(id)?.read === 0,
   );
   for (
     let offset = 0;
@@ -3618,9 +3656,7 @@ function autoHideScoredArticlesBatch(
       articleId,
       'hide',
       now,
-      serializeAutoHideMetadata(
-        preferenceStates.get(articleId)?.matchedFeatures,
-      ),
+      serializeAutoHideMetadata(byId.get(articleId)?.matchedFeatures),
     ]);
     db.prepare(
       `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
@@ -3642,11 +3678,13 @@ function autoHideScoredArticlesBatch(
   return hiddenIds;
 }
 
+type LoadedScoringRow = BatchScoringRow & { effective_score: number };
+
 function loadBatchScoringRows(
   uniqueIds: string[],
   db: Database.Database,
-): BatchScoringRow[] {
-  const rows: BatchScoringRow[] = [];
+): LoadedScoringRow[] {
+  const rows: LoadedScoringRow[] = [];
   for (
     let offset = 0;
     offset < uniqueIds.length;
@@ -3656,7 +3694,9 @@ function loadBatchScoringRows(
     const chunkRows = db
       .prepare(
         `
-        SELECT a.id, a.story_key, a.read, a.saved, COALESCE(a.hidden, 0) AS hidden,
+        SELECT a.id, a.story_key, a.read, a.saved,
+               COALESCE(NULLIF(a.combined_score, 0), a.heuristic_score, 0) AS effective_score,
+               COALESCE(a.hidden, 0) AS hidden,
                COALESCE(a.rejected, 0) AS rejected, a.thumbs_up,
                COALESCE(a.boosted, 0) AS boosted, a.thumbs_down,
                a.cleared_at,
@@ -3675,7 +3715,7 @@ function loadBatchScoringRows(
         WHERE a.id IN (${chunk.map(() => '?').join(', ')})
       `,
       )
-      .all(...chunk) as BatchScoringRow[];
+      .all(...chunk) as LoadedScoringRow[];
     rows.push(...chunkRows);
   }
   return rows;

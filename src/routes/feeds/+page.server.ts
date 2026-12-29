@@ -23,6 +23,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     .prepare(
       `
       SELECT f.id, f.url, f.title, f.category, f.icon_url, f.blogroll_url,
+             f.source_type, f.webhook_token_prefix,
              f.enabled, f.snoozed_until, f.auth_username, f.user_agent,
              f.auth_password, f.cookie_header, f.custom_headers,
              f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at,
@@ -53,6 +54,8 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     category: string | null;
     icon_url: string | null;
     blogroll_url: string | null;
+    source_type: string | null;
+    webhook_token_prefix: string | null;
     enabled: number;
     snoozed_until: number | null;
     auth_username: string | null;

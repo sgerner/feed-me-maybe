@@ -1417,6 +1417,74 @@ function executeGlobalArticleQuery(
 }
 
 /**
+ * Both windows sort the full library. On a live first page, only the first
+ * copy in raw order can lead a story. Use the weakest diversified score among
+ * the first k leaders as a lower bound for the final kth score. A later leader
+ * below that bound cannot win. Subsequent leaders in its feed and read partition
+ * cannot win either, even if they take the first omitted leader's slot.
+ *
+ * Return leader IDs. The caller expands each retained story via the story
+ * index so even a very low-scoring alternate is included. Keep ties and leave
+ * final ordering, cursor scores and all historical queries to the same SQL.
+ */
+function firstPageLeaders(
+  db: Database.Database,
+  where: string,
+  params: unknown[],
+  snapshotAt: number,
+  limit: number,
+): string[] | null {
+  const rows = db
+    .prepare(
+      `
+      SELECT a.id, a.story_key, a.feed_id, a.read,
+             ${rankingScoreExpression('a', snapshotAt)} AS rank_score
+      FROM articles a JOIN feeds f ON f.id = a.feed_id
+      WHERE ${where}
+      ORDER BY rank_score DESC, ${chronologicalOrderByClause('newest', 'a')}
+    `,
+    )
+    .iterate(...params) as Iterable<{
+    id: string;
+    story_key: string;
+    feed_id: string;
+    read: number;
+    rank_score: number;
+  }>;
+  const seen = new Set<string>();
+  const positions = new Map<string, number>();
+  const leaders: string[] = [];
+  let floor = Infinity;
+  let bestRaw = Infinity;
+  for (const row of rows) {
+    if (leaders.length >= limit && row.rank_score + 0.000001 < floor) break;
+    if (seen.has(row.story_key)) continue;
+    seen.add(row.story_key);
+    const partition = row.read + ':' + row.feed_id;
+    const position = positions.get(partition) ?? 0;
+    const penalty = Math.min(position * FEED_PENALTY, MAX_FEED_PENALTY);
+    const score = row.rank_score - penalty;
+    if (leaders.length >= limit) {
+      if (score + 0.000001 < floor) continue;
+      // In a flat catalog all earlier leaders tied this raw score and won
+      // the timestamp/ID tie-break. No need to retain the whole catalog.
+      if (penalty === MAX_FEED_PENALTY && row.rank_score === bestRaw) continue;
+    }
+    if (!leaders.length) bestRaw = row.rank_score;
+    positions.set(partition, position + 1);
+    leaders.push(row.id);
+    // Once k partitions have an unpenalized leader, all further rows lose
+    // even a tie on raw score, since the SQL tie-breakers are identical.
+    if (positions.size === limit) break;
+    if (leaders.length <= limit) floor = Math.min(floor, score);
+    // Many tied scores can leave most of the library eligible. Fall back to
+    // the original query rather than building an unbounded list of IDs.
+    if (leaders.length > 8 * limit) return null;
+  }
+  return leaders;
+}
+
+/**
  * Read a snapshot-consistent page from the globally ranked article stream,
  * computing per-feed diversity ranks across the full snapshot before applying
  * keyset cursors, post-window unread omission, or fallback offsets/exclusions.
@@ -1426,6 +1494,17 @@ export function queryGlobalArticlePage<
 >(
   db: Database.Database,
   options: GlobalArticlePageOptions = {},
+): GlobalArticlePageResult<T> {
+  // The watermarks, shortlist and final rows must share a SQLite snapshot.
+  if (!db.inTransaction) {
+    return db.transaction(() => readGlobalArticlePage<T>(db, options))();
+  }
+  return readGlobalArticlePage<T>(db, options);
+}
+
+function readGlobalArticlePage<T extends Record<string, unknown>>(
+  db: Database.Database,
+  options: GlobalArticlePageOptions,
 ): GlobalArticlePageResult<T> {
   const sort = parseArticleSort(options.sort);
   const limit = Math.min(200, Math.max(1, Math.floor(options.limit ?? 25)));
@@ -1562,9 +1641,29 @@ export function queryGlobalArticlePage<
         })
       : null;
 
+  const leaders =
+    sort === 'ranked' &&
+    clusterByCanonicalUrl &&
+    !options.feedId &&
+    !useSnapshotRetention &&
+    afterSnapshotAt === undefined
+      ? firstPageLeaders(
+          db,
+          preWindowWhere,
+          preWindowParams,
+          snapshotAt,
+          limit + 1,
+        )
+      : null;
   const rows = executeGlobalArticleQuery(db, {
-    preWindowWhere,
-    preWindowParams,
+    preWindowWhere: leaders
+      ? `${preWindowWhere} AND a.story_key IN (
+          SELECT story_key FROM articles WHERE id IN (SELECT value FROM json_each(?))
+        )`
+      : preWindowWhere,
+    preWindowParams: leaders
+      ? [...preWindowParams, JSON.stringify(leaders)]
+      : preWindowParams,
     chronoClusterWhere: chronoClusterFilter?.whereClause,
     chronoClusterParams: chronoClusterFilter?.params,
     partitionReadExpr,
