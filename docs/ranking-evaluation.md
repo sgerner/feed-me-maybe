@@ -26,6 +26,39 @@ SQLite library. A reader's earlier actions can teach the ranker about that reade
 The test rolls back the entire library between readers and prints only aggregate results.
 Remove the temporary clone after the comparison.
 
+### Optional reader ratings and bookmarks
+
+Use the same pinned study and split to measure interest after opening. In the same
+shell, prepare only the selected readers with Python 3.12 or later. The script
+verifies the three CSV files and refuses to overwrite an existing output.
+
+```bash
+umask 077
+split=dev
+labels="$study/feedback-$split.json"
+python3 -B scripts/prepare_idea_feedback.py "$study/IDEA/dataset" "$labels" --split "$split"
+IDEA_FEEDBACK="$labels" IDEA_DATASET="$study/IDEA/dataset" IDEA_SPLIT="$split" \
+  npx vitest run --silent=false --reporter=verbose src/lib/server/ranking-replay.test.ts
+```
+
+The output uses hashed identifiers and still groups actions by reader. Keep
+it private and delete it with the temporary study. Only the evaluator receives
+these labels, after scoring. The ranker still learns only from earlier opens.
+
+- `interesting@5` measures nDCG for articles rated interesting **after** a
+  recorded open. Use question 1 in the [codebook](https://github.com/Informfully/Datasets/blob/9a71a3e439daf3e0efc933b1927907235afa0575/IDEA/Codebook.pdf#page=7).
+  Exclude answers about ease of understanding and conflicting interest ratings.
+- `marked@5` uses bookmarks and favourites. A reader can bookmark before opening.
+  Both top-five measures reflect what people encountered and chose to act on.
+- `ratedConcordance` compares only explicitly rated, opened articles in lists with
+  both positive and negative interest answers. Give half credit for equal scores
+  and average pairs within a list. Unrated articles supply no negative labels.
+  This measure is conditional on reading and rating, so its sample can be small.
+
+Count actions on new candidates during the same observation window as opens.
+Drop a label if withdrawn before the window ends. A withdrawal in a later window
+cannot alter a past outcome. Ignore actions withdrawn in the same second.
+
 ## What the replay measures
 
 - Group `recommendations.json` by reader and day. Use the last creation time in that batch as

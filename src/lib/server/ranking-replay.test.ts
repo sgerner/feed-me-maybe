@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { type Observations, summarize } from './replay-metrics';
+import { concordance, type Observations, summarize } from './replay-metrics';
 import type Database from 'better-sqlite3';
 import { closeDb, getDb } from '#lib/server/db/index.ts';
 import { initializeDatabase } from '#lib/server/db/migrate.ts';
@@ -40,6 +40,13 @@ type Interaction = {
   updatedAt: string;
   duration: number;
   maxScrolledContent: number;
+};
+
+type Feedback = {
+  id: string;
+  at: number;
+  removedAt: number | null;
+  kind: 'like' | 'dislike' | 'favourite' | 'bookmark';
 };
 
 type Slate = {
@@ -135,10 +142,25 @@ function makeSlates(
   return slates;
 }
 
+function readFeedback(
+  file: string,
+  split: 'dev' | 'test',
+): Record<string, Feedback[]> {
+  const input = JSON.parse(readFileSync(file, 'utf8'));
+  if (
+    input.split !== split ||
+    !input.readers ||
+    typeof input.readers !== 'object'
+  )
+    throw new Error('Prepare IDEA feedback for the selected reader split');
+  return input.readers;
+}
+
 function* readIdea(
   directory: string,
   split: 'dev' | 'test',
-): Generator<Slate[]> {
+  feedback: Record<string, Feedback[]> = {},
+) {
   function load<T>(name: string): T[] {
     const rows: unknown = JSON.parse(
       readFileSync(join(directory, name + '.json'), 'utf8'),
@@ -153,9 +175,13 @@ function* readIdea(
   const lists = groupBy(load<Recommendation>('recommendations'), byReader);
   const events = groupBy(load<Interaction>('interactions'), byReader);
   for (const [id, rows] of Object.entries(lists)) {
-    const dev = createHash('sha256').update(id).digest()[0] < 64;
-    if (dev === (split === 'dev'))
-      yield makeSlates(articles, rows!, events[id] ?? []);
+    const hash = createHash('sha256').update(id).digest();
+    const readerSplit = hash[0] < 64 ? 'dev' : 'test';
+    if (readerSplit === split)
+      yield {
+        slates: makeSlates(articles, rows!, events[id] ?? []),
+        decisions: feedback[hash.toString('hex')] ?? [],
+      };
   }
 }
 
@@ -175,26 +201,81 @@ function ndcg(order: string[], relevant: Set<string>, k = 5): number | null {
   return ideal > 0 ? actual / ideal : null;
 }
 
+function record(scores: Observations, key: string, value: number | null) {
+  if (value == null) return;
+  const values = scores.get(key) ?? [];
+  values.push(value);
+  scores.set(key, values);
+}
+
+// Read outcome labels only after scoring. Restrict conditional comparisons
+// to opened articles with an explicit answer to the interest question.
+function measureFeedback(
+  slate: Slate,
+  end: number,
+  decisions: Feedback[],
+  sourceIds: Map<string, string>,
+  results: Pick<
+    ReturnType<typeof replayScores>,
+    'newest' | 'baseline' | 'ranked'
+  >,
+  scores: Observations,
+) {
+  const positive = new Set<string>();
+  const negative = new Set<string>();
+  const marked = new Set<string>();
+  for (const { id, at, removedAt, kind } of decisions) {
+    const original = sourceIds.get(id);
+    if (
+      original === undefined ||
+      at < slate.time ||
+      at >= end ||
+      (removedAt !== null && removedAt < end)
+    )
+      continue;
+    if (kind === 'bookmark' || kind === 'favourite') {
+      marked.add(id);
+    } else if ((slate.opened.get(original) ?? Infinity) < at) {
+      if (kind === 'like') positive.add(id);
+      if (kind === 'dislike') negative.add(id);
+    }
+  }
+  for (const id of negative) {
+    if (positive.delete(id)) negative.delete(id);
+  }
+  for (const model of ['newest', 'baseline', 'ranked'] as const) {
+    const rows = results[model];
+    const order = rows.map((row) => row.id);
+    record(scores, model + '.interesting@5', ndcg(order, positive));
+    record(scores, model + '.marked@5', ndcg(order, marked));
+    if (positive.size && negative.size) {
+      const rated = rows.filter(
+        (row) => positive.has(row.id) || negative.has(row.id),
+      );
+      record(scores, model + '.ratedConcordance', concordance(rated, positive));
+    }
+  }
+}
+
 function measure(slate: Slate, orders: Ordering, scores: Observations) {
   const sources = new Map(slate.candidates.map((a) => [a.articleId, a.outlet]));
-  function record(key: string, value: number | null) {
-    if (value == null) return;
-    const values = scores.get(key) ?? [];
-    values.push(value);
-    scores.set(key, values);
-  }
   const opened = new Set(slate.opened.keys());
   for (const [model, order] of Object.entries(orders)) {
     record(
+      scores,
       model + '.sources@5',
       new Set(order.slice(0, 5).map((id) => sources.get(id))).size,
     );
-    record(model + '.open@5', ndcg(order, opened));
-    record(model + '.open@10', ndcg(order, opened, 10));
-    record(model + '.engaged@5', ndcg(order, slate.engaged));
+    record(scores, model + '.open@5', ndcg(order, opened));
+    record(scores, model + '.open@10', ndcg(order, opened, 10));
+    record(scores, model + '.engaged@5', ndcg(order, slate.engaged));
     const regular = order.filter((id) => slate.unpromoted.has(id));
-    record(model + '.unpromotedOpen@5', ndcg(regular, opened));
-    record(model + '.unpromotedEngaged@5', ndcg(regular, slate.engaged));
+    record(scores, model + '.unpromotedOpen@5', ndcg(regular, opened));
+    record(
+      scores,
+      model + '.unpromotedEngaged@5',
+      ndcg(regular, slate.engaged),
+    );
   }
 }
 
@@ -269,6 +350,7 @@ function replayReader(
   db: Database.Database,
   slates: Slate[],
   pairs?: { opens: Map<string, PairGroup>; engaged: Map<string, PairGroup> },
+  decisions: Feedback[] = [],
 ) {
   if (!db.memory) throw new Error('Replay requires an in-memory database');
   const feed =
@@ -286,7 +368,7 @@ function replayReader(
   db.exec('SAVEPOINT reader');
   try {
     let trained = false;
-    for (const slate of slates) {
+    for (const [index, slate] of slates.entries()) {
       const sourceIds = new Map<string, string>();
       const now = slate.time;
       vi.setSystemTime(now);
@@ -327,6 +409,10 @@ function replayReader(
           ranked: ids.ranked.map(original),
         };
         measure(slate, orders, metrics);
+        if (decisions.length) {
+          const end = Math.min(now + DAY, slates[index + 1]?.time ?? Infinity);
+          measureFeedback(slate, end, decisions, sourceIds, ids, metrics);
+        }
         if (pairs) {
           addMatchedPairs(
             pairs.opens,
@@ -510,6 +596,52 @@ it('deduplicates lists and keeps later feedback out of an earlier evaluation win
   expect(second.opened.size).toBe(0);
 });
 
+it('distinguishes explicit reading interest from bookmarks, missing ratings and withdrawals', () => {
+  const slate: Slate = {
+    time: 100,
+    candidates: [],
+    opened: new Map(['a', 'b', 'c', 'd', 'f', 'g'].map((id) => [id, 110])),
+    engaged: new Set(),
+    unpromoted: new Set(),
+  };
+  const order = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+  const labels: Feedback[] = [
+    { id: 'a', kind: 'like', at: 120, removedAt: 220 },
+    { id: 'b', kind: 'dislike', at: 130, removedAt: null },
+    { id: 'b', kind: 'like', at: 120, removedAt: 130 },
+    { id: 'c', kind: 'bookmark', at: 100, removedAt: null },
+    { id: 'd', kind: 'favourite', at: 110, removedAt: 140 },
+    { id: 'd', kind: 'like', at: 200, removedAt: null },
+    { id: 'e', kind: 'like', at: 125, removedAt: null },
+    { id: 'f', kind: 'like', at: 120, removedAt: null },
+    { id: 'f', kind: 'dislike', at: 125, removedAt: null },
+    { id: 'g', kind: 'like', at: 110, removedAt: null },
+    { id: 'g', kind: 'favourite', at: 99, removedAt: null },
+    { id: 'repeat', kind: 'dislike', at: 135, removedAt: null },
+  ];
+  const items = order.map((id, i) => ({ id, score: 10 - i }));
+  const rows = {
+    newest: items.map((row) => ({ ...row, score: 0 })),
+    baseline: [...items]
+      .reverse()
+      .map((row) => ({ ...row, score: -row.score })),
+    ranked: items,
+  };
+  const scores: Observations = new Map();
+  const ids = new Map(order.map((id) => [id, id]));
+  measureFeedback(slate, 200, labels, ids, rows, scores);
+  expect(scores.get('ranked.interesting@5')).toEqual([1]);
+  expect(scores.get('ranked.marked@5')).toEqual([0.5]);
+  expect(scores.get('ranked.ratedConcordance')).toEqual([1]);
+  expect(scores.get('baseline.ratedConcordance')).toEqual([0]);
+  expect(scores.get('newest.ratedConcordance')).toEqual([0.5]);
+
+  const onlyPositive: Observations = new Map();
+  measureFeedback(slate, 200, [labels[0]], ids, rows, onlyPositive);
+  expect(onlyPositive.has('ranked.ratedConcordance')).toBe(false);
+  expect(onlyPositive.has('ranked.marked@5')).toBe(false);
+});
+
 it('scores before learning, excludes repeats and isolates each reader in SQLite', () => {
   const first = timestamp('2023-10-01 06:00:00');
   const day = (prefix: string, time: number, open: string): Slate => ({
@@ -554,11 +686,23 @@ if (dataset) {
       opens: new Map<string, PairGroup>(),
       engaged: new Map<string, PairGroup>(),
     };
-    const readers = Array.from(readIdea(dataset, split), (rows) =>
-      replayReader(getDb(), rows, pairs),
+    const feedback = process.env.IDEA_FEEDBACK
+      ? readFeedback(process.env.IDEA_FEEDBACK, split)
+      : undefined;
+    const readers = Array.from(
+      readIdea(dataset, split, feedback),
+      ({ slates, decisions }) =>
+        replayReader(getDb(), slates, pairs, decisions),
     );
     const report = summarize(readers);
     expect(report.length).toBeGreaterThan(0);
+    if (
+      feedback &&
+      !report.some((row) => row.metric === 'ranked.interesting@5')
+    )
+      throw new Error(
+        'No matching IDEA ratings for these readers and articles',
+      );
     console.table(report);
     console.table({
       opens: summarizePairs(pairs.opens),

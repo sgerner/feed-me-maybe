@@ -7,7 +7,7 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { closeDb, getDb } from './db/index';
 import { initializeDatabase } from './db/migrate';
 import { updatePreferenceMemoryFromInteractions } from './preferences';
-import { type Observations, summarize } from './replay-metrics';
+import { concordance, type Observations, summarize } from './replay-metrics';
 import { replayScores } from './replay-scores';
 
 type Article = {
@@ -38,25 +38,6 @@ type Reader = {
   own: string[];
   sessions: { at: number; ids: string[]; positives: string[] }[];
 };
-
-function concordance(
-  rows: { id: string; score: number }[],
-  positives: Set<string>,
-) {
-  let n = 0,
-    wins = 0;
-  for (const a of rows) {
-    if (!positives.has(a.id)) continue;
-    for (const b of rows) {
-      if (positives.has(b.id)) continue;
-      n++;
-      if (a.score > b.score) wins++;
-      else if (a.score === b.score) wins += 0.5;
-    }
-  }
-  if (!n) throw new Error('Expected both outcomes');
-  return wins / n;
-}
 
 function replay(
   reader: Reader,
