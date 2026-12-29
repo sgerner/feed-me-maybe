@@ -103,3 +103,70 @@ preference entries.
 
 The study replay tests the open-only path. Explicit feedback, progress, reset,
 withdrawal, and score parity are covered by local database tests.
+
+## DeskDrop workplace reading
+
+Contains information from Gabriel Moreira's [CI&T DeskDrop dataset][data], available under
+the [Open Database License][odbl]. The [dataset metadata][meta] also lists the
+[Database Contents License][dbcl]. Keep the archive and generated data outside the
+repository. This project provides the transformation code and aggregate results.
+
+Download the [v5 ZIP][zip] as `deskdrop-v5.zip` into a private directory. With Python
+3.12 or newer, replace the example directory below with the path to that directory.
+The preparation script checks the archive SHA-256 and refuses to replace existing output.
+
+```bash
+umask 077
+study=/path/to/private/directory
+python3 -B scripts/prepare_deskdrop.py "$study/deskdrop-v5.zip" "$study/deskdrop.json"
+export APP_SECRET="$(openssl rand -hex 32)"
+DESKDROP_DATASET="$study/deskdrop.json" \
+  npx vitest run --silent=false --reporter=verbose src/lib/server/deskdrop-replay.test.ts
+```
+
+DeskDrop has views and explicit feedback, with no impression list. Among stories a
+reader **viewed**, how often does the ranker put a later like or bookmark above a story
+with neither action? This is a conditional preference check. It cannot measure recall
+of unread stories or establish causal lift. The background here consists only of earlier
+views, a narrower sample than in the news replay.
+
+- Use the first event per reader and session as its cutoff. Train only on first views
+  strictly before that cutoff. Exclude self-shares, missing stories and interactions
+  outside the lifetime of a share. Break simultaneous views by archive order.
+- Require five distinct earlier views. Compare first views of stories shared before
+  the session. A positive requires a like or bookmark later than the view in that same
+  session. Use sessions with both kinds of outcome. Ignore comments and follows.
+- Use share time for publication, hostname for source, title and up to 300 characters
+  of text after removing links and normalizing whitespace. Hash article IDs. The prepared
+  data omits reader and session IDs, profile details, URL columns and device information.
+  Treat the output as private because it still groups reading histories.
+- Hide candidate view times, actions and order from the ranker. Remove temporary
+  candidates before replaying the next session, even if the sessions overlap.
+- Compare positive and other viewed stories within a session, giving half credit for
+  equal scores. Average the pairs within each session, then sessions per reader,
+  then readers equally. Use the same paired bootstrap as IDEA.
+
+## Initial results for the recent interest adjustment
+
+These comparisons used the scoring code in `12841cd2`. Each baseline disables only
+the local interest adjustment. The intervals resample readers. Other libraries,
+different display policies and later versions may give different results.
+
+| Study and metric              | Readers | Lists or sessions | Baseline | With interests |    Difference (95% interval) |
+| ----------------------------- | ------: | ----------------: | -------: | -------------: | ---------------------------: |
+| IDEA test, open nDCG@5        |     438 |             3,658 |   0.2496 |         0.3116 |   +0.0619 (0.0525 to 0.0719) |
+| IDEA test, engaged nDCG@5     |     422 |             3,198 |   0.1766 |         0.2333 |   +0.0567 (0.0445 to 0.0695) |
+| IDEA test, outlets@5          |     462 |             5,504 |   4.9129 |         4.6165 | −0.2964 (−0.3159 to −0.2765) |
+| DeskDrop v5, pair concordance |     275 |             1,063 |   0.5439 |         0.5576 |  +0.0137 (−0.0282 to 0.0545) |
+
+The news replay improved top-five relevance at the cost of some outlet diversity.
+Excluding promoted items left positive differences for both opens (+0.0482) and engaged
+reads (+0.0405). For matched article pairs with opposite choices, balanced open accuracy
+moved from 52.6% to 54.8%. The workplace sample had 3,408 candidates with 1,384 positives.
+Its estimate is too uncertain to conclude the ranker improved workplace recommendations.
+
+[data]: https://www.kaggle.com/datasets/gspmoreira/articles-sharing-reading-from-cit-deskdrop
+[meta]: https://www.kaggle.com/api/v1/datasets/view/gspmoreira/articles-sharing-reading-from-cit-deskdrop
+[zip]: https://www.kaggle.com/api/v1/datasets/download/gspmoreira/articles-sharing-reading-from-cit-deskdrop?datasetVersionNumber=5
+[odbl]: https://opendatacommons.org/licenses/odbl/1-0/
+[dbcl]: https://opendatacommons.org/licenses/dbcl/1-0/
