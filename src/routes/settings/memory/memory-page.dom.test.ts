@@ -372,6 +372,54 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
     expect(domEnv.document.getElementById('delete-pref-a0')).toBeNull();
   });
 
+  it('does not count other matches as hidden phrases or discard an active search draft on refresh', async () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO user_preference_memory
+        (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at)
+       VALUES
+        ('topic-found', 'topic:blue_moons', 'topic', 'positive', 0.8, 0.8, 1, ?, ?),
+        ('phrase-found', 'phrase:blue_sky', 'phrase', 'positive', 0.8, 0.8, 1, ?, ?)`,
+    ).run(now, now, now, now);
+    const loadSearch = async (active: string) =>
+      (await load({
+        locals: { sessionId: 'test-session' },
+        url: new URL(`http://localhost/settings/memory?active=${active}`),
+      } as never)) as PageData;
+    const box = createReactiveBox(await loadSearch('blue'));
+    mounted = mount(MemoryPage, {
+      target: domEnv.container,
+      props: {
+        get data() {
+          return box.current;
+        },
+      },
+    });
+    flushSync();
+    const text = normalizedText(domEnv.container);
+    expect(text).toContain('Found 2 active matches');
+    expect(text).toContain('Matching Title Phrases (1)');
+    expect.soft(text).not.toContain('Showing 1 matching phrases');
+
+    const input = domEnv.document.getElementById(
+      'active-preferences-search',
+    ) as HTMLInputElement;
+    input.value = 'sky';
+    input.dispatchEvent(new domEnv.window.Event('input', { bubbles: true }));
+    await tick();
+    db.prepare(
+      "DELETE FROM user_preference_memory WHERE id = 'topic-found'",
+    ).run();
+    box.current = await loadSearch('blue');
+    flushSync();
+    expect(normalizedText(domEnv.container)).toContain('Found 1 active match');
+    expect(input.value).toBe('sky');
+    box.current = await loadSearch('moons');
+    flushSync();
+    expect(input.value).toBe('moons');
+  });
+
   it('exposes keyboard usable search and clear actions while matches are shown', async () => {
     const db = getDb();
     const now = Date.now();

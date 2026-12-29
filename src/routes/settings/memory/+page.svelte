@@ -119,9 +119,8 @@
   let archiveSearchQuery = $state(
     untrack(() => (pageData?.archiveQuery ?? '') as string),
   );
-  let activeSearchQuery = $state(
-    untrack(() => (pageData?.activeQuery ?? '') as string),
-  );
+  // Keep a typed draft across data refreshes until the submitted query changes.
+  let activeSearchQuery = $derived(serverActiveQuery);
   const normalizedActiveQuery = $derived(serverActiveQuery.toLowerCase());
   let trainingResetLocally = $state(false);
   const activeMatches = $derived(
@@ -215,7 +214,6 @@
   $effect(() => {
     if (pageData !== undefined) {
       trainingResetLocally = false;
-      activeSearchQuery = serverActiveQuery;
     }
   });
 
@@ -1279,14 +1277,10 @@
             Keyword combinations extracted from explicitly liked, saved, or
             disliked article titles.
           </p>
-          {#if (serverActiveQuery ? activeMatches : phraseTotal) > phrasePreferences.length}
+          {#if !serverActiveQuery && phraseTotal > phrasePreferences.length}
             <p class="mt-0.5 text-xs text-[var(--fmm-ink-muted)]">
-              {#if serverActiveQuery}
-                Showing {phrasePreferences.length} matching phrases.
-              {:else}
-                Showing {phrasePreferences.length} of {phraseTotal}, strongest
-                first.
-              {/if}
+              Showing {phrasePreferences.length} of {phraseTotal}, strongest
+              first.
             </p>
           {/if}
         </div>
