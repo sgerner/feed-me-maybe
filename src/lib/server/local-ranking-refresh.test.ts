@@ -280,6 +280,169 @@ it('rescores after qualifying reading progress and on expiry without incrementin
   expect(getRankingFeedbackRevision()).toBe(0);
 });
 
+function logChoice(id: string, type = 'open', at = now - 1000) {
+  handle.db
+    .prepare(
+      `INSERT INTO user_interactions(id,article_id,interaction_type,timestamp,metadata)
+     VALUES (?, ?, ?, ?, '{"preference_deltas":[]}')`,
+    )
+    .run(id + type, id, type, at);
+}
+
+function readingSample() {
+  items('base', 12);
+  for (const id of ['one', 'two', 'three', 'target']) {
+    insertTestArticle(handle.db, {
+      id,
+      title: 'Telescope ' + id,
+      feedId,
+      now: now - day,
+    });
+    if (id !== 'target') logChoice(id);
+  }
+}
+
+it('leaves a library with only passive progress idle', () => {
+  items('passive', 70);
+  saveReadingCheckpoint('passive0000', { ratio: 0.7 });
+  expect(refreshLocalRankingBatch().scanned).toBe(0);
+  saveReadingCheckpoint('passive0000', { ratio: 0.8 });
+  expect(refreshLocalRankingBatch().scanned).toBe(0);
+  expect(progress()).toBeUndefined();
+});
+
+it('notices a deep checkpoint that first qualifies after reopening', () => {
+  readingSample();
+  saveReadingCheckpoint('one', { ratio: 0.8, updatedAt: now - 2000 });
+  refreshLocalRankingBatch();
+  const initial = stored('target');
+  expect(initial).toBeGreaterThan(50);
+  saveReadingCheckpoint('one', { ratio: 0.85 });
+  expect(refreshLocalRankingBatch().scored).toBe(16);
+  expect(stored('target')).toBeGreaterThan(initial);
+  saveReadingCheckpoint('one', { ratio: 0.95 });
+  expect(refreshLocalRankingBatch().scanned).toBe(0);
+  expect(getRankingFeedbackRevision()).toBe(0);
+});
+
+it('keeps checkpoints and weekly decay idle below three distinct positive stories', () => {
+  readingSample();
+  handle.db
+    .prepare(
+      "UPDATE articles SET external_url='https://example.com/one?ref=feed' WHERE id='two'",
+    )
+    .run();
+  refreshLocalRankingBatch();
+  expect(stored('target')).toBe(50);
+  saveReadingCheckpoint('three', { ratio: 0.85 });
+  expect(refreshLocalRankingBatch().scanned).toBe(0);
+  expect(refreshLocalRankingBatch(now + 8 * day).scanned).toBe(0);
+});
+
+it.each(['save', 'thumbs_down', 'hide', 'open'])(
+  'ignores checkpoints and expiry of a copy superseded by a newer %s',
+  (type) => {
+    readingSample();
+    insertTestArticle(handle.db, {
+      id: 'copy',
+      feedId,
+      externalUrl: 'https://example.com/original?utm_source=feed',
+      now: now - 90 * day,
+    });
+    insertTestArticle(handle.db, {
+      id: 'original',
+      feedId,
+      now: now - 90 * day,
+    });
+    logChoice('copy', 'open', now - 90 * day);
+    logChoice('original', type);
+    refreshLocalRankingBatch();
+    saveReadingCheckpoint('copy', { ratio: 0.85 });
+    expect(refreshLocalRankingBatch().scanned).toBe(0);
+    expect(refreshLocalRankingBatch(now + 1).scanned).toBe(0);
+    if (type === 'open') {
+      saveReadingCheckpoint('original', { ratio: 0.85 });
+      expect(refreshLocalRankingBatch().scanned).toBe(18);
+    }
+  },
+);
+
+it('uses the same representative as scoring when copies open at the same time', () => {
+  readingSample();
+  insertTestArticle(handle.db, {
+    id: 'syndicated',
+    feedId,
+    externalUrl: 'https://example.com/one#comments',
+    now: now - day,
+  });
+  logChoice('syndicated');
+  refreshLocalRankingBatch();
+  const initial = stored('target');
+  saveReadingCheckpoint('syndicated', { ratio: 0.85 });
+  expect(refreshLocalRankingBatch().scanned).toBe(0);
+  saveReadingCheckpoint('one', { ratio: 0.85 });
+  expect(refreshLocalRankingBatch().scanned).toBe(17);
+  expect(stored('target')).toBeGreaterThan(initial);
+});
+
+it.each(['one', 'copy'])(
+  'wakes when the final dismissal of %s expires, revealing the third positive story',
+  (id) => {
+    readingSample();
+    insertTestArticle(handle.db, {
+      id: 'copy',
+      feedId,
+      externalUrl: 'https://example.com/one#comments',
+      now: now - 90 * day,
+    });
+    logChoice(id, 'thumbs_down', now - 89 * day);
+    logChoice(id, 'hide', now - 80 * day);
+    refreshLocalRankingBatch();
+    expect(stored('target')).toBe(50);
+    expect(refreshLocalRankingBatch(now + 10 * day).scanned).toBe(0);
+    expect(refreshLocalRankingBatch(now + 10 * day + 1).scored).toBe(17);
+    expect(stored('target')).toBeGreaterThan(50);
+    expect(getRankingFeedbackRevision()).toBe(0);
+  },
+);
+
+it.each([88, 89])(
+  'stays dormant when another positive expires at or before reactivation (%i days old)',
+  (age) => {
+    readingSample();
+    handle.db
+      .prepare(
+        "UPDATE user_interactions SET timestamp=? WHERE article_id='two'",
+      )
+      .run(now - age * day);
+    logChoice('one', 'hide', now - 88 * day);
+    refreshLocalRankingBatch();
+    expect(refreshLocalRankingBatch(now + 3 * day).scanned).toBe(0);
+  },
+);
+
+it.each(['current', 'legacy'])(
+  'revisits early rows when evidence expires mid-pass with a %s cursor',
+  (cursor) => {
+    readingSample();
+    items('older', 60, 2 * day);
+    expect(refreshLocalRankingBatch().pending).toBe(true);
+    expect(stored('target')).toBeGreaterThan(50);
+    if (cursor === 'legacy')
+      handle.db
+        .prepare(
+          "UPDATE app_settings SET value=json_remove(value,'$.reviewAt') WHERE key='local_ranking_pass'",
+        )
+        .run();
+    const later = now + 91 * day;
+    expect(refreshLocalRankingBatch(later).pending).toBe(true);
+    expect(refreshLocalRankingBatch(later).pending).toBe(true);
+    expect(stored('target')).toBe(50);
+    expect(refreshLocalRankingBatch(later).pending).toBe(false);
+    expect(refreshLocalRankingBatch(later).scanned).toBe(0);
+  },
+);
+
 it('does not rescan bookmarks on each visible page or write unchanged scores at the end of a pass', () => {
   const { db } = handle;
   items('saved', 130);
