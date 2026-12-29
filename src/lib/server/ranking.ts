@@ -1051,10 +1051,14 @@ export function buildRankedStoryClustersCte(
     ? `1 + COUNT(*) FILTER (WHERE a.id != ?) OVER (
          ${feedOrder} ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)`
     : `ROW_NUMBER() OVER (${feedOrder})`;
-  // Reuse the same candidate snapshot in both windows.
-  return `story_candidates AS MATERIALIZED (
-        SELECT a.id, a.feed_id, a.read, a.saved, a.hidden, a.cleared_at, a.snoozed_until,
-               COALESCE(a.rejected, 0) AS rejected, a.thumbs_down,
+  // Retain visibility columns only for snapshot windows that consult them.
+  // Materialize historical scores once before the window reuses them.
+  const visibilityFields =
+    options.visibleWhere || prefix
+      ? 'a.read, a.hidden, a.cleared_at, a.snoozed_until, COALESCE(a.rejected, 0) AS rejected, a.thumbs_down,'
+      : '';
+  return `story_candidates AS ${options.scoreWatermark !== undefined ? 'MATERIALIZED' : ''} (
+        SELECT a.id, a.feed_id, a.saved, ${visibilityFields}
                ${options.partitionReadExpr ?? 'a.read'} AS rank_read,
                ${score} AS rank_score,
                ${effectiveTimestampExpression('a')} AS effective_ts,
@@ -1072,13 +1076,13 @@ export function buildRankedStoryClustersCte(
         FROM story_candidates a
       ),
       ranked_article_ids AS (
-        SELECT a.id, a.feed_id, a.rank_read, a.rank_score, a.effective_ts, a.cluster_key, a.visible,
+        SELECT a.id, a.feed_id, a.saved, a.rank_read, a.rank_score, a.effective_ts, a.cluster_key, a.visible,
                ${feedRank} AS feed_rank
         FROM clustered a
         WHERE a.cluster_rank = 1
       ),
       ranked_stories AS (
-        SELECT id, ${diversifiedScoreExpression()} AS effective_score, effective_ts, cluster_key
+        SELECT id, saved, ${diversifiedScoreExpression()} AS effective_score, effective_ts, cluster_key
         FROM ranked_article_ids
         WHERE visible
       )`;

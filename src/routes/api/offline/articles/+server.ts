@@ -378,24 +378,48 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
     const order = buildRankedStoryClustersCte(offlineUnreadVisibleWhere, {
       referenceTimeMs,
     });
+    // Only alternate copies need to look up a leader's rank. Scanning the
+    // leaders directly avoids building a lookup index on the entire library.
     const ranks = db
       .prepare(
-        `WITH ${order}
-      SELECT c.id, c.saved, p.effective_score AS offline_rank_score
-      FROM clustered c JOIN ranked_stories p ON p.cluster_key = c.cluster_key
-      WHERE c.saved = 0 OR c.id IN (SELECT value FROM json_each(?))
-      ORDER BY c.saved DESC, c.cluster_rank > 1, p.effective_score DESC,
-               p.effective_ts DESC, p.id DESC, c.cluster_rank
+        `WITH ${order},
+      members AS (
+        SELECT id, saved, effective_score, effective_ts, id AS leader_id, 1 AS cluster_rank
+        FROM ranked_stories
+        UNION ALL
+        SELECT c.id, c.saved, p.effective_score, p.effective_ts, p.id, c.cluster_rank
+        FROM ranked_stories p
+        CROSS JOIN clustered c ON c.cluster_key = p.cluster_key AND c.cluster_rank > 1
+      )
+      SELECT id, saved, leader_id, effective_score AS offline_rank_score
+      FROM members
+      WHERE saved = 0 OR id IN (SELECT value FROM json_each(?))
+      ORDER BY saved DESC, cluster_rank > 1, effective_score DESC,
+               effective_ts DESC, leader_id DESC, cluster_rank
       LIMIT ?`,
       )
+      // Allow space for each saved copy and its unsaved leader.
       .all(
         savedIds,
-        unreadLimit + eligibleSavedUnreadIds.length,
-      ) as (StreamRank & { saved: number })[];
+        unreadLimit + 2 * eligibleSavedUnreadIds.length,
+      ) as (StreamRank & { saved: number; leader_id: string })[];
+    const covered = new Set<string>();
+    const selected = new Set<string>();
     for (const row of ranks) {
       if (row.saved) savedScores.set(row.id, row.offline_rank_score);
-      else if (unreadScores.size < unreadLimit)
-        unreadScores.set(row.id, row.offline_rank_score);
+      else if (!covered.has(row.leader_id) && selected.size < unreadLimit)
+        selected.add(row.id);
+      covered.add(row.leader_id);
+    }
+    // Fill spare slots with the best remaining copies, preserving rank order.
+    let spare = unreadLimit - selected.size;
+    for (const row of ranks) {
+      if (row.saved) continue;
+      if (!selected.has(row.id)) {
+        if (!spare) continue;
+        spare--;
+      }
+      unreadScores.set(row.id, row.offline_rank_score);
     }
   } else if (eligibleSavedUnreadIds.length) {
     const scoped = buildRequestedStoryScoresCte(

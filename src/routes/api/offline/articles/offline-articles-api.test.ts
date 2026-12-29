@@ -2529,6 +2529,11 @@ describe('/api/offline/articles', () => {
         limits.articles = prev;
       }
     };
+    // A visible bookmark already covers the shared story. When only two
+    // unread slots are available, reserve them for the other two stories.
+    const tight = await snapshot(2);
+    expect(tight.articles.map((a) => a.id)).toEqual(['independent', 'another']);
+    expect(tight.savedArticles.map((a) => a.id)).toEqual(['bookmark']);
     const limited = await snapshot(3);
     expect(limited.articles.map((a) => a.id)).toEqual([
       'lead',
