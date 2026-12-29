@@ -259,6 +259,55 @@ describe('preference learning model', () => {
     );
   });
 
+  it('distinguishes editorial format labels from incidental mentions', async () => {
+    const { getPreferenceFeatureKeysForArticles } =
+      await import('./preferences');
+    const db = testDb.db;
+    const feedId = insertTestFeed(db);
+    const cases = [
+      [
+        'Weather service issues alert',
+        '',
+        'Watch the weather before setting out.',
+        'news',
+      ],
+      ['Apple Watch sales rise', 'Market update', '', 'news'],
+      ['Video-game developers unite', '', '', 'news'],
+      ['Video games gain ground', '', 'Audio quality also improved.', 'news'],
+      ['Lakeside homes', '', 'The stream runs through town.', 'news'],
+      ['New ozone regulations', '', 'The rules are under review.', 'news'],
+      ['Apple Watch: New colors', '', '', 'news'],
+      ['The history of podcast advertising', '', '', 'news'],
+      ['A painful episode for lenders', '', '', 'news'],
+      ['Gaming update', 'A preview of the fall schedule', '', 'news'],
+      ['<b>Watch:</b> Otters at play', '', '', 'video'],
+      ['Watch live: Parliament reconvenes', '', '', 'video'],
+      ['[Video] Deep ocean discoveries', '', '', 'video'],
+      ['The rescue (VIDEO)', '', '', 'video'],
+      ['The daily show', '<p>Podcast: Volcano season</p>', '', 'podcast'],
+      ['Episode #42 — Satellites', '', '', 'podcast'],
+      ['<b>Review</b>: The new sofa', '', '', 'review'],
+      ['Hands-on with the newest tablet', '', '', 'review'],
+      ['Podcast: Audio archives', 'Video: Additional clips', '', 'podcast'],
+      ['Review: Apple Watch', 'Podcast: A conversation', '', 'review'],
+      ['Obituary: Ava', 'Video: A tribute', '', 'obituary'],
+    ];
+    const ids = cases.map(([title, summary, content]) =>
+      insertTestArticle(db, { feedId, title, summary, content }),
+    );
+    const keys = getPreferenceFeatureKeysForArticles(ids);
+    cases.forEach(([title, , , expected], index) => {
+      const types = [...keys.get(ids[index])!].filter((key) =>
+        key.startsWith('content_type|'),
+      );
+      expect
+        .soft(types, title)
+        .toEqual(
+          expected === 'news' ? [] : [`content_type|content_type:${expected}`],
+        );
+    });
+  });
+
   it('learns neutral signal and author preferences from article feedback', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
@@ -1956,6 +2005,30 @@ describe('preference learning model', () => {
       heuristic_score: 25,
       combined_score: 45,
     });
+  });
+
+  it('keeps a video dislike from penalizing unrelated articles that mention watching', async () => {
+    const {
+      getPreferenceStateForArticle,
+      updatePreferenceMemoryFromInteractions,
+    } = await import('./preferences');
+    testDb.reset();
+    const db = testDb.db;
+    const feedId = insertTestFeed(db);
+    const article = (title: string, content = '') =>
+      insertTestArticle(db, { feedId, title, content });
+    const film = article('Video: Forest trails');
+    const weather = article(
+      'Tornado hazards',
+      'Watch the weather before setting out.',
+    );
+    const rally = article('Watch: Festival highlights');
+    updatePreferenceMemoryFromInteractions([
+      { articleId: film, type: 'thumbs_down' },
+    ]);
+
+    expect(getPreferenceStateForArticle(weather).adjustment).toBe(0);
+    expect(getPreferenceStateForArticle(rally).adjustment).toBeLessThan(0);
   });
 
   it('counts even a single positive match against supported negative features when deciding to hide', async () => {
