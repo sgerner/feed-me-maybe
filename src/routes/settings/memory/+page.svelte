@@ -123,6 +123,7 @@
     untrack(() => (pageData?.activeQuery ?? '') as string),
   );
   const normalizedActiveQuery = $derived(serverActiveQuery.toLowerCase());
+  let trainingResetLocally = $state(false);
   const activeMatches = $derived(
     trainingResetLocally
       ? preferences.length
@@ -136,7 +137,6 @@
   let confirmingDeleteId = $state<string | null>(null);
   let confirmingReset = $state(false);
   let confirmingClearArchived = $state(false);
-  let trainingResetLocally = $state(false);
   let highlightedPrefId = $state<string | null>(null);
   let lastFocusedQueryPrefId = $state<string | null>(null);
 
