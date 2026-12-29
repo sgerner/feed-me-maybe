@@ -401,6 +401,9 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
     expect(text).toContain('Found 2 active matches');
     expect(text).toContain('Matching Title Phrases (1)');
     expect(text).not.toContain('Showing 1 matching phrases');
+    expect(text).not.toContain('Showing 1 matching topics');
+    expect(text).toContain('All matches (2)');
+    expect(text).not.toContain('Preferred (');
     const phraseToggle = domEnv.document.querySelector<HTMLButtonElement>(
       '[aria-labelledby="phrase-preferences-heading"] button[aria-expanded]',
     )!;

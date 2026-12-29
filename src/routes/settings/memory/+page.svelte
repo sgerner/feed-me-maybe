@@ -978,7 +978,9 @@
         aria-pressed={polarityFilter === 'all'}
         onclick={() => (polarityFilter = 'all')}
       >
-        All ({activeTotal})
+        {serverActiveQuery
+          ? `All matches (${activeMatches})`
+          : `All (${activeTotal})`}
       </button>
       <button
         type="button"
@@ -988,7 +990,7 @@
         aria-pressed={polarityFilter === 'positive'}
         onclick={() => (polarityFilter = 'positive')}
       >
-        ↑ Preferred ({positiveTotal})
+        ↑ {serverActiveQuery ? 'Preferred' : `Preferred (${positiveTotal})`}
       </button>
       <button
         type="button"
@@ -998,7 +1000,7 @@
         aria-pressed={polarityFilter === 'negative'}
         onclick={() => (polarityFilter = 'negative')}
       >
-        ↓ Avoided ({negativeTotal})
+        ↓ {serverActiveQuery ? 'Avoided' : `Avoided (${negativeTotal})`}
       </button>
     </div>
     <span class="text-xs text-[var(--fmm-ink-muted)]">
@@ -1242,15 +1244,10 @@
       <h3 id="primary-preferences-heading" class="sr-only">
         Learned topics, authors, and signals
       </h3>
-      {#if primaryTotal > primaryPreferences.length}
+      {#if !serverActiveQuery && primaryTotal > primaryPreferences.length}
         <p class="mb-3 text-xs text-[var(--fmm-ink-muted)]">
-          {#if serverActiveQuery}
-            Showing {primaryPreferences.length} matching topics, authors, and signals,
-            strongest first.
-          {:else}
-            Showing {primaryPreferences.length} of {primaryTotal} topics, authors,
-            and signals, strongest first.
-          {/if}
+          Showing {primaryPreferences.length} of {primaryTotal} topics, authors, and
+          signals, strongest first.
         </p>
       {/if}
       <div class="space-y-3">
@@ -1295,7 +1292,7 @@
         >
           {phrasesExpanded
             ? 'Hide title phrases'
-            : `Show ${phrasePreferences.length} title phrases`}
+            : `Show ${phrasePreferences.length} title ${phrasePreferences.length === 1 ? 'phrase' : 'phrases'}`}
         </button>
       </div>
 
