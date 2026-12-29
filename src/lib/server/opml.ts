@@ -8,6 +8,7 @@ import {
 import { decodeHtmlEntities, decodeXmlBytes } from '#lib/utils/format.ts';
 import { redactSecrets } from './ai/redact.ts';
 import { validateCssSelector } from './archive.ts';
+import { validateUrlRewriteRule } from './feed/url-rewrite.ts';
 import { getDb } from './db/index.ts';
 import { excludeSavedPagesFeedSql } from './saved-pages.ts';
 import { isRedditUrl, normalizeRedditUrl } from './sources/reddit.ts';
@@ -68,6 +69,7 @@ import {
 import { isSameFeedAuthScope } from './feed-preview.ts';
 import { normalizeExplicitFeedUriOrHandle } from './source-url.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
+import { isArticleSort } from '#lib/constants/article-sort.ts';
 import {
   isDedupStrategy,
   normalizeDedupStrategy,
@@ -105,7 +107,9 @@ type OpmlExportFeedRow = {
   auth_username?: string | null;
   user_agent: string | null;
   remove_selector: string | null;
+  url_rewrite_rules: string | null;
   open_mode: string | null;
+  default_sort: string | null;
   dedup_strategy?: string | null;
   poll_interval_mins: number | null;
   auto_mark_read_days: number | null;
@@ -142,7 +146,9 @@ type ExistingOpmlFeedRow = {
   custom_headers?: string | null;
   user_agent: string | null;
   remove_selector: string | null;
+  url_rewrite_rules: string | null;
   open_mode: string | null;
+  default_sort: string | null;
   dedup_strategy?: string | null;
   poll_interval_mins: number | null;
   auto_mark_read_days: number | null;
@@ -429,9 +435,19 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   if (feed.remove_selector && feed.remove_selector.trim()) {
     attrs.push(`fmmRemoveSelector="${escapeXml(feed.remove_selector.trim())}"`);
   }
+  // Always emitted: blank means clear on import, absent means preserve.
+  const trimmedRewriteRule = (feed.url_rewrite_rules ?? '').trim();
+  attrs.push(`fmmUrlRewriteRules="${escapeXml(trimmedRewriteRule)}"`);
+  if (trimmedRewriteRule) {
+    attrs.push(`url_rewrite_rules="${escapeXml(trimmedRewriteRule)}"`);
+  }
   if (feed.open_mode && isArticleOpenMode(feed.open_mode)) {
     attrs.push(`fmmOpenMode="${escapeXml(feed.open_mode)}"`);
   }
+  // Always emitted: blank means "inherit" (clear on import), absent means "preserve".
+  attrs.push(
+    `fmmDefaultSort="${isArticleSort(feed.default_sort) ? feed.default_sort : ''}"`,
+  );
   const dedupStrategy = normalizeDedupStrategy(feed.dedup_strategy);
   attrs.push(`fmmDedupStrategy="${dedupStrategy}"`);
   if (dedupStrategy !== 'default') {
@@ -589,8 +605,8 @@ export function exportOpml(options: OpmlExportOptions = {}): string {
     .prepare(
       `SELECT url, title, site_url, description, icon_url, category, source_type,
               source_metadata, enabled, use_proxy, fetch_full_text,
-              css_selector, remove_selector, auth_username, user_agent, open_mode,
-              dedup_strategy, poll_interval_mins, auto_mark_read_days, custom_title, block_rules,
+              css_selector, remove_selector, url_rewrite_rules, auth_username, user_agent, open_mode,
+              default_sort, dedup_strategy, poll_interval_mins, auto_mark_read_days, custom_title, block_rules,
               keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules, hide_globally,
               blogroll_url, poll_suspended_reason, redirected_from_url
        FROM feeds
@@ -673,13 +689,16 @@ export interface OpmlOutline {
   fmmFetchFullText?: string;
   fmmCssSelector?: string;
   fmmRemoveSelector?: string;
+  fmmUrlRewriteRules?: string;
   fmmUserAgent?: string;
   frssUserAgent?: string;
   frssCookie?: string;
   crawler?: string;
   scraperRules?: string;
   rewriteRules?: string;
+  urlRewriteRules?: string;
   fmmOpenMode?: string;
+  fmmDefaultSort?: string;
   fmmDedupStrategy?: string;
   frssUnicityCriteria?: string;
   fmmEnabled?: string;
@@ -1240,6 +1259,7 @@ export function parseOpml(xml: string): OpmlOutline[] {
         const fmmFetchFullText = getAttr(child, 'fmmFetchFullText');
         const fmmCssSelector = getAttr(child, 'fmmCssSelector');
         const fmmRemoveSelector = getAttr(child, 'fmmRemoveSelector');
+        const fmmUrlRewriteRules = getAttr(child, 'fmmUrlRewriteRules');
         const fmmUserAgent = getAttr(child, 'fmmUserAgent');
         const frssUserAgent =
           getAttr(child, 'frss:CURLOPT_USERAGENT') ??
@@ -1252,7 +1272,12 @@ export function parseOpml(xml: string): OpmlOutline[] {
           getAttr(child, 'scraper_rules') ?? getAttr(child, 'scraperRules');
         const rewriteRules =
           getAttr(child, 'rewrite_rules') ?? getAttr(child, 'rewriteRules');
+        const urlRewriteRules =
+          getAttr(child, 'url_rewrite_rules') ??
+          getAttr(child, 'urlrewrite_rules') ??
+          getAttr(child, 'urlRewriteRules');
         const fmmOpenMode = getAttr(child, 'fmmOpenMode');
+        const fmmDefaultSort = getAttr(child, 'fmmDefaultSort');
         const fmmDedupStrategy = getAttr(child, 'fmmDedupStrategy');
         const frssUnicityCriteria =
           getAttr(child, 'frss:unicityCriteria') ??
@@ -1304,13 +1329,16 @@ export function parseOpml(xml: string): OpmlOutline[] {
           ...(fmmFetchFullText !== undefined ? { fmmFetchFullText } : {}),
           ...(fmmCssSelector !== undefined ? { fmmCssSelector } : {}),
           ...(fmmRemoveSelector !== undefined ? { fmmRemoveSelector } : {}),
+          ...(fmmUrlRewriteRules !== undefined ? { fmmUrlRewriteRules } : {}),
           ...(fmmUserAgent !== undefined ? { fmmUserAgent } : {}),
           ...(frssUserAgent !== undefined ? { frssUserAgent } : {}),
           ...(frssCookie !== undefined ? { frssCookie } : {}),
           ...(crawler !== undefined ? { crawler } : {}),
           ...(scraperRules !== undefined ? { scraperRules } : {}),
           ...(rewriteRules !== undefined ? { rewriteRules } : {}),
+          ...(urlRewriteRules !== undefined ? { urlRewriteRules } : {}),
           ...(fmmOpenMode !== undefined ? { fmmOpenMode } : {}),
+          ...(fmmDefaultSort !== undefined ? { fmmDefaultSort } : {}),
           ...(fmmDedupStrategy !== undefined ? { fmmDedupStrategy } : {}),
           ...(frssUnicityCriteria !== undefined ? { frssUnicityCriteria } : {}),
           ...(fmmEnabled !== undefined ? { fmmEnabled } : {}),
@@ -2004,8 +2032,8 @@ export function importOpml(
     `SELECT id, url, title, custom_title, description, site_url, icon_url,
             category, source_type, source_metadata, enabled, use_proxy,
             fetch_full_text, css_selector, auth_username, auth_password,
-            cookie_header, custom_headers, user_agent, remove_selector, open_mode,
-            dedup_strategy, poll_interval_mins, auto_mark_read_days, block_rules, keep_rules,
+            cookie_header, custom_headers, user_agent, remove_selector, url_rewrite_rules, open_mode,
+            default_sort, dedup_strategy, poll_interval_mins, auto_mark_read_days, block_rules, keep_rules,
             mark_read_rules, auto_save_rules, auto_tag_rules, hide_globally, blogroll_url,
             error_count, last_error, last_http_status, last_fetch_status,
             poll_suspended_reason, redirected_from_url, updated_at, rowid AS _order
@@ -2016,13 +2044,13 @@ export function importOpml(
     `INSERT INTO feeds (
       id, url, title, description, site_url, icon_url, category,
       source_type, source_metadata, enabled, use_proxy,
-      fetch_full_text, css_selector, remove_selector,
+      fetch_full_text, css_selector, remove_selector, url_rewrite_rules,
       auth_username, auth_password, cookie_header, user_agent,
-      open_mode, dedup_strategy, custom_title, poll_interval_mins, auto_mark_read_days,
+      open_mode, default_sort, dedup_strategy, custom_title, poll_interval_mins, auto_mark_read_days,
       block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules,
       hide_globally, blogroll_url, poll_suspended_reason,
       redirected_from_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const updateStmtCache = new Map<string, Database.Statement>();
   const getUpdateFeedStmt = (updatesSql: string): Database.Statement => {
@@ -2270,6 +2298,24 @@ export function importOpml(
               nextRemoveSelector = '';
             }
 
+            const existingUrlRewriteRules = existing.url_rewrite_rules ?? '';
+            const rawUrlRewriteRules =
+              outline.fmmUrlRewriteRules ?? outline.urlRewriteRules;
+            let nextUrlRewriteRules = existingUrlRewriteRules;
+            let urlRewriteWarning: string | null = null;
+            if (rawUrlRewriteRules !== undefined) {
+              if (!rawUrlRewriteRules.trim()) {
+                nextUrlRewriteRules = '';
+              } else {
+                const validated = validateUrlRewriteRule(rawUrlRewriteRules);
+                if (validated.valid) {
+                  nextUrlRewriteRules = validated.normalized;
+                } else {
+                  urlRewriteWarning = `Ignored invalid URL rewrite rule for ${redactUrlCredentials(outline.text || outline.xmlUrl || '')}: ${validated.error}`;
+                }
+              }
+            }
+
             const existingUserAgent = existing.user_agent ?? '';
             let nextUserAgent = existingUserAgent;
             if (rawUserAgent !== undefined) {
@@ -2458,6 +2504,20 @@ export function importOpml(
               }
             }
 
+            const existingDefaultSort = existing.default_sort ?? null;
+            let nextDefaultSort = existingDefaultSort;
+            let defaultSortWarning: string | null = null;
+            if (outline.fmmDefaultSort !== undefined) {
+              const trimmedDefaultSort = outline.fmmDefaultSort.trim();
+              if (!trimmedDefaultSort) {
+                nextDefaultSort = null;
+              } else if (isArticleSort(trimmedDefaultSort)) {
+                nextDefaultSort = trimmedDefaultSort;
+              } else {
+                defaultSortWarning = `Ignored invalid default sort for ${redactUrlCredentials(outline.text || outline.xmlUrl || '')}: ${trimmedDefaultSort}`;
+              }
+            }
+
             const existingHideGlobally = existing.hide_globally ? 1 : 0;
             const nextHideGlobally =
               outline.fmmHideGlobally !== undefined
@@ -2545,6 +2605,8 @@ export function importOpml(
 
             const outlineWarnings = [
               selectorWarning,
+              urlRewriteWarning,
+              defaultSortWarning,
               filterRulesWarning,
             ].filter((w): w is string => Boolean(w));
 
@@ -2747,6 +2809,10 @@ export function importOpml(
               updates.push('remove_selector = ?');
               values.push(nextRemoveSelector);
             }
+            if (nextUrlRewriteRules !== existingUrlRewriteRules) {
+              updates.push('url_rewrite_rules = ?');
+              values.push(nextUrlRewriteRules);
+            }
             if (nextAuthUsername !== existingAuthUsername) {
               updates.push('auth_username = ?');
               values.push(nextAuthUsername);
@@ -2770,6 +2836,10 @@ export function importOpml(
             if (nextOpenMode !== existingOpenMode) {
               updates.push('open_mode = ?');
               values.push(nextOpenMode);
+            }
+            if (nextDefaultSort !== existingDefaultSort) {
+              updates.push('default_sort = ?');
+              values.push(nextDefaultSort);
             }
             if (nextDedupStrategy !== existingDedupStrategy) {
               updates.push('dedup_strategy = ?');
@@ -2925,12 +2995,14 @@ export function importOpml(
               fetch_full_text: nextFetchFullText,
               css_selector: nextCssSelector,
               remove_selector: nextRemoveSelector,
+              url_rewrite_rules: nextUrlRewriteRules,
               auth_username: nextAuthUsername,
               auth_password: nextAuthPassword,
               cookie_header: nextCookieHeader,
               custom_headers: nextCustomHeaders,
               user_agent: nextUserAgent,
               open_mode: nextOpenMode,
+              default_sort: nextDefaultSort,
               dedup_strategy: nextDedupStrategy,
               poll_interval_mins: nextPollIntervalMins,
               auto_mark_read_days: nextAutoMarkReadDays,
@@ -2992,6 +3064,20 @@ export function importOpml(
           } else if (outline.rewriteRules !== undefined) {
             removeSelector = parseMinifluxRemoveSelector(outline.rewriteRules);
           }
+          const rawUrlRewriteRules =
+            outline.fmmUrlRewriteRules ?? outline.urlRewriteRules;
+          const validatedUrlRewriteRules =
+            rawUrlRewriteRules !== undefined && rawUrlRewriteRules.trim()
+              ? validateUrlRewriteRule(rawUrlRewriteRules)
+              : null;
+          const urlRewriteRules =
+            validatedUrlRewriteRules && validatedUrlRewriteRules.valid
+              ? validatedUrlRewriteRules.normalized
+              : '';
+          const urlRewriteWarning =
+            validatedUrlRewriteRules && !validatedUrlRewriteRules.valid
+              ? `Ignored invalid URL rewrite rule for ${redactUrlCredentials(outline.text || outline.xmlUrl || '')}: ${validatedUrlRewriteRules.error}`
+              : null;
           const selectorWarning =
             validatedCssSelector &&
             !validatedCssSelector.valid &&
@@ -3034,6 +3120,15 @@ export function importOpml(
           const openMode =
             outline.fmmOpenMode && isArticleOpenMode(outline.fmmOpenMode)
               ? outline.fmmOpenMode
+              : null;
+          const trimmedDefaultSort = outline.fmmDefaultSort?.trim() ?? '';
+          const defaultSort =
+            trimmedDefaultSort && isArticleSort(trimmedDefaultSort)
+              ? trimmedDefaultSort
+              : null;
+          const defaultSortWarning =
+            trimmedDefaultSort && !isArticleSort(trimmedDefaultSort)
+              ? `Ignored invalid default sort for ${redactUrlCredentials(outline.text || outline.xmlUrl || '')}: ${trimmedDefaultSort}`
               : null;
           const dedupStrategy: DedupStrategy =
             parseOpmlDedupStrategy(outline) ?? 'default';
@@ -3097,9 +3192,12 @@ export function importOpml(
             outline.fmmBlogrollUrl !== undefined
               ? (normalizePublicBlogrollUrl(outline.fmmBlogrollUrl) ?? null)
               : null;
-          const outlineWarnings = [selectorWarning, filterRulesWarning].filter(
-            (w): w is string => Boolean(w),
-          );
+          const outlineWarnings = [
+            selectorWarning,
+            urlRewriteWarning,
+            defaultSortWarning,
+            filterRulesWarning,
+          ].filter((w): w is string => Boolean(w));
           const initialSuspendedReason =
             suspendedDirective.kind === 'set'
               ? suspendedDirective.reason
@@ -3152,11 +3250,13 @@ export function importOpml(
               fetchFullText,
               cssSelector,
               removeSelector,
+              urlRewriteRules,
               authUsername,
               authPassword,
               cookieHeader,
               userAgent,
               openMode,
+              defaultSort,
               dedupStrategy,
               customTitle,
               pollIntervalMins,
@@ -3196,7 +3296,9 @@ export function importOpml(
             custom_headers: '',
             user_agent: userAgent,
             remove_selector: removeSelector,
+            url_rewrite_rules: urlRewriteRules,
             open_mode: openMode,
+            default_sort: defaultSort,
             dedup_strategy: dedupStrategy,
             poll_interval_mins: pollIntervalMins,
             auto_mark_read_days: autoMarkReadDays,
@@ -3392,7 +3494,9 @@ export function importOpml(
         (final.css_selector ?? '') !== (initial.css_selector ?? '') ||
         netAuthOrHeadersChanged ||
         (final.remove_selector ?? '') !== (initial.remove_selector ?? '') ||
+        (final.url_rewrite_rules ?? '') !== (initial.url_rewrite_rules ?? '') ||
         (final.open_mode ?? null) !== (initial.open_mode ?? null) ||
+        (final.default_sort ?? null) !== (initial.default_sort ?? null) ||
         normalizeDedupStrategy(final.dedup_strategy) !==
           normalizeDedupStrategy(initial.dedup_strategy) ||
         (final.poll_interval_mins ?? null) !==
@@ -3438,15 +3542,19 @@ export function importOpml(
       const netRemoveSelectorChanged =
         (final.remove_selector ?? '').trim() !==
         (initial.remove_selector ?? '').trim();
+      const netUrlRewriteRulesChanged =
+        (final.url_rewrite_rules ?? '').trim() !==
+        (initial.url_rewrite_rules ?? '').trim();
       const netShouldForceOverwriteBackfill =
         isEnabled &&
         !hasUnreadableSecrets &&
         !netDisabledNow &&
         !netFullTextDisabledNow &&
-        netRemoveSelectorChanged &&
-        (Boolean(final.fetch_full_text) ||
-          Boolean((final.css_selector ?? '').trim()) ||
-          Boolean((final.remove_selector ?? '').trim()));
+        ((netRemoveSelectorChanged &&
+          (Boolean(final.fetch_full_text) ||
+            Boolean((final.css_selector ?? '').trim()) ||
+            Boolean((final.remove_selector ?? '').trim()))) ||
+          (netUrlRewriteRulesChanged && Boolean(final.fetch_full_text)));
       const netRecoveredUnreadableSuspension =
         !hasUnreadableSecrets &&
         !isSuspended &&
@@ -3458,6 +3566,7 @@ export function importOpml(
         (netFullTextEnabledNow ||
           netReEnabled ||
           netCssSelectorChanged ||
+          netUrlRewriteRulesChanged ||
           netUseProxyChanged ||
           netAuthOrHeadersChanged ||
           netRecoveredUnreadableSuspension);
@@ -3505,6 +3614,7 @@ export function importOpml(
         !netFullTextDisabledNow &&
         (netCssSelectorChanged ||
           netRemoveSelectorChanged ||
+          netUrlRewriteRulesChanged ||
           netUseProxyChanged ||
           netAuthOrHeadersChanged)
       ) {
@@ -3513,6 +3623,7 @@ export function importOpml(
           previousSettings: {
             cssSelector: initial.css_selector ?? '',
             removeSelector: initial.remove_selector ?? '',
+            urlRewriteRules: initial.url_rewrite_rules ?? '',
             useProxy: initial.use_proxy ? 1 : 0,
             authUsername: initial.auth_username,
             authPassword: initial.auth_password,
@@ -3552,6 +3663,7 @@ export function importOpml(
           clearTombstones:
             netFullTextEnabledNow ||
             netCssSelectorChanged ||
+            netUrlRewriteRulesChanged ||
             netUseProxyChanged ||
             netAuthOrHeadersChanged,
           reextractCrawledWithSelector: Boolean(

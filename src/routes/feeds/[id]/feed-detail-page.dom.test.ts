@@ -2113,7 +2113,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const previewInputs = Array.from(
       dialog.querySelectorAll('input[type="text"]'),
     ) as HTMLInputElement[];
-    expect(previewInputs).toHaveLength(2);
+    expect(previewInputs).toHaveLength(3);
     setInputValue(previewInputs[0], 'article .preview-live-edit');
     setInputValue(previewInputs[1], '.preview-promo');
     previewInputs[0].focus();
@@ -2202,29 +2202,41 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(saveDefaultBtn).not.toBeNull();
     expect(saveDefaultBtn?.textContent).toContain('Save as default');
 
-    mocks.fetchWithCsrf.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
-        success: true,
-        defaultArticleSort: 'oldest',
-        defaultFeedFilter: 'all',
-      }),
-    });
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          feed: {
+            id: 'feed-1',
+            url: 'https://alpha.example.com/rss.xml',
+            title: 'Alpha Feed',
+            category: 'Engineering',
+            enabled: 1,
+            error_count: 0,
+            default_sort: 'oldest',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
     saveDefaultBtn!.click();
     await flushUi();
 
     expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
-      '/api/settings',
+      '/api/feeds/feed-1',
       expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({
-          key: 'stream_defaults',
-          value: JSON.stringify({ sort: 'oldest', feedFilter: 'all' }),
-        }),
+        method: 'PATCH',
+        body: JSON.stringify({ default_sort: 'oldest' }),
       }),
+    );
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalledWith(
+      '/api/settings',
+      expect.anything(),
     );
     expect(mocks.refreshAll).toHaveBeenCalled();
     expect(mocks.addToast).toHaveBeenCalledWith('Saved as default', 'success');
+    expect(
+      nonDefaultTarget.querySelector('[data-save-stream-default]'),
+    ).toBeNull();
   });
   it('preserves focus and constant labels on Clear password and Clear cookie ToggleButtons across toggles and secret input', async () => {
     const target = mountFeedDetail({
@@ -4417,6 +4429,133 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     });
   });
 
+  it('renders Default Sort Override selector, tracks unsaved changes, saves default_sort, and clears back to null', async () => {
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1');
+    mocks.pageStore.data = {
+      feedCategories: ['Engineering'],
+      userId: 'reader',
+      globalSettings: {
+        articleOpenMode: 'app',
+        hideOnOpen: true,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'all',
+      },
+    };
+    const feed = {
+      id: 'feed-1',
+      url: 'https://comic.example.com/rss.xml',
+      title: 'Webcomic Feed',
+      category: 'Comics',
+      enabled: 1,
+      hide_globally: 0,
+      snoozed_until: null,
+      error_count: 0,
+      default_sort: null as string | null,
+    };
+    const target = mountFeedDetail({ feed, sort: 'newest' });
+    await flushUi();
+
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    const sortSelect =
+      target.querySelector<HTMLSelectElement>('#feed-default-sort');
+    expect(sortSelect).not.toBeNull();
+    const options = Array.from(sortSelect!.querySelectorAll('option'));
+    expect(options.map((opt) => opt.getAttribute('value'))).toEqual([
+      '',
+      'ranked',
+      'newest',
+      'oldest',
+    ]);
+    expect(options[0]!.textContent?.trim()).toBe('Use Global Default (Newest)');
+
+    // Select 'oldest' and dispatch change
+    for (const opt of options) {
+      if (opt.getAttribute('value') === 'oldest') {
+        opt.setAttribute('selected', '');
+      } else {
+        opt.removeAttribute('selected');
+      }
+    }
+    sortSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    const sortLabel = sortSelect!.closest('label');
+    expect(sortLabel?.querySelector('[data-dirty-badge]')).not.toBeNull();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          feed: {
+            ...feed,
+            default_sort: 'oldest',
+          },
+          queuedCrawls: 0,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    findButtonByText(target, 'Save Changes').click();
+    await vi.waitFor(() => {
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/feeds/feed-1',
+        expect.objectContaining({ method: 'PATCH' }),
+      );
+    });
+    const firstPatch = mocks.fetchWithCsrf.mock.calls.find(
+      ([url, init]) => url === '/api/feeds/feed-1' && init?.method === 'PATCH',
+    );
+    expect(JSON.parse(String(firstPatch![1]!.body))).toEqual({
+      default_sort: 'oldest',
+    });
+    await flushUi();
+
+    // Effective default sort is now 'oldest'; active sort is 'newest' so Save as default appears
+    expect(target.querySelector('[data-save-stream-default]')).not.toBeNull();
+
+    // Revert back to Use Global Default ('') -> sends default_sort: null
+    mocks.fetchWithCsrf.mockClear();
+    for (const opt of Array.from(sortSelect!.querySelectorAll('option'))) {
+      if (opt.getAttribute('value') === '') {
+        opt.setAttribute('selected', '');
+      } else {
+        opt.removeAttribute('selected');
+      }
+    }
+    sortSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          feed: {
+            ...feed,
+            default_sort: null,
+          },
+          queuedCrawls: 0,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    findButtonByText(target, 'Save Changes').click();
+    await vi.waitFor(() => {
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/feeds/feed-1',
+        expect.objectContaining({ method: 'PATCH' }),
+      );
+    });
+    const clearPatch = mocks.fetchWithCsrf.mock.calls.find(
+      ([url, init]) => url === '/api/feeds/feed-1' && init?.method === 'PATCH',
+    );
+    expect(JSON.parse(String(clearPatch![1]!.body))).toEqual({
+      default_sort: null,
+    });
+  });
+
   it('marks session expired with actionable feedback on HTTP 401 in handleFollowBlogroll and saveSelectorRules', async () => {
     const target = mountFeedDetail({
       feed: {
@@ -4502,5 +4641,234 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(modalAlert?.textContent?.trim()).toBe(
       'Session expired — sign in to save selector rules.',
     );
+  });
+
+  it('renders URL Rewrite Rule input with inline validation and sends url_rewrite_rules on preview and save', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/rss.xml',
+        title: 'Alpha Feed',
+        category: 'Engineering',
+        enabled: 1,
+        error_count: 0,
+        css_selector: 'article .body',
+        fetch_full_text: 1,
+        url_rewrite_rules: '',
+      },
+      articles: [
+        {
+          id: 'art-1',
+          title: 'Sample article',
+          url: 'https://alpha.example.com/post-1',
+          published_at: Date.now() - 60_000,
+          is_read: false,
+          is_saved: false,
+          content: '<p>Hello</p>',
+          summary: 'Hello',
+        },
+      ],
+    });
+    await flushUi();
+
+    const settingsToggle = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Settings'),
+    )!;
+    settingsToggle.click();
+    await flushUi();
+
+    const rewriteInput = Array.from(target.querySelectorAll('input')).find(
+      (el) => (el.placeholder ?? '').includes('text.npr.org'),
+    ) as HTMLInputElement | undefined;
+    expect(rewriteInput).toBeTruthy();
+
+    // Entering an invalid rule shows inline validation feedback immediately
+    rewriteInput!.value = 'bad-rule';
+    rewriteInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    const inlineAlert = document.getElementById(
+      'feed-url-rewrite-rules-inline-error',
+    );
+    expect(inlineAlert?.textContent).toContain(
+      'rewrite("pattern"|"replacement")',
+    );
+
+    // Entering a valid rule clears the inline alert and sends it in preview-selector
+    const validRule =
+      'rewrite("^https://alpha\\\\.example\\\\.com/(.+)$"|"https://text.example.com/$1")';
+    rewriteInput!.value = validRule;
+    rewriteInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    expect(
+      document.getElementById('feed-url-rewrite-rules-inline-error'),
+    ).toBeNull();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          article: {
+            id: 'art-1',
+            title: 'Sample article',
+            url: 'https://text.example.com/post-1',
+          },
+          title: 'Sample article',
+          content: '<p>Rewritten preview body</p>',
+          plainTextLength: 22,
+          selectorMatches: 0,
+          removedMatches: 0,
+          matchCounts: { selector: 0, removed: 0 },
+          mode: 'readability',
+          usedFallback: false,
+          finalUrl: 'https://text.example.com/post-1',
+        },
+        { status: 200 },
+      ),
+    );
+    const previewBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Preview Selector'),
+    )!;
+    previewBtn.click();
+    await flushUi();
+
+    const previewCall = mocks.fetchWithCsrf.mock.calls.find(
+      ([url]) => typeof url === 'string' && url.includes('/preview-selector'),
+    );
+    expect(previewCall).toBeTruthy();
+    const previewBody = JSON.parse(String(previewCall?.[1]?.body ?? '{}')) as {
+      url_rewrite_rules?: string;
+    };
+    expect(previewBody.url_rewrite_rules).toBe(validRule);
+  });
+
+  it('preserves sanitized feed fields on saveFeedDefaultSort and ignores stale cross-feed completions', async () => {
+    const target = document.getElementById('app')!;
+    const feedAData = {
+      feedId: 'feed-a',
+      page: 1,
+      totalPages: 1,
+      sort: 'oldest' as const,
+      articles: [],
+      feed: {
+        id: 'feed-a',
+        url: 'https://a.example.com/rss.xml',
+        title: 'Feed A',
+        description: 'Sanitized description A',
+        site_url: 'https://a.example.com',
+        category: 'Tech',
+        enabled: 1,
+        error_count: 0,
+        default_sort: null,
+        last_error: 'Sanitized error A',
+      },
+      fetchLogs: [],
+    };
+    const feedBData = {
+      feedId: 'feed-b',
+      page: 1,
+      totalPages: 1,
+      sort: 'newest' as const,
+      articles: [],
+      feed: {
+        id: 'feed-b',
+        url: 'https://b.example.com/rss.xml',
+        title: 'Feed B',
+        description: 'Sanitized description B',
+        site_url: 'https://b.example.com',
+        category: 'News',
+        enabled: 1,
+        error_count: 0,
+        default_sort: 'ranked',
+        last_error: null,
+      },
+      fetchLogs: [],
+    };
+
+    const hostExports = svelteClient.mount(FeedDetailHostComponent, {
+      target,
+      props: { initialData: feedAData },
+    }) as { setData: (nextData: unknown) => void };
+    mountedInstance = hostExports;
+    await flushUi();
+
+    // 1. Saving default_sort updates only default_sort and does NOT clobber sanitized description/site_url/last_error
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        feed: {
+          id: 'feed-a',
+          url: 'https://a.example.com/rss.xml',
+          title: 'Feed A',
+          description: '<script>alert(1)</script>Raw unsanitized',
+          site_url: 'javascript:alert(1)',
+          last_error: 'Raw secret token leaked',
+          default_sort: 'oldest',
+        },
+      }),
+    );
+
+    const saveDefaultBtn = target.querySelector<HTMLButtonElement>(
+      '[data-save-stream-default]',
+    );
+    expect(saveDefaultBtn).not.toBeNull();
+    saveDefaultBtn!.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-a',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ default_sort: 'oldest' }),
+      }),
+    );
+    expect(target.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(target.textContent).toContain('Sanitized description A');
+    expect(target.textContent).not.toContain('Raw unsanitized');
+    expect(target.textContent).not.toContain('Raw secret token leaked');
+
+    // 2. Stale cross-feed race: start saving default_sort on Feed A, navigate to Feed B before PATCH resolves
+    hostExports.setData({
+      ...feedAData,
+      sort: 'newest' as const,
+      feed: { ...feedAData.feed, default_sort: 'oldest' },
+    });
+    await flushUi();
+    mocks.addToast.mockClear();
+    mocks.refreshAll.mockClear();
+
+    let resolveRace!: (value: Response) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveRace = resolve;
+        }),
+    );
+
+    const raceSaveBtn = target.querySelector<HTMLButtonElement>(
+      '[data-save-stream-default]',
+    );
+    expect(raceSaveBtn).not.toBeNull();
+    raceSaveBtn!.click();
+    await flushUi();
+
+    // Navigate to Feed B while Feed A's PATCH is still in-flight
+    hostExports.setData(feedBData);
+    await flushUi();
+
+    resolveRace(
+      Response.json({
+        feed: {
+          id: 'feed-a',
+          default_sort: 'newest',
+        },
+      }),
+    );
+    await flushUi();
+
+    // Feed B must NOT receive Feed A's toast, refreshAll, or mutated default_sort
+    expect(mocks.addToast).not.toHaveBeenCalled();
+    expect(mocks.refreshAll).not.toHaveBeenCalled();
+    // Feed B has sort='newest' and default_sort='ranked', so Save as default must remain visible
+    expect(target.querySelector('[data-save-stream-default]')).not.toBeNull();
   });
 });

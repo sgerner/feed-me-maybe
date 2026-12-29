@@ -10441,6 +10441,7 @@ describe('feed job queue', () => {
     expect(settings).toEqual({
       cssSelector: 'article.entry',
       removeSelector: '.sponsor, aside.promo',
+      urlRewriteRules: '',
       useProxy: true,
       authFingerprint: '',
     });
@@ -10535,6 +10536,7 @@ describe('feed job queue', () => {
       feedId: 'feed-jq-rm',
       cssSelector: '',
       removeSelector: '.sponsor-unit',
+      urlRewriteRules: '',
       useProxy: true,
       forceOverwrite: true,
     });
@@ -10556,6 +10558,7 @@ describe('feed job queue', () => {
       feedId: 'feed-jq-rm',
       cssSelector: '',
       removeSelector: '.sponsor-unit',
+      urlRewriteRules: '',
       useProxy: true,
       forceOverwrite: true,
     });
@@ -10576,6 +10579,7 @@ describe('feed job queue', () => {
       feedId: 'feed-jq-rm',
       cssSelector: '',
       removeSelector: '.sponsor-unit',
+      urlRewriteRules: '',
       useProxy: true,
     });
 
@@ -10597,6 +10601,7 @@ describe('feed job queue', () => {
       feedId: 'feed-jq-rm',
       cssSelector: '',
       removeSelector: '.sponsor-unit',
+      urlRewriteRules: '',
       useProxy: true,
       force: true,
     });
@@ -10621,6 +10626,7 @@ describe('feed job queue', () => {
       feedId: 'feed-jq-rm',
       cssSelector: '',
       removeSelector: '.sponsor-unit',
+      urlRewriteRules: '',
       useProxy: true,
       force: true,
     });
@@ -10640,6 +10646,7 @@ describe('feed job queue', () => {
       feedId: 'feed-jq-rm',
       cssSelector: '',
       removeSelector: '.sponsor-unit',
+      urlRewriteRules: '',
       useProxy: true,
       force: true,
     });
@@ -10670,6 +10677,7 @@ describe('feed job queue', () => {
       feedId: 'feed-jq-rm',
       cssSelector: '.legacy-body',
       removeSelector: '.legacy-ad',
+      urlRewriteRules: '',
       useProxy: false,
     });
   });
@@ -10741,6 +10749,7 @@ describe('feed job queue', () => {
     expect(normalized).toEqual({
       cssSelector: '',
       removeSelector: '.ad-slot, .obit-banner',
+      urlRewriteRules: '',
       useProxy: false,
       authFingerprint: '',
     });
@@ -10814,6 +10823,7 @@ describe('feed job queue', () => {
         feedId: 'feed-rm-q',
         cssSelector: '',
         removeSelector: '.ad-slot, .obit-banner',
+        urlRewriteRules: '',
         useProxy: false,
         force: true,
       },
@@ -10822,6 +10832,7 @@ describe('feed job queue', () => {
         feedId: 'feed-rm-q',
         cssSelector: '',
         removeSelector: '.ad-slot, .obit-banner',
+        urlRewriteRules: '',
         useProxy: false,
         force: true,
       },
@@ -10907,6 +10918,7 @@ describe('feed job queue', () => {
         feedId: 'feed-rm-q',
         cssSelector: '',
         removeSelector: '.ad-slot, .obit-banner',
+        urlRewriteRules: '',
         useProxy: false,
         force: true,
       });
@@ -14349,6 +14361,7 @@ describe('feed job queue', () => {
     const settings = {
       cssSelector: '',
       removeSelector: '',
+      urlRewriteRules: '',
       useProxy: false,
       authFingerprint: '',
     };

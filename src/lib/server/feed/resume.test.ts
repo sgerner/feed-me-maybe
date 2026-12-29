@@ -3795,6 +3795,7 @@ describe('synchronous feed resume reconciliation', () => {
       feedId: 'feed-resume-settings',
       cssSelector: 'article.story-body',
       removeSelector: '',
+      urlRewriteRules: '',
       useProxy: true,
     });
 
@@ -3836,6 +3837,7 @@ describe('synchronous feed resume reconciliation', () => {
       feedId: 'feed-resume-settings',
       cssSelector: 'article.story-body',
       removeSelector: '',
+      urlRewriteRules: '',
       useProxy: true,
       interactive: true,
     });
@@ -4303,6 +4305,7 @@ describe('synchronous feed resume reconciliation', () => {
       feedId: 'feed-resume-rm',
       cssSelector: '',
       removeSelector: '.sponsor-callout',
+      urlRewriteRules: '',
       useProxy: false,
       force: true,
     });
@@ -4417,6 +4420,7 @@ describe('synchronous feed resume reconciliation', () => {
         feedId: 'feed-resume-rm',
         cssSelector: '',
         removeSelector: '.sponsor-obit',
+        urlRewriteRules: '',
         useProxy: false,
         force: true,
       },

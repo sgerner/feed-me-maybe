@@ -3935,6 +3935,152 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   }
 }
 
+.audio-mini-player-sleep-wrap {
+  position: static;
+  flex-shrink: 0;
+}
+
+.audio-mini-player-sleep-toggle {
+  gap: 0.375rem;
+}
+
+.audio-mini-player-sleep-active {
+  border-color: var(--fmm-accent);
+}
+
+.audio-mini-player-sleep-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.25rem;
+  padding: 0 0.25rem;
+  background: var(--fmm-surface-active);
+  color: var(--fmm-accent-fg);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.25rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.audio-mini-player-sleep-popover {
+  position: absolute;
+  left: 0.75rem;
+  right: 0.75rem;
+  bottom: calc(100% + 0.5rem);
+  z-index: 40;
+  width: auto;
+  max-width: 18rem;
+  margin-inline-start: auto;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--fmm-rule-strong);
+  background: var(--fmm-surface);
+  color: var(--fmm-ink);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 28%);
+}
+
+.audio-mini-player-sleep-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--fmm-rule);
+}
+
+.audio-mini-player-sleep-title {
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fmm-ink-muted);
+}
+
+.audio-mini-player-sleep-status {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--fmm-accent-fg);
+}
+
+.audio-mini-player-sleep-presets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.375rem;
+  padding: 0.625rem 0.75rem;
+}
+
+.audio-mini-player-sleep-preset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2rem;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--fmm-rule);
+  background: transparent;
+  color: var(--fmm-ink);
+  font-size: 0.75rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.audio-mini-player-sleep-preset:hover {
+  background: var(--fmm-surface-hover);
+}
+
+.audio-mini-player-sleep-preset-full {
+  grid-column: 1 / -1;
+}
+
+.audio-mini-player-sleep-preset-active {
+  border-color: var(--fmm-accent);
+  background: var(--fmm-surface-active);
+  color: var(--fmm-accent-fg);
+}
+
+.audio-mini-player-sleep-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.375rem;
+  padding: 0.5rem 0.75rem;
+  border-top: 1px solid var(--fmm-rule);
+}
+
+.audio-mini-player-sleep-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 1.75rem;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--fmm-rule);
+  background: transparent;
+  color: var(--fmm-ink);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.audio-mini-player-sleep-action:hover {
+  background: var(--fmm-surface-hover);
+}
+
+.audio-mini-player-sleep-preset:focus-visible,
+.audio-mini-player-sleep-action:focus-visible {
+  outline: 2px solid var(--fmm-focus-ring);
+  outline-offset: 1px;
+}
+
+@media (pointer: coarse) {
+  .audio-mini-player-sleep-preset,
+  .audio-mini-player-sleep-action {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+}
+
 @media (min-width: 768px) {
   :root {
     --fmm-mini-player-height: 4.25rem;
@@ -3987,6 +4133,16 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
     left: auto;
     right: 0;
     width: min(22rem, calc(100vw - 1.5rem));
+  }
+
+  .audio-mini-player-sleep-wrap {
+    position: relative;
+  }
+
+  .audio-mini-player-sleep-popover {
+    left: auto;
+    right: 0;
+    width: min(16rem, calc(100vw - 1.5rem));
   }
 
   body:has(.audio-mini-player) #main-content {
@@ -4268,5 +4424,352 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   .reader-article [data-tts-active='true'],
   .prose-glass [data-tts-active='true'] {
     transition: none;
+  }
+}
+
+@page {
+  margin: 0.75in;
+}
+
+@media print {
+  html,
+  html[data-mode='dark'],
+  body {
+    color-scheme: light !important;
+    height: auto !important;
+    max-height: none !important;
+    min-height: 0 !important;
+    min-width: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #000000 !important;
+    --fmm-canvas: #ffffff;
+    --fmm-surface: #ffffff;
+    --fmm-surface-hover: #ffffff;
+    --fmm-surface-active: #f5f5f5;
+    --fmm-ink: #000000;
+    --fmm-ink-secondary: #222222;
+    --fmm-ink-muted: #444444;
+    --fmm-rule: #cccccc;
+    --fmm-rule-strong: #999999;
+    --fmm-accent: #000000;
+    --fmm-accent-fg: #000000;
+    --fmm-accent-border: #999999;
+    --fmm-accent-secondary: #111111;
+    --color-surface-50: #000000;
+    --color-surface-100: #111111;
+    --color-surface-200: #222222;
+    --color-surface-300: #444444;
+    --color-surface-400: #555555;
+    --color-surface-800: #e5e5e5;
+    --color-surface-900: #f5f5f5;
+    --color-surface-950: #ffffff;
+    --color-primary-200: #111111;
+    --color-primary-300: #111111;
+    --color-primary-400: #111111;
+    --color-primary-500: #111111;
+    --reader-max-width: 100%;
+  }
+
+  /* Unlock viewport-locked shell wrappers and scroll containers for multi-page pagination */
+  .h-dvh,
+  .overflow-hidden,
+  #main-content,
+  .reader-article,
+  #reader-article-panel {
+    height: auto !important;
+    max-height: none !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+  }
+
+  .h-dvh,
+  .h-dvh > .overflow-hidden,
+  #main-content {
+    display: block !important;
+  }
+
+  #main-content,
+  #main-content:has(.reader-action-bar),
+  #main-content:has(.reader-action-bar-tts) {
+    padding: 0 !important;
+    margin: 0 !important;
+    scroll-padding-bottom: 0 !important;
+  }
+
+  /* Hide navigation, ambient, overlay, and interactive reader chrome */
+  #app-sidebar,
+  .mobile-core-nav,
+  .mobile-status-strip,
+  .cinematic-bg,
+  .cinematic-bg-orb,
+  .grain-overlay,
+  .vignette,
+  .audio-mini-player,
+  .reader-action-bar,
+  .app-toasts,
+  .skip-link,
+  [data-pwa-banner],
+  [data-reader-toolbar],
+  [data-search-match-bar],
+  [data-reader-return-pill],
+  [data-reader-swipe-hint],
+  [data-reader-progress-bar],
+  [data-reader-more],
+  [data-reader-links-panel],
+  [data-reader-tag-editor],
+  [data-reader-note-editor],
+  [data-auto-hide-banner],
+  [data-reading-checkpoint-banner],
+  [data-translation-banner],
+  [data-sibling-coverage],
+  [data-summarize-loading],
+  [data-ai-summary-stale],
+  [data-toggle-article-changes],
+  .reader-diff-banner,
+  .reader-code-header,
+  .reader-footnote-popover,
+  .reader-selection-popover,
+  .reader-highlight-actions,
+  .reader-highlight-editor-inline,
+  .reader-article > .sticky,
+  nav[aria-label='Table of contents'],
+  #reader-enclosure-player,
+  [role='dialog'],
+  [aria-modal='true'] {
+    display: none !important;
+  }
+
+  /* Reset reader surface, borders, shadows, and ink across all surface themes */
+  .reader-article.glass-card,
+  .reader-article.glass-card[data-reader-surface-theme],
+  .reader-article.glass-card[data-reader-surface-theme='dark'],
+  .reader-article.glass-card[data-reader-surface-theme='light'],
+  .reader-article.glass-card[data-reader-surface-theme='sepia'],
+  .reader-article.glass-card[data-reader-surface-theme='high-contrast'],
+  .prose-glass,
+  .prose-glass[data-reader-surface-theme],
+  .prose-glass[data-reader-surface-theme='dark'],
+  .prose-glass[data-reader-surface-theme='light'],
+  .prose-glass[data-reader-surface-theme='sepia'],
+  .prose-glass[data-reader-surface-theme='high-contrast'],
+  [data-reader-surface-theme] .prose-glass {
+    color-scheme: light !important;
+    --fmm-canvas: #ffffff;
+    --fmm-surface: #ffffff;
+    --fmm-ink: #000000;
+    --fmm-ink-secondary: #222222;
+    --fmm-ink-muted: #444444;
+    --fmm-rule: #cccccc;
+    --fmm-rule-strong: #999999;
+    --fmm-accent: #000000;
+    --fmm-accent-fg: #000000;
+    --fmm-accent-secondary: #111111;
+    --color-surface-50: #000000;
+    --color-surface-100: #111111;
+    --color-surface-200: #222222;
+    --color-surface-300: #444444;
+    --color-surface-400: #555555;
+    --color-surface-800: #e5e5e5;
+    --color-surface-900: #f5f5f5;
+    --color-surface-950: #ffffff;
+    --color-primary-200: #111111;
+    --color-primary-300: #111111;
+    --color-primary-400: #111111;
+    --color-primary-500: #111111;
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #000000 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  [data-reader-container] {
+    max-width: none !important;
+    width: 100% !important;
+    margin: 0 !important;
+  }
+
+  .reader-article.glass-card {
+    margin: 0 !important;
+    padding: 0 !important;
+    max-width: none !important;
+    width: 100% !important;
+  }
+
+  .reader-article > [data-reader-body] {
+    padding: 0 !important;
+  }
+
+  .reader-article h1,
+  .reader-article[data-reader-surface-theme] h1,
+  .reader-article h2,
+  .reader-article h3,
+  .reader-article h4,
+  .reader-article h5,
+  .reader-article h6,
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass)
+    :is(h1, h2, h3, h4, h5, h6) {
+    color: #000000 !important;
+    text-shadow: none !important;
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass)
+    :is(p, li, dt, dd, strong, b, em, span, td, th) {
+    color: #000000 !important;
+  }
+
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass) a {
+    color: #000000 !important;
+    text-decoration: underline !important;
+    text-decoration-color: #555555 !important;
+  }
+
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass) blockquote {
+    color: #111111 !important;
+    background: #f9f9f9 !important;
+    border-left: 3px solid #666666 !important;
+    box-shadow: none !important;
+  }
+
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass)
+    :is(figcaption, .article-image-title-caption) {
+    color: #333333 !important;
+  }
+
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass)
+    :is(pre, .reader-code-block) {
+    background: #f5f5f5 !important;
+    background-color: #f5f5f5 !important;
+    border: 1px solid #cccccc !important;
+    color: #000000 !important;
+  }
+
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass)
+    .reader-code-block
+    pre {
+    background: transparent !important;
+    border: 0 !important;
+  }
+
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass) code {
+    color: #000000 !important;
+    background: #f5f5f5 !important;
+    border-color: #cccccc !important;
+  }
+
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass) pre code {
+    background: transparent !important;
+    border: 0 !important;
+    color: #000000 !important;
+  }
+
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass) th {
+    background: #f0f0f0 !important;
+    border-color: #999999 !important;
+  }
+
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass) td,
+  :is([data-reader-surface-theme] .prose-glass, .prose-glass) hr {
+    border-color: #cccccc !important;
+  }
+
+  /* Pagination, tables, code wrapping, and media width constraints */
+  .prose-glass table {
+    display: table !important;
+    width: 100% !important;
+    overflow: visible !important;
+  }
+
+  .prose-glass thead {
+    display: table-header-group;
+  }
+
+  .prose-glass p,
+  .prose-glass li,
+  .prose-glass blockquote {
+    orphans: 3;
+    widows: 3;
+  }
+
+  .reader-article figure,
+  .reader-article img,
+  .prose-glass figure,
+  .prose-glass img,
+  .prose-glass tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .prose-glass pre,
+  .prose-glass pre code,
+  .prose-glass .reader-code-block pre {
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+    overflow-x: visible !important;
+  }
+
+  .reader-article img,
+  .reader-article picture,
+  .reader-article svg,
+  .reader-article video,
+  .reader-article figure,
+  .prose-glass img,
+  .prose-glass picture,
+  .prose-glass svg,
+  .prose-glass video,
+  .prose-glass figure,
+  .prose-glass table {
+    max-width: 100% !important;
+    height: auto !important;
+  }
+
+  /* Preserve inline reader highlights with legible print tinting */
+  mark.reader-highlight,
+  [data-reader-surface-theme] mark.reader-highlight,
+  .prose-glass[data-reader-surface-theme] mark.reader-highlight {
+    background-color: #fef08a !important;
+    color: #000000 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  mark.reader-highlight[data-highlight-has-note='true'],
+  [data-reader-surface-theme]
+    mark.reader-highlight[data-highlight-has-note='true'],
+  .prose-glass[data-reader-surface-theme]
+    mark.reader-highlight[data-highlight-has-note='true'] {
+    border-bottom: 1.5pt solid #ca8a04 !important;
+  }
+
+  /* Clear transient search-match and TTS paragraph styling in print */
+  mark[data-reader-highlight='true'],
+  mark[data-reader-highlight-active='true'],
+  [data-reader-surface-theme] mark[data-reader-highlight='true'],
+  [data-reader-surface-theme] mark[data-reader-highlight-active='true'],
+  .prose-glass mark[data-reader-highlight='true'],
+  .prose-glass mark[data-reader-highlight-active='true'] {
+    color: #000000 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    outline: none !important;
+  }
+
+  [data-tts-active='true'],
+  .reader-article [data-tts-active='true'],
+  .prose-glass [data-tts-active='true'],
+  [data-reader-surface-theme] [data-tts-active='true'],
+  .prose-glass[data-reader-surface-theme] [data-tts-active='true'] {
+    background: transparent !important;
+    box-shadow: none !important;
+    padding-inline: 0 !important;
+    color: #000000 !important;
   }
 }

@@ -112,6 +112,11 @@ export function sqlArticleNeedsEligibleCrawl(
                      THEN json_extract(crawl_prev.payload, '$.removeSelector') END,
                 ''
               )) != TRIM(COALESCE(${feedAlias}.remove_selector, ''))
+              OR TRIM(COALESCE(
+                CASE WHEN json_valid(crawl_prev.payload) = 1
+                     THEN json_extract(crawl_prev.payload, '$.urlRewriteRules') END,
+                ''
+              )) != TRIM(COALESCE(${feedAlias}.url_rewrite_rules, ''))
             )
         )
       )
@@ -157,6 +162,11 @@ export function sqlArticleNeedsEligibleCrawl(
                THEN json_extract(crawl_done.payload, '$.removeSelector') END,
           ''
         )) = TRIM(COALESCE(${feedAlias}.remove_selector, ''))
+        AND TRIM(COALESCE(
+          CASE WHEN json_valid(crawl_done.payload) = 1
+               THEN json_extract(crawl_done.payload, '$.urlRewriteRules') END,
+          ''
+        )) = TRIM(COALESCE(${feedAlias}.url_rewrite_rules, ''))
         AND CASE
               WHEN json_valid(crawl_done.payload) = 1
                AND json_extract(crawl_done.payload, '$.useProxy') IN (1, true)
@@ -222,6 +232,11 @@ export function sqlArticleNeedsEligibleCrawl(
                      THEN json_extract(crawl_prev.payload, '$.removeSelector') END,
                 ''
               )) != TRIM(COALESCE(${feedAlias}.remove_selector, ''))
+              OR TRIM(COALESCE(
+                CASE WHEN json_valid(crawl_prev.payload) = 1
+                     THEN json_extract(crawl_prev.payload, '$.urlRewriteRules') END,
+                ''
+              )) != TRIM(COALESCE(${feedAlias}.url_rewrite_rules, ''))
             )
         )
       )`);
@@ -321,6 +336,11 @@ export function sqlArticleNeedsEligibleCrawl(
                THEN json_extract(crawl_done.payload, '$.removeSelector') END,
           ''
         )) = TRIM(COALESCE(${feedAlias}.remove_selector, ''))
+        AND TRIM(COALESCE(
+          CASE WHEN json_valid(crawl_done.payload) = 1
+               THEN json_extract(crawl_done.payload, '$.urlRewriteRules') END,
+          ''
+        )) = TRIM(COALESCE(${feedAlias}.url_rewrite_rules, ''))
         AND CASE
               WHEN json_valid(crawl_done.payload) = 1
                AND json_extract(crawl_done.payload, '$.useProxy') IN (1, true)

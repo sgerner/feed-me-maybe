@@ -1,6 +1,7 @@
 import { mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
+import { MAX_ARTICLE_TAG_LENGTH } from '#lib/article-tags.ts';
 import { clearReaderSessionState } from '#lib/reader-queue.ts';
 import { SESSION_FEED_TOKEN_STORAGE_KEY } from '#lib/syndication.ts';
 
@@ -217,6 +218,83 @@ describe('Feed URL Builder interactive token minting, copy guard, and sessionSto
     expect(copyBtn.disabled).toBe(false);
     expect(urlInput.value).toBe(
       `http://localhost/syndication/saved.rss?unread=1&sort=oldest&token=${cachedSecret}`,
+    );
+  });
+
+  it('pre-fills Tag Stream from ?stream=tag&tag=... and Saved tag filter from ?stream=saved&tag=...', async () => {
+    const cachedSecret = 'fmm_tag_builder_token_777';
+    storage.setItem(SESSION_FEED_TOKEN_STORAGE_KEY, cachedSecret);
+    mockState.url = new URL(
+      'http://localhost/settings/tokens?stream=tag&format=atom&tag=systems&unread=1&sort=oldest',
+    );
+
+    const target = dom.document.createElement('div');
+    dom.document.body.appendChild(target);
+    mounted = mount(TokensPage, {
+      target,
+      props: {
+        data: {
+          tokens: [],
+          categories: ['Systems'],
+          savedSearches: [],
+          tags: [
+            { tag: 'systems', normalizedTag: 'systems', count: 5 },
+            { tag: 'read-later', normalizedTag: 'read-later', count: 2 },
+          ],
+        },
+      },
+    });
+    await flushDom();
+
+    const streamSelect =
+      target.querySelector<HTMLSelectElement>('#builder-stream')!;
+    const tagInput = target.querySelector<HTMLInputElement>('#builder-tag')!;
+    const urlInput = target.querySelector<HTMLInputElement>(
+      '[data-builder-feed-url]',
+    )!;
+    expect(streamSelect.value).toBe('tag');
+    expect(tagInput.value).toBe('systems');
+    expect(tagInput.getAttribute('maxlength')).toBe(
+      String(MAX_ARTICLE_TAG_LENGTH),
+    );
+    expect(urlInput.value).toBe(
+      `http://localhost/syndication/tag/systems.atom?unread=1&sort=oldest&token=${cachedSecret}`,
+    );
+
+    await unmount(mounted);
+    mounted = null;
+    target.innerHTML = '';
+
+    mockState.url = new URL(
+      'http://localhost/settings/tokens?stream=saved&format=rss&tag=read-later',
+    );
+    mounted = mount(TokensPage, {
+      target,
+      props: {
+        data: {
+          tokens: [],
+          categories: ['Systems'],
+          savedSearches: [],
+          tags: [
+            { tag: 'systems', normalizedTag: 'systems', count: 5 },
+            { tag: 'read-later', normalizedTag: 'read-later', count: 2 },
+          ],
+        },
+      },
+    });
+    await flushDom();
+
+    const savedTagInput =
+      target.querySelector<HTMLInputElement>('#builder-saved-tag')!;
+    const savedUrlInput = target.querySelector<HTMLInputElement>(
+      '[data-builder-feed-url]',
+    )!;
+    expect(savedTagInput.value).toBe('read-later');
+    expect(savedTagInput.getAttribute('maxlength')).toBe(
+      String(MAX_ARTICLE_TAG_LENGTH),
+    );
+    expect(savedUrlInput.value).toBe(
+      `http://localhost/syndication/saved.rss?tag=read-later&token=${cachedSecret}`,
     );
   });
 });

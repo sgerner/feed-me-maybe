@@ -2679,6 +2679,20 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 260,
+    name: 'feed_default_sort',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'default_sort', 'TEXT');
+    },
+  },
+  {
+    version: 261,
+    name: 'feed_url_rewrite_rules',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'url_rewrite_rules', "TEXT DEFAULT ''");
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2768,6 +2782,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'user_agent', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'custom_headers', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'remove_selector', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'url_rewrite_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'block_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'keep_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'mark_read_rules', "TEXT DEFAULT ''");

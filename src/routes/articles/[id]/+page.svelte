@@ -3290,6 +3290,9 @@
   const canExportArticleMarkdown = $derived(
     Boolean(displayArticleTitle?.trim() || exportableArticleHtml.trim()),
   );
+  const canPrintArticle = $derived(
+    !isEmbeddedMode && Boolean(exportableArticleHtml.trim()),
+  );
   const showHero = $derived(
     shouldShowArticleHero({
       articleUrl: primaryExternalHref,
@@ -5395,6 +5398,18 @@
       if (typeof URL.revokeObjectURL === 'function') {
         URL.revokeObjectURL(objectUrl);
       }
+    }
+  }
+
+  function printArticle(): void {
+    if (!canPrintArticle) return;
+    closeReaderMore({ focusSummary: false });
+    try {
+      if (typeof window !== 'undefined' && typeof window.print === 'function') {
+        window.print();
+      }
+    } finally {
+      readerMoreSummaryEl?.focus({ preventScroll: true });
     }
   }
 
@@ -9478,6 +9493,7 @@
 
 <div
   data-embedded-container={isEmbeddedMode ? '' : undefined}
+  data-reader-container={isEmbeddedMode ? undefined : ''}
   class={isEmbeddedMode
     ? 'absolute inset-x-0 top-[env(safe-area-inset-top)] bottom-[calc(var(--fmm-reader-bar-height)+env(safe-area-inset-bottom))] z-0 flex flex-col bg-[var(--fmm-surface)] md:bottom-0'
     : 'mx-auto w-full max-w-[var(--reader-max-width,56rem)]'}
@@ -9594,6 +9610,7 @@
     >
       {#if swipeHintLabel}
         <div
+          data-reader-swipe-hint
           class="pointer-events-none sticky top-3 z-30 mx-4 mt-3 flex justify-center"
           aria-live="polite"
           transition:fade={{ duration: 140 }}
@@ -9665,7 +9682,10 @@
         </div>
       {/if}
 
-      <div class="flex flex-col gap-3 px-4 pt-4 md:px-8 md:pt-6">
+      <div
+        data-reader-toolbar
+        class="flex flex-col gap-3 px-4 pt-4 md:px-8 md:pt-6"
+      >
         <div class="flex flex-wrap items-center justify-between gap-3">
           {#if showSourceSwitcher}
             <div
@@ -10140,6 +10160,7 @@
 
       <div
         bind:this={readerArticleEl}
+        data-reader-body
         lang={effectiveArticleLang}
         dir={effectiveArticleDir}
         class="px-4 pt-4 pb-8 md:p-8 md:pb-24"
@@ -10441,7 +10462,12 @@
               {/if}
             </h1>
           {/key}
-          <div class="mt-3" data-no-reader-swipe data-tts-ignore>
+          <div
+            class="mt-3"
+            data-reader-tag-editor
+            data-no-reader-swipe
+            data-tts-ignore
+          >
             <ArticleTagEditor
               articleId={article.id}
               tags={readerUserTags}
@@ -10486,7 +10512,12 @@
               }}
             />
           </div>
-          <div class="mt-2.5" data-no-reader-swipe data-tts-ignore>
+          <div
+            class="mt-2.5"
+            data-reader-note-editor
+            data-no-reader-swipe
+            data-tts-ignore
+          >
             <ArticleNoteEditor
               bind:this={noteEditor}
               articleId={article.id}
@@ -11391,39 +11422,56 @@
                 </button>
               </div>
 
-              <label
-                class="inline-flex items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
-              >
-                <span>Speed</span>
-                <select
-                  id="reader-enclosure-speed"
-                  aria-label="Playback speed"
-                  use:syncSelectElementValue={{
-                    value: String(activeEnclosurePlaybackRate),
-                    count: ENCLOSURE_PLAYBACK_RATES.length,
-                  }}
-                  onchange={(event) => {
-                    const parsed = Number(event.currentTarget.value);
-                    const matched = ENCLOSURE_PLAYBACK_RATES.find(
-                      (rate) => rate === parsed,
-                    );
-                    if (matched !== undefined) {
-                      applyEnclosurePlaybackRate(matched);
-                    }
-                  }}
-                  class="reader-enclosure-control min-h-8 rounded-none border bg-[var(--fmm-surface)] px-2 py-1 text-xs font-medium tabular-nums text-[var(--fmm-ink)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
-                  style="border-color: var(--fmm-rule);"
+              <div class="flex flex-wrap items-center gap-2">
+                {#if isCurrentAudioActive && rootAudioState.sleepTimerMode !== 'off'}
+                  <span
+                    id="reader-enclosure-sleep-status"
+                    class="inline-flex min-h-8 items-center gap-1.5 rounded-none border px-2.5 py-1 text-xs font-medium tabular-nums"
+                    style="border-color: var(--fmm-rule); color: var(--fmm-accent-fg); background: var(--fmm-surface-active);"
+                  >
+                    Sleep:
+                    {rootAudioState.sleepTimerMode === 'duration'
+                      ? formatAudioTime(
+                          rootAudioState.sleepTimerRemainingSeconds ?? 0,
+                        )
+                      : 'End of episode'}
+                  </span>
+                {/if}
+
+                <label
+                  class="inline-flex items-center gap-2 text-xs text-[var(--fmm-ink-muted)]"
                 >
-                  {#each ENCLOSURE_PLAYBACK_RATES as rate (rate)}
-                    <option
-                      value={String(rate)}
-                      selected={activeEnclosurePlaybackRate === rate}
-                    >
-                      {rate}x
-                    </option>
-                  {/each}
-                </select>
-              </label>
+                  <span>Speed</span>
+                  <select
+                    id="reader-enclosure-speed"
+                    aria-label="Playback speed"
+                    use:syncSelectElementValue={{
+                      value: String(activeEnclosurePlaybackRate),
+                      count: ENCLOSURE_PLAYBACK_RATES.length,
+                    }}
+                    onchange={(event) => {
+                      const parsed = Number(event.currentTarget.value);
+                      const matched = ENCLOSURE_PLAYBACK_RATES.find(
+                        (rate) => rate === parsed,
+                      );
+                      if (matched !== undefined) {
+                        applyEnclosurePlaybackRate(matched);
+                      }
+                    }}
+                    class="reader-enclosure-control min-h-8 rounded-none border bg-[var(--fmm-surface)] px-2 py-1 text-xs font-medium tabular-nums text-[var(--fmm-ink)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                    style="border-color: var(--fmm-rule);"
+                  >
+                    {#each ENCLOSURE_PLAYBACK_RATES as rate (rate)}
+                      <option
+                        value={String(rate)}
+                        selected={activeEnclosurePlaybackRate === rate}
+                      >
+                        {rate}x
+                      </option>
+                    {/each}
+                  </select>
+                </label>
+              </div>
             </div>
 
             {#if isAudioEnclosure && podcastChapters.length > 0}
@@ -12112,6 +12160,7 @@
   <!-- Floating Action Bar -->
   {#if isReaderMode}
     <div
+      data-reader-progress-bar
       class="pointer-events-none fixed left-0 right-0 top-0 z-[60] h-1 bg-[var(--fmm-surface)]"
       aria-hidden="true"
     >
@@ -13790,6 +13839,41 @@
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
               <span class="ml-1.5">Download .md</span>
+            </button>
+            <button
+              type="button"
+              data-reader-print
+              class="action-btn min-h-11 w-full rounded-none px-3"
+              aria-disabled={!canPrintArticle}
+              onclick={(event) =>
+                runGuardedButtonClick(event, !canPrintArticle, () => {
+                  printArticle();
+                })}
+              onkeydown={(event) => {
+                guardAriaDisabledKeydown(event, !canPrintArticle);
+              }}
+              aria-label="Print / Save as PDF"
+              title="Print article or save as PDF"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path
+                  d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"
+                />
+                <path d="M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6" />
+                <rect x="6" y="14" width="12" height="8" rx="1" />
+              </svg>
+              <span class="ml-1.5">Print / Save as PDF</span>
             </button>
           </div>
 

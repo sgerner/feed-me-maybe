@@ -4444,10 +4444,11 @@ describe('parseOpml', () => {
       feedId: 'opml-rm-feed',
       cssSelector: '.old-body',
       removeSelector: '',
+      urlRewriteRules: '',
       useProxy: false,
     });
 
-    // Ranks 1..25 queued forceOverwrite jobs carry all three new settings with zero wildcards
+    // Ranks 1..25 queued forceOverwrite jobs carry all settings with zero wildcards
     const queuedPayloads = db
       .prepare(
         "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'opml-rm-feed'",
@@ -4461,6 +4462,7 @@ describe('parseOpml', () => {
         feedId: 'opml-rm-feed',
         cssSelector: 'article.new-body',
         removeSelector: '.sponsor-unit, aside.promo',
+        urlRewriteRules: '',
         useProxy: true,
         forceOverwrite: true,
       });
@@ -10638,5 +10640,179 @@ describe('previewOpml and selective importOpml', () => {
 
     expect(result.warnings?.join()).toContain('Combined filter rules');
     expect(db.prepare('SELECT block_rules FROM feeds').pluck().get()).toBe('');
+  });
+
+  it('imports Miniflux url_rewrite_rules on new and existing feeds and round-trips OPML export', () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    const feedUrl = 'https://www.npr.org/rss/rss.php';
+    const rule =
+      'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"https://text.npr.org/$1")';
+    const xmlRule = rule.replaceAll('"', '&quot;');
+    const getRule = () =>
+      db
+        .prepare('SELECT url_rewrite_rules FROM feeds WHERE url = ?')
+        .pluck()
+        .get(feedUrl);
+
+    // Import Miniflux OPML with url_rewrite_rules on a new feed
+    const imported = importOpml(
+      `<opml version="2.0"><body><outline text="NPR" xmlUrl="${feedUrl}" crawler="true" url_rewrite_rules="${xmlRule}"/></body></opml>`,
+    );
+    expect(imported.added).toBe(1);
+    expect(getRule()).toBe(rule);
+
+    // Export OPML emits both fmmUrlRewriteRules and url_rewrite_rules
+    const exported = exportOpml();
+    expect(exported).toContain(`fmmUrlRewriteRules="${xmlRule}"`);
+    expect(exported).toContain(`url_rewrite_rules="${xmlRule}"`);
+
+    // Round-trip onto fresh DB
+    db.prepare('DELETE FROM feeds').run();
+    expect(importOpml(exported).added).toBe(1);
+    expect(getRule()).toBe(rule);
+    expect(importOpml(exported).unchanged).toBe(1);
+
+    // Update existing feed from Miniflux url_rewrite_rules
+    db.prepare("UPDATE feeds SET url_rewrite_rules = ''").run();
+    const updated = importOpml(
+      `<opml version="2.0"><body><outline text="NPR" xmlUrl="${feedUrl}" url_rewrite_rules="${xmlRule}"/></body></opml>`,
+    );
+    expect(updated.updated).toBe(1);
+    expect(getRule()).toBe(rule);
+
+    // Invalid rule warns and preserves existing rule
+    const badImport = importOpml(
+      `<opml version="2.0"><body><outline text="NPR" xmlUrl="${feedUrl}" url_rewrite_rules="not-a-valid-rule"/></body></opml>`,
+    );
+    expect(badImport.warnings?.join()).toContain(
+      'Ignored invalid URL rewrite rule',
+    );
+    expect(getRule()).toBe(rule);
+
+    // Blank attribute clears existing rule
+    const cleared = importOpml(
+      `<opml version="2.0"><body><outline text="NPR" xmlUrl="${feedUrl}" fmmUrlRewriteRules=""/></body></opml>`,
+    );
+    expect(cleared.updated).toBe(1);
+    expect(getRule()).toBe('');
+
+    // Miniflux urlrewrite_rules alias works on both existing and new feeds
+    const aliasUpdated = importOpml(
+      `<opml version="2.0"><body><outline text="NPR" xmlUrl="${feedUrl}" urlrewrite_rules="${xmlRule}"/></body></opml>`,
+    );
+    expect(aliasUpdated.updated).toBe(1);
+    expect(getRule()).toBe(rule);
+
+    const aliasNewUrl = 'https://www.heise.de/rss/heise-atom.xml';
+    const heiseRule = 'rewrite("(.+)"|"$1?seite=all")';
+    const heiseXmlRule = heiseRule.replaceAll('"', '&quot;');
+    const aliasAdded = importOpml(
+      `<opml version="2.0"><body><outline text="Heise" xmlUrl="${aliasNewUrl}" urlrewrite_rules="${heiseXmlRule}"/></body></opml>`,
+    );
+    expect(aliasAdded.added).toBe(1);
+    expect(
+      db
+        .prepare('SELECT url_rewrite_rules FROM feeds WHERE url = ?')
+        .pluck()
+        .get(aliasNewUrl),
+    ).toBe(heiseRule);
+
+    // Pre-#828 full FMM OPML export (without fmmUrlRewriteRules) preserves existing url_rewrite_rules
+    const legacyFmmRes = importOpml(
+      `<opml version="2.0"><body><outline text="NPR" type="rss" xmlUrl="${feedUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmAutoMarkReadDays="" fmmCustomTitle="false" fmmHideGlobally="false"/></body></opml>`,
+    );
+    expect(legacyFmmRes.errors).toEqual([]);
+    expect(getRule()).toBe(rule);
+
+    // Re-importing full export after clearing emits fmmUrlRewriteRules="" so round-trip clear works
+    db.prepare("UPDATE feeds SET url_rewrite_rules = '' WHERE url = ?").run(
+      feedUrl,
+    );
+    const clearedExport = exportOpml();
+    expect(clearedExport).toContain('fmmUrlRewriteRules=""');
+    db.prepare('UPDATE feeds SET url_rewrite_rules = ? WHERE url = ?').run(
+      rule,
+      feedUrl,
+    );
+    const clearedViaExport = importOpml(clearedExport);
+    expect(clearedViaExport.updated).toBe(1);
+    expect(getRule()).toBe('');
+  });
+
+  it('round-trips fmmDefaultSort on OPML export/import, preserves when absent, clears on blank, and warns on invalid values', () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    const now = Date.now();
+    const urls = {
+      oldest: 'https://sort-oldest.example.com/feed.xml',
+      newest: 'https://sort-newest.example.com/feed.xml',
+      ranked: 'https://sort-ranked.example.com/feed.xml',
+      inherit: 'https://sort-inherit.example.com/feed.xml',
+    };
+
+    const ins = db.prepare(
+      `INSERT INTO feeds (id, url, title, default_sort, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, ?, ?)`,
+    );
+    ins.run('sort-oldest', urls.oldest, 'Oldest Feed', 'oldest', now, now);
+    ins.run('sort-newest', urls.newest, 'Newest Feed', 'newest', now, now);
+    ins.run('sort-ranked', urls.ranked, 'Ranked Feed', 'ranked', now, now);
+    ins.run('sort-inherit', urls.inherit, 'Inherit Feed', null, now, now);
+
+    const exported = exportOpml();
+    const parsed = parseOpml(exported);
+    const byUrl = new Map(parsed.map((item) => [item.xmlUrl, item]));
+    expect(byUrl.get(urls.oldest)?.fmmDefaultSort).toBe('oldest');
+    expect(byUrl.get(urls.newest)?.fmmDefaultSort).toBe('newest');
+    expect(byUrl.get(urls.ranked)?.fmmDefaultSort).toBe('ranked');
+    expect(byUrl.get(urls.inherit)?.fmmDefaultSort).toBe('');
+
+    // Round-trip onto fresh DB
+    db.prepare('DELETE FROM feeds').run();
+    const reimported = importOpml(exported);
+    expect(reimported.added).toBe(4);
+    expect(reimported.warnings ?? []).toEqual([]);
+
+    const getSort = (url: string) =>
+      db
+        .prepare('SELECT default_sort FROM feeds WHERE url = ?')
+        .pluck()
+        .get(url);
+    expect(getSort(urls.oldest)).toBe('oldest');
+    expect(getSort(urls.newest)).toBe('newest');
+    expect(getSort(urls.ranked)).toBe('ranked');
+    expect(getSort(urls.inherit)).toBeNull();
+
+    // Idempotent re-import
+    expect(importOpml(exported).unchanged).toBe(4);
+
+    // Absent fmmDefaultSort (even on full FMM outline) preserves existing default_sort
+    const absentRes = importOpml(
+      `<opml version="2.0"><body><outline text="Oldest Feed" type="rss" xmlUrl="${urls.oldest}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmAutoMarkReadDays="" fmmCustomTitle="false" fmmHideGlobally="false"/></body></opml>`,
+    );
+    expect(absentRes.errors).toEqual([]);
+    expect(getSort(urls.oldest)).toBe('oldest');
+
+    // Invalid fmmDefaultSort emits warning without aborting and preserves existing value
+    const invalidRes = importOpml(
+      `<opml version="2.0"><body>
+        <outline text="Oldest Feed" xmlUrl="${urls.oldest}" fmmDefaultSort="alphabetical"/>
+        <outline text="Brand New Bad Sort" xmlUrl="https://sort-invalid-new.example.com/rss.xml" fmmDefaultSort="random"/>
+      </body></opml>`,
+    );
+    expect(invalidRes.added).toBe(1);
+    expect(invalidRes.warnings?.join('\n')).toContain(
+      'Ignored invalid default sort',
+    );
+    expect(getSort(urls.oldest)).toBe('oldest');
+    expect(getSort('https://sort-invalid-new.example.com/rss.xml')).toBeNull();
+
+    // Explicit blank fmmDefaultSort clears existing override to null
+    const clearedRes = importOpml(
+      `<opml version="2.0"><body><outline text="Oldest Feed" xmlUrl="${urls.oldest}" fmmDefaultSort="   "/></body></opml>`,
+    );
+    expect(clearedRes.updated).toBe(1);
+    expect(getSort(urls.oldest)).toBeNull();
   });
 });

@@ -11,10 +11,10 @@ import {
   broadcastArticleUpdated,
   fetchArticlePublisherOutcome,
   getArticleCrawlRow,
-  getArticlePublisherTargetUrl,
   hasNonEmptyArticleBody,
   readReaderVisibleAiSummary,
   readSchemaTolerantFeedPublisherAuth,
+  resolveArticlePublisherTargetUrl,
   updateArticleArchiveSnapshot,
 } from '#lib/server/feed/article-crawl.ts';
 import { resolveArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
@@ -112,13 +112,11 @@ export const POST: RequestHandler = async ({
       });
     }
 
-    const targetUrl = getArticlePublisherTargetUrl(article);
-    if (!targetUrl) {
-      return Response.json(
-        { error: 'Article has no publisher URL' },
-        { status: 422 },
-      );
+    const resolvedTarget = resolveArticlePublisherTargetUrl(article);
+    if (!resolvedTarget.ok) {
+      return Response.json({ error: resolvedTarget.error }, { status: 422 });
     }
+    const targetUrl = resolvedTarget.url;
 
     const rowSecrets = inspectStoredFeedSecrets({
       auth_password: article.feed_auth_password,

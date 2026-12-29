@@ -76,6 +76,7 @@ export const feeds = sqliteTable('feeds', {
   userAgent: text('user_agent').default(''),
   customHeaders: text('custom_headers').default(''),
   removeSelector: text('remove_selector').default(''),
+  urlRewriteRules: text('url_rewrite_rules').default(''),
   blockRules: text('block_rules').default(''),
   keepRules: text('keep_rules').default(''),
   markReadRules: text('mark_read_rules').default(''),
@@ -92,6 +93,7 @@ export const feeds = sqliteTable('feeds', {
   lastModifiedHeader: text('last_modified_header'),
   pollIntervalMins: integer('poll_interval_mins').default(15),
   openMode: text('open_mode'), // null = use global, 'app', 'iframe', 'tab'
+  defaultSort: text('default_sort'), // null = use global, 'ranked', 'newest', 'oldest'
   dedupStrategy: text('dedup_strategy').notNull().default('default'),
   autoMarkReadDays: integer('auto_mark_read_days'), // null = use global, 0 = never, 1..365 = days
   sourceType: text('source_type').default('rss'),

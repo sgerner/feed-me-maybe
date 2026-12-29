@@ -257,6 +257,7 @@ function isFetchLogStillActive(
     includeFetchFullText?: boolean;
     includeCssSelector?: boolean;
     includeRemoveSelector?: boolean;
+    includeUrlRewriteRules?: boolean;
     includeUseProxy?: boolean;
     includeSourceType?: boolean;
     includeDedupStrategy?: boolean;
@@ -267,6 +268,7 @@ function isFetchLogStillActive(
       fetchFullText: boolean;
       cssSelector: string | null;
       removeSelector: string | null;
+      urlRewriteRules: string | null;
       useProxy: number | null;
       sourceType: string | null;
       dedupStrategy: DedupStrategy;
@@ -280,6 +282,7 @@ function isFetchLogStillActive(
                ${columnOptions?.includeFetchFullText ? 'f.fetch_full_text' : '0'} AS fetch_full_text,
                ${columnOptions?.includeCssSelector ? 'f.css_selector' : "''"} AS css_selector,
                ${columnOptions?.includeRemoveSelector ? 'f.remove_selector' : "''"} AS remove_selector,
+               ${columnOptions?.includeUrlRewriteRules ? 'f.url_rewrite_rules' : "''"} AS url_rewrite_rules,
                ${columnOptions?.includeUseProxy ? 'f.use_proxy' : '0'} AS use_proxy,
                ${columnOptions?.includeSourceType ? 'f.source_type' : "'rss'"} AS source_type,
                ${columnOptions?.includeDedupStrategy ? 'f.dedup_strategy' : "'default'"} AS dedup_strategy,
@@ -303,6 +306,7 @@ function isFetchLogStillActive(
         fetch_full_text: number | null;
         css_selector: string | null;
         remove_selector: string | null;
+        url_rewrite_rules: string | null;
         use_proxy: number | null;
         source_type: string | null;
         dedup_strategy: string | null;
@@ -330,6 +334,7 @@ function isFetchLogStillActive(
     fetchFullText: Boolean(row.fetch_full_text),
     cssSelector: row.css_selector ?? null,
     removeSelector: row.remove_selector ?? null,
+    urlRewriteRules: row.url_rewrite_rules ?? null,
     useProxy: row.use_proxy ?? null,
     sourceType: row.source_type ?? null,
     dedupStrategy: normalizeDedupStrategy(row.dedup_strategy),
@@ -1624,6 +1629,7 @@ export function commitFetchedFeedResult(options: {
   const supportsFeedContent = hasArticleColumn('feed_content');
   const supportsCssSelector = hasFeedColumn('css_selector');
   const supportsRemoveSelector = hasFeedColumn('remove_selector');
+  const supportsUrlRewriteRules = hasFeedColumn('url_rewrite_rules');
   const supportsUseProxy = hasFeedColumn('use_proxy');
   const supportsSourceType = hasFeedColumn('source_type');
   const supportsDedupStrategy = hasFeedColumn('dedup_strategy');
@@ -1669,6 +1675,7 @@ export function commitFetchedFeedResult(options: {
             includeFetchFullText: supportsFetchFullText,
             includeCssSelector: supportsCssSelector,
             includeRemoveSelector: supportsRemoveSelector,
+            includeUrlRewriteRules: supportsUrlRewriteRules,
             includeUseProxy: supportsUseProxy,
             includeSourceType: supportsSourceType,
             includeDedupStrategy: supportsDedupStrategy,
@@ -1693,6 +1700,7 @@ export function commitFetchedFeedResult(options: {
         crawlSettings = normalizeCrawlSettings({
           cssSelector: state.cssSelector,
           removeSelector: state.removeSelector,
+          urlRewriteRules: state.urlRewriteRules,
           useProxy: state.useProxy,
         });
         feedRemoveSelector = (state.removeSelector || '').trim();
@@ -1706,6 +1714,7 @@ export function commitFetchedFeedResult(options: {
                   ${supportsFetchFullText ? 'fetch_full_text' : '0 AS fetch_full_text'},
                   ${supportsCssSelector ? 'css_selector' : "'' AS css_selector"},
                   ${supportsRemoveSelector ? 'remove_selector' : "'' AS remove_selector"},
+                  ${supportsUrlRewriteRules ? 'url_rewrite_rules' : "'' AS url_rewrite_rules"},
                   ${supportsUseProxy ? 'use_proxy' : '0 AS use_proxy'},
                   ${supportsSourceType ? 'source_type' : "'rss' AS source_type"},
                   ${supportsDedupStrategy ? 'dedup_strategy' : "'default' AS dedup_strategy"}
@@ -1718,6 +1727,7 @@ export function commitFetchedFeedResult(options: {
               fetch_full_text: number | null;
               css_selector: string | null;
               remove_selector: string | null;
+              url_rewrite_rules: string | null;
               use_proxy: number | null;
               source_type: string | null;
               dedup_strategy: string | null;
@@ -1740,6 +1750,7 @@ export function commitFetchedFeedResult(options: {
         crawlSettings = normalizeCrawlSettings({
           cssSelector: feedCrawlConfig.css_selector,
           removeSelector: feedCrawlConfig.remove_selector,
+          urlRewriteRules: feedCrawlConfig.url_rewrite_rules,
           useProxy: feedCrawlConfig.use_proxy,
         });
         feedRemoveSelector = (feedCrawlConfig.remove_selector || '').trim();

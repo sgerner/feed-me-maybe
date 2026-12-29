@@ -1,4 +1,6 @@
 import type { PageServerLoad } from './$types';
+import type { UserTagSummary } from '#lib/article-tags.ts';
+import { listUserTags } from '#lib/server/article-tags.ts';
 import { listReadTokens } from '#lib/server/auth/tokens.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { ensureDatabaseInitialized } from '#lib/server/db/migrate.ts';
@@ -10,6 +12,7 @@ export const load: PageServerLoad = async ({ locals }) => {
       tokens: [],
       categories: [] as string[],
       savedSearches: [],
+      tags: [] as UserTagSummary[],
     };
   }
 
@@ -35,9 +38,12 @@ export const load: PageServerLoad = async ({ locals }) => {
     sort: item.sort,
   }));
 
+  const tags = listUserTags(db);
+
   return {
     tokens: listReadTokens(db),
     categories,
     savedSearches,
+    tags,
   };
 };

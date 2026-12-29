@@ -1213,6 +1213,7 @@ describe('/articles/[id]/+page.server load', () => {
         feedId: 'feed-app-rm',
         cssSelector: '',
         removeSelector: '.newsletter-cta',
+        urlRewriteRules: '',
         useProxy: false,
       });
 
@@ -2578,5 +2579,67 @@ describe('/articles/[id]/+page.server load', () => {
       .map((row) => row.detail)
       .join(' | ');
     expect(plan).toContain('idx_articles_canonical_url');
+  });
+
+  it('applies url_rewrite_rules in SSR mode=archive and flags archiveFailed when rewrite is SSRF-blocked', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { load } = await import('./+page.server');
+    const db = testDb.db;
+    const now = Date.now();
+    const archiveSpy = vi.spyOn(archiveMod, 'fetchArchivedArticle');
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, url_rewrite_rules, created_at, updated_at)
+       VALUES
+         ('feed-ssr-arch-rw', 'https://www.npr.org/rss', 'NPR SSR', 1, 'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"https://text.npr.org/$1")', ?, ?),
+         ('feed-ssr-arch-ssrf', 'https://ssrf.example/rss', 'SSRF SSR', 1, 'rewrite("^https://ssrf\\\\.example/(.+)$"|"http://127.0.0.1/$1")', ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-ssr-arch-rw', 'feed-ssr-arch-rw', 'https://www.npr.org/2026/ssr-story', 'NPR SSR Story', 'Summary', '<p>Summary</p>', ?, ?, ?),
+         ('art-ssr-arch-ssrf', 'feed-ssr-arch-ssrf', 'https://ssrf.example/admin', 'SSRF SSR Story', 'Summary', '<p>Summary</p>', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    try {
+      archiveSpy.mockResolvedValueOnce({
+        archiveUrl:
+          'https://archive.is/newest/https://text.npr.org/2026/ssr-story',
+        title: 'NPR SSR Story',
+        content: '<p>Full rewritten SSR archive snapshot body.</p>',
+      });
+
+      const okLoaded = (await load({
+        params: { id: 'art-ssr-arch-rw' },
+        locals: { sessionId: 'sess-arch-rw' },
+        url: new URL('http://localhost/articles/art-ssr-arch-rw?mode=archive'),
+      } as never)) as {
+        archiveFailed: boolean;
+        article: { archive_content?: string; archive_url?: string };
+      };
+      expect(okLoaded.archiveFailed).toBe(false);
+      expect(archiveSpy).toHaveBeenCalledWith(
+        'https://text.npr.org/2026/ssr-story',
+        'NPR SSR Story',
+        undefined,
+      );
+      expect(okLoaded.article.archive_content).toContain(
+        'Full rewritten SSR archive snapshot body.',
+      );
+
+      archiveSpy.mockClear();
+      const ssrfLoaded = (await load({
+        params: { id: 'art-ssr-arch-ssrf' },
+        locals: { sessionId: 'sess-arch-rw' },
+        url: new URL(
+          'http://localhost/articles/art-ssr-arch-ssrf?mode=archive',
+        ),
+      } as never)) as { archiveFailed: boolean };
+      expect(ssrfLoaded.archiveFailed).toBe(true);
+      expect(archiveSpy).not.toHaveBeenCalled();
+    } finally {
+      archiveSpy.mockRestore();
+    }
   });
 });

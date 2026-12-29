@@ -123,6 +123,7 @@ export function buildRetryArticleCrawlPayload(input: {
     feedId: input.feedId,
     cssSelector: input.settings.cssSelector,
     removeSelector: input.settings.removeSelector,
+    urlRewriteRules: input.settings.urlRewriteRules,
     useProxy: input.settings.useProxy,
     ...(input.settings.authFingerprint
       ? { authFingerprint: input.settings.authFingerprint }

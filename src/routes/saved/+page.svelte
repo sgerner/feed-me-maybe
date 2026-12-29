@@ -669,6 +669,7 @@
     buildTokensSettingsHref({
       stream: 'saved',
       format: 'rss',
+      tag: currentTag || null,
       unread: currentUnreadOnly,
       sort: currentSort !== 'newest' ? currentSort : null,
     }),
@@ -679,6 +680,7 @@
       ? buildSyndicationUrl(page.url.origin, {
           stream: 'saved',
           format: 'rss',
+          tag: currentTag || null,
           unread: currentUnreadOnly,
           sort: currentSort !== 'newest' ? currentSort : null,
           token: cachedFeedToken,
@@ -694,10 +696,28 @@
           ? 'Ranked'
           : null;
     if (currentInProgressOnly) {
+      if (currentTag && sortLabel) {
+        return `External RSS feeds export saved articles tagged #${currentTag} (In progress is a local filter). Open the builder with #${currentTag} and ${sortLabel} sort pre-filled.`;
+      }
+      if (currentTag) {
+        return `External RSS feeds export saved articles tagged #${currentTag} (In progress is a local filter). Dismissing hides this notice.`;
+      }
       if (sortLabel) {
         return `External RSS feeds export all saved articles (In progress is a local filter). Open the builder with ${sortLabel} sort pre-filled.`;
       }
       return 'External RSS feeds export all saved articles (In progress is a local filter). Dismissing hides this notice.';
+    }
+    if (currentTag) {
+      if (currentUnreadOnly && sortLabel) {
+        return `External RSS readers need a feed token. Open the builder with #${currentTag}, Unread, and ${sortLabel} filters pre-filled.`;
+      }
+      if (currentUnreadOnly) {
+        return `External RSS readers need a feed token. Open the builder with #${currentTag} and Unread filters pre-filled.`;
+      }
+      if (sortLabel) {
+        return `External RSS readers need a feed token. Open the builder with #${currentTag} and ${sortLabel} filters pre-filled.`;
+      }
+      return `External RSS readers need a feed token. Open the builder with #${currentTag} tag filter pre-filled.`;
     }
     if (currentUnreadOnly && sortLabel) {
       return `External RSS readers need a feed token. Open the builder with Unread and ${sortLabel} filters pre-filled.`;
@@ -1011,7 +1031,11 @@
           <circle cx="5" cy="18" r="1" />
         </svg>
         <span>
-          {currentInProgressOnly ? 'All saved feed URL' : 'Get feed URL'}
+          {currentInProgressOnly
+            ? currentTag
+              ? `Saved #${currentTag} feed URL`
+              : 'All saved feed URL'
+            : 'Get feed URL'}
         </span>
       </a>
       {#if savedFeedUrl}

@@ -1713,4 +1713,196 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       expect(badRes.status).toBe(400);
     }
   });
+
+  it('validates, persists, and clears default_sort via PATCH /api/feeds/[id] and returns it on GET /api/feeds/[id]', async () => {
+    const { GET: GET_FEED, PATCH } = await import('./[id]/+server');
+    const now = Date.now();
+    testDb.db
+      .prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('feed-default-sort-api', 'https://sort-api.example.com/rss.xml', 'Sort API Feed', 1, ?, ?)`,
+      )
+      .run(now, now);
+
+    const initialGet = await GET_FEED({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'feed-default-sort-api' },
+    } as Parameters<typeof GET_FEED>[0]);
+    expect(initialGet.status).toBe(200);
+    const initialBody = (await initialGet.json()) as {
+      feed: { default_sort: string | null };
+    };
+    expect(initialBody.feed.default_sort).toBeNull();
+
+    for (const sort of ['ranked', 'newest', 'oldest']) {
+      const patchRes = await PATCH({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'feed-default-sort-api' },
+        request: new Request(
+          'http://localhost/api/feeds/feed-default-sort-api',
+          {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ default_sort: sort }),
+          },
+        ),
+      } as Parameters<typeof PATCH>[0]);
+      expect(patchRes.status).toBe(200);
+      const patchBody = (await patchRes.json()) as {
+        feed: { default_sort: string | null };
+      };
+      expect(patchBody.feed.default_sort).toBe(sort);
+
+      const getRes = await GET_FEED({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'feed-default-sort-api' },
+      } as Parameters<typeof GET_FEED>[0]);
+      expect(getRes.status).toBe(200);
+      const body = (await getRes.json()) as {
+        feed: { default_sort: string | null };
+      };
+      expect(body.feed.default_sort).toBe(sort);
+    }
+
+    // Clear with empty string -> stores null
+    const clearEmptyRes = await PATCH({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'feed-default-sort-api' },
+      request: new Request('http://localhost/api/feeds/feed-default-sort-api', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ default_sort: '' }),
+      }),
+    } as Parameters<typeof PATCH>[0]);
+    expect(clearEmptyRes.status).toBe(200);
+    expect(
+      (
+        (await clearEmptyRes.json()) as {
+          feed: { default_sort: string | null };
+        }
+      ).feed.default_sort,
+    ).toBeNull();
+
+    // Set to oldest then clear with null -> stores null
+    await PATCH({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'feed-default-sort-api' },
+      request: new Request('http://localhost/api/feeds/feed-default-sort-api', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ default_sort: 'oldest' }),
+      }),
+    } as Parameters<typeof PATCH>[0]);
+
+    const clearNullRes = await PATCH({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'feed-default-sort-api' },
+      request: new Request('http://localhost/api/feeds/feed-default-sort-api', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ default_sort: null }),
+      }),
+    } as Parameters<typeof PATCH>[0]);
+    expect(clearNullRes.status).toBe(200);
+    expect(
+      ((await clearNullRes.json()) as { feed: { default_sort: string | null } })
+        .feed.default_sort,
+    ).toBeNull();
+
+    for (const invalid of ['invalid', 'latest', 'chronological', 123, true]) {
+      const badRes = await PATCH({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'feed-default-sort-api' },
+        request: new Request(
+          'http://localhost/api/feeds/feed-default-sort-api',
+          {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ default_sort: invalid }),
+          },
+        ),
+      } as Parameters<typeof PATCH>[0]);
+      expect(badRes.status).toBe(400);
+      const errBody = (await badRes.json()) as {
+        error?: string;
+        field?: string;
+      };
+      expect(errBody.field).toBe('default_sort');
+      expect(errBody.error).toBeTruthy();
+    }
+  });
+
+  it('validates and persists url_rewrite_rules via PATCH /api/feeds/[id] and rejects unsafe patterns', async () => {
+    const { GET: GET_FEED, PATCH } = await import('./[id]/+server');
+    const now = Date.now();
+    testDb.db
+      .prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('feed-rewrite-api', 'https://rewrite-api.example.com/rss.xml', 'Rewrite API Feed', 1, ?, ?)`,
+      )
+      .run(now, now);
+
+    const validRule =
+      'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"https://text.npr.org/$1")';
+    const patchRes = await PATCH({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'feed-rewrite-api' },
+      request: new Request('http://localhost/api/feeds/feed-rewrite-api', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url_rewrite_rules: `  ${validRule}  ` }),
+      }),
+    } as Parameters<typeof PATCH>[0]);
+    expect(patchRes.status).toBe(200);
+
+    const getRes = await GET_FEED({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'feed-rewrite-api' },
+    } as Parameters<typeof GET_FEED>[0]);
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      feed: { url_rewrite_rules: string };
+    };
+    expect(getBody.feed.url_rewrite_rules).toBe(validRule);
+
+    // Rejects malformed syntax, ReDoS nested quantifier, and non-string with HTTP 400 + field
+    for (const invalid of [
+      'not-a-rewrite-rule',
+      'rewrite("(a+)+$"|"https://text.npr.org/$1")',
+      'rewrite("[unclosed"|"https://text.npr.org/$1")',
+      123,
+    ]) {
+      const badRes = await PATCH({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'feed-rewrite-api' },
+        request: new Request('http://localhost/api/feeds/feed-rewrite-api', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url_rewrite_rules: invalid }),
+        }),
+      } as Parameters<typeof PATCH>[0]);
+      expect(badRes.status).toBe(400);
+      const badBody = (await badRes.json()) as {
+        error: string;
+        field?: string;
+      };
+      expect(badBody.field).toBe('url_rewrite_rules');
+    }
+
+    // Clearing with empty string succeeds
+    const clearRes = await PATCH({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'feed-rewrite-api' },
+      request: new Request('http://localhost/api/feeds/feed-rewrite-api', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url_rewrite_rules: '' }),
+      }),
+    } as Parameters<typeof PATCH>[0]);
+    expect(clearRes.status).toBe(200);
+    const clearedBody = (await clearRes.json()) as {
+      feed: { url_rewrite_rules: string };
+    };
+    expect(clearedBody.feed.url_rewrite_rules).toBe('');
+  });
 });

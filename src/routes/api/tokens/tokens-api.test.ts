@@ -12,6 +12,7 @@ import {
 } from 'vitest';
 import {
   createTestDb,
+  insertTestArticle,
   insertTestFeed,
   type TestDbHandle,
 } from '#lib/server/db/test-db.ts';
@@ -184,16 +185,22 @@ describe('/api/tokens CRUD, /settings/tokens server load, and UI syndication vie
     expect(deleteMissingRes.status).toBe(404);
   });
 
-  it('loads tokens, distinct feed categories, and saved searches for /settings/tokens', async () => {
+  it('loads tokens, distinct feed categories, saved searches, and tags for /settings/tokens', async () => {
     const { load } = await import('../../settings/tokens/+page.server');
+    const { addArticleTag } = await import('#lib/server/article-tags.ts');
     const { createReadToken } = await import('#lib/server/auth/tokens.ts');
     const { createSavedSearch } = await import('#lib/server/saved-searches.ts');
 
     const unauth = await load({ locals: {} } as never);
-    expect(unauth).toEqual({ tokens: [], categories: [], savedSearches: [] });
+    expect(unauth).toEqual({
+      tokens: [],
+      categories: [],
+      savedSearches: [],
+      tags: [],
+    });
 
     const now = Date.now();
-    insertTestFeed(testDb.db, {
+    const sysFeedId = insertTestFeed(testDb.db, {
       id: 'f-sys',
       title: 'Sys',
       category: 'Systems',
@@ -205,6 +212,13 @@ describe('/api/tokens CRUD, /settings/tokens server load, and UI syndication vie
       category: 'AI Research',
       now,
     });
+    const taggedArticleId = insertTestArticle(testDb.db, {
+      id: 'art-settings-tag-1',
+      feedId: sysFeedId,
+      title: 'Tagged Article for Settings Load',
+      now,
+    });
+    addArticleTag(taggedArticleId, 'read-later', testDb.db, now);
     createSavedSearch({ name: 'Database Watch', query: 'sqlite' });
     const { token, secret } = createReadToken({
       name: 'Reeder Mac',
@@ -217,6 +231,7 @@ describe('/api/tokens CRUD, /settings/tokens server load, and UI syndication vie
       tokens: Array<{ id: string; name: string }>;
       categories: string[];
       savedSearches: Array<{ name: string; query: string }>;
+      tags: Array<{ tag: string; normalizedTag: string; count: number }>;
     };
 
     expect(JSON.stringify(loaded)).not.toContain(secret);
@@ -224,6 +239,9 @@ describe('/api/tokens CRUD, /settings/tokens server load, and UI syndication vie
     expect(loaded.categories).toEqual(['AI Research', 'Systems']);
     expect(loaded.savedSearches).toMatchObject([
       { name: 'Database Watch', query: 'sqlite' },
+    ]);
+    expect(loaded.tags).toEqual([
+      { tag: 'read-later', normalizedTag: 'read-later', count: 1 },
     ]);
   });
 
@@ -345,6 +363,32 @@ describe('/api/tokens CRUD, /settings/tokens server load, and UI syndication vie
     expect(
       savedDoc.querySelector('[data-saved-feed-token-callout]')?.textContent,
     ).toContain('Open Feed URL Builder');
+
+    // /saved?inProgress=1&tag=read-later reflects the active tag in the feed link label
+    mockPage.url = new URL(
+      'http://localhost/saved?inProgress=1&tag=read-later',
+    );
+    const savedInProgressTaggedDoc = renderDom(SavedPage, {
+      data: {
+        articles: [],
+        page: 1,
+        totalPages: 1,
+        totalArticles: 1,
+        initialHasMore: false,
+        nextCursor: null,
+        unreadOnly: false,
+        inProgressOnly: true,
+        activeTag: 'read-later',
+        sort: 'newest',
+        snapshotAt: 1_710_000_000_000,
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(savedInProgressTaggedDoc);
+    expect(
+      savedInProgressTaggedDoc
+        .querySelector('[data-get-saved-feed-url]')
+        ?.textContent?.trim(),
+    ).toBe('Saved #read-later feed URL');
 
     // /search renders Get feed URL links without unauthenticated copy buttons
     mockPage.url = new URL('http://localhost/search');

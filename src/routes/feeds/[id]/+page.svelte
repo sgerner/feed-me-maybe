@@ -20,6 +20,7 @@
     type FeedPreviewResponse,
   } from '#lib/feed-preview.ts';
   import { parseWebScrapeSelectorsFromMetadata } from '#lib/web-scrape.ts';
+  import { validateUrlRewriteRule } from '#lib/url-rewrite.ts';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar, {
     type FeedToolbarMarkAllReadConfig,
@@ -49,7 +50,11 @@
     normalizeDedupStrategy,
     type DedupStrategy,
   } from '#lib/constants/dedup-strategies.ts';
-  import type { ArticleSort } from '#lib/constants/article-sort.ts';
+  import {
+    ARTICLE_SORT_OPTIONS,
+    isArticleSort,
+    type ArticleSort,
+  } from '#lib/constants/article-sort.ts';
   import { fly, fade } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -130,6 +135,7 @@
     last_fetch_at?: number | null;
     last_error?: string | null;
     open_mode?: string | null;
+    default_sort?: string | null;
     dedup_strategy?: string | null;
     poll_interval_mins?: number | null;
     auto_mark_read_days?: number | null;
@@ -148,6 +154,7 @@
     custom_header_names?: string[];
     user_agent?: string | null;
     remove_selector?: string | null;
+    url_rewrite_rules?: string | null;
     block_rules?: string | null;
     keep_rules?: string | null;
     mark_read_rules?: string | null;
@@ -254,6 +261,7 @@
     enabled: boolean;
     hideGlobally: boolean;
     openMode: string;
+    defaultSort: string;
     dedupStrategy: DedupStrategy;
     pollInterval: string;
     autoMarkReadDays: string;
@@ -261,6 +269,7 @@
     fetchFullText: boolean;
     cssSelector: string;
     removeSelector: string;
+    urlRewriteRules: string;
     blockRules: string;
     keepRules: string;
     markReadRules: string;
@@ -288,6 +297,9 @@
       enabled: Boolean(sourceFeed?.enabled),
       hideGlobally: Boolean(sourceFeed?.hide_globally),
       openMode: sourceFeed?.open_mode ?? '',
+      defaultSort: isArticleSort(sourceFeed?.default_sort)
+        ? sourceFeed.default_sort
+        : '',
       dedupStrategy: normalizeDedupStrategy(sourceFeed?.dedup_strategy),
       pollInterval:
         sourceFeed?.poll_interval_mins == null
@@ -301,6 +313,7 @@
       fetchFullText: Boolean(sourceFeed?.fetch_full_text),
       cssSelector: String(sourceFeed?.css_selector ?? ''),
       removeSelector: String(sourceFeed?.remove_selector ?? ''),
+      urlRewriteRules: String(sourceFeed?.url_rewrite_rules ?? ''),
       blockRules: String(sourceFeed?.block_rules ?? ''),
       keepRules: String(sourceFeed?.keep_rules ?? ''),
       markReadRules: String(sourceFeed?.mark_read_rules ?? ''),
@@ -438,7 +451,9 @@
     | 'cookie_header'
     | 'custom_headers'
     | 'user_agent'
+    | 'default_sort'
     | 'remove_selector'
+    | 'url_rewrite_rules'
     | 'block_rules'
     | 'keep_rules'
     | 'mark_read_rules'
@@ -469,6 +484,7 @@
   );
   const isSnoozed = $derived(isFeedSnoozed(snoozedUntil));
   let openMode = $state(initialBaseline.openMode);
+  let defaultSort = $state(initialBaseline.defaultSort);
   let dedupStrategy = $state<DedupStrategy>(initialBaseline.dedupStrategy);
   const selectedDedupStrategyInfo = $derived(
     DEDUP_STRATEGIES.find((option) => option.value === dedupStrategy) ??
@@ -531,6 +547,7 @@
   let testConnectionButtonEl = $state<HTMLButtonElement | null>(null);
 
   let removeSelector = $state(initialBaseline.removeSelector);
+  let urlRewriteRules = $state(initialBaseline.urlRewriteRules);
   let blockRules = $state(initialBaseline.blockRules);
   let keepRules = $state(initialBaseline.keepRules);
   let markReadRules = $state(initialBaseline.markReadRules);
@@ -626,6 +643,9 @@
   const openModeDirty = $derived(
     (openMode || '') !== (baseline.openMode || ''),
   );
+  const defaultSortDirty = $derived(
+    (defaultSort || '') !== (baseline.defaultSort || ''),
+  );
   const dedupStrategyDirty = $derived(dedupStrategy !== baseline.dedupStrategy);
   const pollIntervalDirty = $derived(
     String(pollInterval ?? '').trim() !== baseline.pollInterval.trim(),
@@ -642,6 +662,15 @@
   );
   const removeSelectorDirty = $derived(
     removeSelector.trim() !== baseline.removeSelector.trim(),
+  );
+  const urlRewriteRulesDirty = $derived(
+    urlRewriteRules.trim() !== baseline.urlRewriteRules.trim(),
+  );
+  const urlRewriteRulesValidation = $derived(
+    validateUrlRewriteRule(urlRewriteRules),
+  );
+  const urlRewriteRulesInlineError = $derived(
+    urlRewriteRulesValidation.valid ? '' : urlRewriteRulesValidation.error,
   );
   const blockRulesDirty = $derived(
     blockRules.trim() !== baseline.blockRules.trim(),
@@ -694,6 +723,7 @@
       feedUrlDirty,
       categoryDirty,
       openModeDirty,
+      defaultSortDirty,
       dedupStrategyDirty,
       pollIntervalDirty,
       autoMarkReadDaysDirty,
@@ -703,6 +733,7 @@
       fetchFullTextDirty,
       cssSelectorDirty,
       removeSelectorDirty,
+      urlRewriteRulesDirty,
       blockRulesDirty,
       keepRulesDirty,
       markReadRulesDirty,
@@ -1084,6 +1115,7 @@
   ): SaveSettingsField | null {
     if (
       explicitField === 'url' ||
+      explicitField === 'default_sort' ||
       explicitField === 'poll_interval_mins' ||
       explicitField === 'auto_mark_read_days' ||
       explicitField === 'css_selector' ||
@@ -1093,6 +1125,7 @@
       explicitField === 'custom_headers' ||
       explicitField === 'user_agent' ||
       explicitField === 'remove_selector' ||
+      explicitField === 'url_rewrite_rules' ||
       explicitField === 'block_rules' ||
       explicitField === 'keep_rules' ||
       explicitField === 'mark_read_rules' ||
@@ -1133,6 +1166,9 @@
     }
     if (lower.includes('block_rules') || lower.includes('block rule')) {
       return 'block_rules';
+    }
+    if (lower.includes('url_rewrite_rules') || lower.includes('url rewrite')) {
+      return 'url_rewrite_rules';
     }
     if (lower.includes('remove')) {
       return 'remove_selector';
@@ -1218,11 +1254,21 @@
     ),
   );
 
-  const defaultArticleSort = $derived<ArticleSort>(
+  const globalDefaultArticleSort = $derived<ArticleSort>(
     pageStore.data?.globalSettings?.defaultArticleSort === 'newest' ||
       pageStore.data?.globalSettings?.defaultArticleSort === 'oldest'
       ? pageStore.data.globalSettings.defaultArticleSort
       : 'ranked',
+  );
+  const globalDefaultArticleSortLabel = $derived(
+    ARTICLE_SORT_OPTIONS.find(
+      (option) => option.value === globalDefaultArticleSort,
+    )?.label ?? 'Ranked',
+  );
+  const defaultArticleSort = $derived<ArticleSort>(
+    isArticleSort(feed.default_sort)
+      ? feed.default_sort
+      : globalDefaultArticleSort,
   );
   const serverDefaultFeedFilter = $derived<'all' | 'unread'>(
     pageStore.data?.globalSettings?.defaultFeedFilter === 'unread'
@@ -1504,6 +1550,7 @@
       enabled = nextBaseline.enabled;
       hideGlobally = nextBaseline.hideGlobally;
       openMode = nextBaseline.openMode;
+      defaultSort = nextBaseline.defaultSort;
       dedupStrategy = nextBaseline.dedupStrategy;
       pollInterval = nextBaseline.pollInterval;
       autoMarkReadDays = nextBaseline.autoMarkReadDays;
@@ -1511,6 +1558,7 @@
       fetchFullText = nextBaseline.fetchFullText;
       cssSelector = nextBaseline.cssSelector;
       removeSelector = nextBaseline.removeSelector;
+      urlRewriteRules = nextBaseline.urlRewriteRules;
       blockRules = nextBaseline.blockRules;
       keepRules = nextBaseline.keepRules;
       markReadRules = nextBaseline.markReadRules;
@@ -1544,6 +1592,7 @@
         if (!enabledDirty) enabled = nextBaseline.enabled;
         if (!hideGloballyDirty) hideGlobally = nextBaseline.hideGlobally;
         if (!openModeDirty) openMode = nextBaseline.openMode;
+        if (!defaultSortDirty) defaultSort = nextBaseline.defaultSort;
         if (!dedupStrategyDirty) dedupStrategy = nextBaseline.dedupStrategy;
         if (!pollIntervalDirty) pollInterval = nextBaseline.pollInterval;
         if (!autoMarkReadDaysDirty) {
@@ -1553,6 +1602,9 @@
         if (!fetchFullTextDirty) fetchFullText = nextBaseline.fetchFullText;
         if (!cssSelectorDirty) cssSelector = nextBaseline.cssSelector;
         if (!removeSelectorDirty) removeSelector = nextBaseline.removeSelector;
+        if (!urlRewriteRulesDirty) {
+          urlRewriteRules = nextBaseline.urlRewriteRules;
+        }
         if (!blockRulesDirty) blockRules = nextBaseline.blockRules;
         if (!keepRulesDirty) keepRules = nextBaseline.keepRules;
         if (!markReadRulesDirty) markReadRules = nextBaseline.markReadRules;
@@ -1682,6 +1734,7 @@
     enabled = nextBaseline.enabled;
     hideGlobally = nextBaseline.hideGlobally;
     openMode = nextBaseline.openMode;
+    defaultSort = nextBaseline.defaultSort;
     dedupStrategy = nextBaseline.dedupStrategy;
     pollInterval = nextBaseline.pollInterval;
     autoMarkReadDays = nextBaseline.autoMarkReadDays;
@@ -1697,6 +1750,7 @@
     customHeaders = '';
     clearCustomHeaders = false;
     removeSelector = nextBaseline.removeSelector;
+    urlRewriteRules = nextBaseline.urlRewriteRules;
     blockRules = nextBaseline.blockRules;
     keepRules = nextBaseline.keepRules;
     markReadRules = nextBaseline.markReadRules;
@@ -2341,6 +2395,9 @@
       const existingEnabled = Boolean(feed.enabled);
       const existingHideGlobally = Boolean(feed.hide_globally);
       const existingOpenMode = feed.open_mode ?? null;
+      const existingDefaultSort = isArticleSort(feed.default_sort)
+        ? feed.default_sort
+        : null;
       const existingDedupStrategy = normalizeDedupStrategy(feed.dedup_strategy);
       const existingPollInterval =
         feed.poll_interval_mins == null
@@ -2354,6 +2411,9 @@
       const existingFetchFullText = Boolean(feed.fetch_full_text);
       const existingCssSelector = String(feed.css_selector ?? '').trim();
       const existingRemoveSelector = String(feed.remove_selector ?? '').trim();
+      const existingUrlRewriteRules = String(
+        feed.url_rewrite_rules ?? '',
+      ).trim();
       const existingBlockRules = String(feed.block_rules ?? '').trim();
       const existingKeepRules = String(feed.keep_rules ?? '').trim();
       const existingMarkReadRules = String(feed.mark_read_rules ?? '').trim();
@@ -2417,6 +2477,9 @@
       if ((openMode || null) !== existingOpenMode) {
         payload.open_mode = openMode || null;
       }
+      if ((defaultSort || null) !== existingDefaultSort) {
+        payload.default_sort = defaultSort || null;
+      }
       if (dedupStrategy !== existingDedupStrategy) {
         payload.dedup_strategy = dedupStrategy;
       }
@@ -2437,6 +2500,14 @@
       }
       if (removeSelector.trim() !== existingRemoveSelector) {
         payload.remove_selector = removeSelector.trim();
+      }
+      if (urlRewriteRules.trim() !== existingUrlRewriteRules) {
+        const rewriteValidation = validateUrlRewriteRule(urlRewriteRules);
+        if (!rewriteValidation.valid) {
+          saveErrorField = 'url_rewrite_rules';
+          throw new Error(rewriteValidation.error);
+        }
+        payload.url_rewrite_rules = rewriteValidation.normalized;
       }
       if (blockRules.trim() !== existingBlockRules) {
         payload.block_rules = blockRules.trim();
@@ -2678,6 +2749,72 @@
     }, 2000);
   }
 
+  async function saveFeedDefaultSort(nextSort: ArticleSort) {
+    if (saving) {
+      return {
+        ok: false,
+        message: 'Wait for settings save to finish.',
+      };
+    }
+    const targetFeedId = pageData.feedId;
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${targetFeedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ default_sort: nextSort }),
+      });
+      const result = (await res.json().catch(() => null)) as {
+        feed?: FeedData;
+        error?: string;
+      } | null;
+      if (res.status === 401) {
+        sessionExpired = true;
+        return {
+          ok: false,
+          status: 401,
+          message: 'Session expired — sign in to save feed default sort.',
+        };
+      }
+      if (!res.ok || !result?.feed) {
+        return {
+          ok: false,
+          status: res.status,
+          message: result?.error || 'Could not save feed default sort.',
+        };
+      }
+      clearSessionExpired();
+      sessionExpired = false;
+      const savedSort = isArticleSort(result.feed.default_sort)
+        ? result.feed.default_sort
+        : nextSort;
+      if (unmounted || pageData.feedId !== targetFeedId) {
+        return {
+          ok: true,
+          stale: true,
+          defaultSort: savedSort,
+        };
+      }
+      feed = {
+        ...feed,
+        default_sort: savedSort,
+      };
+      baseline = {
+        ...baseline,
+        defaultSort: savedSort,
+      };
+      defaultSort = savedSort;
+      return {
+        ok: true,
+        defaultSort: savedSort,
+      };
+    } catch {
+      return {
+        ok: false,
+        message: 'Could not save feed default sort.',
+      };
+    }
+  }
+
   async function updateFeedSnooze(
     durationMs: number | null,
     label?: string,
@@ -2812,6 +2949,10 @@
           fetch_full_text: fetchFullText,
           css_selector: cssSelector.trim(),
           remove_selector: removeSelector.trim(),
+          ...(urlRewriteRules.trim() !== '' ||
+          baseline.urlRewriteRules.trim() !== ''
+            ? { url_rewrite_rules: urlRewriteRules.trim() }
+            : {}),
           reload_articles: true,
         }),
       });
@@ -2834,15 +2975,18 @@
         const nextFetchFullText = Boolean(data.feed.fetch_full_text);
         const nextCssSelector = String(data.feed.css_selector ?? '');
         const nextRemoveSelector = String(data.feed.remove_selector ?? '');
+        const nextUrlRewriteRules = String(data.feed.url_rewrite_rules ?? '');
         feed = data.feed;
         fetchFullText = nextFetchFullText;
         cssSelector = nextCssSelector;
         removeSelector = nextRemoveSelector;
+        urlRewriteRules = nextUrlRewriteRules;
         baseline = {
           ...baseline,
           fetchFullText: nextFetchFullText,
           cssSelector: nextCssSelector,
           removeSelector: nextRemoveSelector,
+          urlRewriteRules: nextUrlRewriteRules,
         };
       }
       const queued = Number(data?.queuedCrawls || 0);
@@ -2879,7 +3023,8 @@
     previewError = '';
     if (
       saveErrorField === 'css_selector' ||
-      saveErrorField === 'remove_selector'
+      saveErrorField === 'remove_selector' ||
+      saveErrorField === 'url_rewrite_rules'
     ) {
       saveError = '';
       saveErrorField = null;
@@ -2891,6 +3036,10 @@
         body: JSON.stringify({
           css_selector: cssSelector.trim(),
           remove_selector: removeSelector.trim(),
+          ...(urlRewriteRules.trim() !== '' ||
+          baseline.urlRewriteRules.trim() !== ''
+            ? { url_rewrite_rules: urlRewriteRules.trim() }
+            : {}),
         }),
       });
       const data = (await res.json().catch(() => null)) as {
@@ -2919,14 +3068,17 @@
       }
       const nextCssSelector = String(data.feed.css_selector ?? '');
       const nextRemoveSelector = String(data.feed.remove_selector ?? '');
+      const nextUrlRewriteRules = String(data.feed.url_rewrite_rules ?? '');
       if (!unmounted) {
         feed = data.feed;
         cssSelector = nextCssSelector;
         removeSelector = nextRemoveSelector;
+        urlRewriteRules = nextUrlRewriteRules;
         baseline = {
           ...baseline,
           cssSelector: nextCssSelector,
           removeSelector: nextRemoveSelector,
+          urlRewriteRules: nextUrlRewriteRules,
         };
       }
       const queued = Number(data.queuedCrawls || 0);
@@ -2991,6 +3143,10 @@
               : {}),
             css_selector: cssSelector.trim(),
             remove_selector: removeSelector.trim(),
+            ...(urlRewriteRules.trim() !== '' ||
+            baseline.urlRewriteRules.trim() !== ''
+              ? { url_rewrite_rules: urlRewriteRules.trim() }
+              : {}),
             use_proxy: useProxy,
             ...(draftFeedUrl ? { feed_url: draftFeedUrl } : {}),
             auth_username: authUsername.trim(),
@@ -4556,6 +4712,44 @@
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
+            Default Sort Override{@render dirtyBadge(defaultSortDirty)}
+          </span>
+          <select
+            id="feed-default-sort"
+            class="select glass-input"
+            bind:value={defaultSort}
+            onchange={() => {
+              if (saveErrorField === 'default_sort') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'default_sort'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'default_sort' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-settings-error'
+              : undefined}
+            onmousedown={(event) => guardAriaDisabledClick(event, saving)}
+            onclick={(event) => guardAriaDisabledClick(event, saving)}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, saving, {
+                keys: SELECT_ACTIVATION_KEYS,
+              })}
+          >
+            <option value="">
+              Use Global Default ({globalDefaultArticleSortLabel})
+            </option>
+            {#each ARTICLE_SORT_OPTIONS as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
             Deduplication Strategy{@render dirtyBadge(dedupStrategyDirty)}
           </span>
           <select
@@ -5503,6 +5697,56 @@
             Readability modes.
           </span>
         </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            URL Rewrite Rule (optional){@render dirtyBadge(
+              urlRewriteRulesDirty,
+            )}
+          </span>
+          <input
+            class="input glass-input font-mono text-sm"
+            type="text"
+            bind:value={urlRewriteRules}
+            oninput={() => {
+              if (saveErrorField === 'url_rewrite_rules') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="rewrite(&quot;^https://www\\.npr\\.org/(.+)$&quot;|&quot;https://text.npr.org/$1&quot;)"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'url_rewrite_rules' ||
+            Boolean(urlRewriteRulesInlineError)
+              ? 'true'
+              : undefined}
+            aria-describedby={urlRewriteRulesInlineError
+              ? 'feed-url-rewrite-rules-inline-error feed-url-rewrite-rules-help'
+              : saveErrorField === 'url_rewrite_rules' &&
+                  saveError &&
+                  !showPreviewDrawer
+                ? 'feed-url-rewrite-rules-help feed-settings-error'
+                : 'feed-url-rewrite-rules-help'}
+          />
+          {#if urlRewriteRulesInlineError}
+            <span
+              id="feed-url-rewrite-rules-inline-error"
+              role="alert"
+              class="mt-1 block text-xs text-error-500"
+            >
+              {urlRewriteRulesInlineError}
+            </span>
+          {/if}
+          <span
+            id="feed-url-rewrite-rules-help"
+            class="mt-1 block text-xs"
+            style="color: var(--fmm-ink-muted);"
+          >
+            Miniflux syntax: <code>rewrite("pattern"|"replacement")</code>.
+            Rewrites the fetched URL during full-text crawling and preview
+            without changing stored article links.
+          </span>
+        </label>
         <div
           class="flex flex-col gap-3 rounded-none border p-4 md:col-span-2 md:flex-row md:items-end md:justify-between"
           style="border-color: var(--fmm-rule); background: var(--fmm-surface);"
@@ -6059,12 +6303,11 @@
       <ArticleSortPills
         sort={currentSort}
         defaultSort={defaultArticleSort}
-        feedFilter={currentUnreadOnly ? 'unread' : 'all'}
-        defaultFeedFilter={effectiveDefaultFeedFilter}
         ariaLabel="Sort feed articles"
         replace
         urlSource="window"
         enableSaveDefault
+        onSaveDefault={saveFeedDefaultSort}
       />
     {/snippet}
     {#snippet actions()}
@@ -6253,6 +6496,45 @@
                 ? 'selector-preview-save-error'
                 : undefined}
             />
+          </label>
+          <label class="label block sm:col-span-2">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              URL Rewrite Rule (optional)
+            </span>
+            <input
+              class="input glass-input font-mono text-xs"
+              type="text"
+              bind:value={urlRewriteRules}
+              oninput={() => {
+                if (saveErrorField === 'url_rewrite_rules') {
+                  saveError = '';
+                  saveErrorField = null;
+                }
+              }}
+              placeholder="rewrite(&quot;^https://www\\.npr\\.org/(.+)$&quot;|&quot;https://text.npr.org/$1&quot;)"
+              readonly={previewLoading || saving}
+              aria-disabled={previewLoading || saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'url_rewrite_rules' ||
+              Boolean(urlRewriteRulesInlineError)
+                ? 'true'
+                : undefined}
+              aria-describedby={urlRewriteRulesInlineError
+                ? 'selector-preview-url-rewrite-error'
+                : saveErrorField === 'url_rewrite_rules' && saveError
+                  ? 'selector-preview-save-error'
+                  : undefined}
+            />
+            {#if urlRewriteRulesInlineError}
+              <span
+                id="selector-preview-url-rewrite-error"
+                role="alert"
+                class="mt-1 block text-xs text-error-500"
+              >
+                {urlRewriteRulesInlineError}
+              </span>
+            {/if}
           </label>
         </div>
 

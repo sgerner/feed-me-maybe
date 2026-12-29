@@ -1,6 +1,9 @@
 import type Database from 'better-sqlite3';
 import { normalizeCategory } from '#lib/category.ts';
-import { resolveFeedUnreadOnly } from '#lib/constants/article-sort.ts';
+import {
+  isArticleSort,
+  resolveFeedUnreadOnly,
+} from '#lib/constants/article-sort.ts';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import {
   buildRecoveryHideReasonExpression,
@@ -1302,8 +1305,21 @@ export function resolveStreamNeighbors(
     }
     const rawSort = fromUrl.searchParams.get('sort');
     const rawUnread = fromUrl.searchParams.get('unread');
+    let feedDefaultSort: ArticleSort | null = null;
+    if (rawSort === null) {
+      try {
+        const feedRow = db
+          .prepare('SELECT default_sort FROM feeds WHERE id = ?')
+          .get(feedId) as { default_sort?: string | null } | undefined;
+        if (isArticleSort(feedRow?.default_sort)) {
+          feedDefaultSort = feedRow.default_sort;
+        }
+      } catch {
+        // Older test schemas may omit feeds.default_sort.
+      }
+    }
     const defaults =
-      rawSort === null || rawUnread === null
+      (rawSort === null && feedDefaultSort === null) || rawUnread === null
         ? getGlobalStreamDefaults(db)
         : null;
     return {
@@ -1316,7 +1332,7 @@ export function resolveStreamNeighbors(
         ),
         sort: parseArticleSort(
           rawSort,
-          defaults?.defaultArticleSort ?? 'ranked',
+          feedDefaultSort ?? defaults?.defaultArticleSort ?? 'ranked',
         ),
       }),
     };

@@ -12,8 +12,10 @@ import {
 import {
   attachAudioElement,
   clearAudioQueue,
+  clearAudioSleepTimer,
   configureAudioPlayerForTests,
   enqueueAudioTrack,
+  extendAudioSleepTimer,
   flushAudioResume,
   formatAudioTime,
   getAudioPlayerState,
@@ -38,7 +40,9 @@ import {
   seekAudioBy,
   seekAudioTo,
   setAudioPlaybackRate,
+  setAudioSleepTimer,
   stopAndDismissAudio,
+  syncAudioSleepTimer,
   toggleAudioPlayPause,
   type AudioTrack,
 } from './audio-player.svelte.ts';
@@ -1211,6 +1215,261 @@ describe('audio-player store', () => {
       player.enqueueAudioTrack(EPISODE_1);
       target.dispatchEvent(new Event('feed-me-maybe:private-data-cleared'));
       expect(queuedIds()).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('arms a duration sleep timer, counts down by wall clock, pauses on expiry, persists resume, and clears timer state', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    mockAudio.setCurrentTime(325);
+    handleAudioPlayEvent();
+
+    const startMs = Date.now();
+    setAudioSleepTimer({ mode: 'duration', durationSeconds: 1800 });
+
+    expect(getAudioPlayerState().sleepTimerMode).toBe('duration');
+    expect(getAudioPlayerState().sleepTimerEndsAtMs).toBe(startMs + 1800_000);
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBe(1800);
+
+    vi.advanceTimersByTime(60_000);
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBe(1740);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+
+    mockAudio.setCurrentTime(512);
+    mockAudio.pauseMock.mockClear();
+
+    // Advance to exact expiry deadline.
+    vi.advanceTimersByTime(1740_000);
+
+    expect(mockAudio.pauseMock).toHaveBeenCalledTimes(1);
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(512);
+    expect(mockMediaSession.session.playbackState).toBe('paused');
+    expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+    expect(getAudioPlayerState().sleepTimerEndsAtMs).toBeNull();
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBeNull();
+  });
+
+  it('extends an active duration sleep timer immediately and ignores extend when off or end_of_episode', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+
+    // No-op when timer is off.
+    extendAudioSleepTimer(300);
+    expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+
+    const startMs = Date.now();
+    setAudioSleepTimer({ mode: 'duration', durationSeconds: 900 });
+    vi.advanceTimersByTime(10_000);
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBe(890);
+
+    extendAudioSleepTimer(300);
+    expect(getAudioPlayerState().sleepTimerEndsAtMs).toBe(
+      startMs + (900 + 300) * 1000,
+    );
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBe(1190);
+
+    // Original deadline passes without pausing playback.
+    vi.advanceTimersByTime(890_000);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBe(300);
+
+    // Extended deadline pauses playback and clears state.
+    vi.advanceTimersByTime(300_000);
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+
+    // No-op when timer is end_of_episode.
+    setAudioSleepTimer({ mode: 'end_of_episode' });
+    extendAudioSleepTimer(300);
+    expect(getAudioPlayerState().sleepTimerMode).toBe('end_of_episode');
+    expect(getAudioPlayerState().sleepTimerEndsAtMs).toBeNull();
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBeNull();
+  });
+
+  it('suppresses Up Next auto-advance on ended when end_of_episode sleep timer is armed', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    mockAudio.setCurrentTime(420);
+    handleAudioPauseEvent();
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(420);
+    await playAudio();
+
+    enqueueAudioTrack(EPISODE_2, 'last');
+    enqueueAudioTrack(EPISODE_3, 'last');
+
+    setAudioSleepTimer({ mode: 'end_of_episode' });
+    expect(getAudioPlayerState().sleepTimerMode).toBe('end_of_episode');
+    expect(getAudioPlayerState().sleepTimerEndsAtMs).toBeNull();
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBeNull();
+
+    mockAudio.setCurrentTime(1800);
+    handleAudioEndedEvent();
+    await vi.runAllTimersAsync();
+
+    // Finished episode resume cleared, queue intact, no auto-advance, timer reset.
+    expect(readEnclosureResumePosition('ep-1', storage)).toBeNull();
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-1');
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().queue.map((t) => t.articleId)).toEqual([
+      'ep-2',
+      'ep-3',
+    ]);
+    expect(mockMediaSession.session.playbackState).toBe('paused');
+    expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+    expect(getAudioPlayerState().sleepTimerEndsAtMs).toBeNull();
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBeNull();
+  });
+
+  it('preserves active duration and end_of_episode sleep timers across track switches', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+
+    setAudioSleepTimer({ mode: 'duration', durationSeconds: 900 });
+    vi.advanceTimersByTime(60_000);
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBe(840);
+
+    mockAudio.setDuration(2400);
+    await loadAndPlayAudio(EPISODE_2);
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-2');
+    expect(getAudioPlayerState().sleepTimerMode).toBe('duration');
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBe(840);
+
+    // Duration countdown still expires on the newly active track.
+    vi.advanceTimersByTime(840_000);
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+
+    // End of episode stays armed across track switches until the new track ends.
+    await playAudio();
+    setAudioSleepTimer({ mode: 'end_of_episode' });
+    await loadAndPlayAudio(EPISODE_3);
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-3');
+    expect(getAudioPlayerState().sleepTimerMode).toBe('end_of_episode');
+  });
+
+  it('clears sleep timer and stops interval on clearAudioSleepTimer and stopAndDismissAudio', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+
+    setAudioSleepTimer({ mode: 'duration', durationSeconds: 60 });
+    clearAudioSleepTimer();
+
+    expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+    expect(getAudioPlayerState().sleepTimerEndsAtMs).toBeNull();
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBeNull();
+
+    // Advancing past the old deadline does not pause playback.
+    vi.advanceTimersByTime(120_000);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+
+    // Arm again and dismiss player: timer clears and no leaked interval pauses a later track.
+    setAudioSleepTimer({ mode: 'duration', durationSeconds: 60 });
+    stopAndDismissAudio();
+    expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+    expect(getAudioPlayerState().sleepTimerEndsAtMs).toBeNull();
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBeNull();
+
+    await loadAndPlayAudio(EPISODE_2);
+    handleAudioPlayEvent();
+    vi.advanceTimersByTime(120_000);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+  });
+
+  it('rejects invalid and sub-second durations in setAudioSleepTimer and extendAudioSleepTimer', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+
+    for (const invalid of [0, -60, Number.NaN, Number.POSITIVE_INFINITY, 0.4]) {
+      setAudioSleepTimer({ mode: 'duration', durationSeconds: invalid });
+      expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+      expect(getAudioPlayerState().sleepTimerEndsAtMs).toBeNull();
+      expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBeNull();
+    }
+
+    // Arm a valid timer and ensure invalid/sub-second extensions leave it untouched.
+    const startMs = Date.now();
+    setAudioSleepTimer({ mode: 'duration', durationSeconds: 600 });
+    const expectedEndsAt = startMs + 600_000;
+
+    for (const invalid of [0, -60, Number.NaN, Number.POSITIVE_INFINITY, 0.4]) {
+      extendAudioSleepTimer(invalid);
+      expect(getAudioPlayerState().sleepTimerMode).toBe('duration');
+      expect(getAudioPlayerState().sleepTimerEndsAtMs).toBe(expectedEndsAt);
+      expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBe(600);
+    }
+  });
+
+  it('replaces consecutive sleep timers cleanly without leaving stale intervals behind', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+
+    setAudioSleepTimer({ mode: 'duration', durationSeconds: 60 });
+    setAudioSleepTimer({ mode: 'duration', durationSeconds: 300 });
+
+    // Old 60s deadline passes without pausing playback.
+    vi.advanceTimersByTime(60_000);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().sleepTimerMode).toBe('duration');
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBe(240);
+
+    // Replacing with end_of_episode stops the duration interval too.
+    setAudioSleepTimer({ mode: 'end_of_episode' });
+    vi.advanceTimersByTime(300_000);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().sleepTimerMode).toBe('end_of_episode');
+  });
+
+  it('syncs an overdue duration sleep timer immediately on syncAudioSleepTimer', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+
+    const startMs = Date.now();
+    setAudioSleepTimer({ mode: 'duration', durationSeconds: 120 });
+
+    // Simulate a background-throttled tab where wall clock jumped past deadline without interval ticks.
+    vi.setSystemTime(new Date(startMs + 125_000));
+    syncAudioSleepTimer();
+
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+    expect(getAudioPlayerState().sleepTimerEndsAtMs).toBeNull();
+    expect(getAudioPlayerState().sleepTimerRemainingSeconds).toBeNull();
+  });
+
+  it('clears active sleep timer and interval on feed-me-maybe:private-data-cleared', async () => {
+    const target = new EventTarget();
+    vi.stubGlobal('window', target);
+    vi.resetModules();
+    try {
+      const player = await import('./audio-player.svelte.ts');
+      const isolatedAudio = createMockAudioElement(1800);
+      player.configureAudioPlayerForTests({ storage, mediaSession: null });
+      player.attachAudioElement(isolatedAudio.el);
+
+      await player.loadAndPlayAudio(EPISODE_1);
+      player.handleAudioPlayEvent();
+      player.setAudioSleepTimer({ mode: 'duration', durationSeconds: 60 });
+      expect(player.getAudioPlayerState().sleepTimerMode).toBe('duration');
+
+      target.dispatchEvent(new Event('feed-me-maybe:private-data-cleared'));
+      expect(player.getAudioPlayerState().sleepTimerMode).toBe('off');
+      expect(player.getAudioPlayerState().sleepTimerEndsAtMs).toBeNull();
+      expect(
+        player.getAudioPlayerState().sleepTimerRemainingSeconds,
+      ).toBeNull();
+
+      // Advancing past the old deadline must not fire a leaked interval.
+      vi.advanceTimersByTime(120_000);
+      expect(player.getAudioPlayerState().isPlaying).toBe(true);
     } finally {
       vi.unstubAllGlobals();
     }

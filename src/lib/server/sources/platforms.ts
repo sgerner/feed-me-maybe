@@ -167,12 +167,38 @@ const CODEBERG_RESERVED_SEGMENTS = new Set([
 ]);
 
 const NON_MASTODON_HANDLE_HOSTS = new Set([
+  'arxiv.org',
   'bsky.app',
   'codeberg.org',
   'github.com',
   'gitlab.com',
+  'hnrss.org',
+  'lobste.rs',
   'medium.com',
+  'news.ycombinator.com',
   'npmjs.com',
+  'podcasts.apple.com',
+  'reddit.com',
+  'substack.com',
+  'threads.net',
+  'tiktok.com',
+  'unsplash.com',
+  'youtube.com',
+  'youtu.be',
+]);
+
+const NON_LEMMY_HOSTS = new Set([
+  'arxiv.org',
+  'bsky.app',
+  'codeberg.org',
+  'github.com',
+  'gitlab.com',
+  'hnrss.org',
+  'lobste.rs',
+  'medium.com',
+  'news.ycombinator.com',
+  'npmjs.com',
+  'podcasts.apple.com',
   'reddit.com',
   'substack.com',
   'threads.net',
@@ -249,6 +275,15 @@ function isNonMastodonHandleHost(hostname: string): boolean {
   return false;
 }
 
+function isNonLemmyHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (NON_LEMMY_HOSTS.has(lower)) return true;
+  for (const domain of NON_LEMMY_HOSTS) {
+    if (lower.endsWith(`.${domain}`)) return true;
+  }
+  return false;
+}
+
 function isYoutubeHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   return (
@@ -307,6 +342,118 @@ function isSubstackSubdomainHost(hostname: string): boolean {
 
 function isApplePodcastsHost(hostname: string): boolean {
   return hostname.toLowerCase() === 'podcasts.apple.com';
+}
+
+function isArxivHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === 'arxiv.org' ||
+    lower === 'www.arxiv.org' ||
+    lower === 'export.arxiv.org'
+  );
+}
+
+function isArxivRssHost(hostname: string): boolean {
+  return hostname.toLowerCase() === 'rss.arxiv.org';
+}
+
+function isLobstersHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'lobste.rs' || lower === 'www.lobste.rs';
+}
+
+function isHackerNewsHost(hostname: string): boolean {
+  return hostname.toLowerCase() === 'news.ycombinator.com';
+}
+
+function isHnrssHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'hnrss.org' || lower === 'www.hnrss.org';
+}
+
+function extractArxivCategorySlug(segment: string): string | null {
+  const decoded = safeDecodePathSegment(segment);
+  if (!decoded) return null;
+  const parts = decoded.split('+');
+  if (parts.length === 0) return null;
+  for (const part of parts) {
+    if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)?$/i.test(part)) {
+      return null;
+    }
+  }
+  return parts.join('+');
+}
+
+function extractLobstersTagSlug(segment: string): string | null {
+  const decoded = safeDecodePathSegment(segment);
+  if (!decoded) return null;
+  const parts = decoded.split(',');
+  if (parts.length === 0) return null;
+  for (const part of parts) {
+    if (!/^[a-z0-9][a-z0-9_+-]*$/i.test(part)) {
+      return null;
+    }
+  }
+  return parts.join(',');
+}
+
+function extractLobstersDomainSlug(segment: string): string | null {
+  const decoded = safeDecodePathSegment(segment);
+  if (!decoded) return null;
+  const lower = decoded.toLowerCase();
+  if (
+    !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(
+      lower,
+    )
+  ) {
+    return null;
+  }
+  return lower;
+}
+
+function extractLobstersUserSlug(segment: string): string | null {
+  const decoded = safeDecodePathSegment(segment);
+  if (!decoded || !/^[a-z0-9][a-z0-9_-]*$/i.test(decoded)) {
+    return null;
+  }
+  return decoded;
+}
+
+function extractLobstersTildeUserSlug(segment: string): string | null {
+  const decoded = safeDecodePathSegment(segment);
+  if (!decoded || !decoded.startsWith('~')) return null;
+  const user = decoded.slice(1);
+  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(user)) {
+    return null;
+  }
+  return user;
+}
+
+function extractLemmyActorSlug(segment: string): string | null {
+  const decoded = safeDecodePathSegment(segment);
+  if (!decoded) return null;
+  const parts = decoded.split('@');
+  if (parts.length > 2) return null;
+  const [localName, rawDomain] = parts;
+  if (
+    localName === '.' ||
+    localName === '..' ||
+    !/^[a-z0-9_][a-z0-9_.-]*$/i.test(localName)
+  ) {
+    return null;
+  }
+  if (rawDomain === undefined) {
+    return localName;
+  }
+  const domain = rawDomain.toLowerCase();
+  if (
+    !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(
+      domain,
+    )
+  ) {
+    return null;
+  }
+  return `${localName}@${domain}`;
 }
 
 function safeDecodePathSegment(segment: string): string | null {
@@ -513,6 +660,84 @@ export function inferStreamLabelFromFeedUrl(url: string): string | undefined {
       return 'Publication';
     }
     return undefined;
+  }
+
+  if (isArxivRssHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (
+      segments.length === 2 &&
+      extractArxivCategorySlug(segments[1]) !== null
+    ) {
+      const format = segments[0].toLowerCase();
+      if (format === 'rss') return 'RSS 2.0';
+      if (format === 'atom') return 'Atom';
+    }
+    return undefined;
+  }
+
+  if (isArxivHost(parsed.hostname)) {
+    return undefined;
+  }
+
+  if (isLobstersHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length === 1) {
+      const first = segments[0].toLowerCase();
+      if (first === 'rss') return 'Front page';
+      if (first === 'newest.rss') return 'Newest';
+    }
+    if (segments.length === 2 && segments[1].toLowerCase().endsWith('.rss')) {
+      const prefix = segments[0].toLowerCase();
+      const rawSlug = segments[1].slice(0, -4);
+      if (prefix === 't' && extractLobstersTagSlug(rawSlug) !== null) {
+        return 'Tag';
+      }
+      if (prefix === 'domains' && extractLobstersDomainSlug(rawSlug) !== null) {
+        return 'Domain';
+      }
+      if (extractLobstersTildeUserSlug(segments[0]) !== null) {
+        const leaf = segments[1].toLowerCase();
+        if (leaf === 'stories.rss') return 'User stories';
+        if (leaf === 'comments.rss') return 'User comments';
+      }
+    }
+    return undefined;
+  }
+
+  if (isHackerNewsHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length === 1 && segments[0].toLowerCase() === 'rss') {
+      return 'Front page';
+    }
+    return undefined;
+  }
+
+  if (isHnrssHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length === 1) {
+      const view = segments[0].toLowerCase();
+      if (view === 'newest') return 'Newest';
+      if (view === 'ask') return 'Ask HN';
+      if (view === 'show') return 'Show HN';
+      if (view === 'frontpage') return 'Front page';
+    }
+    return undefined;
+  }
+
+  if (!isNonLemmyHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (
+      segments.length === 3 &&
+      segments[0].toLowerCase() === 'feeds' &&
+      segments[2].toLowerCase().endsWith('.xml')
+    ) {
+      const kind = segments[1].toLowerCase();
+      const rawActor = segments[2].slice(0, -4);
+      if (extractLemmyActorSlug(rawActor) !== null) {
+        if (kind === 'c') return 'Community';
+        if (kind === 'u') return 'User';
+      }
+    }
   }
 
   if (!isNonMastodonHandleHost(parsed.hostname)) {
@@ -1445,6 +1670,244 @@ function buildSubstackSpecs(parsed: URL): SynthesizedSpec[] | null {
   ];
 }
 
+function buildArxivSpecs(parsed: URL): SynthesizedSpec[] | null {
+  if (!isArxivHost(parsed.hostname)) return null;
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length < 2 || segments.length > 3) return null;
+  if (segments[0].toLowerCase() !== 'list') return null;
+
+  if (segments.length === 3) {
+    const suffix = segments[2].toLowerCase();
+    if (suffix !== 'recent' && suffix !== 'new' && suffix !== 'current') {
+      return null;
+    }
+  }
+
+  const category = extractArxivCategorySlug(segments[1]);
+  if (!category) return null;
+
+  return [
+    {
+      url: `https://rss.arxiv.org/rss/${category}`,
+      streamLabel: 'RSS 2.0',
+      linkTitle: `arXiv ${category} — RSS 2.0`,
+      mimeType: 'application/rss+xml',
+      formatHint: 'rss',
+    },
+    {
+      url: `https://rss.arxiv.org/atom/${category}`,
+      streamLabel: 'Atom',
+      linkTitle: `arXiv ${category} — Atom`,
+      mimeType: 'application/atom+xml',
+      formatHint: 'atom',
+    },
+  ];
+}
+
+function buildLobstersUserSpecs(
+  user: string,
+  preferComments = false,
+): SynthesizedSpec[] {
+  const encodedUser = encodeURIComponent(user);
+  const storiesSpec: SynthesizedSpec = {
+    url: `https://lobste.rs/~${encodedUser}/stories.rss`,
+    streamLabel: 'User stories',
+    mimeType: 'application/rss+xml',
+    formatHint: 'rss',
+  };
+  const commentsSpec: SynthesizedSpec = {
+    url: `https://lobste.rs/~${encodedUser}/comments.rss`,
+    streamLabel: 'User comments',
+    mimeType: 'application/rss+xml',
+    formatHint: 'rss',
+  };
+  return preferComments
+    ? [commentsSpec, storiesSpec]
+    : [storiesSpec, commentsSpec];
+}
+
+function buildLobstersSpecs(parsed: URL): SynthesizedSpec[] | null {
+  if (!isLobstersHost(parsed.hostname)) return null;
+  if (/\.(?:rss|atom|xml|json)\/?$/i.test(parsed.pathname)) return null;
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length === 0) {
+    return [
+      {
+        url: 'https://lobste.rs/rss',
+        streamLabel: 'Front page',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  if (segments.length === 1) {
+    const first = segments[0].toLowerCase();
+    if (first === 'newest') {
+      return [
+        {
+          url: 'https://lobste.rs/newest.rss',
+          streamLabel: 'Newest',
+          mimeType: 'application/rss+xml',
+          formatHint: 'rss',
+        },
+      ];
+    }
+    const tildeUser = extractLobstersTildeUserSlug(segments[0]);
+    if (tildeUser) {
+      return buildLobstersUserSpecs(tildeUser);
+    }
+    return null;
+  }
+
+  if (segments.length === 2) {
+    const prefix = segments[0].toLowerCase();
+    if (prefix === 't') {
+      const tag = extractLobstersTagSlug(segments[1]);
+      if (!tag) return null;
+      return [
+        {
+          url: `https://lobste.rs/t/${tag}.rss`,
+          streamLabel: 'Tag',
+          mimeType: 'application/rss+xml',
+          formatHint: 'rss',
+        },
+      ];
+    }
+    if (prefix === 'domains') {
+      const domain = extractLobstersDomainSlug(segments[1]);
+      if (!domain) return null;
+      return [
+        {
+          url: `https://lobste.rs/domains/${domain}.rss`,
+          streamLabel: 'Domain',
+          mimeType: 'application/rss+xml',
+          formatHint: 'rss',
+        },
+      ];
+    }
+    if (prefix === 'u') {
+      const user = extractLobstersUserSlug(segments[1]);
+      if (!user) return null;
+      return buildLobstersUserSpecs(user);
+    }
+    const tildeUser = extractLobstersTildeUserSlug(segments[0]);
+    if (tildeUser) {
+      const sub = segments[1].toLowerCase();
+      if (sub === 'stories') {
+        return buildLobstersUserSpecs(tildeUser, false);
+      }
+      if (sub === 'comments') {
+        return buildLobstersUserSpecs(tildeUser, true);
+      }
+    }
+  }
+
+  return null;
+}
+
+function buildHackerNewsSpecs(parsed: URL): SynthesizedSpec[] | null {
+  if (!isHackerNewsHost(parsed.hostname)) return null;
+  if (/\.(?:rss|atom|xml|json)\/?$/i.test(parsed.pathname)) return null;
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length > 1) return null;
+
+  const view = segments[0]?.toLowerCase() ?? '';
+  if (view === 'rss') return null;
+
+  const officialSpec: SynthesizedSpec = {
+    url: 'https://news.ycombinator.com/rss',
+    streamLabel: 'Front page',
+    linkTitle: 'Hacker News — Front page',
+    mimeType: 'application/rss+xml',
+    formatHint: 'rss',
+  };
+
+  if (view === '' || view === 'news' || view === 'front') {
+    return [officialSpec];
+  }
+
+  if (view === 'newest') {
+    return [
+      officialSpec,
+      {
+        url: 'https://hnrss.org/newest',
+        streamLabel: 'Newest',
+        linkTitle: 'Hacker News (hnrss) — Newest',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  if (view === 'ask') {
+    return [
+      officialSpec,
+      {
+        url: 'https://hnrss.org/ask',
+        streamLabel: 'Ask HN',
+        linkTitle: 'Hacker News (hnrss) — Ask HN',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  if (view === 'show') {
+    return [
+      officialSpec,
+      {
+        url: 'https://hnrss.org/show',
+        streamLabel: 'Show HN',
+        linkTitle: 'Hacker News (hnrss) — Show HN',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  return null;
+}
+
+function buildLemmySpecs(parsed: URL): SynthesizedSpec[] | null {
+  if (isNonLemmyHost(parsed.hostname)) return null;
+  if (/\.(?:rss|atom|xml|json)\/?$/i.test(parsed.pathname)) return null;
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length !== 2) return null;
+
+  const prefix = segments[0].toLowerCase();
+  const actor = extractLemmyActorSlug(segments[1]);
+  if (!actor) return null;
+
+  if (prefix === 'c') {
+    return [
+      {
+        url: `${parsed.origin}/feeds/c/${actor}.xml?sort=Active`,
+        streamLabel: 'Community',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  if (prefix === 'u') {
+    return [
+      {
+        url: `${parsed.origin}/feeds/u/${actor}.xml`,
+        streamLabel: 'User',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  return null;
+}
+
 function extractApplePodcastId(parsed: URL): string | null {
   if (!isApplePodcastsHost(parsed.hostname)) return null;
   const match = /\/id(\d{1,20})(?:\/|$)/i.exec(parsed.pathname);
@@ -2214,7 +2677,103 @@ export async function tryDiscoverPlatformSource(input: {
     }
   }
 
-  // 9. Mastodon profile (/@user, /users/user) and hashtag (/tags/tag) URLs
+  // 9. arXiv category and multi-category listing URLs (/list/<category>)
+  if (isArxivHost(parsed.hostname)) {
+    const arxivSpecs = buildArxivSpecs(parsed);
+    if (arxivSpecs) {
+      const discoveredFeeds = await probeSynthesizedSpecs({
+        specs: arxivSpecs,
+        initialRequestUrl: input.url,
+        overallDeadline: input.overallDeadline,
+        requestedUseProxy: input.requestedUseProxy,
+        canFallbackToProxy: input.canFallbackToProxy,
+        effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+        authorization: input.authorization,
+        cookie: input.cookie,
+        customHeaders: input.customHeaders,
+        userAgent: input.userAgent,
+      });
+
+      if (discoveredFeeds.length > 0) {
+        const first = discoveredFeeds[0];
+        return {
+          handled: true,
+          ok: true,
+          useProxy: Boolean(first.useProxy),
+          autoEnabledProxy: Boolean(first.autoEnabledProxy),
+          discoveredFeeds,
+          primaryFetchResult: first.fetchResult,
+        };
+      }
+      return { handled: false };
+    }
+  }
+
+  // 10. Lobste.rs front page, views, tags, domains, and users
+  if (isLobstersHost(parsed.hostname)) {
+    const lobstersSpecs = buildLobstersSpecs(parsed);
+    if (lobstersSpecs) {
+      const discoveredFeeds = await probeSynthesizedSpecs({
+        specs: lobstersSpecs,
+        initialRequestUrl: input.url,
+        overallDeadline: input.overallDeadline,
+        requestedUseProxy: input.requestedUseProxy,
+        canFallbackToProxy: input.canFallbackToProxy,
+        effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+        authorization: input.authorization,
+        cookie: input.cookie,
+        customHeaders: input.customHeaders,
+        userAgent: input.userAgent,
+      });
+
+      if (discoveredFeeds.length > 0) {
+        const first = discoveredFeeds[0];
+        return {
+          handled: true,
+          ok: true,
+          useProxy: Boolean(first.useProxy),
+          autoEnabledProxy: Boolean(first.autoEnabledProxy),
+          discoveredFeeds,
+          primaryFetchResult: first.fetchResult,
+        };
+      }
+      return { handled: false };
+    }
+  }
+
+  // 11. Hacker News front page and sub-views (official RSS + hnrss.org)
+  if (isHackerNewsHost(parsed.hostname)) {
+    const hackerNewsSpecs = buildHackerNewsSpecs(parsed);
+    if (hackerNewsSpecs) {
+      const discoveredFeeds = await probeSynthesizedSpecs({
+        specs: hackerNewsSpecs,
+        initialRequestUrl: input.url,
+        overallDeadline: input.overallDeadline,
+        requestedUseProxy: input.requestedUseProxy,
+        canFallbackToProxy: input.canFallbackToProxy,
+        effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+        authorization: input.authorization,
+        cookie: input.cookie,
+        customHeaders: input.customHeaders,
+        userAgent: input.userAgent,
+      });
+
+      if (discoveredFeeds.length > 0) {
+        const first = discoveredFeeds[0];
+        return {
+          handled: true,
+          ok: true,
+          useProxy: Boolean(first.useProxy),
+          autoEnabledProxy: Boolean(first.autoEnabledProxy),
+          discoveredFeeds,
+          primaryFetchResult: first.fetchResult,
+        };
+      }
+      return { handled: false };
+    }
+  }
+
+  // 12. Mastodon profile (/@user, /users/user) and hashtag (/tags/tag) URLs
   const mastodonSpecs = buildMastodonSpecs(parsed);
   if (mastodonSpecs) {
     for (const spec of mastodonSpecs) {
@@ -2245,6 +2804,37 @@ export async function tryDiscoverPlatformSource(input: {
       }
     }
     // Fall back seamlessly to standard HTML discovery for non-Mastodon /@handle or /tags/ sites
+    return { handled: false };
+  }
+
+  // 13. Lemmy community (/c/<community>) and user (/u/<user>) URLs on any public instance
+  const lemmySpecs = buildLemmySpecs(parsed);
+  if (lemmySpecs) {
+    const discoveredFeeds = await probeSynthesizedSpecs({
+      specs: lemmySpecs,
+      initialRequestUrl: input.url,
+      overallDeadline: input.overallDeadline,
+      requestedUseProxy: input.requestedUseProxy,
+      canFallbackToProxy: input.canFallbackToProxy,
+      effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+      authorization: input.authorization,
+      cookie: input.cookie,
+      customHeaders: input.customHeaders,
+      userAgent: input.userAgent,
+    });
+
+    if (discoveredFeeds.length > 0) {
+      const first = discoveredFeeds[0];
+      return {
+        handled: true,
+        ok: true,
+        useProxy: Boolean(first.useProxy),
+        autoEnabledProxy: Boolean(first.autoEnabledProxy),
+        discoveredFeeds,
+        primaryFetchResult: first.fetchResult,
+      };
+    }
+    // Fall back seamlessly to standard HTML discovery for non-Lemmy /c/ or /u/ sites
     return { handled: false };
   }
 

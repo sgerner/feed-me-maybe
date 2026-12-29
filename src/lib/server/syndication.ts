@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
+import { validateArticleTag } from '#lib/article-tags.ts';
 import { normalizeCategory } from '#lib/category.ts';
+import { quoteSearchTokenIfNeeded } from '#lib/search-query.ts';
 import {
   normalizeSyndicationFormat,
   SYNDICATION_MIME_TYPES,
   type SyndicationFormat,
 } from '#lib/syndication.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
+import { getArticleTagsMap } from '#lib/server/article-tags.ts';
 import {
   NO_REFERRER_POLICY,
   PRIVATE_NO_STORE_CACHE_CONTROL,
@@ -25,6 +28,7 @@ import {
   parseArticleSort,
   parseSavedArticleSort,
   queryGlobalArticlePage,
+  rankingScoreExpression,
   savedOrderByClause,
 } from '#lib/server/ranking.ts';
 import {
@@ -173,6 +177,7 @@ function buildEntryTags(
   feedCategory: string | null | undefined,
   rawCategories: string | null | undefined,
   extraTags: string[] = [],
+  personalTags: string[] = [],
 ): string[] {
   const seen = new Set<string>();
   const tags: string[] = [];
@@ -185,6 +190,7 @@ function buildEntryTags(
     tags.push(clean);
   };
 
+  for (const personal of personalTags) pushTag(personal);
   for (const extra of extraTags) pushTag(extra);
   pushTag(feedCategory);
   for (const cat of parseJsonTextArray(rawCategories)) {
@@ -200,6 +206,7 @@ function toSyndicationEntry(
   options: {
     briefingPrefixText?: string;
     extraTags?: string[];
+    personalTags?: string[];
   } = {},
 ): SyndicationEntry {
   const url = safeHttpUrl(row.url, origin, row.id);
@@ -289,10 +296,34 @@ function toSyndicationEntry(
       row.feed_category,
       row.categories,
       options.extraTags,
+      options.personalTags,
     ),
     publishedAtMs,
     updatedAtMs,
   };
+}
+
+function mapRowsToSyndicationEntries(
+  rows: ArticleEnrichmentRow[],
+  origin: string,
+  db: ReturnType<typeof getDb>,
+  getOptions?: (row: ArticleEnrichmentRow) => {
+    briefingPrefixText?: string;
+    extraTags?: string[];
+  },
+): SyndicationEntry[] {
+  if (rows.length === 0) return [];
+  const personalTagsMap = getArticleTagsMap(
+    rows.map((row) => row.id),
+    db,
+  );
+  return rows.map((row) => {
+    const extra = getOptions ? getOptions(row) : {};
+    return toSyndicationEntry(row, origin, {
+      ...extra,
+      personalTags: personalTagsMap.get(row.id) ?? [],
+    });
+  });
 }
 
 function fetchArticlesByIdsPreservingOrder(
@@ -337,21 +368,24 @@ function computeLastModifiedSec(
 }
 
 export type ParsedSyndicationRoute = {
-  stream: 'saved' | 'category' | 'search' | 'briefing';
+  stream: 'saved' | 'tag' | 'category' | 'search' | 'briefing';
   format: SyndicationFormat;
   pathTarget: string | null;
 };
 
-function stripFormatSuffix(segment: string): {
+function stripFormatSuffix(
+  segment: string,
+  allowEmptyStem = false,
+): {
   stem: string;
   format: SyndicationFormat | null;
 } {
   const match = /^(.*)\.(rss|atom|json|xml)$/i.exec(segment);
-  if (!match || !match[1]) {
+  if (!match || (!allowEmptyStem && !match[1])) {
     return { stem: segment, format: null };
   }
   return {
-    stem: match[1],
+    stem: match[1] ?? '',
     format: normalizeSyndicationFormat(match[2]),
   };
 }
@@ -365,7 +399,7 @@ export function parseSyndicationRoute(
     .map((part) => part.trim())
     .filter(Boolean);
 
-  if (rawSegments.length === 0 || rawSegments.length > 2) {
+  if (rawSegments.length === 0) {
     throw new SyndicationRequestError('Unknown syndication stream', 404);
   }
 
@@ -390,7 +424,17 @@ export function parseSyndicationRoute(
     head = stripped.stem;
     extFormat = stripped.format;
   } else {
-    const strippedTarget = stripFormatSuffix(rawSegments[1]!);
+    const headPreview = head.toLowerCase();
+    if (
+      rawSegments.length > 2 &&
+      headPreview !== 'tag' &&
+      headPreview !== 'tags'
+    ) {
+      throw new SyndicationRequestError('Unknown syndication stream', 404);
+    }
+    const targetSegment =
+      rawSegments.length > 2 ? rawSegments.slice(1).join('/') : rawSegments[1]!;
+    const strippedTarget = stripFormatSuffix(targetSegment, true);
     pathTarget = strippedTarget.stem;
     extFormat = strippedTarget.format;
   }
@@ -402,6 +446,8 @@ export function parseSyndicationRoute(
       throw new SyndicationRequestError('Unknown syndication stream', 404);
     }
     stream = 'saved';
+  } else if (headLower === 'tag' || headLower === 'tags') {
+    stream = 'tag';
   } else if (headLower === 'category' || headLower === 'categories') {
     stream = 'category';
   } else if (headLower === 'search' || headLower === 'searches') {
@@ -431,6 +477,17 @@ export async function resolveSyndicationFeed(
 
   if (parsedRoute.stream === 'saved') {
     const feedId = url.searchParams.get('feedId')?.trim() || null;
+    const rawTag = url.searchParams.get('tag');
+    let tagLabel: string | null = null;
+    let tagKey: string | null = null;
+    if (rawTag !== null && rawTag.trim() !== '') {
+      const validatedTag = validateArticleTag(rawTag);
+      if (!validatedTag.ok) {
+        throw new SyndicationRequestError(validatedTag.error, 400);
+      }
+      tagLabel = validatedTag.value.tag;
+      tagKey = validatedTag.value.normalizedTag;
+    }
     const unreadOnly = url.searchParams.get('unread') === '1';
     const sort = parseSavedArticleSort(url.searchParams.get('sort'));
     const params: unknown[] = [];
@@ -438,6 +495,11 @@ export async function resolveSyndicationFeed(
     if (feedId) {
       where += ' AND a.feed_id = ?';
       params.push(feedId);
+    }
+    if (tagKey) {
+      where +=
+        ' AND EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.normalized_tag = ?)';
+      params.push(tagKey);
     }
     const rows = db
       .prepare(
@@ -455,23 +517,82 @@ export async function resolveSyndicationFeed(
       )
       .all(...params, limit) as ArticleEnrichmentRow[];
 
-    const items = rows.map((row) => toSyndicationEntry(row, origin));
+    const items = mapRowsToSyndicationEntries(rows, origin, db);
     const streamKeyParts = ['saved'];
     if (feedId) streamKeyParts.push(`feed:${feedId}`);
+    if (tagKey) streamKeyParts.push(`tag:${tagKey}`);
     if (unreadOnly) streamKeyParts.push('unread:1');
     if (sort !== 'newest') streamKeyParts.push(`sort:${sort}`);
     const homeParams = new URLSearchParams();
+    if (tagLabel) homeParams.set('tag', tagLabel);
     if (unreadOnly) homeParams.set('unread', '1');
     if (sort !== 'newest') homeParams.set('sort', sort);
     const homeQs = homeParams.toString();
+    const feedUrnParts = ['urn:feed-me-maybe:syndication:saved'];
+    if (feedId) feedUrnParts.push(feedId);
+    if (tagKey) feedUrnParts.push(`tag:${encodeURIComponent(tagKey)}`);
     return {
       streamKey: streamKeyParts.join(':'),
-      feedUrn: feedId
-        ? `urn:feed-me-maybe:syndication:saved:${feedId}`
-        : 'urn:feed-me-maybe:syndication:saved',
-      title: 'Feed Me Maybe · Saved Articles',
-      description: 'Curated saved bookmarks from Feed Me Maybe.',
+      feedUrn: feedUrnParts.join(':'),
+      title: tagLabel
+        ? `Feed Me Maybe · Saved Articles (#${tagLabel})`
+        : 'Feed Me Maybe · Saved Articles',
+      description: tagLabel
+        ? `Curated saved bookmarks tagged #${tagLabel} from Feed Me Maybe.`
+        : 'Curated saved bookmarks from Feed Me Maybe.',
       homePageUrl: homeQs ? `${origin}/saved?${homeQs}` : `${origin}/saved`,
+      selfUrl,
+      lastModifiedSec: computeLastModifiedSec(items),
+      items,
+    };
+  }
+
+  if (parsedRoute.stream === 'tag') {
+    const rawTag = url.searchParams.get('tag') ?? parsedRoute.pathTarget ?? '';
+    const validatedTag = validateArticleTag(rawTag);
+    if (!validatedTag.ok) {
+      throw new SyndicationRequestError(validatedTag.error, 400);
+    }
+    const { tag: tagLabel, normalizedTag: tagKey } = validatedTag.value;
+    const rawSort = url.searchParams.get('sort');
+    const sort = rawSort ? parseArticleSort(rawSort) : 'newest';
+    const unreadOnly = url.searchParams.get('unread') === '1';
+
+    const { whereClause, params } = buildGlobalStreamFilter({
+      unreadOnly,
+    });
+    const orderBy =
+      sort === 'ranked'
+        ? `${rankingScoreExpression('a')} DESC, ${chronologicalOrderByClause('newest', 'a')}`
+        : chronologicalOrderByClause(sort, 'a');
+
+    const rows = db
+      .prepare(
+        `SELECT a.id, a.feed_id, a.url, a.external_url, a.title, a.author,
+                a.summary, am.summary AS ai_summary, a.content, a.image_url,
+                a.categories, a.published_at, a.fetched_at, a.saved_at, a.updated_at,
+                f.title AS feed_title, f.category AS feed_category
+         FROM articles a
+         JOIN article_tags at ON at.article_id = a.id
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_ai_metadata am
+           ON am.article_id = a.id AND am.analysis_status = 'ready'
+         WHERE at.normalized_tag = ? AND f.enabled = 1 AND (${whereClause})
+         ORDER BY ${orderBy}
+         LIMIT ?`,
+      )
+      .all(tagKey, ...params, limit) as ArticleEnrichmentRow[];
+
+    const items = mapRowsToSyndicationEntries(rows, origin, db);
+    const homeParams = new URLSearchParams({
+      q: `tag:${quoteSearchTokenIfNeeded(tagLabel)}`,
+    });
+    return {
+      streamKey: `tag:${tagKey}:sort:${sort}:unread:${unreadOnly ? 1 : 0}`,
+      feedUrn: `urn:feed-me-maybe:syndication:tag:${encodeURIComponent(tagKey)}`,
+      title: `Feed Me Maybe · #${tagLabel}`,
+      description: `Articles tagged #${tagLabel} from Feed Me Maybe.`,
+      homePageUrl: `${origin}/search?${homeParams.toString()}`,
       selfUrl,
       lastModifiedSec: computeLastModifiedSec(items),
       items,
@@ -527,7 +648,7 @@ export async function resolveSyndicationFeed(
         .all(...params, limit) as ArticleEnrichmentRow[];
     }
 
-    const items = rows.map((row) => toSyndicationEntry(row, origin));
+    const items = mapRowsToSyndicationEntries(rows, origin, db);
     return {
       streamKey: `category:${category.toLowerCase()}:sort:${sort}:unread:${unreadOnly ? 1 : 0}`,
       feedUrn: `urn:feed-me-maybe:syndication:category:${encodeURIComponent(category.toLowerCase())}`,
@@ -636,7 +757,7 @@ export async function resolveSyndicationFeed(
     const rows = fetchArticlesByIdsPreservingOrder(
       searchResult.articles.map((article) => article.id),
     );
-    const items = rows.map((row) => toSyndicationEntry(row, origin));
+    const items = mapRowsToSyndicationEntries(rows, origin, db);
     const searchParamsOut = new URLSearchParams({ q: queryText });
     if (searchResult.sort) searchParamsOut.set('sort', searchResult.sort);
 
@@ -711,15 +832,15 @@ export async function resolveSyndicationFeed(
 
   const boundedIds = orderedIds.slice(0, limit);
   const rows = fetchArticlesByIdsPreservingOrder(boundedIds);
-  const items = rows.map((row) => {
+  const items = mapRowsToSyndicationEntries(rows, origin, db, (row) => {
     const meta = storyAnnotations.get(row.id);
     const prefix = meta?.reason?.trim()
       ? `${meta.section}: ${meta.reason.trim()}`
       : '';
-    return toSyndicationEntry(row, origin, {
+    return {
       briefingPrefixText: prefix,
       extraTags: meta?.section ? [meta.section] : [],
-    });
+    };
   });
 
   const headline = projected.headline?.trim() || 'Weekly Briefing';

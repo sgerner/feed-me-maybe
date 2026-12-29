@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { flushSync, mount, unmount } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AudioMiniPlayer from './AudioMiniPlayer.svelte';
 import {
@@ -625,5 +626,270 @@ describe('AudioMiniPlayer component', () => {
     const errEl = find('#audio-mini-player-error');
     expect(errEl).not.toBeNull();
     expect(errEl?.textContent).toContain('while offline');
+  });
+
+  it('controls sleep timer popover, presets, +5m extension, End of episode, Cancel, dismissal, and Up Next mutual exclusion', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-01T12:00:00Z'));
+    try {
+      render();
+      const audioEl = find<HTMLAudioElement>('#root-audio-player-element')!;
+      bindMediaProps(audioEl, 1800);
+
+      await loadAndPlayAudio({
+        articleId: 'ep-sleep',
+        articleTitle: 'Bedtime Episode',
+        feedTitle: 'Nightly Show',
+        enclosureUrl: 'https://cdn.example.com/sleep.mp3',
+        durationSeconds: 1800,
+      });
+      flushSync();
+
+      const sleepToggle = find('#audio-mini-player-sleep-toggle')!;
+      const queueToggle = find('#audio-mini-player-queue-toggle')!;
+      expect(sleepToggle).not.toBeNull();
+      expect(sleepToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(find('#audio-mini-player-sleep-badge')).toBeNull();
+
+      // Open Up Next first, then open Sleep timer: Up Next closes (mutual exclusion).
+      queueToggle.click();
+      flushSync();
+      expect(queueToggle.getAttribute('aria-expanded')).toBe('true');
+      expect(find('#audio-mini-player-queue-popover')).not.toBeNull();
+
+      sleepToggle.click();
+      flushSync();
+      expect(sleepToggle.getAttribute('aria-expanded')).toBe('true');
+      expect(find('#audio-mini-player-sleep-popover')).not.toBeNull();
+      expect(queueToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(find('#audio-mini-player-queue-popover')).toBeNull();
+
+      // Opening Up Next closes Sleep timer.
+      queueToggle.click();
+      flushSync();
+      expect(queueToggle.getAttribute('aria-expanded')).toBe('true');
+      expect(sleepToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(find('#audio-mini-player-sleep-popover')).toBeNull();
+
+      // Reopen Sleep timer and verify presets (15m, 30m, 45m, 60m, End of episode) and no actions when off.
+      sleepToggle.click();
+      flushSync();
+      expect(
+        find('[data-sleep-preset="900"]')?.getAttribute('aria-label'),
+      ).toBe('15 minutes');
+      expect(
+        find('[data-sleep-preset="1800"]')?.getAttribute('aria-label'),
+      ).toBe('30 minutes');
+      expect(
+        find('[data-sleep-preset="2700"]')?.getAttribute('aria-label'),
+      ).toBe('45 minutes');
+      expect(
+        find('[data-sleep-preset="3600"]')?.getAttribute('aria-label'),
+      ).toBe('60 minutes');
+      expect(find('#audio-mini-player-sleep-end-of-episode')).not.toBeNull();
+      expect(find('#audio-mini-player-sleep-extend')).toBeNull();
+      expect(find('#audio-mini-player-sleep-cancel')).toBeNull();
+
+      // Select 30m preset: arms timer, closes popover, restores focus, shows 30:00 badge with aria-hidden.
+      find('[data-sleep-preset="1800"]')!.click();
+      flushSync();
+      expect(find('#audio-mini-player-sleep-popover')).toBeNull();
+      expect(env.document.activeElement).toBe(sleepToggle);
+      const sleepBadge = find('#audio-mini-player-sleep-badge');
+      expect(sleepBadge?.textContent?.trim()).toBe('30:00');
+      expect(sleepBadge?.getAttribute('aria-hidden')).toBe('true');
+      expect(getAudioPlayerState().sleepTimerMode).toBe('duration');
+
+      // Reopen and click +5m: extends to 35:00 immediately.
+      sleepToggle.click();
+      flushSync();
+      const extendBtn = find('#audio-mini-player-sleep-extend')!;
+      expect(extendBtn).not.toBeNull();
+      expect(find('#audio-mini-player-sleep-cancel')).not.toBeNull();
+      extendBtn.click();
+      flushSync();
+      expect(find('#audio-mini-player-sleep-badge')?.textContent?.trim()).toBe(
+        '35:00',
+      );
+
+      // Select 60m preset and +5m to verify >= 1h countdown formatting (1:00:00 / 1:05:00).
+      find('[data-sleep-preset="3600"]')!.click();
+      flushSync();
+      expect(env.document.activeElement).toBe(sleepToggle);
+      expect(find('#audio-mini-player-sleep-badge')?.textContent?.trim()).toBe(
+        '1:00:00',
+      );
+      sleepToggle.click();
+      flushSync();
+      find('#audio-mini-player-sleep-extend')!.click();
+      flushSync();
+      expect(find('#audio-mini-player-sleep-badge')?.textContent?.trim()).toBe(
+        '1:05:00',
+      );
+
+      // Escape respects defaultPrevented and open modal, then closes popover and returns focus.
+      pressEscape(true);
+      expect(sleepToggle.getAttribute('aria-expanded')).toBe('true');
+
+      const modal = env.document.createElement('div');
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      env.document.body.append(modal);
+      expect(pressEscape().defaultPrevented).toBe(false);
+      expect(sleepToggle.getAttribute('aria-expanded')).toBe('true');
+      modal.remove();
+
+      expect(pressEscape().defaultPrevented).toBe(true);
+      expect(env.document.activeElement).toBe(sleepToggle);
+      expect(sleepToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(find('#audio-mini-player-sleep-popover')).toBeNull();
+
+      // Outside pointerdown closes popover.
+      sleepToggle.click();
+      flushSync();
+      expect(find('#audio-mini-player-sleep-popover')).not.toBeNull();
+      env.document.body.dispatchEvent(
+        new env.window.Event('pointerdown', { bubbles: true }),
+      );
+      flushSync();
+      expect(find('#audio-mini-player-sleep-popover')).toBeNull();
+
+      // Select End of episode: displays End badge, restores focus, and shows Cancel without +5m.
+      sleepToggle.click();
+      flushSync();
+      find('#audio-mini-player-sleep-end-of-episode')!.click();
+      flushSync();
+      expect(env.document.activeElement).toBe(sleepToggle);
+      expect(find('#audio-mini-player-sleep-badge')?.textContent?.trim()).toBe(
+        'End',
+      );
+      expect(getAudioPlayerState().sleepTimerMode).toBe('end_of_episode');
+
+      sleepToggle.click();
+      flushSync();
+      expect(find('#audio-mini-player-sleep-extend')).toBeNull();
+      const cancelBtn = find('#audio-mini-player-sleep-cancel')!;
+      expect(cancelBtn).not.toBeNull();
+      cancelBtn.click();
+      flushSync();
+      expect(env.document.activeElement).toBe(sleepToggle);
+      expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+      expect(find('#audio-mini-player-sleep-badge')).toBeNull();
+      expect(find('#audio-mini-player-sleep-popover')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears an active duration sleep timer on unmount without leaking intervals', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-01T12:00:00Z'));
+    try {
+      render();
+      const audioEl = find<HTMLAudioElement>('#root-audio-player-element')!;
+      const media = bindMediaProps(audioEl, 1800);
+
+      await loadAndPlayAudio({
+        articleId: 'ep-unmount',
+        articleTitle: 'Unmount Episode',
+        feedTitle: 'Nightly Show',
+        enclosureUrl: 'https://cdn.example.com/unmount.mp3',
+        durationSeconds: 1800,
+      });
+      flushSync();
+
+      find('#audio-mini-player-sleep-toggle')!.click();
+      flushSync();
+      find('[data-sleep-preset="900"]')!.click();
+      flushSync();
+      expect(getAudioPlayerState().sleepTimerMode).toBe('duration');
+
+      await unmount(mounted!);
+      mounted = null;
+
+      expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+      expect(getAudioPlayerState().sleepTimerEndsAtMs).toBeNull();
+
+      media.pauseMock.mockClear();
+      vi.advanceTimersByTime(1000_000);
+      expect(media.pauseMock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('closes open sleep timer and Up Next popovers when inert becomes true', async () => {
+    const reactiveProps = new SvelteMap<string, boolean>([['inert', false]]);
+    mounted = mount(AudioMiniPlayer, {
+      target: env.container,
+      props: {
+        get inert() {
+          return reactiveProps.get('inert') ?? false;
+        },
+        offline: false,
+      },
+    });
+    flushSync();
+
+    const audioEl = find<HTMLAudioElement>('#root-audio-player-element')!;
+    bindMediaProps(audioEl, 1800);
+
+    await loadAndPlayAudio({
+      articleId: 'ep-inert',
+      articleTitle: 'Inert Episode',
+      feedTitle: 'Daily Dispatch',
+      enclosureUrl: 'https://cdn.example.com/inert.mp3',
+      durationSeconds: 1800,
+    });
+    flushSync();
+
+    find('#audio-mini-player-sleep-toggle')!.click();
+    flushSync();
+    expect(find('#audio-mini-player-sleep-popover')).not.toBeNull();
+
+    reactiveProps.set('inert', true);
+    flushSync();
+    expect(find('#audio-mini-player-sleep-popover')).toBeNull();
+
+    reactiveProps.set('inert', false);
+    flushSync();
+    find('#audio-mini-player-queue-toggle')!.click();
+    flushSync();
+    expect(find('#audio-mini-player-queue-popover')).not.toBeNull();
+
+    reactiveProps.set('inert', true);
+    flushSync();
+    expect(find('#audio-mini-player-queue-popover')).toBeNull();
+  });
+
+  it('defines responsive anchoring and cascade-safe 44px coarse-pointer CSS rules for sleep timer popover', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+
+    expect(css).toMatch(
+      /\.audio-mini-player-sleep-wrap\s*\{[^}]*position:\s*static;/,
+    );
+    expect(css).toMatch(
+      /\.audio-mini-player-sleep-popover\s*\{[^}]*left:\s*0\.75rem;[^}]*right:\s*0\.75rem;[^}]*width:\s*auto;[^}]*max-width:\s*18rem;[^}]*margin-inline-start:\s*auto;/,
+    );
+    expect(css).toMatch(
+      /@media\s*\(min-width:\s*768px\)\s*\{[\s\S]*?\.audio-mini-player-sleep-wrap\s*\{[^}]*position:\s*relative;[\s\S]*?\.audio-mini-player-sleep-popover\s*\{[^}]*left:\s*auto;[^}]*right:\s*0;[^}]*width:\s*min\(16rem,\s*calc\(100vw - 1\.5rem\)\);/,
+    );
+
+    const basePresetIdx = css.indexOf('.audio-mini-player-sleep-preset {');
+    const baseActionIdx = css.indexOf('.audio-mini-player-sleep-action {');
+    const sleepCoarseIdx = css.indexOf(
+      '@media (pointer: coarse) {\n  .audio-mini-player-sleep-preset,\n  .audio-mini-player-sleep-action {',
+    );
+    expect(basePresetIdx).toBeGreaterThan(-1);
+    expect(baseActionIdx).toBeGreaterThan(-1);
+    expect(sleepCoarseIdx).toBeGreaterThan(basePresetIdx);
+    expect(sleepCoarseIdx).toBeGreaterThan(baseActionIdx);
+
+    const sleepCoarseMatch = css
+      .slice(sleepCoarseIdx)
+      .match(/@media\s*\(pointer:\s*coarse\)\s*\{([\s\S]*?)\n\}/);
+    expect(sleepCoarseMatch).not.toBeNull();
+    expect(sleepCoarseMatch![1]).toContain('min-width: 2.75rem;');
+    expect(sleepCoarseMatch![1]).toContain('min-height: 2.75rem;');
   });
 });

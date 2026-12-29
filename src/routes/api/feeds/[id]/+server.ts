@@ -8,6 +8,7 @@ import {
 } from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
+import { isArticleSort } from '#lib/constants/article-sort.ts';
 import { isDedupStrategy } from '#lib/constants/dedup-strategies.ts';
 import {
   cancelActiveFetchLogsForFeeds,
@@ -38,6 +39,7 @@ import {
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { parseCssSelectorFields } from '#lib/server/archive.ts';
+import { parseUrlRewriteRuleField } from '#lib/server/feed/url-rewrite.ts';
 import {
   normalizeFeedFilterRulesText,
   parseFeedFilterRulesFields,
@@ -128,7 +130,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, hide_globally, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules, auth_username, auth_password, cookie_header, custom_headers, user_agent, dedup_strategy, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, hide_globally, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, url_rewrite_rules, block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules, auth_username, auth_password, cookie_header, custom_headers, user_agent, dedup_strategy, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -150,6 +152,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         user_agent: string | null;
         dedup_strategy: string | null;
         remove_selector: string | null;
+        url_rewrite_rules: string | null;
         block_rules: string | null;
         keep_rules: string | null;
         mark_read_rules: string | null;
@@ -180,6 +183,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let nextFetchFullText = Boolean(existing.fetch_full_text);
   const existingCssSelector = (existing.css_selector ?? '').trim();
   const existingRemoveSelector = (existing.remove_selector ?? '').trim();
+  const existingUrlRewriteRules = (existing.url_rewrite_rules ?? '').trim();
   const existingBlockRules = normalizeFeedFilterRulesText(existing.block_rules);
   const existingKeepRules = normalizeFeedFilterRulesText(existing.keep_rules);
   const existingMarkReadRules = normalizeFeedFilterRulesText(
@@ -199,6 +203,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let fullTextDisabledNow = false;
   let cssSelectorChanged = false;
   let removeSelectorChanged = false;
+  let urlRewriteRulesChanged = false;
   let reloadArticles = false;
   let reEnabled = false;
   let resumedSuspended = false;
@@ -345,6 +350,25 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     removeSelectorChanged = nextRemoveSelector !== existingRemoveSelector;
     updates.push('remove_selector = ?');
     values.push(nextRemoveSelector);
+  }
+
+  const parsedUrlRewriteRules = parseUrlRewriteRuleField(body, {
+    urlRewriteRules: existingUrlRewriteRules,
+  });
+  if (!parsedUrlRewriteRules.valid) {
+    return Response.json(
+      {
+        error: parsedUrlRewriteRules.error,
+        field: parsedUrlRewriteRules.field,
+      },
+      { status: 400 },
+    );
+  }
+  if (parsedUrlRewriteRules.urlRewriteRulesProvided) {
+    const nextUrlRewriteRules = parsedUrlRewriteRules.urlRewriteRules;
+    urlRewriteRulesChanged = nextUrlRewriteRules !== existingUrlRewriteRules;
+    updates.push('url_rewrite_rules = ?');
+    values.push(nextUrlRewriteRules);
   }
 
   const isWebScrapeFeed = existing.source_type === 'web_scrape';
@@ -797,6 +821,21 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     updates.push('open_mode = ?');
     values.push(body.open_mode);
+  }
+
+  if (body.default_sort !== undefined) {
+    if (body.default_sort === null || body.default_sort === '') {
+      updates.push('default_sort = ?');
+      values.push(null);
+    } else if (!isArticleSort(body.default_sort)) {
+      return Response.json(
+        { error: 'Invalid default sort', field: 'default_sort' },
+        { status: 400 },
+      );
+    } else {
+      updates.push('default_sort = ?');
+      values.push(body.default_sort);
+    }
   }
 
   if (body.dedup_strategy !== undefined) {
@@ -1590,7 +1629,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     !disabledNow &&
     !fullTextDisabledNow &&
     (reloadArticles ||
-      (removeSelectorChanged && nextFetchFullText) ||
+      ((removeSelectorChanged || urlRewriteRulesChanged) &&
+        nextFetchFullText) ||
       selectorBackfillWhenSummaryOnly);
   updates.push('updated_at = ?');
   values.push(now);
@@ -1632,6 +1672,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           !fullTextDisabledNow &&
           (cssSelectorChanged ||
             removeSelectorChanged ||
+            urlRewriteRulesChanged ||
             useProxyChanged ||
             authOrHeadersChanged ||
             recoveredUnreadableSuspension)
@@ -1641,6 +1682,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             {
               cssSelector: existing.css_selector,
               removeSelector: existing.remove_selector,
+              urlRewriteRules: existing.url_rewrite_rules,
               useProxy: existing.use_proxy,
               authUsername: existing.auth_username,
               authPassword: existing.auth_password,
@@ -1749,6 +1791,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             nextFetchFullText &&
             (fullTextEnabledNow ||
               cssSelectorChanged ||
+              urlRewriteRulesChanged ||
               useProxyChanged ||
               authOrHeadersChanged ||
               recoveredUnreadableSuspension ||
@@ -1759,6 +1802,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               clearTombstones: Boolean(
                 fullTextEnabledNow ||
                 cssSelectorChanged ||
+                urlRewriteRulesChanged ||
                 useProxyChanged ||
                 authOrHeadersChanged ||
                 recoveredUnreadableSuspension ||
@@ -1865,7 +1909,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       fullTextEnabledNow ||
       fullTextDisabledNow ||
       ((nextFetchFullText || Boolean(nextCssSelector)) && cssSelectorChanged) ||
-      (nextFetchFullText && removeSelectorChanged) ||
+      (nextFetchFullText &&
+        (removeSelectorChanged || urlRewriteRulesChanged)) ||
       shouldForceOverwriteBackfill ||
       queuedCrawls > 0) &&
     nextEnabled

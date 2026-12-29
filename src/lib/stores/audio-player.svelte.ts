@@ -29,6 +29,11 @@ export interface AudioTrack {
   durationSeconds: number | null;
 }
 
+export type AudioSleepTimerMode = 'off' | 'duration' | 'end_of_episode';
+
+export type AudioSleepTimerConfig =
+  { mode: 'duration'; durationSeconds: number } | { mode: 'end_of_episode' };
+
 export interface AudioPlayerState {
   track: AudioTrack | null;
   queue: AudioTrack[];
@@ -39,10 +44,14 @@ export interface AudioPlayerState {
   metadataReady: boolean;
   error: string | null;
   resumeVersion: number;
+  sleepTimerMode: AudioSleepTimerMode;
+  sleepTimerEndsAtMs: number | null;
+  sleepTimerRemainingSeconds: number | null;
 }
 
 const DEFAULT_SKIP_BACK_SECONDS = 15;
 const DEFAULT_SKIP_FORWARD_SECONDS = 30;
+const SLEEP_TIMER_TICK_INTERVAL_MS = 1000;
 
 const state = $state<AudioPlayerState>({
   track: null,
@@ -54,6 +63,9 @@ const state = $state<AudioPlayerState>({
   metadataReady: false,
   error: null,
   resumeVersion: 0,
+  sleepTimerMode: 'off',
+  sleepTimerEndsAtMs: null,
+  sleepTimerRemainingSeconds: null,
 });
 
 let audioEl: HTMLAudioElement | null = null;
@@ -62,6 +74,7 @@ let assignedAudioResolvedSrc: string | null = null;
 let resumeRestoredTrackKey: string | null = null;
 let pendingStartTimeSeconds: number | null = null;
 let lastResumeSavedAt = 0;
+let sleepTimerInterval: ReturnType<typeof setInterval> | null = null;
 let storageOverride: Storage | null | undefined = undefined;
 let mediaSessionOverride: MediaSession | null | undefined = undefined;
 let offlineOverride: boolean | undefined = undefined;
@@ -276,6 +289,7 @@ if (
   });
   // Dispatched on logout; queued podcast URLs can contain private tokens.
   window.addEventListener('feed-me-maybe:private-data-cleared', () => {
+    clearAudioSleepTimer();
     state.queue = [];
     if (state.track) {
       syncAudioMediaSession();
@@ -593,6 +607,114 @@ export function setAudioPlaybackRate(rate: EnclosurePlaybackRate): void {
   updateMediaSessionPositionState();
 }
 
+function clearSleepTimerInterval(): void {
+  if (sleepTimerInterval !== null) {
+    clearInterval(sleepTimerInterval);
+    sleepTimerInterval = null;
+  }
+}
+
+function computeSleepTimerRemainingSeconds(
+  endsAtMs: number,
+  now = Date.now(),
+): number {
+  return Math.max(0, Math.ceil((endsAtMs - now) / 1000));
+}
+
+function tickSleepTimer(): void {
+  if (
+    state.sleepTimerMode !== 'duration' ||
+    state.sleepTimerEndsAtMs === null
+  ) {
+    clearSleepTimerInterval();
+    return;
+  }
+  const now = Date.now();
+  if (now >= state.sleepTimerEndsAtMs) {
+    clearAudioSleepTimer();
+    pauseAudio();
+    return;
+  }
+  state.sleepTimerRemainingSeconds = computeSleepTimerRemainingSeconds(
+    state.sleepTimerEndsAtMs,
+    now,
+  );
+}
+
+export function syncAudioSleepTimer(): void {
+  if (state.sleepTimerMode !== 'duration') return;
+  tickSleepTimer();
+}
+
+export function clearAudioSleepTimer(): void {
+  clearSleepTimerInterval();
+  state.sleepTimerMode = 'off';
+  state.sleepTimerEndsAtMs = null;
+  state.sleepTimerRemainingSeconds = null;
+}
+
+export function setAudioSleepTimer(config: AudioSleepTimerConfig): void {
+  if (config.mode === 'end_of_episode') {
+    clearSleepTimerInterval();
+    state.sleepTimerMode = 'end_of_episode';
+    state.sleepTimerEndsAtMs = null;
+    state.sleepTimerRemainingSeconds = null;
+    return;
+  }
+
+  if (!Number.isFinite(config.durationSeconds)) {
+    return;
+  }
+  const roundedSeconds = Math.round(config.durationSeconds);
+  if (roundedSeconds <= 0) {
+    return;
+  }
+
+  clearSleepTimerInterval();
+  const now = Date.now();
+  const endsAtMs = now + roundedSeconds * 1000;
+  state.sleepTimerMode = 'duration';
+  state.sleepTimerEndsAtMs = endsAtMs;
+  state.sleepTimerRemainingSeconds = computeSleepTimerRemainingSeconds(
+    endsAtMs,
+    now,
+  );
+  sleepTimerInterval = setInterval(
+    tickSleepTimer,
+    SLEEP_TIMER_TICK_INTERVAL_MS,
+  );
+}
+
+export function extendAudioSleepTimer(extraSeconds: number): void {
+  if (
+    state.sleepTimerMode !== 'duration' ||
+    state.sleepTimerEndsAtMs === null
+  ) {
+    return;
+  }
+  if (!Number.isFinite(extraSeconds)) {
+    return;
+  }
+  const roundedSeconds = Math.round(extraSeconds);
+  if (roundedSeconds <= 0) {
+    return;
+  }
+  const now = Date.now();
+  const baseMs = Math.max(now, state.sleepTimerEndsAtMs);
+  const nextEndsAtMs = baseMs + roundedSeconds * 1000;
+  state.sleepTimerEndsAtMs = nextEndsAtMs;
+  state.sleepTimerRemainingSeconds = computeSleepTimerRemainingSeconds(
+    nextEndsAtMs,
+    now,
+  );
+  if (sleepTimerInterval === null) {
+    sleepTimerInterval = setInterval(
+      tickSleepTimer,
+      SLEEP_TIMER_TICK_INTERVAL_MS,
+    );
+  }
+}
+
 function normalizeQueuedTrack(track: AudioTrack): AudioTrack | null {
   if (!getTrackKey(track)) return null;
   return {
@@ -702,6 +824,7 @@ export function stopAndDismissAudio(): void {
   if (state.track) {
     persistResumePosition(true);
   }
+  clearAudioSleepTimer();
   clearAudioElement();
   state.track = null;
   state.isPlaying = false;
@@ -831,6 +954,11 @@ export function handleAudioEndedEvent(): void {
   clearEnclosureResumePosition(track.articleId, storageOverride);
   state.resumeVersion += 1;
   lastResumeSavedAt = Date.now();
+  if (state.sleepTimerMode === 'end_of_episode') {
+    clearAudioSleepTimer();
+    syncAudioMediaSession();
+    return;
+  }
   if (state.queue.length > 0) {
     void playNextQueuedAudio();
     return;

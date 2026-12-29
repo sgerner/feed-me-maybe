@@ -30,6 +30,7 @@ import {
   hasStoredFullArticleText,
   readReaderVisibleAiSummary,
   readSchemaTolerantFeedPublisherAuth,
+  resolveArticlePublisherTargetUrl,
   shouldExtractArticleFullText,
   updateArticleArchiveSnapshot,
 } from '#lib/server/feed/article-crawl.ts';
@@ -457,6 +458,10 @@ async function resolveAppModeCrawl(
       typeof article.feed_remove_selector === 'string'
         ? article.feed_remove_selector
         : '',
+    urlRewriteRules:
+      typeof article.feed_url_rewrite_rules === 'string'
+        ? article.feed_url_rewrite_rules
+        : '',
     useProxy: Boolean(article.feed_use_proxy),
     authUsername:
       typeof article.feed_auth_username === 'string'
@@ -627,7 +632,8 @@ async function resolveAppModeCrawl(
       !article.saved &&
       (article.feed_fetch_full_text ||
         settings.cssSelector ||
-        settings.removeSelector),
+        settings.removeSelector ||
+        settings.urlRewriteRules),
     );
     if (needsSettledSettingsReextract) {
       forceOverwriteReextract = true;
@@ -868,6 +874,7 @@ export const load: PageServerLoad = async ({
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
            f.remove_selector as feed_remove_selector,
+           f.url_rewrite_rules as feed_url_rewrite_rules,
            f.auth_username as feed_auth_username,
            f.auth_password as feed_auth_password,
            f.cookie_header as feed_cookie_header,
@@ -1026,112 +1033,128 @@ export const load: PageServerLoad = async ({
       hasStoredArchive || Boolean(verifiedLegacyArchive);
 
     if (!shouldSkipArchiveFetch) {
-      const targetUrl =
-        String(article.external_url || '').trim() || String(article.url || '');
-      const feedSecrets = inspectStoredFeedSecrets({
-        auth_password:
-          typeof article.feed_auth_password === 'string'
-            ? article.feed_auth_password
+      const resolvedTarget = resolveArticlePublisherTargetUrl({
+        url: String(article.url || ''),
+        external_url:
+          typeof article.external_url === 'string'
+            ? article.external_url
             : null,
-        cookie_header:
-          typeof article.feed_cookie_header === 'string'
-            ? article.feed_cookie_header
-            : null,
-        custom_headers:
-          typeof article.feed_custom_headers === 'string'
-            ? article.feed_custom_headers
+        feed_url_rewrite_rules:
+          typeof article.feed_url_rewrite_rules === 'string'
+            ? article.feed_url_rewrite_rules
             : null,
       });
-      const auth =
-        !feedSecrets.hasUnreadableSecret && article.feed_id
-          ? readSchemaTolerantFeedPublisherAuth(
-              db,
-              String(article.feed_id),
-              targetUrl,
-            )
-          : undefined;
-
-      if (feedSecrets.hasUnreadableSecret || auth?.unreadableError) {
+      if (!resolvedTarget.ok) {
         archiveFailed = true;
       } else {
-        const cssSelector =
-          typeof article.feed_css_selector === 'string'
-            ? article.feed_css_selector.trim() || undefined
-            : undefined;
-        const removeSelector =
-          typeof article.feed_remove_selector === 'string'
-            ? article.feed_remove_selector.trim() || undefined
-            : undefined;
-        const proxySuspendedWithCredentials = Boolean(
-          auth?.hasSensitiveHeaders &&
-          !auth.options?.authorization &&
-          !auth.options?.cookie,
-        );
-        const proxyBaseUrl =
-          article.feed_use_proxy && !proxySuspendedWithCredentials
-            ? getConfiguredProxyBaseUrl()
-            : undefined;
-        const requestOptions = auth?.options
-          ? {
-              ...auth.options,
-              ...(removeSelector ? { removeSelector } : {}),
-            }
-          : removeSelector
-            ? { removeSelector }
+        const targetUrl = resolvedTarget.url;
+        const feedSecrets = inspectStoredFeedSecrets({
+          auth_password:
+            typeof article.feed_auth_password === 'string'
+              ? article.feed_auth_password
+              : null,
+          cookie_header:
+            typeof article.feed_cookie_header === 'string'
+              ? article.feed_cookie_header
+              : null,
+          custom_headers:
+            typeof article.feed_custom_headers === 'string'
+              ? article.feed_custom_headers
+              : null,
+        });
+        const auth =
+          !feedSecrets.hasUnreadableSecret && article.feed_id
+            ? readSchemaTolerantFeedPublisherAuth(
+                db,
+                String(article.feed_id),
+                targetUrl,
+              )
             : undefined;
 
-        const archived = requestOptions
-          ? await fetchArchivedArticle(
-              targetUrl,
-              String(article.title || 'Archived Article'),
-              proxyBaseUrl,
-              cssSelector,
-              requestOptions,
-            )
-          : cssSelector
+        if (feedSecrets.hasUnreadableSecret || auth?.unreadableError) {
+          archiveFailed = true;
+        } else {
+          const cssSelector =
+            typeof article.feed_css_selector === 'string'
+              ? article.feed_css_selector.trim() || undefined
+              : undefined;
+          const removeSelector =
+            typeof article.feed_remove_selector === 'string'
+              ? article.feed_remove_selector.trim() || undefined
+              : undefined;
+          const proxySuspendedWithCredentials = Boolean(
+            auth?.hasSensitiveHeaders &&
+            !auth.options?.authorization &&
+            !auth.options?.cookie,
+          );
+          const proxyBaseUrl =
+            article.feed_use_proxy && !proxySuspendedWithCredentials
+              ? getConfiguredProxyBaseUrl()
+              : undefined;
+          const requestOptions = auth?.options
+            ? {
+                ...auth.options,
+                ...(removeSelector ? { removeSelector } : {}),
+              }
+            : removeSelector
+              ? { removeSelector }
+              : undefined;
+
+          const archived = requestOptions
             ? await fetchArchivedArticle(
                 targetUrl,
                 String(article.title || 'Archived Article'),
                 proxyBaseUrl,
                 cssSelector,
+                requestOptions,
               )
-            : await fetchArchivedArticle(
-                targetUrl,
-                String(article.title || 'Archived Article'),
-                proxyBaseUrl,
-              );
+            : cssSelector
+              ? await fetchArchivedArticle(
+                  targetUrl,
+                  String(article.title || 'Archived Article'),
+                  proxyBaseUrl,
+                  cssSelector,
+                )
+              : await fetchArchivedArticle(
+                  targetUrl,
+                  String(article.title || 'Archived Article'),
+                  proxyBaseUrl,
+                );
 
-        if (
-          archived &&
-          archived.content &&
-          !isGarbageContent(archived.content)
-        ) {
-          const sanitizedArchivedContent = sanitizeHtml(
-            archived.content,
-            archived.archiveUrl || targetUrl,
-            targetUrl,
-          );
-          if (hasNonEmptyArticleBody(sanitizedArchivedContent)) {
-            const nextArchiveTitle =
-              archived.title?.trim() || String(article.title || '');
-            const nextArchiveUrl = archived.archiveUrl?.trim() || '';
-            const savedArchive = updateArticleArchiveSnapshot(
-              params.id,
-              {
-                content: sanitizedArchivedContent,
-                title: nextArchiveTitle,
-                archiveUrl: nextArchiveUrl,
-                imageUrl: archived.imageUrl,
-              },
-              db,
+          if (
+            archived &&
+            archived.content &&
+            !isGarbageContent(archived.content)
+          ) {
+            const sanitizedArchivedContent = sanitizeHtml(
+              archived.content,
+              archived.archiveUrl || targetUrl,
+              targetUrl,
             );
-            if (savedArchive) {
-              article.archive_content = sanitizedArchivedContent;
-              article.archive_title = nextArchiveTitle;
-              article.archive_url = nextArchiveUrl;
-              article.has_archive_content = true;
-              if (!article.image_url && archived.imageUrl) {
-                article.image_url = archived.imageUrl;
+            if (hasNonEmptyArticleBody(sanitizedArchivedContent)) {
+              const nextArchiveTitle =
+                archived.title?.trim() || String(article.title || '');
+              const nextArchiveUrl = archived.archiveUrl?.trim() || '';
+              const savedArchive = updateArticleArchiveSnapshot(
+                params.id,
+                {
+                  content: sanitizedArchivedContent,
+                  title: nextArchiveTitle,
+                  archiveUrl: nextArchiveUrl,
+                  imageUrl: archived.imageUrl,
+                },
+                db,
+              );
+              if (savedArchive) {
+                article.archive_content = sanitizedArchivedContent;
+                article.archive_title = nextArchiveTitle;
+                article.archive_url = nextArchiveUrl;
+                article.has_archive_content = true;
+                if (!article.image_url && archived.imageUrl) {
+                  article.image_url = archived.imageUrl;
+                }
+              } else {
+                archiveFailed = true;
               }
             } else {
               archiveFailed = true;
@@ -1139,8 +1162,6 @@ export const load: PageServerLoad = async ({
           } else {
             archiveFailed = true;
           }
-        } else {
-          archiveFailed = true;
         }
       }
     }

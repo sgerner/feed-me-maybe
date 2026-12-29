@@ -5950,6 +5950,7 @@ describe('feed settings, refresh, and batch APIs', () => {
           feedId: 'feed-rm-30',
           cssSelector: '',
           removeSelector: '.sponsor-banner',
+          urlRewriteRules: '',
           useProxy: false,
           forceOverwrite: true,
         });
@@ -5965,6 +5966,7 @@ describe('feed settings, refresh, and batch APIs', () => {
         feedId: 'feed-rm-30',
         cssSelector: '',
         removeSelector: '',
+        urlRewriteRules: '',
         useProxy: false,
       });
 
@@ -7410,5 +7412,262 @@ describe('feed settings, refresh, and batch APIs', () => {
       { article_id: 'art-api-processing', analysis_status: 'pending' },
       { article_id: 'art-api-saved', analysis_status: 'pending' },
     ]);
+  });
+
+  it('applies draft or stored url_rewrite_rules in POST /api/feeds/[id]/preview-selector and blocks unsafe targets', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: previewPost } =
+      await import('./[id]/preview-selector/+server');
+    const db = getDb();
+    const now = Date.now();
+    const storedRule =
+      'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"https://text.npr.org/$1")';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, url_rewrite_rules, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 1, ?, ?, ?)`,
+    ).run(
+      'feed-preview-rewrite',
+      'https://www.npr.org/rss/rss.php',
+      'NPR Preview',
+      storedRule,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+    ).run(
+      'art-preview-rewrite',
+      'feed-preview-rewrite',
+      'g-pr-1',
+      'https://www.npr.org/2026/12/28/story',
+      'NPR Story',
+      'Summary',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const previewSpy = vi
+      .spyOn(archiveMod, 'previewPublisherArticle')
+      .mockResolvedValue({
+        title: 'NPR Story',
+        content: '<p>Full text preview</p>',
+        plainTextLength: 17,
+        selectorMatches: 0,
+        removedMatches: 0,
+        matchCounts: { selector: 0, removed: 0 },
+        mode: 'readability',
+        usedFallback: false,
+        finalUrl: 'https://text.npr.org/2026/12/28/story',
+      });
+
+    try {
+      // 1. Uses stored url_rewrite_rules when omitted from request
+      const storedRes = await previewPost(
+        requestEvent(
+          'POST',
+          { article_id: 'art-preview-rewrite' },
+          { id: 'feed-preview-rewrite' },
+        ),
+      );
+      expect(storedRes.status).toBe(200);
+      expect(previewSpy).toHaveBeenCalledWith(
+        'https://text.npr.org/2026/12/28/story',
+        expect.any(Object),
+      );
+
+      // 2. Uses draft url_rewrite_rules when provided
+      previewSpy.mockClear();
+      const draftRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-preview-rewrite',
+            url_rewrite_rules: 'rewrite("(.+)"|"$1?seite=all")',
+          },
+          { id: 'feed-preview-rewrite' },
+        ),
+      );
+      expect(draftRes.status).toBe(200);
+      expect(previewSpy).toHaveBeenCalledWith(
+        'https://www.npr.org/2026/12/28/story?seite=all',
+        expect.any(Object),
+      );
+
+      // 3. Rejects invalid draft url_rewrite_rules with 400
+      previewSpy.mockClear();
+      const invalidRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-preview-rewrite',
+            url_rewrite_rules: 'invalid-rule',
+          },
+          { id: 'feed-preview-rewrite' },
+        ),
+      );
+      expect(invalidRes.status).toBe(400);
+      const invalidBody = (await invalidRes.json()) as { field?: string };
+      expect(invalidBody.field).toBe('url_rewrite_rules');
+      expect(previewSpy).not.toHaveBeenCalled();
+
+      // 4. Rejects SSRF private-network rewritten target with 422
+      const ssrfRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-preview-rewrite',
+            url_rewrite_rules:
+              'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"http://127.0.0.1/$1")',
+          },
+          { id: 'feed-preview-rewrite' },
+        ),
+      );
+      expect(ssrfRes.status).toBe(422);
+      expect(previewSpy).not.toHaveBeenCalled();
+    } finally {
+      previewSpy.mockRestore();
+    }
+  });
+
+  it('stamps prior crawl jobs, re-crawls previously crawled articles, and resets retry backoff when url_rewrite_rules changes', async () => {
+    const { PATCH } = await import('./[id]/+server');
+    const db = testDb.db;
+    const now = Date.now();
+    const oldRule = '';
+    const newRule =
+      'rewrite("^https://www\\\\.npr\\\\.org/(.+)$"|"https://text.npr.org/$1")';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, url_rewrite_rules, created_at, updated_at)
+       VALUES ('feed-rw-crawl', 'https://www.npr.org/rss', 'NPR Crawl', 1, 1, ?, ?, ?)`,
+    ).run(oldRule, now, now);
+
+    // 1. Previously crawled unread article (should be re-crawled with forceOverwrite + new urlRewriteRules)
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-rw-crawled', 'feed-rw-crawl', 'https://www.npr.org/2026/story-1', 'Story 1', 'Short summary', '<p>Old crawled body from original URL</p>', 'crawled', 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(now - 10_000, now - 10_000, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-rw-crawled', 'article_crawl', 'completed', ?, '{"status":"upgraded","upgraded":true}', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-rw-crawled',
+        feedId: 'feed-rw-crawl',
+        cssSelector: '',
+        removeSelector: '',
+        useProxy: false,
+      }),
+      now - 5_000,
+      now - 5_000,
+    );
+
+    // 2. Unread article with queued crawl job in future Retry-After backoff (should reset attempts & retryAt)
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-rw-backoff', 'feed-rw-crawl', 'https://www.npr.org/2026/story-2', 'Story 2', 'Short summary', '<p>Short summary</p>', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(now - 20_000, now - 20_000, now, now);
+    const futureRetryAt = now + 3_600_000;
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('job-rw-backoff', 'article_crawl', 'queued', ?, ?, 'HTTP 429', 2, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-rw-backoff',
+        feedId: 'feed-rw-crawl',
+        cssSelector: '',
+        removeSelector: '',
+        useProxy: false,
+      }),
+      JSON.stringify({ retryAt: futureRetryAt }),
+      futureRetryAt,
+      now - 5_000,
+    );
+
+    // 3. Read article with legacy unstamped completed job (should be stamped with old urlRewriteRules: '')
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-rw-read', 'feed-rw-crawl', 'https://www.npr.org/2026/story-3', 'Story 3', 'Short summary', '<p>Read crawled body</p>', 'crawled', 1, 0, 0, ?, ?, ?, ?)`,
+    ).run(now - 30_000, now - 30_000, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-rw-read', 'article_crawl', 'completed', ?, '{"status":"upgraded","upgraded":true}', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-rw-read',
+        feedId: 'feed-rw-crawl',
+      }),
+      now - 5_000,
+      now - 5_000,
+    );
+
+    const patchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url_rewrite_rules: newRule },
+        { id: 'feed-rw-crawl' },
+      ),
+    );
+    expect(patchRes.status).toBe(200);
+    const patchBody = (await patchRes.json()) as { queuedCrawls?: number };
+    expect(patchBody.queuedCrawls).toBe(2);
+
+    // Previously crawled unread article is re-queued with forceOverwrite + new urlRewriteRules
+    const recrawlJob = db
+      .prepare("SELECT status, payload FROM jobs WHERE id = 'job-rw-crawled'")
+      .get() as { status: string; payload: string };
+    expect(recrawlJob.status).toBe('queued');
+    expect(JSON.parse(recrawlJob.payload)).toEqual({
+      articleId: 'art-rw-crawled',
+      feedId: 'feed-rw-crawl',
+      cssSelector: '',
+      removeSelector: '',
+      urlRewriteRules: newRule,
+      useProxy: false,
+      forceOverwrite: true,
+    });
+
+    // Queued backoff job was updated to new urlRewriteRules and its retry backoff was reset
+    const backoffJob = db
+      .prepare(
+        "SELECT status, attempts, scheduled_at, error_message, payload, result FROM jobs WHERE id = 'job-rw-backoff'",
+      )
+      .get() as {
+      status: string;
+      attempts: number;
+      scheduled_at: number;
+      error_message: string;
+      payload: string;
+      result: string;
+    };
+    expect(backoffJob.status).toBe('queued');
+    expect(backoffJob.attempts).toBe(0);
+    expect(backoffJob.error_message).toBe('');
+    expect(backoffJob.scheduled_at).toBeLessThan(futureRetryAt);
+    expect(JSON.parse(backoffJob.result)).toEqual({});
+    expect(JSON.parse(backoffJob.payload)).toMatchObject({
+      articleId: 'art-rw-backoff',
+      urlRewriteRules: newRule,
+      forceOverwrite: true,
+    });
+
+    // Legacy completed job on read article was stamped with previous settings (urlRewriteRules: '')
+    const readJob = db
+      .prepare("SELECT status, payload FROM jobs WHERE id = 'job-rw-read'")
+      .get() as { status: string; payload: string };
+    expect(readJob.status).toBe('completed');
+    expect(JSON.parse(readJob.payload)).toEqual({
+      articleId: 'art-rw-read',
+      feedId: 'feed-rw-crawl',
+      cssSelector: '',
+      removeSelector: '',
+      urlRewriteRules: '',
+      useProxy: false,
+    });
   });
 });

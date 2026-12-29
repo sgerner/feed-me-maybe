@@ -4,7 +4,10 @@ import {
   extractPendingRedirectTargetUrl,
   sanitizeExternalHttpUrl,
 } from '#lib/redirect-banner.ts';
-import { resolveFeedUnreadOnly } from '#lib/constants/article-sort.ts';
+import {
+  isArticleSort,
+  resolveFeedUnreadOnly,
+} from '#lib/constants/article-sort.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -56,10 +59,6 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     url.searchParams.get('unread'),
     streamDefaults.defaultFeedFilter,
   );
-  const sort = parseArticleSort(
-    url.searchParams.get('sort'),
-    streamDefaults.defaultArticleSort,
-  );
   const snapshotAt = Date.now();
 
   // Verify feed exists and load saved bookmark count for delete/clear confirmations
@@ -76,6 +75,10 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   if (!rawFeed) {
     throw error(404, 'Feed not found');
   }
+  const feedDefaultSort = isArticleSort(rawFeed.default_sort)
+    ? rawFeed.default_sort
+    : streamDefaults.defaultArticleSort;
+  const sort = parseArticleSort(url.searchParams.get('sort'), feedDefaultSort);
   const secretState = inspectStoredFeedSecrets({
     auth_password:
       typeof rawFeed.auth_password === 'string' ? rawFeed.auth_password : null,

@@ -100,6 +100,7 @@ type ResumeArticleCandidateRow = {
   fetch_full_text: number;
   css_selector: string | null;
   remove_selector: string | null;
+  url_rewrite_rules: string | null;
   use_proxy: number;
   auth_username: string | null;
   auth_password: string | null;
@@ -394,6 +395,7 @@ export function reconcileResumedFeeds(
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
                f.css_selector,
                f.remove_selector,
+               f.url_rewrite_rules,
                COALESCE(f.use_proxy, 0) AS use_proxy,
                f.auth_username,
                f.auth_password,
@@ -519,6 +521,7 @@ export function reconcileResumedFeeds(
         const crawlSettings = normalizeCrawlSettings({
           cssSelector: row.css_selector,
           removeSelector: row.remove_selector,
+          urlRewriteRules: row.url_rewrite_rules,
           useProxy: row.use_proxy,
           authUsername: row.auth_username,
           authPassword: row.auth_password,
@@ -558,6 +561,7 @@ export function reconcileResumedFeeds(
               feedId: row.feed_id,
               cssSelector: crawlSettings.cssSelector,
               removeSelector: crawlSettings.removeSelector,
+              urlRewriteRules: crawlSettings.urlRewriteRules,
               useProxy: crawlSettings.useProxy,
               ...(crawlSettings.authFingerprint
                 ? { authFingerprint: crawlSettings.authFingerprint }

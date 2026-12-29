@@ -38,6 +38,7 @@ import {
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import { SafeFetchError } from '#lib/server/network.ts';
+import { applyUrlRewriteRule } from '#lib/server/feed/url-rewrite.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
@@ -176,6 +177,7 @@ export type ArticleCrawlRow = {
   feed_user_agent: string | null;
   feed_custom_headers?: string | null;
   feed_remove_selector: string | null;
+  feed_url_rewrite_rules?: string | null;
   ai_analysis_status: string | null;
   ai_processed_at: number | null;
   ai_summary: string | null;
@@ -468,6 +470,7 @@ export function getArticleCrawlRow(
                f.fetch_full_text AS feed_fetch_full_text,
                f.css_selector AS feed_css_selector,
                f.remove_selector AS feed_remove_selector,
+               f.url_rewrite_rules AS feed_url_rewrite_rules,
                f.auth_username AS feed_auth_username,
                f.auth_password AS feed_auth_password,
                f.cookie_header AS feed_cookie_header,
@@ -583,10 +586,57 @@ function getCrawlSkipOutcome(
   return null;
 }
 
+export type ResolvedPublisherTargetUrl =
+  | {
+      ok: true;
+      url: string;
+      rewritten: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+      ssrfBlocked: boolean;
+    };
+
+export function resolveArticlePublisherTargetUrl(
+  row: Pick<ArticleCrawlRow, 'url' | 'external_url'> & {
+    feed_url_rewrite_rules?: string | null;
+  },
+): ResolvedPublisherTargetUrl {
+  const rawUrl = (row.external_url || '').trim() || row.url;
+  if (!rawUrl) {
+    return {
+      ok: false,
+      error: 'Article has no publisher URL',
+      ssrfBlocked: false,
+    };
+  }
+  const rewriteRule = row.feed_url_rewrite_rules?.trim();
+  if (!rewriteRule) {
+    return { ok: true, url: rawUrl, rewritten: false };
+  }
+  const rewritten = applyUrlRewriteRule(rawUrl, rewriteRule);
+  if (!rewritten.ok) {
+    return {
+      ok: false,
+      error: rewritten.error,
+      ssrfBlocked: rewritten.ssrfBlocked,
+    };
+  }
+  return {
+    ok: true,
+    url: rewritten.url,
+    rewritten: rewritten.rewritten,
+  };
+}
+
 export function getArticlePublisherTargetUrl(
-  row: Pick<ArticleCrawlRow, 'url' | 'external_url'>,
+  row: Pick<ArticleCrawlRow, 'url' | 'external_url'> & {
+    feed_url_rewrite_rules?: string | null;
+  },
 ): string {
-  return (row.external_url || '').trim() || row.url;
+  const resolved = resolveArticlePublisherTargetUrl(row);
+  return resolved.ok ? resolved.url : '';
 }
 
 function getTableColumnNames(
@@ -733,6 +783,7 @@ async function fetchArticlePublisherWithDiagnostics(
     feed_id?: string | null;
     feed_url?: string | null;
     feed_remove_selector?: string | null;
+    feed_url_rewrite_rules?: string | null;
     feed_auth_username?: string | null;
     feed_auth_password?: string | null;
     feed_cookie_header?: string | null;
@@ -740,17 +791,19 @@ async function fetchArticlePublisherWithDiagnostics(
   },
   options: { now?: number | (() => number) } = {},
 ): Promise<PublisherFetchDiagnosticsOutcome> {
-  const targetUrl = getArticlePublisherTargetUrl(row);
-  if (!targetUrl) {
+  const resolvedTarget = resolveArticlePublisherTargetUrl(row);
+  if (!resolvedTarget.ok) {
     return {
       extracted: null,
       failure: {
-        error: 'Article has no publisher URL',
+        error: resolvedTarget.error,
         retryable: false,
         permanent: true,
+        ...(resolvedTarget.ssrfBlocked ? { ssrfBlocked: true } : {}),
       },
     };
   }
+  const targetUrl = resolvedTarget.url;
   const rowStoredSecrets = inspectStoredFeedSecrets({
     auth_password: row.feed_auth_password,
     cookie_header: row.feed_cookie_header,
@@ -936,6 +989,7 @@ export async function fetchArticlePublisherOutcome(
     id?: string | null;
     feed_id?: string | null;
     feed_remove_selector?: string | null;
+    feed_url_rewrite_rules?: string | null;
   },
 ): Promise<{
   extracted: PublisherArticleResult | null;
@@ -1672,12 +1726,14 @@ export async function crawlAndSaveArticleFullText(
     );
   }
 
-  if (!getArticlePublisherTargetUrl(initial)) {
+  const initialTarget = resolveArticlePublisherTargetUrl(initial);
+  if (!initialTarget.ok) {
     return {
       status: 'failed',
       upgraded: false,
-      error: 'Article has no publisher URL',
+      error: initialTarget.error,
       retryable: false,
+      ...(initialTarget.ssrfBlocked ? { ssrfBlocked: true } : {}),
     };
   }
 
