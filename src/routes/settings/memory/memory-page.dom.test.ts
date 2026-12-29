@@ -41,7 +41,7 @@ import type { PageData } from './$types';
 import { applySettingsMutation } from '#lib/server/settings.ts';
 import { getDb } from '#lib/server/db/index.ts';
 
-describe('/settings/memory optimistic mixed-polarity parity', () => {
+describe('/settings/memory', () => {
   let testDb: TestDbHandle;
   let domEnv: DomTestEnv;
   let mounted: Record<string, unknown> | null = null;
@@ -87,6 +87,135 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
   function normalizedText(root: Element | null): string {
     return (root?.textContent ?? '').replace(/\s+/g, ' ').trim();
   }
+
+  async function loadMemory() {
+    return (await load({
+      locals: { sessionId: 'test-session' },
+    } as never)) as PageData;
+  }
+
+  async function mountAutoHideControl() {
+    mounted = mount(MemoryPage, {
+      target: domEnv.container,
+      props: { data: await loadMemory() },
+    });
+    flushSync();
+    return domEnv.container.querySelector<HTMLInputElement>(
+      '#auto-hide-strong-dislikes',
+    )!;
+  }
+
+  function toggle(input: HTMLInputElement) {
+    input.checked = !input.checked;
+    input.dispatchEvent(new domEnv.window.Event('change', { bubbles: true }));
+    flushSync();
+  }
+
+  it('lets an empty Memory turn off future automatic hides and review older ones', async () => {
+    const input = await mountAutoHideControl();
+    expect(normalizedText(domEnv.container)).toContain(
+      'No preferences learned yet',
+    );
+    expect(input.checked).toBe(true);
+    expect(normalizedText(input.closest('label'))).toContain(
+      'Automatically hide articles that match strong learned dislikes',
+    );
+    const help = domEnv.document.getElementById(
+      input.getAttribute('aria-describedby')!,
+    );
+    expect(normalizedText(help)).toContain('only stops future automatic hides');
+    expect(normalizedText(help)).toContain(
+      'ranking, and your filter rules still apply',
+    );
+    expect(help?.querySelector('a')?.getAttribute('href')).toBe(
+      '/recovery?reason=preference_model',
+    );
+
+    toggle(input);
+    await vi.waitFor(() => {
+      expect(
+        normalizedText(domEnv.container.querySelector('[role="status"]')),
+      ).toContain('Automatic hiding for strong dislikes is off.');
+    });
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        key: 'auto_hide_strong_dislikes',
+        value: 'false',
+      }),
+    });
+    expect(input.checked).toBe(false);
+    expect((await loadMemory()).autoHideStrongDislikes).toBe(false);
+  });
+
+  it('shows the saved off state alongside learned preferences and can turn it back on', async () => {
+    const now = Date.now();
+    getDb()
+      .prepare(
+        `INSERT INTO user_preference_memory
+        (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at)
+       VALUES ('topic-ads', 'ads', 'topic', 'negative', 0.9, 1.8, 5, ?, ?)`,
+      )
+      .run(now, now);
+    applySettingsMutation('auto_hide_strong_dislikes', 'false');
+    const input = await mountAutoHideControl();
+    expect(input.checked).toBe(false);
+    expect(
+      domEnv.document.getElementById('pref-card-topic-ads'),
+    ).not.toBeNull();
+
+    toggle(input);
+    await vi.waitFor(() => {
+      expect(
+        normalizedText(domEnv.container.querySelector('[role="status"]')),
+      ).toContain('Automatic hiding for strong dislikes is on.');
+    });
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/settings',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          key: 'auto_hide_strong_dislikes',
+          value: 'true',
+        }),
+      }),
+    );
+    expect(input.checked).toBe(true);
+    expect((await loadMemory()).autoHideStrongDislikes).toBe(true);
+    expect(
+      domEnv.document.getElementById('pref-card-topic-ads'),
+    ).not.toBeNull();
+  });
+
+  it('guards a pending save and rolls back the checkbox on failure without losing focus', async () => {
+    const input = await mountAutoHideControl();
+    const save = Promise.withResolvers<Response>();
+    csrfMocks.fetchWithCsrf.mockReturnValueOnce(save.promise);
+    input.focus();
+    toggle(input);
+    expect(input.checked).toBe(false);
+    expect(input.getAttribute('aria-busy')).toBe('true');
+    expect(input.getAttribute('aria-disabled')).toBe('true');
+    const click = new domEnv.window.MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(true);
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+    save.resolve(new Response(null, { status: 500 }));
+    await vi.waitFor(() => {
+      expect(
+        normalizedText(domEnv.container.querySelector('[role="alert"]')),
+      ).toContain('Could not save automatic hiding.');
+    });
+    expect(input.checked).toBe(true);
+    expect(input.getAttribute('aria-busy')).toBe('false');
+    expect(input.getAttribute('aria-disabled')).toBe('false');
+    expect(domEnv.document.activeElement).toBe(input);
+  });
 
   it('matches server reload output on optimistic mixed-polarity delete and restore', async () => {
     const db = getDb();

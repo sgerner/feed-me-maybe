@@ -1,5 +1,6 @@
 import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { autoHideStrongDislikesEnabled } from '#lib/server/preferences.ts';
 import {
   loadArchivedPreferences,
   loadStrongestPreferences,
@@ -48,6 +49,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   );
 
   return {
+    autoHideStrongDislikes: autoHideStrongDislikesEnabled(db),
     preferences: active.preferences,
     counts: active.counts,
     activeQuery,
