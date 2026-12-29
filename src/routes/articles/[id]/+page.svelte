@@ -1237,6 +1237,7 @@
   let typography = $state<ReaderTypographyPreferences>({
     ...DEFAULT_READER_TYPOGRAPHY,
   });
+  let revealedHiddenImageKeys = $state<Record<string, boolean>>({});
   const fontScale = $derived(typography.fontScale);
   const readerTypographyVars = $derived(
     resolveReaderTypographyCssVars(typography),
@@ -3047,6 +3048,7 @@
       mediaPictureSources = {};
       inlineImageFallbacks = {};
       failedLightboxPrimary = {};
+      revealedHiddenImageKeys = {};
       resetLightboxSwipeState(true);
       lightboxSuppressClickUntil = 0;
       speechCompletedNaturally = false;
@@ -3840,7 +3842,11 @@
       if (!isReaderTypographyStorageEvent(event)) {
         return;
       }
+      const prevHideImages = typography.hideImages;
       typography = readReaderTypography();
+      if (!prevHideImages && typography.hideImages) {
+        revealedHiddenImageKeys = {};
+      }
     };
 
     speechRate = readStoredSpeechRate();
@@ -4326,7 +4332,18 @@
     });
   }
 
+  function setHideImages(hideImages: boolean) {
+    if (hideImages && !typography.hideImages) {
+      revealedHiddenImageKeys = {};
+    }
+    typography = writeReaderTypography({
+      ...typography,
+      hideImages,
+    });
+  }
+
   function resetTypography() {
+    revealedHiddenImageKeys = {};
     typography = resetReaderTypography();
   }
 
@@ -5136,6 +5153,8 @@
   $effect(() => {
     const content = articleContentEl;
     const images = extractedArticleImages;
+    const hideImages = typography.hideImages;
+    const revealedKeys = revealedHiddenImageKeys;
     // Rebuild controls when Svelte replaces the rendered article HTML.
     if (!content || !renderedArticleContent) {
       mediaPictureSources = {};
@@ -5150,14 +5169,85 @@
     const cleanups: (() => void)[] = [];
     const buttons: HTMLButtonElement[] = [];
     const titleCaptions: HTMLElement[] = [];
+    const hiddenPlaceholders: Array<{
+      placeholder: HTMLButtonElement;
+      original: Element;
+    }> = [];
 
-    for (const image of content.querySelectorAll('img')) {
+    const inlineImages = Array.from(content.querySelectorAll('img'));
+    for (let ordinal = 0; ordinal < inlineImages.length; ordinal += 1) {
+      const image = inlineImages[ordinal];
       const anchor = image.closest<HTMLAnchorElement>('a[href]');
       const index = findArticleImageIndex(
         images,
         image,
         anchor?.getAttribute('href'),
       );
+      const picture = image.closest('picture');
+      const wrapperTarget = picture ?? image;
+
+      if (hideImages) {
+        const imageKey = `${ordinal}:${index >= 0 ? index : (image.getAttribute('src') ?? '')}`;
+        if (!revealedKeys[imageKey]) {
+          const figure = image.closest('figure');
+          const figureHasSingleImage =
+            figure !== null && figure.querySelectorAll('img').length === 1;
+          const anchorWrapsOnlyImage =
+            anchor !== null &&
+            anchor.querySelectorAll('img').length === 1 &&
+            (anchor.textContent ?? '').trim() === '';
+          const collapseTarget: Element = figureHasSingleImage
+            ? figure
+            : anchorWrapsOnlyImage
+              ? anchor
+              : wrapperTarget;
+
+          if (collapseTarget.parentNode) {
+            const captionText =
+              normalizeImageTitleText(image.getAttribute('alt')) ||
+              normalizeImageTitleText(image.getAttribute('title')) ||
+              (figureHasSingleImage
+                ? normalizeImageTitleText(
+                    figure.querySelector('figcaption')?.textContent,
+                  )
+                : '');
+            const placeholder = document.createElement('button');
+            placeholder.type = 'button';
+            placeholder.className = 'article-image-placeholder';
+            placeholder.setAttribute('data-reader-image-placeholder', 'true');
+            placeholder.setAttribute('data-tts-ignore', '');
+
+            const labelEl = document.createElement('span');
+            labelEl.className = 'article-image-placeholder-label';
+            labelEl.textContent = 'Show image';
+            placeholder.append(labelEl);
+
+            if (captionText) {
+              const captionEl = document.createElement('span');
+              captionEl.className = 'article-image-placeholder-caption';
+              captionEl.textContent = captionText;
+              placeholder.append(captionEl);
+            }
+
+            placeholder.onclick = (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              revealedHiddenImageKeys = {
+                ...revealedHiddenImageKeys,
+                [imageKey]: true,
+              };
+            };
+
+            collapseTarget.replaceWith(placeholder);
+            hiddenPlaceholders.push({
+              placeholder,
+              original: collapseTarget,
+            });
+            continue;
+          }
+        }
+      }
+
       if (index >= 0) {
         syncInlineImageFallback(index, image, false);
         const onLoadFallback = () =>
@@ -5165,7 +5255,6 @@
         image.addEventListener('load', onLoadFallback);
         cleanups.push(() => image.removeEventListener('load', onLoadFallback));
       }
-      const picture = image.closest('picture');
       if (index >= 0 && picture?.querySelector('source[media]')) {
         const sync = () => syncMediaPictureSource(index, image, anchor);
         sync();
@@ -5173,7 +5262,6 @@
         cleanups.push(() => image.removeEventListener('load', sync));
       }
 
-      const wrapperTarget = picture ?? image;
       let wrappedButton: HTMLButtonElement | null = null;
       if (!wrapperTarget.closest('a[href], button') && index >= 0) {
         const button = document.createElement('button');
@@ -5242,6 +5330,12 @@
       for (const cleanup of cleanups) cleanup();
       for (const captionEl of titleCaptions) captionEl.remove();
       for (const button of buttons) button.replaceWith(...button.childNodes);
+      for (let i = hiddenPlaceholders.length - 1; i >= 0; i -= 1) {
+        const entry = hiddenPlaceholders[i];
+        if (entry.placeholder.parentNode) {
+          entry.placeholder.replaceWith(entry.original);
+        }
+      }
     };
   });
 
@@ -7642,7 +7736,7 @@
   });
 
   function shouldShowHero(): boolean {
-    return showHero;
+    return showHero && !typography.hideImages;
   }
 
   function openLightbox(index: number, trigger: HTMLElement) {
@@ -13471,6 +13565,24 @@
                   </button>
                 {/each}
               </div>
+
+              <button
+                type="button"
+                class="action-btn min-h-9 w-full justify-between gap-2 rounded-none px-2.5 text-xs {typography.hideImages
+                  ? '!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]'
+                  : ''}"
+                aria-pressed={typography.hideImages}
+                data-reader-hide-images-toggle
+                onclick={() => setHideImages(!typography.hideImages)}
+              >
+                <span>Hide images</span>
+                <span
+                  aria-hidden="true"
+                  class="text-[10px] font-semibold tracking-wider uppercase"
+                >
+                  {typography.hideImages ? 'On' : 'Off'}
+                </span>
+              </button>
             </div>
 
             {#if hasOutline}
