@@ -979,11 +979,35 @@ function mergeArticleWithPrevious(
   const previousHasRankScore =
     typeof previous?.offline_rank_score === 'number' &&
     Number.isFinite(previous.offline_rank_score);
-  const nextBaseRankScore = incomingHasBaseRankScore
-    ? incomingBaseRankScore
-    : previousHasBaseRankScore
-      ? previous.offline_base_rank_score
-      : withExtra.offline_base_rank_score;
+  // A partial article refresh may change the score inputs without sending
+  // the offline scores. Never let an old score override the refreshed input.
+  const scoreChanged =
+    previous !== undefined &&
+    ((withExtra.heuristic_score ?? null) !==
+      (previous.heuristic_score ?? null) ||
+      (withExtra.combined_score ?? null) !== (previous.combined_score ?? null));
+  const storyChanged =
+    previous?.offline_story_key != null &&
+    previous.offline_story_key !== withExtra.offline_story_key;
+  const rankChanged =
+    scoreChanged ||
+    storyChanged ||
+    (previous?.offline_story_leader_id != null &&
+      previous.offline_story_leader_id !== withExtra.offline_story_leader_id) ||
+    (incomingHasBaseRankScore &&
+      incomingBaseRankScore !== previous?.offline_base_rank_score);
+  if (!incomingHasBaseRankScore) {
+    if (scoreChanged) withExtraBase.offline_base_rank_score = null;
+    else if (previousHasBaseRankScore)
+      withExtraBase.offline_base_rank_score = previous.offline_base_rank_score;
+  }
+  if (
+    rankChanged &&
+    previous?.offline_story_leader_id &&
+    incoming.offline_story_leader_id === undefined
+  ) {
+    withExtraBase.offline_story_leader_id = null;
+  }
   // Another copy can lead the story, so its stream score can exceed this
   // article's own score. A partial refresh may only supply the latter.
   const previousHasDiversifiedScore =
@@ -995,17 +1019,20 @@ function mergeArticleWithPrevious(
         (previous.offline_base_rank_score as number));
   const isStillUnreadVisible =
     !withExtra.read && matchesOfflineVisibility(withExtra);
-  const preserveDiversifiedRankScore =
+  if (rankChanged) {
+    if (!incomingHasRankScore) {
+      withExtraBase.offline_rank_score =
+        withExtraBase.offline_base_rank_score ?? null;
+    }
+  } else if (
     previousHasRankScore &&
     (!incomingHasRankScore ||
       (!incomingHasBaseRankScore &&
         isStillUnreadVisible &&
-        previousHasDiversifiedScore));
-  const nextRankScore = preserveDiversifiedRankScore
-    ? previous.offline_rank_score
-    : incomingHasRankScore
-      ? incomingRankScore
-      : withExtra.offline_rank_score;
+        previousHasDiversifiedScore))
+  ) {
+    withExtraBase.offline_rank_score = previous.offline_rank_score;
+  }
   return {
     ...withExtraBase,
     content: nextContent,
@@ -1032,12 +1059,6 @@ function mergeArticleWithPrevious(
       : {}),
     ...(stateChangedAt !== undefined
       ? { state_changed_at: stateChangedAt }
-      : {}),
-    ...(nextBaseRankScore !== undefined
-      ? { offline_base_rank_score: nextBaseRankScore }
-      : {}),
-    ...(nextRankScore !== undefined
-      ? { offline_rank_score: nextRankScore }
       : {}),
     ...(preservePreviousCheckpoint
       ? {
@@ -1300,6 +1321,8 @@ function hasCachedArticleChanged(
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
     (previous.offline_story_key ?? null) !== (next.offline_story_key ?? null) ||
+    (previous.offline_story_leader_id ?? null) !==
+      (next.offline_story_leader_id ?? null) ||
     (previous.offline_base_rank_score ?? null) !==
       (next.offline_base_rank_score ?? null) ||
     (previous.offline_rank_score ?? null) !==
@@ -1498,19 +1521,47 @@ function getArticleRankScore(
   return null;
 }
 
+function streamRankScore(
+  article: CachedArticle,
+  options?: GetCachedArticlesOptions,
+  cachedIds?: ReadonlySet<string>,
+): number | null {
+  // The chosen copy can stand in for an uncached global leader. If that
+  // leader was cached but lost its slot, or this is a scoped view, the
+  // global score no longer describes the chosen copy.
+  const leader = article.offline_story_leader_id;
+  const lostLeader =
+    cachedIds &&
+    leader &&
+    leader !== article.id &&
+    (article.read ||
+      normalizeCategoryKey(options?.category) ||
+      cachedIds.has(leader));
+  const useBase = Boolean(
+    article.offline_story_key && (options?.feedId || lostLeader),
+  );
+  return getArticleRankScore(article, useBase);
+}
+
 function sortArticles(
   a: CachedArticle,
   b: CachedArticle,
-  feedOnly = false,
+  options?: GetCachedArticlesOptions,
+  cachedIds?: ReadonlySet<string>,
 ): number {
-  const aScore = getArticleRankScore(a, feedOnly && !!a.offline_story_key);
-  const bScore = getArticleRankScore(b, feedOnly && !!b.offline_story_key);
-  if (aScore !== null || bScore !== null) {
-    const aUnread = !a.read && matchesOfflineVisibility(a) ? 1 : 0;
-    const bUnread = !b.read && matchesOfflineVisibility(b) ? 1 : 0;
+  const aScore = streamRankScore(a, options, cachedIds);
+  const bScore = streamRankScore(b, options, cachedIds);
+  if (options?.visibleOnly || aScore !== null || bScore !== null) {
+    // Visible views have already applied their feed or category scope.
+    const aUnread = Number(
+      !a.read && (options?.visibleOnly || matchesOfflineVisibility(a, options)),
+    );
+    const bUnread = Number(
+      !b.read && (options?.visibleOnly || matchesOfflineVisibility(b, options)),
+    );
     if (aUnread !== bUnread) return bUnread - aUnread;
     const scoreDiff = (bScore ?? -Infinity) - (aScore ?? -Infinity);
-    if (scoreDiff !== 0) return scoreDiff;
+    if (scoreDiff) return scoreDiff;
   }
   const aDate = a.published_at ?? a.fetched_at ?? a.updatedAt;
   const bDate = b.published_at ?? b.fetched_at ?? b.updatedAt;
@@ -1542,10 +1593,10 @@ function compareCachedArticlesBySort(
   a: CachedArticle,
   b: CachedArticle,
   sort: OfflineArticleSort,
-  savedOnly = false,
-  feedOnly = false,
+  options: GetCachedArticlesOptions,
+  cachedIds?: ReadonlySet<string>,
 ): number {
-  if (savedOnly) {
+  if (options.savedOnly) {
     if (sort === 'ranked') {
       return sortSavedArticlesByRank(a, b);
     }
@@ -1570,7 +1621,7 @@ function compareCachedArticlesBySort(
       aDate - bDate || a.updatedAt - b.updatedAt || a.id.localeCompare(b.id)
     );
   }
-  return sortArticles(a, b, feedOnly);
+  return sortArticles(a, b, options, cachedIds);
 }
 
 // Pick a copy independently of the final order. Both chronological directions
@@ -1590,7 +1641,8 @@ function compareStoryCopies(
   }
   return (
     (b.published_at ?? b.fetched_at ?? 0) -
-      (a.published_at ?? a.fetched_at ?? 0) || b.id.localeCompare(a.id)
+      (a.published_at ?? a.fetched_at ?? 0) ||
+    (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)
   );
 }
 
@@ -3615,51 +3667,51 @@ export async function getCachedArticles(
         )
       : null;
   const sort = options.sort ?? (savedOnly ? 'newest' : 'ranked');
-  const articles = (await getScopedArticlesWithPendingIntent(scope))
-    .filter((article) => {
-      if (savedOnly && article.saved !== true) return false;
-      if (!savedOnly && article.cleared_at != null && !article.saved) {
-        return false;
-      }
-      if (
-        options.visibleOnly &&
-        !savedOnly &&
-        !matchesOfflineVisibility(article, {
-          category: options.category,
-          feedId: options.feedId,
-          showHidden: options.showHidden,
-        })
-      ) {
-        return false;
-      }
-      if (
-        options.unreadOnly &&
-        article.read === true &&
-        !preserveReadIdSet?.has(article.id)
-      ) {
-        return false;
-      }
-      if (options.inProgressOnly && !isArticleInProgress(article)) return false;
-      if (options.feedId && article.feed_id !== options.feedId) return false;
-      if (categoryKey) {
-        const articleCategoryKey =
-          normalizeCategoryKey(article.feed_category) ||
-          (article.feed_id
-            ? normalizeCategoryKey(options.feedCategoryById?.[article.feed_id])
-            : '');
-        if (articleCategoryKey !== categoryKey) return false;
-      }
-      return true;
-    })
-    .sort((a, b) =>
-      compareCachedArticlesBySort(a, b, sort, savedOnly, feedOnly),
-    );
+  const cached = await getScopedArticlesWithPendingIntent(scope);
+  const articles = cached.filter((article) => {
+    if (savedOnly && article.saved !== true) return false;
+    if (!savedOnly && article.cleared_at != null && !article.saved) {
+      return false;
+    }
+    if (
+      options.visibleOnly &&
+      !savedOnly &&
+      !matchesOfflineVisibility(article, options)
+    ) {
+      return false;
+    }
+    if (
+      options.unreadOnly &&
+      article.read === true &&
+      !preserveReadIdSet?.has(article.id)
+    ) {
+      return false;
+    }
+    if (options.inProgressOnly && !isArticleInProgress(article)) return false;
+    if (options.feedId && article.feed_id !== options.feedId) return false;
+    if (categoryKey) {
+      const articleCategoryKey =
+        normalizeCategoryKey(article.feed_category) ||
+        (article.feed_id
+          ? normalizeCategoryKey(options.feedCategoryById?.[article.feed_id])
+          : '');
+      if (articleCategoryKey !== categoryKey) return false;
+    }
+    return true;
+  });
   const globalStream =
     options.visibleOnly && !savedOnly && !options.showHidden && !feedOnly;
   const copies = globalStream ? secondaryStoryCopies(articles, sort) : null;
   const visible = copies?.size
     ? articles.filter((article) => !copies.has(article))
     : articles;
+  const cachedIds =
+    globalStream && sort === 'ranked'
+      ? new Set(cached.map((article) => article.id))
+      : undefined;
+  visible.sort((a, b) =>
+    compareCachedArticlesBySort(a, b, sort, options, cachedIds),
+  );
   return options.limit === undefined
     ? visible
     : visible.slice(0, Math.max(0, options.limit));

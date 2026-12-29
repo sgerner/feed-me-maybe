@@ -6954,6 +6954,76 @@ describe('offline PWA contract', () => {
       expect(await ids({ pathname: '/search' })).toHaveLength(4);
     });
 
+    it('uses cached leader identity to rank fallback copies only within the eligible stream', async () => {
+      const copy = {
+        id: 'copy',
+        feed_id: 'wire',
+        feed_category: 'Tech',
+        offline_story_key: 'shared',
+        offline_story_leader_id: 'leader',
+        offline_base_rank_score: 60,
+        offline_rank_score: 96,
+      };
+      const leader = {
+        ...copy,
+        id: 'leader',
+        feed_category: 'News',
+        feed_id: 'news',
+        offline_base_rank_score: 98,
+      };
+      const peer = {
+        id: 'peer',
+        feed_id: 'wire',
+        feed_category: 'Tech',
+        offline_rank_score: 85,
+      };
+      const ids = async (options: TestOfflineEnvOptions = {}) => {
+        const env = await bootOfflinePage({
+          pathname: '/',
+          articles: [copy, leader, peer],
+          ...options,
+        });
+        return Array.from(env.results.querySelectorAll('article'), (el) =>
+          el.getAttribute('data-article-id'),
+        );
+      };
+      expect(await ids()).toEqual(['leader', 'peer']);
+      expect(await ids({ articles: [copy, peer] })).toEqual(['copy', 'peer']);
+      expect(await ids({ search: '?category=Tech' })).toEqual(['peer', 'copy']);
+      for (const type of ['read', 'hide']) {
+        expect(
+          await ids({
+            outbox: [
+              {
+                id: 'action',
+                articleId: 'leader',
+                type,
+                state: 'pending',
+                sequence: 1,
+              },
+            ],
+          }),
+        ).toEqual(['peer', 'copy']);
+      }
+      expect(
+        await ids({
+          pathname: '/feeds/wire',
+          articles: [
+            { ...copy, feed_hide_globally: true },
+            { ...peer, feed_hide_globally: true, read: true },
+          ],
+        }),
+      ).toEqual(['copy', 'peer']);
+      expect(
+        await ids({
+          articles: [
+            { ...copy, id: 'Z' },
+            { ...copy, id: 'a' },
+          ],
+        }),
+      ).toEqual(['a']);
+    });
+
     it('defaults /saved to newest by saved_at, ranks /saved?sort=ranked uniformly, and uses finite rank fallback on streams in static/offline.js', async () => {
       const savedFixtures = [
         {

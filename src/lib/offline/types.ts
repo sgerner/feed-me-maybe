@@ -156,6 +156,7 @@ export interface OfflineArticle {
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_story_key?: string | null;
+  offline_story_leader_id?: string | null;
   offline_base_rank_score?: number | null;
   offline_rank_score?: number | null;
   reading_time_minutes?: number | null;
