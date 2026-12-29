@@ -32,6 +32,169 @@ describe('stream-aware reader server neighbors', () => {
     testDb.cleanup();
   });
 
+  it.each([false, true])(
+    'skips active article snoozes in both feed directions (showHidden=%s)',
+    async (showHiddenContent) => {
+      const { getFeedArticles } = await import('#lib/server/feed/articles.ts');
+      const { resolveStreamNeighbors } =
+        await import('#lib/server/reader-neighbors.ts');
+      const db = testDb.db;
+      const now = Date.now();
+      const feedId = insertTestFeed(db, { now });
+      for (const [i, id] of ['first', 'snoozed', 'last'].entries()) {
+        insertTestArticle(db, {
+          id,
+          feedId,
+          hidden: showHiddenContent,
+          heuristicScore: 90 - i,
+          publishedAt: now - i * 1000,
+          now,
+          externalUrl: 'https://example.com/shared',
+        });
+        if (showHiddenContent) {
+          db.prepare(
+            `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+             VALUES (?, ?, 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+          ).run(`hide-${id}`, id, now);
+        }
+      }
+      db.prepare('UPDATE articles SET snoozed_until = ? WHERE id = ?').run(
+        now + 60_000,
+        'snoozed',
+      );
+      db.prepare('UPDATE articles SET snoozed_until = ? WHERE id = ?').run(
+        now - 1,
+        'last',
+      );
+      const neighbors = (id: string, from: string | null) =>
+        resolveStreamNeighbors(db, { id, feed_id: feedId }, from).neighbors;
+      for (const sort of ['ranked', 'newest', 'oldest'] as const) {
+        const from = `/feeds/${feedId}?sort=${sort}&unread=1&showHidden=${Number(showHiddenContent)}`;
+        const ids = getFeedArticles({
+          feedId,
+          sort,
+          unreadOnly: true,
+          showHiddenContent,
+        }).articles.map((a) => a.id);
+        expect(ids).toEqual(
+          sort === 'oldest' ? ['last', 'first'] : ['first', 'last'],
+        );
+        expect(neighbors(ids[0], from)).toEqual({
+          previous: null,
+          next: ids[1],
+        });
+        expect(neighbors(ids[1], from)).toEqual({
+          previous: ids[0],
+          next: null,
+        });
+      }
+      if (!showHiddenContent) {
+        expect(neighbors('first', null).next).toBe('last');
+        expect(neighbors('last', null).previous).toBe('first');
+      }
+    },
+  );
+
+  it.each(['ranked', 'newest', 'oldest'] as const)(
+    'navigates only global %s story representatives, including after hide on open',
+    async (sort) => {
+      const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
+      const { resolveStreamNeighbors } =
+        await import('#lib/server/reader-neighbors.ts');
+      const { applyArticleState } =
+        await import('#lib/server/article-state.ts');
+      const db = testDb.db;
+      const now = Date.now();
+      const feed = insertTestFeed(db, { category: 'Tech', now });
+      const other = insertTestFeed(db, { category: 'Tech', now });
+      const outside = insertTestFeed(db, { category: 'Other', now });
+      for (const [id, feedId, score, age, storyUrl] of [
+        ['top', feed, 95, 2, 'https://example.com/story/'],
+        ['new', other, 85, 1, 'https://example.com/story?ref=other#top'],
+        ['last', feed, 70, 3, 'https://example.com/story?id=2'],
+        ['snoozed', other, 99, 0, 'https://example.com/story?id=2'],
+        ['outside', outside, 100, 0, 'https://example.com/story?id=2'],
+      ] as const) {
+        insertTestArticle(db, {
+          id,
+          feedId,
+          heuristicScore: score,
+          publishedAt: now - age * 1000,
+          ...(id === 'top' ? { url: storyUrl } : { externalUrl: storyUrl }),
+          now,
+        });
+      }
+      db.prepare(
+        "UPDATE articles SET snoozed_until = ? WHERE id = 'snoozed'",
+      ).run(now + 60_000);
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+      ).run(now);
+      const lead = sort === 'ranked' ? 'top' : 'new';
+      const ids = queryGlobalArticlePage<{ id: string }>(db, {
+        sort,
+        category: 'Tech',
+        limit: 10,
+      }).articles.map((a) => a.id);
+      expect(ids).toEqual(sort === 'oldest' ? ['last', lead] : [lead, 'last']);
+      const neighbors = (id: string) =>
+        resolveStreamNeighbors(
+          db,
+          { id, feed_id: id === 'new' ? other : feed },
+          `/?sort=${sort}&category=Tech`,
+        ).neighbors;
+      expect(neighbors(ids[0])).toEqual({ previous: null, next: ids[1] });
+      expect(neighbors(ids[1])).toEqual({ previous: ids[0], next: null });
+      const beforeOpen = neighbors(lead);
+      applyArticleState({ articleIds: [lead], action: 'open' });
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .pluck()
+          .get(lead),
+      ).toBe(1);
+      expect(neighbors(lead)).toEqual(beforeOpen);
+    },
+  );
+
+  it('keeps sibling diversity penalties in the pre-open read partition on ranked reload', async () => {
+    const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
+    const { resolveStreamNeighbors } =
+      await import('#lib/server/reader-neighbors.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const now = Date.now();
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
+    ).run(now);
+    const feedId = insertTestFeed(db, { now });
+    for (const [id, score, read] of [
+      ['lead', 90, 0],
+      ['unread', 89, 0],
+      ['read', 88, 1],
+    ] as const) {
+      insertTestArticle(db, { id, feedId, heuristicScore: score, read, now });
+    }
+    // The 2.5-point penalty drops the second unread article below the read article.
+    const page = queryGlobalArticlePage<{ id: string }>(db, {
+      sort: 'ranked',
+      limit: 10,
+    });
+    expect(page.articles.map((a) => a.id)).toEqual(['lead', 'read', 'unread']);
+    const neighbors = () =>
+      resolveStreamNeighbors(
+        db,
+        { id: 'lead', feed_id: feedId },
+        '/?sort=ranked',
+      ).neighbors;
+    expect(neighbors()).toEqual({ previous: null, next: 'read' });
+    applyArticleState({ articleIds: ['lead'], action: 'open' });
+    expect(
+      db.prepare("SELECT read, hidden FROM articles WHERE id = 'lead'").get(),
+    ).toEqual({ read: 1, hidden: 0 });
+    expect(neighbors()).toEqual({ previous: null, next: 'read' });
+  });
+
   it('computes /inbox neighbors before recordInteraction marks read/hidden and supports reloading already-read /inbox stories', async () => {
     const { load } = await import('../../routes/articles/[id]/+page.server');
     const db = testDb.db;

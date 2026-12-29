@@ -53,6 +53,7 @@ import {
   type ParsedSearchQuery,
 } from '#lib/server/search.ts';
 import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
+import { canonicalUrlBucketSqlExpression } from '#lib/server/source-url.ts';
 
 export type { ArticleNeighbors };
 
@@ -193,16 +194,19 @@ function singleFeedNeighbors(
     return { previous: null, next: null };
   }
 
+  const filter = buildGlobalStreamFilter({ feedId: article.feed_id });
   return queryKeysetNeighbors(db, {
-    fromClause: 'articles',
-    whereClause:
-      'feed_id = ? AND hidden = 0 AND COALESCE(rejected, 0) = 0 AND thumbs_down = 0 AND cleared_at IS NULL',
-    whereParams: [article.feed_id],
-    sortExpr: effectiveTimestampExpression(''),
-    idExpr: 'id',
+    fromClause: 'articles a',
+    whereClause: filter.whereClause,
+    whereParams: filter.params,
+    sortExpr: effectiveTimestampExpression('a'),
     targetSortValue: target.ts,
     articleId: article.id,
   });
+}
+
+function storyClusterKey(alias: string): string {
+  return `COALESCE(NULLIF(canonical_story_url(${alias}.url, ${alias}.external_url), ''), 'id:' || ${alias}.id)`;
 }
 
 function queryGlobalStreamNeighbors(
@@ -211,65 +215,14 @@ function queryGlobalStreamNeighbors(
   options: {
     category: string;
     sort: ArticleSort;
-    unreadOnly: boolean;
   },
 ): ArticleNeighbors {
-  const normalizedCategory = normalizeCategory(options.category);
-
-  if (options.sort === 'newest' || options.sort === 'oldest') {
-    const targetWhereParts = ['a.id = ?', 'f.enabled = 1'];
-    const targetParams: Array<string | number> = [articleId];
-    if (normalizedCategory) {
-      targetWhereParts.push('normalize_category(f.category) = ?');
-      targetParams.push(normalizedCategory);
-    } else {
-      targetWhereParts.push('COALESCE(f.hide_globally, 0) = 0');
-      targetWhereParts.push(
-        '(f.snoozed_until IS NULL OR f.snoozed_until <= ?)',
-      );
-      targetParams.push(Date.now());
-    }
-
-    const targetTs = resolveAnchoredChronologicalTargetTimestamp(
-      db,
-      articleId,
-      {
-        whereClause: targetWhereParts.join(' AND '),
-        params: targetParams,
-        unreadOnly: options.unreadOnly,
-      },
-    );
-    if (targetTs === null) {
-      return { previous: null, next: null };
-    }
-
-    const { whereClause, params: whereParams } = buildGlobalStreamFilter({
-      category: normalizedCategory,
-      unreadOnly: options.unreadOnly,
-    });
-
-    return queryKeysetNeighbors(db, {
-      fromClause: 'articles a CROSS JOIN feeds f ON f.id = a.feed_id',
-      whereClause,
-      whereParams,
-      sortExpr: effectiveTimestampExpression('a'),
-      idExpr: 'a.id',
-      targetSortValue: targetTs,
-      articleId,
-      ascending: options.sort === 'oldest',
-    });
-  }
-
-  const targetWhereParts = ['target.id = ?', 'f.enabled = 1'];
-  const targetParams: Array<string | number> = [articleId];
-  if (normalizedCategory) {
-    targetWhereParts.push('normalize_category(f.category) = ?');
-    targetParams.push(normalizedCategory);
-  } else {
-    targetWhereParts.push('COALESCE(f.hide_globally, 0) = 0');
-    targetWhereParts.push('(f.snoozed_until IS NULL OR f.snoozed_until <= ?)');
-    targetParams.push(Date.now());
-  }
+  const scope = { category: options.category, snapshotAt: Date.now() };
+  const targetFilter = buildGlobalStreamFilter({
+    ...scope,
+    articleAlias: 'target',
+    includeArticleId: articleId,
+  });
 
   const target = db
     .prepare(
@@ -281,14 +234,15 @@ function queryGlobalStreamNeighbors(
              target.rejected,
              target.thumbs_down,
              target.cleared_at,
-             ${rankingOrderExpression('target')} AS rank_score,
+             ${storyClusterKey('target')} AS cluster_key,
+             ${options.sort === 'ranked' ? rankingOrderExpression('target', scope.snapshotAt) : '0'} AS rank_score,
              ${effectiveTimestampExpression('target')} AS effective_ts
       FROM articles target
       JOIN feeds f ON f.id = target.feed_id
-      WHERE ${targetWhereParts.join(' AND ')}
+      WHERE target.id = ? AND ${targetFilter.whereClause}
     `,
     )
-    .get(...targetParams) as
+    .get(articleId, ...targetFilter.params) as
     | {
         id: string;
         feed_id: string;
@@ -297,17 +251,46 @@ function queryGlobalStreamNeighbors(
         rejected: number;
         thumbs_down: number;
         cleared_at: number | null;
+        cluster_key: string;
         rank_score: number;
         effective_ts: number;
       }
     | undefined;
   if (
     !target ||
-    !canAnchorStreamTarget(db, articleId, target, {
-      unreadOnly: options.unreadOnly,
-    })
+    !canAnchorStreamTarget(db, articleId, target, { unreadOnly: false })
   ) {
     return { previous: null, next: null };
+  }
+
+  const { whereClause, params: whereParams } = buildGlobalStreamFilter(scope);
+  if (options.sort === 'newest' || options.sort === 'oldest') {
+    // Both chronological sorts represent a story by its newest visible copy.
+    // Exclude the anchor's story even after hide-on-open removes its lead.
+    const dup = buildGlobalStreamFilter({
+      ...scope,
+      articleAlias: 'dup',
+      feedAlias: 'df',
+    });
+    const ts = effectiveTimestampExpression('a');
+    return queryKeysetNeighbors(db, {
+      fromClause: 'articles a CROSS JOIN feeds f ON f.id = a.feed_id',
+      whereClause: `${whereClause}
+        AND ${storyClusterKey('a')} != ?
+        AND NOT EXISTS (
+          SELECT 1 FROM articles dup JOIN feeds df ON df.id = dup.feed_id
+          WHERE ${canonicalUrlBucketSqlExpression('dup')} = ${canonicalUrlBucketSqlExpression('a')}
+            AND canonical_story_url(dup.url, dup.external_url) != ''
+            AND canonical_story_url(dup.url, dup.external_url) = canonical_story_url(a.url, a.external_url)
+            AND ${dup.whereClause}
+            AND (${effectiveTimestampExpression('dup')}, dup.id) > (${ts}, a.id)
+        )`,
+      whereParams: [...whereParams, target.cluster_key, ...dup.params],
+      sortExpr: ts,
+      targetSortValue: target.effective_ts,
+      articleId,
+      ascending: options.sort === 'oldest',
+    });
   }
 
   const { preOpenRead, scoreWatermark } = resolvePreOpenRankedContext(
@@ -321,20 +304,18 @@ function queryGlobalStreamNeighbors(
           (
             db
               .prepare(
-                `SELECT ${rankingOrderExpression('target', undefined, scoreWatermark)} AS rank_score FROM articles target WHERE target.id = ?`,
+                `SELECT ${rankingOrderExpression('target', scope.snapshotAt, scoreWatermark)} AS rank_score FROM articles target WHERE target.id = ?`,
               )
               .get(articleId) as { rank_score: number } | undefined
           )?.rank_score ?? target.rank_score,
         )
       : target.rank_score;
 
-  const { whereClause, params: whereParams } = buildGlobalStreamFilter({
-    category: normalizedCategory,
-    unreadOnly: options.unreadOnly,
-  });
-  const partitionRead = options.unreadOnly ? 0 : preOpenRead;
+  // Restore a still-visible anchor's partition before scoring its siblings.
+  // Removed anchors stay outside the window and contribute no penalty.
   const diversityCte = buildFeedDiversityCte(whereClause, {
-    partitionBy: options.unreadOnly ? 'a.feed_id' : 'a.feed_id, a.read',
+    partitionBy: 'a.feed_id, CASE WHEN a.id = ? THEN ? ELSE a.read END',
+    referenceTimeMs: scope.snapshotAt,
     scoreWatermark,
   });
 
@@ -343,28 +324,36 @@ function queryGlobalStreamNeighbors(
       `
       WITH ${diversityCte},
       scored_articles AS (
-        SELECT id,
-               feed_id,
-               read,
-               rank_score,
-               ${effectiveTimestampExpression('')} AS effective_ts,
-               ${diversifiedScoreExpression()} AS effective_score
-        FROM ranked_article_ids
+        SELECT r.id,
+               ${storyClusterKey('a')} AS cluster_key,
+               ${effectiveTimestampExpression('r')} AS effective_ts,
+               ${diversifiedScoreExpression('r')} AS effective_score
+        FROM ranked_article_ids r
+        JOIN articles a ON a.id = r.id
+      ),
+      clustered AS (
+        SELECT id, effective_ts, effective_score,
+               ROW_NUMBER() OVER (
+                 PARTITION BY cluster_key
+                 ORDER BY effective_score DESC, effective_ts DESC, id DESC
+               ) AS cluster_rank
+        FROM scored_articles
+        WHERE cluster_key != ?
       ),
       anchor AS (
         SELECT (? - MIN(COUNT(*) * 2.5, 15.0)) AS anchor_score,
                ? AS anchor_ts
-        FROM scored_articles s
+        FROM ranked_article_ids s
         WHERE s.feed_id = ?
-          AND ${options.unreadOnly ? '1 = 1' : 's.read = ?'}
+          AND s.read = ?
           AND s.id != ?
-          AND (s.rank_score, s.effective_ts, s.id) > (?, ?, ?)
+          AND (s.rank_score, ${effectiveTimestampExpression('s')}, s.id) > (?, ?, ?)
       )
       SELECT
         (
           SELECT s.id
-          FROM scored_articles s, anchor
-          WHERE s.id != ?
+          FROM clustered s, anchor
+          WHERE s.cluster_rank = 1
             AND (s.effective_score, s.effective_ts, s.id)
               > (anchor.anchor_score, anchor.anchor_ts, ?)
           ORDER BY s.effective_score ASC, s.effective_ts ASC, s.id ASC
@@ -372,8 +361,8 @@ function queryGlobalStreamNeighbors(
         ) AS previous_id,
         (
           SELECT s.id
-          FROM scored_articles s, anchor
-          WHERE s.id != ?
+          FROM clustered s, anchor
+          WHERE s.cluster_rank = 1
             AND (s.effective_score, s.effective_ts, s.id)
               < (anchor.anchor_score, anchor.anchor_ts, ?)
           ORDER BY s.effective_score DESC, s.effective_ts DESC, s.id DESC
@@ -382,16 +371,17 @@ function queryGlobalStreamNeighbors(
     `,
     )
     .get(
+      articleId,
+      preOpenRead,
       ...whereParams,
+      target.cluster_key,
       targetRankScore,
       target.effective_ts,
       target.feed_id,
-      ...(options.unreadOnly ? [] : [partitionRead]),
+      preOpenRead,
       articleId,
       targetRankScore,
       target.effective_ts,
-      articleId,
-      articleId,
       articleId,
       articleId,
       articleId,
@@ -434,12 +424,13 @@ function queryFeedStreamNeighbors(
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE a.feed_id = ?
+          AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?)
           AND ${buildAutoHiddenWhereClause('a')}
           ${unreadPredicate}
         ORDER BY ${orderBy}
       `,
       )
-      .all(feedId) as Array<{
+      .all(feedId, now) as Array<{
       id: string;
       effective_ts: number;
       effective_score: number;
@@ -529,21 +520,15 @@ function queryFeedStreamNeighbors(
       return { previous: null, next: null };
     }
 
-    const whereParts = [
-      'a.hidden = 0',
-      'COALESCE(a.rejected, 0) = 0',
-      'a.thumbs_down = 0',
-      'a.cleared_at IS NULL',
-      'a.feed_id = ?',
-    ];
-    if (options.unreadOnly) {
-      whereParts.push('a.read = 0');
-    }
+    const filter = buildGlobalStreamFilter({
+      feedId,
+      unreadOnly: options.unreadOnly,
+    });
 
     return queryKeysetNeighbors(db, {
       fromClause: 'articles a CROSS JOIN feeds f ON f.id = a.feed_id',
-      whereClause: whereParts.join(' AND '),
-      whereParams: [feedId],
+      whereClause: filter.whereClause,
+      whereParams: filter.params,
       sortExpr: effectiveTimestampExpression('a'),
       idExpr: 'a.id',
       targetSortValue: targetTs,
@@ -1290,7 +1275,6 @@ export function resolveStreamNeighbors(
       neighbors: queryGlobalStreamNeighbors(db, article.id, {
         category: normalizeCategory(fromUrl.searchParams.get('category')),
         sort: parseArticleSort(rawSort, fallbackSort),
-        unreadOnly: false,
       }),
     };
   }
