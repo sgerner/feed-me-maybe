@@ -12,6 +12,8 @@ const DEEP_READ_RATIO = 0.75;
 // the same extra support here, including one opened and read in depth.
 const STRONG_CHOICE = 1.3;
 const MAX_EVENTS = 320;
+const RESERVED_DECISIONS = 64;
+const SCAN_LIMIT = 2 * MAX_EVENTS;
 const MAX_ARTICLES = 224;
 const SIGNAL = new Map([
   ['open', 1],
@@ -107,8 +109,9 @@ function recentChoices(
      ORDER BY timestamp DESC, rowid DESC
      LIMIT ?`,
     )
-    .all(now - LOOKBACK, now, MAX_EVENTS) as Event[];
-  const choices = new Map<string, Choice>();
+    .iterate(now - LOOKBACK, now, SCAN_LIMIT) as Iterable<Event>;
+  const opens: Choice[] = [];
+  const decisions: Choice[] = [];
   const forgotten = new Set<string>();
   for (const row of rows) {
     const { article_id: id, interaction_type: type, timestamp: at } = row;
@@ -134,6 +137,10 @@ function recentChoices(
       forgotten.add(id);
       continue;
     }
+    // During a burst of opens, look farther back for explicit decisions.
+    // Always process reset and deletion markers first, even on skipped opens.
+    if (type === 'open' && opens.length + decisions.length >= MAX_EVENTS)
+      continue;
     if (
       meta.undone_at ||
       meta.preference_suppressed ||
@@ -141,16 +148,27 @@ function recentChoices(
       meta.preference_deltas.some((d: { reversed?: boolean }) => d?.reversed)
     )
       continue;
-    choices.set(
+    const bucket = type === 'open' ? opens : decisions;
+    bucket.push({
       id,
-      mergeChoice(choices.get(id), {
-        id,
-        value,
-        at,
-        latestPositive: value > 0 ? at : -Infinity,
-        latestDismissal: value <= 0 ? at : -Infinity,
-      }),
-    );
+      value,
+      at,
+      latestPositive: value > 0 ? at : -Infinity,
+      latestDismissal: value <= 0 ? at : -Infinity,
+    });
+    if (
+      opens.length + decisions.length >= MAX_EVENTS &&
+      decisions.length >= RESERVED_DECISIONS
+    )
+      break;
+  }
+  // Displace only the oldest opens when we need the reserved slots.
+  const choices = new Map<string, Choice>();
+  for (const choice of [
+    ...decisions,
+    ...opens.slice(0, MAX_EVENTS - decisions.length),
+  ]) {
+    choices.set(choice.id, mergeChoice(choices.get(choice.id), choice));
   }
   return choices;
 }
