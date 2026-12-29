@@ -218,6 +218,78 @@ describe('reader-specific interest relative to subscription volume', () => {
     ).toBe(50);
   });
 
+  it('scores a large resumed feed in bounded batches with one profile and score watermark', () => {
+    const db = library.db;
+    for (const id of ['a', 'b', 'c']) log(id);
+    const other = insertTestFeed(db, { now });
+    insertTestArticle(db, { id: 'other', feedId: other, now });
+    db.transaction(() => {
+      for (let i = 0; i < 900; i++) {
+        insertTestArticle(db, {
+          id: 'resumed-' + i,
+          feedId,
+          title: i % 4 ? 'Another bulletin' : 'Telescope observations',
+          saved: i % 31 === 0,
+          hidden: i % 31 === 0,
+          read: i % 17 === 0,
+          now: now - 2 * day,
+          content: 'Article '.repeat(500),
+        });
+      }
+    })();
+    const ids = db
+      .prepare('SELECT id FROM articles WHERE feed_id=? ORDER BY id')
+      .pluck()
+      .all(feedId) as string[];
+    const expected = calculateHeuristicScoresForArticles(ids, { db, now });
+    const prepare = db.prepare.bind(db);
+    const queries: string[] = [];
+    const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      queries.push(sql);
+      return prepare(sql);
+    }) as typeof db.prepare);
+    try {
+      const result = db.transaction(() =>
+        reconcileFeedArticlesPreferences([feedId, feedId], { now, db }),
+      )();
+      expect(result).toEqual({
+        reconciledCount: ids.length,
+        hiddenIds: new Set(),
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    const bodies = queries.filter((sql) =>
+      sql.includes('substr(a.content, 1, 8000)'),
+    );
+    expect(bodies.length).toBeGreaterThan(1);
+    for (const sql of bodies) {
+      expect(sql).toMatch(/WHERE a\.id IN \(\?/);
+      expect(sql.split('?').length - 1).toBeLessThanOrEqual(400);
+    }
+    expect(
+      queries.filter((sql) => sql.includes('WITH recent AS MATERIALIZED')),
+    ).toHaveLength(1);
+    const actual = db
+      .prepare('SELECT id, heuristic_score FROM articles WHERE feed_id=?')
+      .raw()
+      .all(feedId) as [string, number][];
+    expect(new Map(actual)).toEqual(expected);
+    expect(
+      db
+        .prepare('SELECT heuristic_score FROM articles WHERE id=?')
+        .pluck()
+        .get('other'),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT count(*) AS n, count(DISTINCT base_watermark) AS marks FROM article_score_history',
+        )
+        .get(),
+    ).toEqual({ n: ids.length, marks: 1 });
+  });
+
   it('withholds the interest bonus from exact reprints but leaves new coverage eligible', () => {
     const title = 'Telescope observatory releases 15 galaxy images';
     const lead = 'Scientists publish an infrared map of the sky.';
