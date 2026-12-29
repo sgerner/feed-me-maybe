@@ -8,6 +8,7 @@ import {
   vi,
   type Mock,
 } from 'vitest';
+import type { ArticleRankingReasons } from '#lib/article-ranking-reasons.ts';
 import { READER_QUEUE_STORAGE_KEY } from '#lib/reader-queue.ts';
 import {
   STREAM_DENSITY_STORAGE_KEY,
@@ -260,6 +261,221 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       mounted = null;
     }
     env.cleanup();
+  });
+
+  describe('Ranking signals', () => {
+    const article = {
+      id: 'feed/1',
+      title: 'Kernel notes',
+      url: 'https://example.com/story',
+    };
+    const reasons: ArticleRankingReasons = {
+      freshness: 'new',
+      feedback: ['liked', 'saved'],
+      preferences: [
+        {
+          id: 'topic+a/b',
+          type: 'Topic',
+          label: 'Kernel',
+          polarity: 'positive',
+        },
+        {
+          id: 'phrase',
+          type: 'Title Phrase',
+          label: 'Daily',
+          polarity: 'negative',
+        },
+      ],
+      recentTerms: ['Linux', 'Rust'],
+      hasArticleAnalysis: true,
+      hasProviderScore: false,
+      pending: true,
+    };
+
+    function mountMenu(shortcuts?: ShortcutShellContext) {
+      mounted = mount(ArticleList, {
+        target: env.container,
+        context: new Map([[SHORTCUT_SHELL_CONTEXT_KEY, shortcuts]]),
+        props: {
+          articles: [article, { ...article, id: 'local', local_only: true }],
+          showInfiniteScroll: false,
+        },
+      });
+      flushSync();
+      const menu = env.container.querySelector<HTMLDetailsElement>(
+        '[data-article-overflow]',
+      )!;
+      menu.open = true;
+      menu.dispatchEvent(new Event('toggle'));
+      flushSync();
+      return menu;
+    }
+
+    function press(key: string, shiftKey = false) {
+      const event = new KeyboardEvent('keydown', {
+        key,
+        shiftKey,
+        bubbles: true,
+        cancelable: true,
+      });
+      env.document.activeElement!.dispatchEvent(event);
+      flushSync();
+      expect(event.defaultPrevented).toBe(true);
+    }
+
+    it('loads only on request, links to Memory and traps focus without opening or triaging the article', async () => {
+      const request = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(Response.json(reasons));
+      vi.stubGlobal('fetch', request);
+      let shortcuts: ShortcutViewRegistration | undefined;
+      const menu = mountMenu({
+        registerViewHandler(handler) {
+          shortcuts = handler;
+          return () => {
+            shortcuts = undefined;
+          };
+        },
+        focusMainContent: vi.fn(),
+      });
+      expect(request).not.toHaveBeenCalled();
+      expect(env.container.querySelector('[role="dialog"]')).toBeNull();
+      const action = menu.querySelector<HTMLButtonElement>(
+        '[aria-label="Ranking signals for Kernel notes"]',
+      )!;
+      expect(action.getAttribute('aria-haspopup')).toBe('dialog');
+      action.focus();
+      action.click();
+      await tick();
+      expect(menu.open).toBe(false);
+      expect(request).toHaveBeenCalledExactlyOnceWith(
+        '/api/articles/feed%2F1/ranking-reasons',
+        expect.objectContaining({
+          credentials: 'same-origin',
+          cache: 'no-store',
+        }),
+      );
+      const dialog = env.container.querySelector<HTMLElement>(
+        '[role="dialog"][aria-modal="true"]',
+      )!;
+      await vi.waitFor(() =>
+        expect(dialog.textContent).toContain('Can raise rank'),
+      );
+      expect(dialog.textContent).toContain('Can lower rank');
+      expect(dialog.textContent).toContain('Published in the last 24 hours');
+      expect(dialog.textContent).toContain('Liked · Saved');
+      expect(dialog.textContent).toContain('Linux · Rust');
+      expect(dialog.textContent).toContain('Article analysis');
+      expect(dialog.textContent).not.toContain('Provider score');
+      expect(dialog.textContent).toContain('order may take time');
+      const links = dialog.querySelectorAll('a');
+      expect(Array.from(links, (a) => a.getAttribute('href'))).toEqual([
+        '/settings/memory?pref=topic%2Ba%2Fb',
+        '/settings/memory?pref=phrase',
+      ]);
+      expect(links[0].textContent).toContain('Topic · Kernel');
+      const close = dialog.querySelector('[aria-label="Close"]');
+      expect(env.document.activeElement).toBe(dialog);
+      expect(
+        shortcuts?.onShortcut?.({
+          key: 's',
+          target: dialog,
+          preventDefault: vi.fn(),
+        }),
+      ).toBe(false);
+      press('Tab', true);
+      expect(env.document.activeElement).toBe(links[1]);
+      press('Tab');
+      expect(env.document.activeElement).toBe(close);
+      press('Escape');
+      expect(dialog.isConnected).toBe(false);
+      expect(env.document.activeElement).toBe(menu.querySelector('summary'));
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      expect(windowOpenMock).not.toHaveBeenCalled();
+      expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+      expect(offlineMocks.enqueueOfflineMutation).not.toHaveBeenCalled();
+    });
+
+    it('distinguishes a cached provider score from missing preferences and recent interests', async () => {
+      const result: ArticleRankingReasons = {
+        freshness: 'undated',
+        feedback: [],
+        preferences: [],
+        recentTerms: [],
+        hasArticleAnalysis: false,
+        hasProviderScore: true,
+        pending: false,
+      };
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(result)));
+      mountMenu()
+        .querySelector<HTMLButtonElement>('[aria-label^="Ranking signals"]')!
+        .click();
+      await tick();
+      const dialog =
+        env.container.querySelector<HTMLElement>('[role="dialog"]')!;
+      await vi.waitFor(() =>
+        expect(dialog.textContent).toContain('No matching preferences.'),
+      );
+      expect(dialog.textContent).toContain('Publication date unknown');
+      expect(dialog.textContent).toContain('Provider score');
+      expect(dialog.textContent).not.toContain('Article analysis');
+      expect(dialog.textContent).not.toContain('Recent interests');
+      expect(dialog.textContent).not.toContain('order may take time');
+      expect(dialog.querySelector('a')).toBeNull();
+    });
+
+    it('returns focus to the dialog on retry and cancels the request on close', async () => {
+      const request = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockImplementationOnce(
+          (_, init) =>
+            new Promise((_, reject) => {
+              init?.signal?.addEventListener(
+                'abort',
+                () => reject(init.signal?.reason),
+                { once: true },
+              );
+            }),
+        );
+      vi.stubGlobal('fetch', request);
+      const menu = mountMenu();
+      menu
+        .querySelector<HTMLButtonElement>('[aria-label^="Ranking signals"]')!
+        .click();
+      await tick();
+      const dialog =
+        env.container.querySelector<HTMLElement>('[role="dialog"]')!;
+      await vi.waitFor(() => expect(dialog.textContent).toContain('Retry'));
+      const retry = dialog.querySelector<HTMLButtonElement>(
+        '[role="alert"] button',
+      )!;
+      retry.focus();
+      retry.click();
+      await tick();
+      expect(env.document.activeElement).toBe(dialog);
+      expect(dialog.textContent).toContain('Loading ranking signals');
+      expect(request).toHaveBeenCalledTimes(2);
+      const signal = request.mock.calls[1][1]?.signal;
+      expect(signal?.aborted).toBe(false);
+      dialog.querySelector<HTMLButtonElement>('[aria-label="Close"]')!.click();
+      await tick();
+      expect(signal?.aborted).toBe(true);
+      expect(env.document.activeElement).toBe(menu.querySelector('summary'));
+    });
+
+    it('omits the action for local-only articles and when offline', async () => {
+      mountMenu();
+      const actions = () =>
+        env.container.querySelectorAll(
+          '[data-article-overflow] [aria-label^="Ranking signals"]',
+        );
+      expect(actions()).toHaveLength(1);
+      vi.stubGlobal('navigator', { onLine: false });
+      env.window.dispatchEvent(new Event('offline'));
+      await tick();
+      expect(actions()).toHaveLength(0);
+    });
   });
 
   it('tracks modified and middle clicks on tab-mode links and card bodies while routing unmodified clicks through the normal openArticle path and rolling back failed online removals', async () => {
