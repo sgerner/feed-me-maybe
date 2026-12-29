@@ -1241,4 +1241,82 @@ describe('outbound syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1) and cond
     expect(atomCategories).toHaveLength(2);
     expect(atomCategories[0]?.getAttribute('term')).toContain('deep "dive"');
   });
+
+  it('filters syndicated search streams with has:, -has:, and minutes: operators and rejects invalid syntax', async () => {
+    const { createReadToken } = await import('#lib/server/auth/tokens.ts');
+    const now = Date.now();
+    const feedId = 'feed-synd-operators';
+    insertTestFeed(testDb.db, {
+      id: feedId,
+      url: 'https://example.com/synd-ops.xml',
+      title: 'Operator Feed',
+      category: 'tech',
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-audio-quick',
+      feedId,
+      url: 'https://example.com/audio-quick',
+      title: 'Quick Audio Dispatch',
+      publishedAt: now - 1_000,
+      fetchedAt: now - 1_000,
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-video-long',
+      feedId,
+      url: 'https://example.com/video-long',
+      title: 'Long Video Keynote',
+      publishedAt: now - 2_000,
+      fetchedAt: now - 2_000,
+      now,
+    });
+    testDb.db
+      .prepare(
+        `UPDATE articles
+         SET enclosure_kind = 'audio',
+             note = 'Listen on commute',
+             reading_time_minutes = 7
+         WHERE id = ?`,
+      )
+      .run('art-audio-quick');
+    testDb.db
+      .prepare(
+        `UPDATE articles
+         SET enclosure_kind = 'video',
+             reading_time_minutes = 40
+         WHERE id = ?`,
+      )
+      .run('art-video-long');
+
+    const { secret } = createReadToken({
+      name: 'Search Operator Reader',
+      scope: 'feeds',
+    });
+
+    const audioRes = await requestSyndication(
+      `/syndication/search.json?q=${encodeURIComponent('has:audio minutes:<=10')}&token=${encodeURIComponent(secret)}`,
+    );
+    expect(audioRes.status).toBe(200);
+    const audioJson = (await audioRes.json()) as {
+      items: Array<{ id: string }>;
+    };
+    expect(audioJson.items.map((item) => item.id)).toEqual(['art-audio-quick']);
+
+    const excludeVideoRes = await requestSyndication(
+      `/syndication/search.json?q=${encodeURIComponent('-has:video has:notes')}&token=${encodeURIComponent(secret)}`,
+    );
+    expect(excludeVideoRes.status).toBe(200);
+    const excludeVideoJson = (await excludeVideoRes.json()) as {
+      items: Array<{ id: string }>;
+    };
+    expect(excludeVideoJson.items.map((item) => item.id)).toEqual([
+      'art-audio-quick',
+    ]);
+
+    const invalidRes = await requestSyndication(
+      `/syndication/search.json?q=${encodeURIComponent('minutes:20..5')}&token=${encodeURIComponent(secret)}`,
+    );
+    expect(invalidRes.status).toBe(400);
+  });
 });
