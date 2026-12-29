@@ -254,7 +254,7 @@
   {#each ARTICLE_SORT_OPTIONS as option (option.value)}
     <button
       type="button"
-      class="feed-sort-tab"
+      class="feed-sort-tab max-[21rem]:px-1.5!"
       class:feed-sort-tab-active={sort === option.value}
       aria-pressed={sort === option.value}
       onclick={() => setSort(option.value)}
@@ -264,28 +264,36 @@
   {/each}
   <details data-ranking-explanation use:disclosureMenu>
     <summary
-      class="feed-sort-tab list-none px-2 text-sm focus-visible:outline-2"
+      class="feed-sort-tab min-w-9 list-none"
       aria-label="How ranking works"
       title="How ranking works"
     >
-      <span aria-hidden="true">?</span>
+      <span
+        aria-hidden="true"
+        class="inline-grid size-4 place-items-center rounded-full border border-current text-xs font-semibold leading-none"
+      >
+        ?
+      </span>
     </summary>
     <div
-      class="absolute left-0 top-full z-40 mt-1 w-[min(20rem,calc(100vw-2rem))] border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] p-4 text-sm text-[var(--fmm-ink)] shadow-md"
+      class="absolute left-0 top-full z-[45] mt-1 w-[min(20rem,calc(100vw-2rem))] border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] p-4 text-sm text-[var(--fmm-ink)] shadow-md"
     >
       <p>
         Ranked combines relevance and recency. Likes, saves, dislikes and recent
         reading can influence relevance. Updates may take time. Unopened
         articles are not treated as dislikes.
       </p>
-      <div class="mt-3 flex flex-wrap gap-x-4 gap-y-2">
+      <div class="mt-3 flex flex-wrap gap-x-4 gap-y-1">
         <a
           href="/settings/memory"
-          class="text-[var(--fmm-accent-fg)] underline"
+          class="inline-flex min-h-7 items-center text-[var(--fmm-accent-fg)] underline"
         >
           Manage preferences
         </a>
-        <a href="/recovery" class="text-[var(--fmm-accent-fg)] underline">
+        <a
+          href="/recovery"
+          class="inline-flex min-h-7 items-center text-[var(--fmm-accent-fg)] underline"
+        >
           Review hidden articles
         </a>
       </div>
