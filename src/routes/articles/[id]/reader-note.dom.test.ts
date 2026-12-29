@@ -4,7 +4,17 @@ import { parseHTML } from 'linkedom';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import {
+  attachAudioElement,
+  configureAudioPlayerForTests,
+  detachAudioElement,
+  getAudioPlayerState,
+  handleAudioLoadedMetadata,
+  resetAudioPlayerForTests,
+} from '#lib/stores/audio-player.svelte.ts';
+import { writeEnclosureResumePosition } from '#lib/client/enclosure-playback.ts';
 import { resetArticleNoteMemory } from '#lib/components/ArticleNoteEditor.svelte';
+import { MAX_ARTICLE_NOTE_LENGTH } from '#lib/utils/article-note.ts';
 import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 
@@ -169,12 +179,38 @@ describe('reader document note editor', () => {
   let domEnv: DomTestEnv;
   let mounted: Record<string, unknown> | null = null;
   let originalDomParser: typeof globalThis.DOMParser | undefined;
+  let audioStorage: Storage;
+
+  function createMemoryStorage(): Storage {
+    const map = new Map<string, string>();
+    return {
+      get length() {
+        return map.size;
+      },
+      clear: () => map.clear(),
+      getItem: (key: string) => map.get(key) ?? null,
+      key: (index: number) => Array.from(map.keys())[index] ?? null,
+      removeItem: (key: string) => {
+        map.delete(key);
+      },
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+    };
+  }
 
   beforeEach(() => {
     domEnv = setupDomTestEnv();
     offlineDbMemory.reset();
     clearAllToasts();
     resetArticleNoteMemory();
+    audioStorage = createMemoryStorage();
+    resetAudioPlayerForTests();
+    configureAudioPlayerForTests({
+      storage: audioStorage,
+      mediaSession: null,
+      offline: false,
+    });
     originalDomParser = globalThis.DOMParser;
     class LinkedomDOMParser {
       parseFromString(html: string): Document {
@@ -747,5 +783,263 @@ describe('reader document note editor', () => {
     query('[data-reader-copy-markdown]').click();
     await settle();
     expect(writeText.mock.calls[0]?.[0]).toContain('## Note\n\nJust typed');
+  });
+
+  function makeAudioArticleData(
+    articleOverrides: Record<string, unknown> = {},
+    dataOverrides: Record<string, unknown> = {},
+  ) {
+    return makeArticleData(
+      {
+        enclosure_url: 'https://cdn.example.com/episodes/podcast-ep1.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_duration_seconds: 5400,
+        ...articleOverrides,
+      },
+      dataOverrides,
+    );
+  }
+
+  function attachSyntheticAudio(duration = 5400) {
+    const audioEl = domEnv.document.createElement(
+      'audio',
+    ) as unknown as HTMLAudioElement;
+    let currentTime = 0;
+    let playbackRate = 1;
+    let paused = true;
+    Object.defineProperty(audioEl, 'duration', {
+      configurable: true,
+      get: () => duration,
+    });
+    Object.defineProperty(audioEl, 'currentTime', {
+      configurable: true,
+      get: () => currentTime,
+      set: (value: number) => {
+        currentTime = value;
+      },
+    });
+    Object.defineProperty(audioEl, 'playbackRate', {
+      configurable: true,
+      get: () => playbackRate,
+      set: (value: number) => {
+        playbackRate = value;
+      },
+    });
+    Object.defineProperty(audioEl, 'paused', {
+      configurable: true,
+      get: () => paused,
+    });
+    Object.defineProperty(audioEl, 'readyState', {
+      configurable: true,
+      get: () => 4,
+    });
+    const playSpy = vi.fn(async () => {
+      paused = false;
+    });
+    const pauseSpy = vi.fn(() => {
+      paused = true;
+    });
+    Object.defineProperty(audioEl, 'play', {
+      configurable: true,
+      value: playSpy,
+    });
+    Object.defineProperty(audioEl, 'pause', {
+      configurable: true,
+      value: pauseSpy,
+    });
+    attachAudioElement(audioEl);
+    return {
+      audioEl,
+      playSpy,
+      pauseSpy,
+      getCurrentTime: () => currentTime,
+      detach: () => detachAudioElement(audioEl),
+    };
+  }
+
+  it('bookmarks saved resume position from #reader-enclosure-player before first play, expands the note editor, and focuses the textarea', async () => {
+    writeEnclosureResumePosition('art-note-1', 872, 5400, audioStorage);
+    setupDeferred(makeAudioArticleData({ note: '' }));
+
+    const toggle = query<HTMLButtonElement>('[data-article-note-toggle]');
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+
+    const bookmarkBtn = query<HTMLButtonElement>(
+      '#reader-enclosure-bookmark-timestamp',
+    );
+    expect(bookmarkBtn).not.toBeNull();
+    expect(bookmarkBtn.textContent?.trim()).toBe('Bookmark 14:32');
+
+    bookmarkBtn.click();
+    await settle();
+
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    const textarea = input();
+    expect(textarea).not.toBeNull();
+    expect(textarea.value).toBe('[14:32] ');
+    expect(domEnv.document.activeElement).toBe(textarea);
+
+    const chips = Array.from(
+      domEnv.container.querySelectorAll('[data-article-note-timestamp-chip]'),
+    );
+    expect(chips.map((el) => el.textContent?.trim())).toEqual(['14:32']);
+  });
+
+  it('inserts timestamp at cursor from inside ArticleNoteEditor without triggering premature blur autosave', async () => {
+    writeEnclosureResumePosition('art-note-1', 255, 5400, audioStorage);
+    const { requests } = setupDeferred(
+      makeAudioArticleData({ note: 'First second' }),
+    );
+
+    const insertBtn = query<HTMLButtonElement>('[data-article-note-timestamp]');
+    expect(insertBtn).not.toBeNull();
+    expect(insertBtn.textContent?.trim()).toBe('Insert 4:15');
+
+    // Mousedown is prevented so focus stays on the textarea
+    const mousedown = new domEnv.window.Event('mousedown', {
+      bubbles: true,
+      cancelable: true,
+    }) as unknown as Event;
+    insertBtn.dispatchEvent(mousedown);
+    expect(mousedown.defaultPrevented).toBe(true);
+
+    // Blur with relatedTarget set to the Insert timestamp button does not autosave
+    const textarea = input();
+    textarea.value = 'First second!';
+    textarea.dispatchEvent(
+      new domEnv.window.Event('input', { bubbles: true }) as unknown as Event,
+    );
+    flushSync();
+    const blurEvent = new domEnv.window.Event('blur', {
+      bubbles: true,
+    }) as unknown as FocusEvent;
+    Object.defineProperty(blurEvent, 'relatedTarget', { value: insertBtn });
+    textarea.dispatchEvent(blurEvent);
+    await settle();
+    expect(requests).toHaveLength(0);
+
+    // Place caret between "First" and " second!" and insert timestamp
+    textarea.selectionStart = 5;
+    textarea.selectionEnd = 5;
+    insertBtn.click();
+    await settle();
+
+    expect(textarea.value).toBe('First [4:15] second!');
+    expect(domEnv.document.activeElement).toBe(textarea);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('renders clickable seek chips for valid audio timestamps only, ignores clock times and out-of-duration times, and seeks playback on click', async () => {
+    const audio = attachSyntheticAudio(5400);
+    try {
+      setupDeferred(
+        makeAudioArticleData({
+          enclosure_duration_seconds: 5400,
+          note: 'Intro [4:15], deep dive [1:02:30], repeat 4:15, live at 3:30 pm, too late [2:00:00]',
+        }),
+      );
+
+      const chips = Array.from(
+        domEnv.container.querySelectorAll<HTMLButtonElement>(
+          '[data-article-note-timestamp-chip]',
+        ),
+      );
+      expect(
+        chips.map((chip) => [
+          chip.textContent?.trim(),
+          chip.getAttribute('data-audio-seek-seconds'),
+        ]),
+      ).toEqual([
+        ['4:15', '255'],
+        ['1:02:30', '3750'],
+      ]);
+
+      // Clicking a chip loads and seeks audio playback even when mini player was inactive
+      chips[1].click();
+      handleAudioLoadedMetadata();
+      await settle();
+
+      expect(getAudioPlayerState().track?.articleId).toBe('art-note-1');
+      expect(audio.getCurrentTime()).toBe(3750);
+      expect(audio.playSpy).toHaveBeenCalled();
+
+      // Saved note with timestamps exports cleanly in Markdown
+      const writeText = vi.fn(async (_text: string) => undefined);
+      vi.stubGlobal('navigator', {
+        ...domEnv.window.navigator,
+        onLine: true,
+        clipboard: { writeText },
+      });
+      query<HTMLDetailsElement>('[data-reader-more]').open = true;
+      query('[data-reader-copy-markdown]').click();
+      await settle();
+      expect(writeText.mock.calls[0]?.[0]).toContain(
+        '## Note\n\nIntro [4:15], deep dive [1:02:30]',
+      );
+    } finally {
+      audio.detach();
+    }
+  });
+
+  it('does not render timestamp insert button or seek chips for non-audio articles', () => {
+    setupDeferred(makeArticleData({ note: 'Meeting at [4:15] and [1:02:30]' }));
+
+    expect(query('#reader-enclosure-bookmark-timestamp')).toBeNull();
+    expect(query('[data-article-note-timestamp]')).toBeNull();
+    expect(query('[data-article-note-timestamps]')).toBeNull();
+  });
+
+  it('hides player bookmark button and disables editor timestamp insertion when offline', () => {
+    vi.stubGlobal('navigator', {
+      ...domEnv.window.navigator,
+      onLine: false,
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      ),
+    );
+
+    mounted = mount(ArticlePage, {
+      target: domEnv.container,
+      props: {
+        data: makeAudioArticleData(
+          { note: '[4:15] Offline note' },
+          { isOffline: true },
+        ) as never,
+      },
+    });
+    flushSync();
+
+    expect(query('#reader-enclosure-bookmark-timestamp')).toBeNull();
+    const insertBtn = query<HTMLButtonElement>('[data-article-note-timestamp]');
+    expect(insertBtn).not.toBeNull();
+    expect(insertBtn.disabled).toBe(true);
+  });
+
+  it('prevents timestamp insertion from exceeding MAX_ARTICLE_NOTE_LENGTH and reports an error', async () => {
+    writeEnclosureResumePosition('art-note-1', 872, 5400, audioStorage);
+    const maxNote = 'x'.repeat(MAX_ARTICLE_NOTE_LENGTH - 3);
+    setupDeferred(makeAudioArticleData({ note: maxNote }));
+
+    const insertBtn = query<HTMLButtonElement>('[data-article-note-timestamp]');
+    insertBtn.click();
+    await settle();
+
+    expect(input().value).toBe(maxNote);
+    const errorEl = query('[data-article-note-error]');
+    expect(errorEl?.textContent).toContain(
+      `Note must be ${MAX_ARTICLE_NOTE_LENGTH} characters or fewer`,
+    );
+
+    // Coarse-pointer CSS includes the new timestamp button and chip selectors
+    const appCss = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+    const coarseMatch = appCss.match(
+      /@media \(pointer: coarse\)\s*\{([\s\S]*?)\n\}/,
+    );
+    expect(coarseMatch?.[1]).toContain('[data-article-note-timestamp]');
+    expect(coarseMatch?.[1]).toContain('[data-article-note-timestamp-chip]');
   });
 });

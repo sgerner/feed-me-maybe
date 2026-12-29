@@ -726,6 +726,8 @@ mark {
   [data-article-tag-cancel],
   [data-article-tag-suggestion],
   [data-article-note-toggle],
+  [data-article-note-timestamp],
+  [data-article-note-timestamp-chip],
   [data-article-note-clear],
   [data-article-note-save],
   [data-export-markdown],
