@@ -559,6 +559,13 @@ describe('reader-specific interest relative to subscription volume', () => {
     expect(score('Quantum')).toBe(0);
     expect(score('', '', ['Quantum'])).toBe(0);
     expect(score('Quantumfield')).toBeGreaterThan(0);
+    mutate('delete_archived_pref_legacy-entity');
+    expect(score('Quantum')).toBe(0);
+    expect(score('', '', ['Quantum'])).toBe(0);
+    expect(score('Quantumfield')).toBeGreaterThan(0);
+    vi.setSystemTime(now + 1000);
+    log(article('new-entity', 'Quantum measurements'), 'open', {}, now + 1000);
+    expect(score('Quantum', '', [], now + 1000)).toBeGreaterThan(0);
   });
 
   it('does not split a deleted compound entity into component tokens', () => {
@@ -865,7 +872,7 @@ describe('reader-specific interest relative to subscription volume', () => {
     expect(score('Telescope')).toBeGreaterThan(0);
   });
 
-  it.each(['phrase', 'topic'])(
+  it.each(['phrase', 'topic', 'entity'])(
     'forgets exact %s matches in titles, leads and categories together',
     (type) => {
       for (const id of ['a', 'b', 'c']) log(id);
@@ -877,13 +884,18 @@ describe('reader-specific interest relative to subscription volume', () => {
         'saved',
         type === 'phrase' ? 'Quantum' : 'Particles',
       );
-      if (type === 'topic') {
+      if (type !== 'phrase') {
         library.db
           .prepare(
-            `INSERT INTO article_ai_metadata (id, article_id, topics, analysis_status, created_at)
-             VALUES ('ready', ?, '["Quantum"]', 'ready', ?)`,
+            `INSERT INTO article_ai_metadata (id, article_id, topics, entities, analysis_status, created_at)
+             VALUES ('ready', ?, ?, ?, 'ready', ?)`,
           )
-          .run(saved, now);
+          .run(
+            saved,
+            type === 'topic' ? '["Quantum"]' : '[]',
+            type === 'entity' ? '["Quantum"]' : '[]',
+            now,
+          );
       }
       applyArticleState({ articleIds: [saved], action: 'save' });
       const pref = preferenceId(type + ':quantum');
