@@ -1719,31 +1719,20 @@ function parseAtom(
       base: declaredBase,
     };
   };
-  const link = (index: ElementIndex) => {
-    for (const element of atomChildren(index, 'link')) {
-      const relation = getAttr(element, 'rel')?.trim();
-      if (
-        relation &&
-        relation !== 'alternate' &&
-        relation !== 'http://www.iana.org/assignments/relation/alternate'
-      ) {
-        continue;
-      }
-      const resolvedBase = resolveDeclaredXmlBase(element, baseUrl) || baseUrl;
-      const href = safeHttpUrl(getAttr(element, 'href'), resolvedBase);
-      if (href) return href;
-    }
-    return '';
-  };
   const findRelationLink = (
     index: ElementIndex,
     shortRel: string,
     ianaRel: string,
+    allowOmittedRel = false,
   ) => {
     let fallbackHref = '';
     for (const element of atomChildren(index, 'link')) {
       const relation = getAttr(element, 'rel')?.trim().toLowerCase();
-      if (relation !== shortRel && relation !== ianaRel) {
+      if (
+        relation !== shortRel &&
+        relation !== ianaRel &&
+        !(allowOmittedRel && !relation)
+      ) {
         continue;
       }
       const mimeType = normalizeAtomType(element);
@@ -1766,6 +1755,13 @@ function parseAtom(
     }
     return fallbackHref;
   };
+  const link = (index: ElementIndex) =>
+    findRelationLink(
+      index,
+      'alternate',
+      'http://www.iana.org/assignments/relation/alternate',
+      true,
+    );
   const repliesLink = (index: ElementIndex) =>
     findRelationLink(
       index,

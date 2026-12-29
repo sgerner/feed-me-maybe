@@ -3056,6 +3056,120 @@ describe('Feed Fetcher', () => {
     expect(jsonResult.items[0]?.externalUrl).toBeUndefined();
   });
 
+  it('normalizes Atom alternate rel casing, skips discovery MIME types, prefers HTML, and preserves non-HTML fallbacks', async () => {
+    const atomWithHtmlFeedLink = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Alternate Link Precedence</title>
+        <link rel="alternate" type="application/atom+xml" href="https://site.example/feed.atom" />
+        <link rel="alternate" type="application/json" href="https://site.example/feed.json" />
+        <link rel="alternate" type="application/pdf" href="https://site.example/brochure.pdf" />
+        <link rel="Alternate" type="text/html; charset=utf-8" href="https://site.example/" />
+        <entry>
+          <id>urn:alt:pdf-before-html</id>
+          <title>PDF Before HTML</title>
+          <link rel="alternate" type="application/pdf" href="https://site.example/articles/1.pdf" />
+          <link rel="alternate" type="text/html" href="https://site.example/articles/1" />
+          <updated>2026-02-05T10:00:00Z</updated>
+          <summary>HTML should beat PDF.</summary>
+        </entry>
+        <entry>
+          <id>urn:alt:discovery-before-xhtml</id>
+          <title>Discovery Before XHTML</title>
+          <link rel="alternate" type="application/atom+xml" href="https://site.example/articles/2.atom" />
+          <link rel="alternate" type="application/json" href="https://site.example/articles/2.json" />
+          <link rel="alternate" type="application/xhtml+xml; charset=UTF-8" href="https://site.example/articles/2" />
+          <updated>2026-02-05T11:00:00Z</updated>
+          <summary>XHTML should beat discovery MIME types.</summary>
+        </entry>
+        <entry>
+          <id>urn:alt:mixed-case-rel</id>
+          <title>Mixed Case Alternate</title>
+          <link rel="Alternate" type="text/html; charset=utf-8" href="https://site.example/articles/3" />
+          <updated>2026-02-05T12:00:00Z</updated>
+          <summary>Mixed-case rel should not drop URN entry.</summary>
+        </entry>
+        <entry>
+          <id>urn:alt:upper-case-rel</id>
+          <title>Uppercase Alternate</title>
+          <link rel="ALTERNATE" href="https://site.example/articles/4" />
+          <updated>2026-02-05T13:00:00Z</updated>
+          <summary>Uppercase rel should not drop URN entry.</summary>
+        </entry>
+        <entry>
+          <id>urn:alt:omitted-rel</id>
+          <title>Omitted Rel Defaults To Alternate</title>
+          <link href="https://site.example/articles/5" />
+          <updated>2026-02-05T14:00:00Z</updated>
+          <summary>Omitted rel counts as alternate only.</summary>
+        </entry>
+        <entry>
+          <id>urn:alt:pdf-only</id>
+          <title>Single PDF Fallback</title>
+          <link rel="alternate" type="application/atom+xml" href="https://site.example/articles/6.atom" />
+          <link rel="alternate" type="application/pdf" href="https://site.example/articles/6.pdf" />
+          <updated>2026-02-05T15:00:00Z</updated>
+          <summary>PDF should be preserved when no HTML link exists.</summary>
+        </entry>
+      </feed>`;
+
+    const atomWithDiscoveryOnlyFeedLink = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Discovery Only Feed Link</title>
+        <link rel="alternate" type="application/atom+xml" href="https://discovery.example/feed.atom" />
+        <link rel="alternate" type="application/json" href="https://discovery.example/feed.json" />
+        <entry>
+          <id>urn:alt:iana-upper</id>
+          <title>IANA Alternate URI</title>
+          <link rel="http://www.iana.org/assignments/relation/ALTERNATE" type="text/html" href="https://discovery.example/post/1" />
+          <updated>2026-02-05T16:00:00Z</updated>
+          <summary>IANA URI casing normalized.</summary>
+        </entry>
+      </feed>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(atomWithHtmlFeedLink, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(atomWithDiscoveryOnlyFeedLink, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://site.example/atom.xml');
+    const discoveryOnlyResult = await fetchFeed(
+      'https://discovery.example/atom.xml',
+    );
+
+    expect(result.success).toBe(true);
+    expect(result.link).toBe('https://site.example/');
+    expect(result.items).toHaveLength(6);
+    expect(result.items[0]?.url).toBe('https://site.example/articles/1');
+    expect(result.items[1]?.url).toBe('https://site.example/articles/2');
+    expect(result.items[2]?.url).toBe('https://site.example/articles/3');
+    expect(result.items[3]?.url).toBe('https://site.example/articles/4');
+    expect(result.items[4]).toMatchObject({
+      url: 'https://site.example/articles/5',
+    });
+    expect(result.items[4]?.commentsUrl).toBeUndefined();
+    expect(result.items[4]?.externalUrl).toBeUndefined();
+    expect(result.items[5]?.url).toBe('https://site.example/articles/6.pdf');
+
+    expect(discoveryOnlyResult.success).toBe(true);
+    expect(discoveryOnlyResult.link).toBeUndefined();
+    expect(discoveryOnlyResult.items).toHaveLength(1);
+    expect(discoveryOnlyResult.items[0]?.url).toBe(
+      'https://discovery.example/post/1',
+    );
+  });
+
   it('preserves Reddit Atom footer link precedence and bodyOrigin even when rel="related" is present', async () => {
     const atom = `<?xml version="1.0" encoding="UTF-8"?>
       <feed xmlns="http://www.w3.org/2005/Atom">
