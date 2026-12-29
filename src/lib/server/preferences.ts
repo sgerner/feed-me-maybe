@@ -1856,6 +1856,18 @@ export function restorePreferenceMemoryDeltasBatch(
 }
 
 const AUTO_HIDE_MIN_NEGATIVE_EVIDENCE = 2.5;
+export const AUTO_HIDE_STRONG_DISLIKES = 'auto_hide_strong_dislikes';
+
+// Gate new model hides only. Explicit filters, score adjustments and recovery
+// of existing hides still follow their usual rules.
+export function autoHideStrongDislikesEnabled(db: Database.Database): boolean {
+  return (
+    db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .pluck()
+      .get(AUTO_HIDE_STRONG_DISLIKES) !== 'false'
+  );
+}
 
 function emptyPreferenceState(): PreferenceState {
   return {
@@ -2097,7 +2109,7 @@ export function applyPreferenceModelToArticle(
     ignoreBodyContent,
   });
 
-  if (prefState.shouldAutoHide) {
+  if (prefState.shouldAutoHide && autoHideStrongDislikesEnabled(db)) {
     // Guard model writes here so explicit feed rules keep their own semantics.
     const updated = db
       .prepare(
@@ -3630,7 +3642,8 @@ function applyAutoHides(
   now: number,
 ): Set<string> {
   const hiddenIds = new Set<string>();
-  if (!candidates.length) return hiddenIds;
+  if (!candidates.length || !autoHideStrongDislikesEnabled(db))
+    return hiddenIds;
   const autoHideCandidates = candidates.map((row) => row.id);
   const byId = new Map(candidates.map((row) => [row.id, row]));
 

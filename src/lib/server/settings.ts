@@ -28,6 +28,7 @@ import {
 } from '#lib/server/ai/jev.ts';
 import { clearProviderScoresAndRefreshCombinedScores } from '#lib/server/scoring.ts';
 import {
+  AUTO_HIDE_STRONG_DISLIKES,
   applyPreferenceModelToArticles,
   getDecayMultiplier,
   readStoredEvidenceMass,
@@ -987,6 +988,17 @@ export function applySettingsMutation(
   const db = getDb();
 
   if (key === 'ranking_provider') return updateRankingProvider(value);
+
+  if (key === AUTO_HIDE_STRONG_DISLIKES) {
+    if (value !== 'true' && value !== 'false') {
+      return {
+        success: false,
+        message: 'Expected true or false for automatic hiding.',
+      };
+    }
+    upsertAppSetting(db, key, value, Date.now());
+    return { success: true };
+  }
 
   if (
     key === GLOBAL_BLOCK_RULES_SETTING_KEY ||
