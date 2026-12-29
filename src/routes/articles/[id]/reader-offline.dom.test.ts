@@ -397,7 +397,7 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
       env.container.querySelectorAll<HTMLButtonElement>(
         '#reader-more-actions button',
       ),
-    ).find((btn) => btn.textContent?.includes('Hide'))!;
+    ).find((btn) => btn.textContent?.trim() === 'Hide')!;
     hideBtn.click();
 
     await vi.waitFor(() => {
@@ -635,7 +635,7 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
               container.querySelectorAll<HTMLButtonElement>(
                 '#reader-more-actions button',
               ),
-            ).find((btn) => btn.textContent?.includes('Hide'))!;
+            ).find((btn) => btn.textContent?.trim() === 'Hide')!;
             hideBtn.click();
           },
           expectedOptimistic: {

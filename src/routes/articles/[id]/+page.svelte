@@ -1237,6 +1237,7 @@
   let typography = $state<ReaderTypographyPreferences>({
     ...DEFAULT_READER_TYPOGRAPHY,
   });
+  let revealedHiddenImageKeys = $state<Record<string, boolean>>({});
   const fontScale = $derived(typography.fontScale);
   const readerTypographyVars = $derived(
     resolveReaderTypographyCssVars(typography),
@@ -1442,7 +1443,12 @@
             headers: { Accept: 'application/json' },
           },
         );
-        if (controller.signal.aborted || !res.ok) return;
+        if (controller.signal.aborted) return;
+        if (res.status === 401) {
+          markSessionExpired();
+          return;
+        }
+        if (!res.ok) return;
         const payload: unknown = await res.json();
         if (controller.signal.aborted) return;
         const normalized = parsePodcastChaptersJson(payload);
@@ -1555,6 +1561,11 @@
       },
       { startSeconds: seconds },
     );
+  }
+
+  async function handleBookmarkAudioTimestamp() {
+    if (!isAudioEnclosure || isOfflineReader) return;
+    await noteEditor?.insertTimestamp(displayedAudioTime);
   }
 
   function handleAudioSeekInput(event: Event) {
@@ -3047,6 +3058,7 @@
       mediaPictureSources = {};
       inlineImageFallbacks = {};
       failedLightboxPrimary = {};
+      revealedHiddenImageKeys = {};
       resetLightboxSwipeState(true);
       lightboxSuppressClickUntil = 0;
       speechCompletedNaturally = false;
@@ -3840,7 +3852,11 @@
       if (!isReaderTypographyStorageEvent(event)) {
         return;
       }
+      const prevHideImages = typography.hideImages;
       typography = readReaderTypography();
+      if (!prevHideImages && typography.hideImages) {
+        revealedHiddenImageKeys = {};
+      }
     };
 
     speechRate = readStoredSpeechRate();
@@ -4326,7 +4342,18 @@
     });
   }
 
+  function setHideImages(hideImages: boolean) {
+    if (hideImages && !typography.hideImages) {
+      revealedHiddenImageKeys = {};
+    }
+    typography = writeReaderTypography({
+      ...typography,
+      hideImages,
+    });
+  }
+
   function resetTypography() {
+    revealedHiddenImageKeys = {};
     typography = resetReaderTypography();
   }
 
@@ -5136,6 +5163,8 @@
   $effect(() => {
     const content = articleContentEl;
     const images = extractedArticleImages;
+    const hideImages = typography.hideImages;
+    const revealedKeys = revealedHiddenImageKeys;
     // Rebuild controls when Svelte replaces the rendered article HTML.
     if (!content || !renderedArticleContent) {
       mediaPictureSources = {};
@@ -5150,14 +5179,85 @@
     const cleanups: (() => void)[] = [];
     const buttons: HTMLButtonElement[] = [];
     const titleCaptions: HTMLElement[] = [];
+    const hiddenPlaceholders: Array<{
+      placeholder: HTMLButtonElement;
+      original: Element;
+    }> = [];
 
-    for (const image of content.querySelectorAll('img')) {
+    const inlineImages = Array.from(content.querySelectorAll('img'));
+    for (let ordinal = 0; ordinal < inlineImages.length; ordinal += 1) {
+      const image = inlineImages[ordinal];
       const anchor = image.closest<HTMLAnchorElement>('a[href]');
       const index = findArticleImageIndex(
         images,
         image,
         anchor?.getAttribute('href'),
       );
+      const picture = image.closest('picture');
+      const wrapperTarget = picture ?? image;
+
+      if (hideImages) {
+        const imageKey = `${ordinal}:${index >= 0 ? index : (image.getAttribute('src') ?? '')}`;
+        if (!revealedKeys[imageKey]) {
+          const figure = image.closest('figure');
+          const figureHasSingleImage =
+            figure !== null && figure.querySelectorAll('img').length === 1;
+          const anchorWrapsOnlyImage =
+            anchor !== null &&
+            anchor.querySelectorAll('img').length === 1 &&
+            (anchor.textContent ?? '').trim() === '';
+          const collapseTarget: Element = figureHasSingleImage
+            ? figure
+            : anchorWrapsOnlyImage
+              ? anchor
+              : wrapperTarget;
+
+          if (collapseTarget.parentNode) {
+            const captionText =
+              normalizeImageTitleText(image.getAttribute('alt')) ||
+              normalizeImageTitleText(image.getAttribute('title')) ||
+              (figureHasSingleImage
+                ? normalizeImageTitleText(
+                    figure.querySelector('figcaption')?.textContent,
+                  )
+                : '');
+            const placeholder = document.createElement('button');
+            placeholder.type = 'button';
+            placeholder.className = 'article-image-placeholder';
+            placeholder.setAttribute('data-reader-image-placeholder', 'true');
+            placeholder.setAttribute('data-tts-ignore', '');
+
+            const labelEl = document.createElement('span');
+            labelEl.className = 'article-image-placeholder-label';
+            labelEl.textContent = 'Show image';
+            placeholder.append(labelEl);
+
+            if (captionText) {
+              const captionEl = document.createElement('span');
+              captionEl.className = 'article-image-placeholder-caption';
+              captionEl.textContent = captionText;
+              placeholder.append(captionEl);
+            }
+
+            placeholder.onclick = (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              revealedHiddenImageKeys = {
+                ...revealedHiddenImageKeys,
+                [imageKey]: true,
+              };
+            };
+
+            collapseTarget.replaceWith(placeholder);
+            hiddenPlaceholders.push({
+              placeholder,
+              original: collapseTarget,
+            });
+            continue;
+          }
+        }
+      }
+
       if (index >= 0) {
         syncInlineImageFallback(index, image, false);
         const onLoadFallback = () =>
@@ -5165,7 +5265,6 @@
         image.addEventListener('load', onLoadFallback);
         cleanups.push(() => image.removeEventListener('load', onLoadFallback));
       }
-      const picture = image.closest('picture');
       if (index >= 0 && picture?.querySelector('source[media]')) {
         const sync = () => syncMediaPictureSource(index, image, anchor);
         sync();
@@ -5173,7 +5272,6 @@
         cleanups.push(() => image.removeEventListener('load', sync));
       }
 
-      const wrapperTarget = picture ?? image;
       let wrappedButton: HTMLButtonElement | null = null;
       if (!wrapperTarget.closest('a[href], button') && index >= 0) {
         const button = document.createElement('button');
@@ -5242,6 +5340,12 @@
       for (const cleanup of cleanups) cleanup();
       for (const captionEl of titleCaptions) captionEl.remove();
       for (const button of buttons) button.replaceWith(...button.childNodes);
+      for (let i = hiddenPlaceholders.length - 1; i >= 0; i -= 1) {
+        const entry = hiddenPlaceholders[i];
+        if (entry.placeholder.parentNode) {
+          entry.placeholder.replaceWith(entry.original);
+        }
+      }
     };
   });
 
@@ -7642,7 +7746,7 @@
   });
 
   function shouldShowHero(): boolean {
-    return showHero;
+    return showHero && !typography.hideImages;
   }
 
   function openLightbox(index: number, trigger: HTMLElement) {
@@ -10524,6 +10628,10 @@
               note={article.note === null ? '' : article.note}
               noteUpdatedAt={article.note_updated_at}
               disabled={isOfflineReader}
+              hasAudioEnclosure={isAudioEnclosure}
+              currentAudioTime={displayedAudioTime}
+              audioDurationSeconds={enclosureDurationSeconds}
+              onSeekAudio={handleAudioSeekTo}
               onNoteChange={(id, nextNote, nextNoteUpdatedAt) => {
                 if (article.id === id) {
                   readerNoteOverride = {
@@ -11397,7 +11505,7 @@
               id="reader-enclosure-controls"
               class="mt-3 flex flex-wrap items-center justify-between gap-2"
             >
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
                 <button
                   id="reader-enclosure-skip-back"
                   type="button"
@@ -11420,6 +11528,19 @@
                 >
                   +30s
                 </button>
+                {#if isAudioEnclosure && !isOfflineReader}
+                  <button
+                    id="reader-enclosure-bookmark-timestamp"
+                    type="button"
+                    disabled={article.note === undefined}
+                    class="reader-enclosure-control inline-flex min-h-8 items-center justify-center gap-1 rounded-none border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
+                    style="border-color: var(--fmm-rule); color: var(--fmm-ink);"
+                    aria-label={`Bookmark timestamp ${formatAudioTime(displayedAudioTime)} in note`}
+                    onclick={() => void handleBookmarkAudioTimestamp()}
+                  >
+                    Bookmark {formatAudioTime(displayedAudioTime)}
+                  </button>
+                {/if}
               </div>
 
               <div class="flex flex-wrap items-center gap-2">
@@ -11572,7 +11693,7 @@
                             target="_blank"
                             rel="noopener noreferrer"
                             aria-label="Open chapter link for {chapter.title}"
-                            class="inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded-none border transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                            class="reader-chapter-link inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded-none border transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
                             style="border-color: var(--fmm-rule); color: var(--fmm-ink-muted);"
                           >
                             <svg
@@ -13471,6 +13592,24 @@
                   </button>
                 {/each}
               </div>
+
+              <button
+                type="button"
+                class="action-btn min-h-9 w-full justify-between gap-2 rounded-none px-2.5 text-xs {typography.hideImages
+                  ? '!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]'
+                  : ''}"
+                aria-pressed={typography.hideImages}
+                data-reader-hide-images-toggle
+                onclick={() => setHideImages(!typography.hideImages)}
+              >
+                <span>Hide images</span>
+                <span
+                  aria-hidden="true"
+                  class="text-[10px] font-semibold tracking-wider uppercase"
+                >
+                  {typography.hideImages ? 'On' : 'Off'}
+                </span>
+              </button>
             </div>
 
             {#if hasOutline}

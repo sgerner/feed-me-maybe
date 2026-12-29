@@ -36,6 +36,7 @@ import {
   PRIVATE_NO_STORE_CACHE_CONTROL,
   validateReadToken,
 } from '#lib/server/auth/tokens.ts';
+import { isWebhookIngestRoute } from '#lib/server/webhook-ingest.ts';
 
 if (!building) {
   initializeDatabase();
@@ -181,6 +182,12 @@ export const handle: Handle = async ({ event, resolve }) => {
 
     const tokenResponse = await resolve(event);
     return applyPrivateTokenHeaders(tokenResponse);
+  }
+
+  // Per-feed webhook push ingestion authenticates via its per-feed secret path
+  // token and must not require session cookies, CSRF tokens, or onboarding.
+  if (isWebhookIngestRoute(event.url.pathname)) {
+    return resolve(event);
   }
 
   const secureCookie = shouldUseSecureCookies(event);

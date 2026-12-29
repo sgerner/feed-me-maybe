@@ -41,6 +41,8 @@
   let {
     feedId = null,
     category = null,
+    searchQuery = null,
+    savedSearchId = null,
     scopeLabel = '',
     snapshotAt = undefined,
     getLoadedArticleIds = undefined,
@@ -51,6 +53,8 @@
   }: {
     feedId?: string | null;
     category?: string | null;
+    searchQuery?: string | null;
+    savedSearchId?: string | null;
     scopeLabel?: string;
     snapshotAt?: number;
     getLoadedArticleIds?: () => string[];
@@ -116,7 +120,7 @@
   ];
 
   $effect(() => {
-    const scopeKey = `${feedId ?? ''}:${category ?? ''}`;
+    const scopeKey = `${feedId ?? ''}:${category ?? ''}:${savedSearchId ?? ''}:${searchQuery ?? ''}`;
     if (lastScopeKey && lastScopeKey !== scopeKey) {
       pendingConfirm = null;
     }
@@ -133,6 +137,8 @@
     if (scopeLabel.trim()) return scopeLabel.trim();
     if (feedId) return 'this feed';
     if (category) return `“${category}”`;
+    if (searchQuery?.trim()) return `“${searchQuery.trim()}”`;
+    if (savedSearchId?.trim()) return 'this saved search';
     return 'all feeds';
   }
 
@@ -172,6 +178,8 @@
         scope: offlineScope(),
         feedId,
         category,
+        searchQuery,
+        savedSearchId,
         olderThanDays,
         snapshotAt,
         loadedArticleIds: loadedIds,
@@ -212,6 +220,8 @@
         scope: offlineScope(),
         feedId,
         category,
+        searchQuery,
+        savedSearchId,
         olderThanDays,
         snapshotAt,
         dryRun: true,
@@ -247,6 +257,8 @@
         matchingCount: dryRunMatchingCount,
         feedId,
         category,
+        searchQuery,
+        savedSearchId,
         olderThanDays,
       })
     ) {

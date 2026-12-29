@@ -714,6 +714,9 @@ mark {
   .card-action-btn,
   .article-card-compact .card-action-btn,
   .reader-enclosure-control,
+  #reader-enclosure-chapters-toggle,
+  .reader-chapter-row,
+  .reader-chapter-link,
   .audio-mini-player-btn,
   .audio-mini-player-speed,
   .reader-diff-toggle,
@@ -723,6 +726,8 @@ mark {
   [data-article-tag-cancel],
   [data-article-tag-suggestion],
   [data-article-note-toggle],
+  [data-article-note-timestamp],
+  [data-article-note-timestamp-chip],
   [data-article-note-clear],
   [data-article-note-save],
   [data-export-markdown],
@@ -2250,6 +2255,40 @@ main::-webkit-scrollbar-thumb,
   padding-inline: 0.5rem;
   text-align: center;
   line-height: 1.45;
+}
+.prose-glass .article-image-placeholder {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  margin: 1.25rem 0;
+  padding: 0.65rem 0.85rem;
+  border: 1px dashed var(--fmm-rule-strong, var(--fmm-rule));
+  border-radius: 0;
+  background: var(--fmm-surface);
+  color: var(--fmm-ink-secondary);
+  font-size: 0.875rem;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+.prose-glass .article-image-placeholder:hover {
+  border-color: var(--fmm-accent-border, var(--fmm-accent, var(--fmm-ink)));
+  color: var(--fmm-ink);
+}
+.prose-glass .article-image-placeholder:focus-visible {
+  outline: 2px solid var(--fmm-focus-ring);
+  outline-offset: 2px;
+}
+.prose-glass .article-image-placeholder-label {
+  font-weight: 600;
+  color: var(--fmm-accent-fg, var(--fmm-ink));
+  flex-shrink: 0;
+}
+.prose-glass .article-image-placeholder-caption {
+  color: var(--fmm-ink-muted);
+  overflow-wrap: anywhere;
 }
 .prose-glass img {
   max-width: 100%;
@@ -4529,6 +4568,8 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   [data-toggle-article-changes],
   .reader-diff-banner,
   .reader-code-header,
+  .article-image-placeholder,
+  [data-reader-image-placeholder='true'],
   .reader-footnote-popover,
   .reader-selection-popover,
   .reader-highlight-actions,

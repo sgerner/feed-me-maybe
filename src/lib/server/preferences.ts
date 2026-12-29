@@ -239,20 +239,42 @@ function extractNGrams(tokens: string[], n: number): string[] {
   return ngrams;
 }
 
+// Words such as "watch" and "review" often describe the subject of a story.
+// Only transfer a format preference from an editorial label or a clear heading.
+// Keep the exporter in scripts/export-decision-cohort.py in sync.
+function editorialFormat(text: string): string | undefined {
+  if (
+    /^podcast(?:\s*[:|–—]| - )|\[podcast\]|\(podcast\)|^episode #?\d+\b/.test(
+      text,
+    )
+  ) {
+    return 'podcast';
+  }
+  if (
+    /^(?:video|watch(?: live)?|live ?stream)(?:\s*[:|–—]| - )|\[video\]|\(video\)/.test(
+      text,
+    )
+  ) {
+    return 'video';
+  }
+  if (
+    /^(?:review|preview|first look|hands[- ]on)(?:\s*[:|–—]| - )|\[review\]|\(review\)|^hands[- ]on with\b|^first look at\b/.test(
+      text,
+    )
+  ) {
+    return 'review';
+  }
+}
+
 function detectContentType(
   title: string,
   summary: string,
   content: string,
 ): string {
-  // A class name such as "video-player" tells us little about the article.
-  const blob = [
-    title.slice(0, 4096),
-    summary.slice(0, 8000),
-    content.slice(0, 8000),
-  ]
-    .map(stripHtml)
-    .join(' ')
-    .toLowerCase();
+  const headline = stripHtml(title.slice(0, 4096)).toLowerCase();
+  const lead = stripHtml(summary.slice(0, 8000)).toLowerCase();
+  const body = stripHtml(content.slice(0, 8000)).toLowerCase();
+  const blob = [headline, lead, body].join(' ');
   if (
     /\bobituary\b|\bobit\b|\bin memoriam\b|\bpassed away\b|\bdied at\b|\bdeath of\b/.test(
       blob,
@@ -260,12 +282,8 @@ function detectContentType(
   ) {
     return 'obituary';
   }
-  if (/\bpodcast\b|\bepisode\b|\baudio\b/.test(blob)) {
-    return 'podcast';
-  }
-  if (/\bvideo\b|\bwatch\b|\bstream\b/.test(blob)) {
-    return 'video';
-  }
+  const format = editorialFormat(headline) ?? editorialFormat(lead);
+  if (format) return format;
   if (
     /\btutorial\b|\bguide\b|\bhow to\b|\bwalkthrough\b|\bexplainer\b/.test(blob)
   ) {
@@ -275,9 +293,6 @@ function detectContentType(
     /\brelease notes?\b|\bchangelog\b|\bwhat'?s new\b|\bversion \d+/.test(blob)
   ) {
     return 'release_note';
-  }
-  if (/\breview\b|\bhands[- ]on\b|\bfirst look\b|\bpreview\b/.test(blob)) {
-    return 'review';
   }
   if (/\binterview\b|\bq&a\b|\bquestions and answers\b/.test(blob)) {
     return 'interview';

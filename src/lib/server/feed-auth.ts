@@ -1075,10 +1075,14 @@ export function redactFeedSecrets<
     auth_password?: unknown;
     cookie_header?: unknown;
     custom_headers?: unknown;
+    webhook_token_hash?: unknown;
   },
 >(
   row: T,
-): Omit<T, 'auth_password' | 'cookie_header' | 'custom_headers'> & {
+): Omit<
+  T,
+  'auth_password' | 'cookie_header' | 'custom_headers' | 'webhook_token_hash'
+> & {
   has_auth_password: boolean;
   auth_password_unreadable: boolean;
   has_cookie_header: boolean;
@@ -1087,7 +1091,13 @@ export function redactFeedSecrets<
   custom_headers_unreadable: boolean;
   custom_header_names: string[];
 } {
-  const { auth_password, cookie_header, custom_headers, ...rest } = row;
+  const {
+    auth_password,
+    cookie_header,
+    custom_headers,
+    webhook_token_hash: _webhookTokenHash,
+    ...rest
+  } = row;
   const inspected = inspectStoredFeedSecrets({
     auth_password: typeof auth_password === 'string' ? auth_password : null,
     cookie_header: typeof cookie_header === 'string' ? cookie_header : null,

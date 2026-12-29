@@ -174,6 +174,13 @@ describe('Reader typography and width controls (DOM)', () => {
     };
     vi.stubGlobal('localStorage', storage);
 
+    const htmlProto = globalThis.HTMLElement.prototype as unknown as {
+      scrollIntoView?: () => void;
+    };
+    if (typeof htmlProto.scrollIntoView !== 'function') {
+      htmlProto.scrollIntoView = vi.fn();
+    }
+
     const dialogProto = (globalThis.HTMLDialogElement ?? globalThis.HTMLElement)
       .prototype as unknown as {
       showModal?: () => void;
@@ -280,6 +287,7 @@ describe('Reader typography and width controls (DOM)', () => {
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
       surfaceTheme: 'dark',
+      hideImages: false,
     });
 
     expect(serifBtn.getAttribute('aria-pressed')).toBe('true');
@@ -308,6 +316,7 @@ describe('Reader typography and width controls (DOM)', () => {
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
       surfaceTheme: 'dark',
+      hideImages: false,
     });
 
     // Remount simulates page reload -> settings persist
@@ -492,6 +501,7 @@ describe('Reader typography and width controls (DOM)', () => {
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
       surfaceTheme: 'sepia',
+      hideImages: false,
     });
 
     const cachedArticle = {
@@ -551,5 +561,139 @@ describe('Reader typography and width controls (DOM)', () => {
     expect(styleAttr).toContain(
       `--reader-line-height: ${expectedVars['--reader-line-height']}`,
     );
+  });
+
+  it('toggles Hide images, suppresses the hero banner, collapses inline images to data-tts-ignore placeholders, reveals one image at a time, and keeps lightbox working', async () => {
+    const richArticle = makeArticleData({
+      image_url: 'https://example.com/hero.jpg',
+      content:
+        '<p>Opening paragraph.</p>' +
+        '<figure><img src="https://example.com/chart.png" alt="Quarterly revenue chart" title="Revenue breakdown" /><figcaption>Quarterly revenue chart</figcaption></figure>' +
+        '<p><picture><source srcset="https://example.com/photo-2x.webp" type="image/webp" /><img src="https://example.com/photo.jpg" title="Editorial studio photo" /></picture></p>' +
+        '<p><a href="https://example.com/linked-full.jpg"><img src="https://example.com/linked-thumb.jpg" alt="Linked thumbnail" /></a></p>',
+    });
+
+    mounted = mount(ArticlePage, {
+      target: domEnv.container,
+      props: { data: richArticle } as never,
+    });
+    flushSync();
+    await tick();
+
+    const moreMenu = domEnv.container.querySelector<HTMLElement>(
+      '#reader-more-actions',
+    )!;
+    const hideImagesToggle = moreMenu.querySelector<HTMLButtonElement>(
+      'button[data-reader-hide-images-toggle]',
+    )!;
+    const panel = domEnv.container.querySelector<HTMLElement>(
+      '#reader-article-panel',
+    )!;
+
+    expect(hideImagesToggle).not.toBeNull();
+    expect(hideImagesToggle.getAttribute('aria-pressed')).toBe('false');
+    expect(
+      domEnv.container.querySelector('button[aria-label="Open article image"]'),
+    ).not.toBeNull();
+    expect(panel.querySelectorAll('img').length).toBe(3);
+    expect(
+      panel.querySelectorAll('[data-reader-image-placeholder="true"]').length,
+    ).toBe(0);
+
+    // Enable Hide images
+    hideImagesToggle.click();
+    flushSync();
+    await tick();
+
+    expect(hideImagesToggle.getAttribute('aria-pressed')).toBe('true');
+    expect(
+      JSON.parse(storage.getItem(READER_TYPOGRAPHY_STORAGE_KEY) ?? '{}')
+        .hideImages,
+    ).toBe(true);
+    // Hero banner is suppressed
+    expect(
+      domEnv.container.querySelector('button[aria-label="Open article image"]'),
+    ).toBeNull();
+    // All inline images are collapsed into placeholders with data-tts-ignore and alt/title captions
+    expect(panel.querySelectorAll('img').length).toBe(0);
+    const placeholders = Array.from(
+      panel.querySelectorAll<HTMLButtonElement>(
+        'button[data-reader-image-placeholder="true"]',
+      ),
+    );
+    expect(placeholders).toHaveLength(3);
+    for (const placeholder of placeholders) {
+      expect(placeholder.hasAttribute('data-tts-ignore')).toBe(true);
+      expect(placeholder.textContent).toContain('Show image');
+    }
+    expect(placeholders[0].textContent).toContain('Quarterly revenue chart');
+    expect(placeholders[1].textContent).toContain('Editorial studio photo');
+    expect(placeholders[2].textContent).toContain('Linked thumbnail');
+
+    // Click the first placeholder to reveal only that image without turning off hideImages
+    placeholders[0].click();
+    flushSync();
+    await tick();
+
+    expect(hideImagesToggle.getAttribute('aria-pressed')).toBe('true');
+    expect(
+      JSON.parse(storage.getItem(READER_TYPOGRAPHY_STORAGE_KEY) ?? '{}')
+        .hideImages,
+    ).toBe(true);
+    expect(
+      panel.querySelectorAll('button[data-reader-image-placeholder="true"]')
+        .length,
+    ).toBe(2);
+    const revealedImages = panel.querySelectorAll('img');
+    expect(revealedImages).toHaveLength(1);
+    expect(revealedImages[0].getAttribute('src')).toBe(
+      'https://example.com/chart.png',
+    );
+    // Title caption stays active on the revealed image (and does not duplicate figcaption)
+    const titleCaptions = panel.querySelectorAll(
+      '[data-image-title-caption="true"]',
+    );
+    expect(titleCaptions).toHaveLength(1);
+    expect(titleCaptions[0].textContent).toBe('Revenue breakdown');
+
+    // Lightbox zoom wrapper works on the revealed image
+    const enlargeBtn = panel.querySelector<HTMLButtonElement>(
+      'button[aria-label="Enlarge image: Quarterly revenue chart"]',
+    )!;
+    expect(enlargeBtn).not.toBeNull();
+    enlargeBtn.click();
+    flushSync();
+    await tick();
+
+    const lightboxDialog = domEnv.container.querySelector<HTMLElement>(
+      '[role="dialog"][aria-label*="Image viewer"], [role="dialog"][aria-modal="true"]',
+    );
+    expect(lightboxDialog).not.toBeNull();
+    expect(
+      lightboxDialog?.querySelector('img[src="https://example.com/chart.png"]'),
+    ).not.toBeNull();
+
+    // Toggling Hide images off restores all images and hero banner; re-enabling resets revealed state
+    hideImagesToggle.click();
+    flushSync();
+    await tick();
+
+    expect(hideImagesToggle.getAttribute('aria-pressed')).toBe('false');
+    expect(
+      domEnv.container.querySelector('button[aria-label="Open article image"]'),
+    ).not.toBeNull();
+    expect(panel.querySelectorAll('img').length).toBe(3);
+    expect(
+      panel.querySelectorAll('[data-reader-image-placeholder="true"]').length,
+    ).toBe(0);
+
+    hideImagesToggle.click();
+    flushSync();
+    await tick();
+
+    expect(panel.querySelectorAll('img').length).toBe(0);
+    expect(
+      panel.querySelectorAll('[data-reader-image-placeholder="true"]').length,
+    ).toBe(3);
   });
 });
