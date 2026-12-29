@@ -97,7 +97,7 @@ it('refreshes a completed pass once after a local scoring change without revisin
     .prepare(
       `INSERT INTO app_settings(key,value,updated_at) VALUES ('local_ranking_pass',?,?)`,
     )
-    .run(JSON.stringify({ generation: '4/0', reviewAt: now + day }), now);
+    .run(JSON.stringify({ generation: '2/4/0', reviewAt: now + day }), now);
   handle.db
     .prepare("UPDATE articles SET heuristic_score=77 WHERE id='story0000'")
     .run();

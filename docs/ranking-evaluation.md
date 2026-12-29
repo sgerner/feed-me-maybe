@@ -158,7 +158,10 @@ operation. It adds at most six points to the heuristic before the existing blend
 and diversity penalty. It cannot trigger hiding or create provider-bound
 preference entries.
 
-- Use up to 320 recent manual events over 90 days. Require at least three distinct
+- Score up to 320 active manual events over 90 days. Look through at most 640 recent
+  actions to skip inactive evidence and reserve up to 64 slots for saves, likes,
+  boosts, hides and dislikes when opens would crowd them out. An event outside this
+  scan can still contribute to persistent preferences. Require at least three distinct
   positive stories. Collapse repeat interactions, prefer explicit positive feedback,
   and let active dismissals cancel support. Skip automatic events, bulk read markers,
   undone or reset evidence, and events affected by a forgotten preference.
