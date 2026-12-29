@@ -198,6 +198,61 @@ function storyChoices(
   return chosenStories;
 }
 
+type Depth = {
+  reading_progress_ratio: number | null;
+  reading_checkpoint_updated_at: number | null;
+  highlighted_at: number | null;
+};
+
+// One covering index seek per sampled article, regardless of highlight count.
+// Notes, selected text and review activity are never part of the profile.
+const DEPTH_COLUMNS = `a.reading_progress_ratio, a.reading_checkpoint_updated_at,
+  (SELECT created_at FROM article_highlights WHERE article_id=a.id AND created_at <= ?
+   ORDER BY created_at DESC LIMIT 1) AS highlighted_at`;
+
+function articleDepth(db: Database.Database, id: string, now: number) {
+  return db
+    .prepare(`SELECT ${DEPTH_COLUMNS} FROM articles a WHERE a.id=?`)
+    .get(now, id) as Depth;
+}
+
+function isDeepRead(row: Depth, openedAt: number, now: number) {
+  return (
+    (row.highlighted_at != null && row.highlighted_at >= openedAt) ||
+    ((row.reading_progress_ratio ?? 0) >= DEEP_READ_RATIO &&
+      row.reading_checkpoint_updated_at != null &&
+      row.reading_checkpoint_updated_at >= openedAt &&
+      row.reading_checkpoint_updated_at <= now)
+  );
+}
+
+function activeOpen(db: Database.Database, id: string, now: number) {
+  const choices = recentChoices(db, now);
+  const choice = choices.get(id);
+  if (choice?.value !== 1) return;
+  const positives = [...storyChoices(db, now, choices).values()].filter(
+    (c) => c.value > 0,
+  );
+  if (positives.length >= 3 && positives.some((c) => c.id === id))
+    return choice;
+}
+
+/** Check before insertion or after deletion, with the changed highlight absent. */
+export function highlightDepthChanged(
+  db: Database.Database,
+  id: string,
+  createdAt: number,
+  now: number,
+): boolean {
+  if (createdAt > now || createdAt < now - LOOKBACK) return false;
+  const open = activeOpen(db, id, now);
+  return (
+    !!open &&
+    createdAt >= open.at &&
+    !isDeepRead(articleDepth(db, id, now), open.at, now)
+  );
+}
+
 /** Avoid scheduling a library pass for a passive scroll or a superseded open. */
 export function readingDepthChanged(
   db: Database.Database,
@@ -231,18 +286,14 @@ export function readingDepthChanged(
   )
     return false;
 
-  const choices = recentChoices(db, now);
-  const choice = choices.get(id);
+  const open = activeOpen(db, id, now);
   if (
-    choice?.value !== 1 ||
-    (wasDeep && previousAt >= choice.at) ===
-      (isDeep && next.updatedAt >= choice.at)
+    !open ||
+    (wasDeep && previousAt >= open.at) === (isDeep && next.updatedAt >= open.at)
   )
     return false;
-  const positives = [...storyChoices(db, now, choices).values()].filter(
-    (c) => c.value > 0,
-  );
-  return positives.length >= 3 && positives.some((c) => c.id === id);
+  const { highlighted_at } = articleDepth(db, id, now);
+  return highlighted_at == null || highlighted_at < open.at;
 }
 
 /** Next effective label expiry, or the first time a dormant profile can activate. */
@@ -382,11 +433,7 @@ export function* readingExclusionsForDeletedPreferences(
   }
 }
 
-type Sample = ReadingItem &
-  StoryRef & {
-    reading_progress_ratio: number | null;
-    reading_checkpoint_updated_at: number | null;
-  };
+type Sample = ReadingItem & StoryRef & Depth;
 
 // Ingestion and feedback each run several scoring passes synchronously in
 // one SQLite transaction. Share a lazily built snapshot for exactly that
@@ -443,7 +490,7 @@ function readInterests(
       UNION SELECT value FROM json_each(?)
     )
     SELECT a.id, substr(a.title, 1, 4096) AS title, substr(a.summary, 1, 600) AS summary,
-           a.categories, a.story_key, a.reading_progress_ratio, a.reading_checkpoint_updated_at
+           a.categories, a.story_key, ${DEPTH_COLUMNS}
       FROM sample CROSS JOIN articles a ON a.id = sample.id
      WHERE a.fetched_at <= ?`,
     )
@@ -453,6 +500,7 @@ function readInterests(
       last,
       MAX_ARTICLES,
       JSON.stringify([...choices.keys()]),
+      now,
       now,
     ) as Sample[];
   if (!rows.length) return null;
@@ -494,11 +542,7 @@ function readInterests(
     const choice = choices.get(row.id);
     let value = 0;
     if (choice?.value) {
-      const completed =
-        choice.value === 1 &&
-        (row.reading_progress_ratio ?? 0) >= DEEP_READ_RATIO &&
-        (row.reading_checkpoint_updated_at ?? 0) >= choice.at &&
-        (row.reading_checkpoint_updated_at ?? Infinity) <= now;
+      const completed = choice.value === 1 && isDeepRead(row, choice.at, now);
       value =
         (completed ? STRONG_CHOICE : choice.value) *
         2 ** ((choice.at - now) / (45 * DAY));

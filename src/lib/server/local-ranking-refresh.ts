@@ -55,7 +55,7 @@ function generation(db: Database.Database, revision: number): string {
     .get(PROGRESS);
   // Include the local scoring version so old libraries converge through
   // the usual bounded pass without invalidating provider scores.
-  return [4, revision, progress ?? 0].join('/');
+  return [5, revision, progress ?? 0].join('/');
 }
 
 function persist(db: Database.Database, state: Pass, now: number) {
