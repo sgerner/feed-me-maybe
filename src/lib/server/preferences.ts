@@ -60,6 +60,8 @@ type PreferenceUpsertResult = {
 };
 
 const TITLE_PHRASE_LIMIT = 8;
+const MAX_TITLE_TOKENIZE_LENGTH = 4096;
+const MAX_TITLE_TOKENS = 64;
 const MAX_AUTHOR_LENGTH = 512;
 export const DECAY_HALF_LIFE_DAYS = 45;
 const SIGNAL_WEIGHTS: Record<string, number> = {
@@ -276,11 +278,27 @@ function parseJsonStringArray(
 }
 
 function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
-    .split(/[^a-z0-9]+/g)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 3 && !STOPWORDS.has(t));
+  const tokens: string[] = [];
+  const boundedText = text.slice(0, MAX_TITLE_TOKENIZE_LENGTH);
+  const tokenPattern =
+    /(?<![\p{L}\p{N}])(?:c\+\+|c#|f#|\.net|node\.js)(?![\p{L}\p{N}])|[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/giu;
+
+  for (const match of boundedText.matchAll(tokenPattern)) {
+    const token = normalizeToken(match[0]);
+    const characterCount = [...token].length;
+    if (
+      token &&
+      (token.length >= 3 ||
+        token === 'ai' ||
+        (characterCount >= 2 && /[^\p{Script=Latin}]/u.test(token))) &&
+      !STOPWORDS.has(token)
+    ) {
+      tokens.push(token);
+      if (tokens.length >= MAX_TITLE_TOKENS) break;
+    }
+  }
+
+  return tokens;
 }
 
 function extractNGrams(tokens: string[], n: number): string[] {

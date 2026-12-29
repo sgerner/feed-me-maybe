@@ -181,6 +181,128 @@ describe('preference learning model', () => {
     expect(state.adjustment).toBeGreaterThan(0);
   });
 
+  it('learns and matches technical, accented, and non-Latin title terms', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      updatePreferenceMemoryFromInteractions,
+      getPreferenceStateForArticle,
+    } = await import('./preferences');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-international-phrases',
+      'https://example.com/international',
+      'International',
+      now,
+      now,
+    );
+
+    const insertArticle = (id: string, title: string) => {
+      db.prepare(
+        'INSERT OR REPLACE INTO articles (id, feed_id, url, title, heuristic_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-international-phrases',
+        `https://example.com/${id}`,
+        title,
+        50,
+        now,
+        now,
+        now,
+      );
+    };
+
+    insertArticle(
+      'a-international-learn',
+      'C++ C# F# .NET Node.js AI go café 東京',
+    );
+    insertArticle(
+      'a-international-match',
+      '東京 café AI Node.js .NET F# C# C++',
+    );
+    insertArticle('a-international-negative', 'C#');
+
+    updatePreferenceMemoryFromInteractions([
+      { articleId: 'a-international-learn', type: 'thumbs_up' },
+    ]);
+
+    const learnedLabels = db
+      .prepare(
+        "SELECT label FROM user_preference_memory WHERE type = 'phrase' AND polarity = 'positive'",
+      )
+      .all() as Array<{ label: string }>;
+    const labels = new Set(learnedLabels.map(({ label }) => label));
+    for (const token of [
+      'c_plus_plus',
+      'c_sharp',
+      'f_sharp',
+      'dotnet',
+      'nodejs',
+      'ai',
+      'café',
+      '東京',
+    ]) {
+      expect(labels).toContain(`phrase:${token}`);
+    }
+    expect(labels).not.toContain('phrase:go');
+    expect(
+      getPreferenceStateForArticle('a-international-match').adjustment,
+    ).toBeGreaterThan(0);
+    expect(
+      getPreferenceStateForArticle('a-international-negative').adjustment,
+    ).toBe(0);
+  });
+
+  it('bounds title phrase tokenization for oversized input', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { updatePreferenceMemoryFromInteractions } =
+      await import('./preferences');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-bounded-phrases',
+      'https://example.com/bounded',
+      'Bounded',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, heuristic_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'a-bounded-phrases',
+      'feed-bounded-phrases',
+      'https://example.com/bounded/article',
+      `${'ordinary '.repeat(1000)}C++`,
+      50,
+      now,
+      now,
+      now,
+    );
+
+    updatePreferenceMemoryFromInteractions([
+      { articleId: 'a-bounded-phrases', type: 'thumbs_up' },
+    ]);
+
+    const labels = db
+      .prepare(
+        "SELECT label FROM user_preference_memory WHERE type = 'phrase' AND polarity = 'positive'",
+      )
+      .all() as Array<{ label: string }>;
+    expect(labels.map(({ label }) => label)).not.toContain(
+      'phrase:c_plus_plus',
+    );
+  });
+
   it('learns neutral signal and author preferences from article feedback', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
