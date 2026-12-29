@@ -2115,7 +2115,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       expect(dialog.open).toBe(false);
     });
     expect(dialog.scrollTop).toBe(0);
-    expect(navMocks.goto).toHaveBeenCalledWith('/inbox', { replace: true });
+    expect(navMocks.goto).toHaveBeenCalledWith('/', { replace: true });
   });
 
   it('keeps keyboard focus on cachedReader queue aria-disabled boundaries, SpinnerButton footer actions during cachedActionPending, and valid fallback controls when Hide advances or closes', async () => {

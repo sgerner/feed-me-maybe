@@ -2345,7 +2345,7 @@ describe('stream-aware reader server neighbors', () => {
       };
 
       expect(neighborSpy).not.toHaveBeenCalled();
-      expect(queuedDataLoad.returnPath).toBe('/inbox?sort=newest');
+      expect(queuedDataLoad.returnPath).toBe('/?sort=newest');
       expect(queuedDataLoad.neighbors).toEqual({ previous: null, next: null });
 
       const unsafeQueuedLoad = (await load({
@@ -3441,6 +3441,86 @@ describe('stream-aware reader server neighbors', () => {
     ).toEqual({
       previous: 'ord-3',
       next: 'ord-1',
+    });
+  });
+
+  it('normalizes legacy /inbox origins to / and queries global or category stream neighbors instead of singleFeedNeighbors', async () => {
+    const { resolveStreamNeighbors } =
+      await import('#lib/server/reader-neighbors.ts');
+    const db = testDb.db;
+    const now = Date.now();
+    const techFeedA = insertTestFeed(db, {
+      id: 'inbox-tech-a',
+      title: 'Tech A',
+      category: 'Tech',
+      now,
+    });
+    const techFeedB = insertTestFeed(db, {
+      id: 'inbox-tech-b',
+      title: 'Tech B',
+      category: 'Tech',
+      now,
+    });
+    const newsFeed = insertTestFeed(db, {
+      id: 'inbox-news',
+      title: 'News',
+      category: 'News',
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'inb-tech-top',
+      feedId: techFeedA,
+      title: 'Top Tech Story',
+      heuristicScore: 95,
+      publishedAt: now - 10_000,
+      fetchedAt: now - 10_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'inb-tech-mid',
+      feedId: techFeedB,
+      title: 'Middle Tech Story',
+      heuristicScore: 70,
+      publishedAt: now - 20_000,
+      fetchedAt: now - 20_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'inb-news-low',
+      feedId: newsFeed,
+      title: 'Lower News Story',
+      heuristicScore: 40,
+      publishedAt: now - 30_000,
+      fetchedAt: now - 30_000,
+      now,
+    });
+
+    const midSeed = {
+      id: 'inb-tech-mid',
+      feed_id: techFeedB,
+      published_at: now - 20_000,
+      fetched_at: now - 20_000,
+    };
+
+    // Legacy /inbox spans feeds across the global stream (not singleFeedNeighbors, which would be { previous: null, next: null })
+    expect(resolveStreamNeighbors(db, midSeed, '/inbox')).toEqual({
+      returnPath: '/',
+      neighbors: {
+        previous: 'inb-tech-top',
+        next: 'inb-news-low',
+      },
+    });
+
+    // Legacy /inbox with category & sort filters to the category stream and preserves query params on returnPath
+    expect(
+      resolveStreamNeighbors(db, midSeed, '/inbox?category=Tech&sort=newest'),
+    ).toEqual({
+      returnPath: '/?category=Tech&sort=newest',
+      neighbors: {
+        previous: 'inb-tech-top',
+        next: null,
+      },
     });
   });
 });

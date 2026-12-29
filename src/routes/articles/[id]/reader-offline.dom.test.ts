@@ -697,7 +697,7 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
 
         if (scenario.clickBack) {
           const backLink =
-            env.container.querySelector<HTMLAnchorElement>('a[href="/inbox"]')!;
+            env.container.querySelector<HTMLAnchorElement>('a[href="/"]')!;
           expect(backLink).not.toBeNull();
           const backClick = Object.assign(
             new MouseEvent('click', { bubbles: true, cancelable: true }),

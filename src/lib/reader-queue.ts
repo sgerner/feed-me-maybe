@@ -176,7 +176,8 @@ export function validateStreamOrigin(value: unknown): string | null {
     ) {
       return null;
     }
-    return `${target.pathname}${target.search}${target.hash}`;
+    const pathname = target.pathname === '/inbox' ? '/' : target.pathname;
+    return `${pathname}${target.search}${target.hash}`;
   } catch {
     return null;
   }
