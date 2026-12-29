@@ -229,6 +229,15 @@ describe('preference learning model', () => {
     ]);
     expect(preferenceTerms('x'.repeat(4096) + ' C++', 8)).toEqual([]);
     expect(preferenceTerms('x'.repeat(100) + ' Rust', 8)).toEqual(['rust']);
+    expect(preferenceTerms('東京AIニュース速報', 8)).toEqual([
+      '東京',
+      'ai',
+      'ニュ',
+      'ュー',
+      'ース',
+      'ス速',
+      '速報',
+    ]);
   });
 
   it('ignores HTML and embedded script attributes when inferring a content type', async () => {

@@ -25,6 +25,7 @@ import sys
 import unicodedata
 from collections import Counter
 from collections.abc import Iterable
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -307,9 +308,16 @@ def feature_text(text: str) -> str:
 _TECH_TERM = re.compile(r"(?<![^\W_])(?:c\+\+|c#|f#|\.net|node\.js)(?![^\W_])")
 
 
+def is_cjk_letter(ch: str) -> bool:
+    return ch == "ー" or unicodedata.name(ch, "").startswith(
+        ("CJK UNIFIED IDEOGRAPH", "HIRAGANA LETTER", "KATAKANA LETTER")
+    )
+
+
 def tokenize(text: str) -> list[str]:
     """Match the bounded title features used in preference-terms.ts."""
     clean = unicodedata.normalize("NFKC", feature_text(text[:4096])).lower()
+    clean = " ".join("".join(chars) for _, chars in groupby(clean, is_cjk_letter))
     tokens: list[str] = []
     index = 0
     while index < len(clean) and len(tokens) < 8:
@@ -327,12 +335,7 @@ def tokenize(text: str) -> list[str]:
         ):
             index += 1
         word = clean[start:index]
-        if all(
-            unicodedata.name(ch, "").startswith(
-                ("CJK UNIFIED IDEOGRAPH", "HIRAGANA LETTER", "KATAKANA LETTER")
-            )
-            for ch in word
-        ):
+        if is_cjk_letter(word[0]):
             for i in range(min(len(word) - 1, 8 - len(tokens))):
                 tokens.append(word[i : i + 2])
         elif (word == "ai" or 3 <= len(word) <= 64) and word not in STOPWORDS:

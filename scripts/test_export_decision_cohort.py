@@ -118,6 +118,10 @@ class TitleFeaturesTests(unittest.TestCase):
         )
         self.assertEqual(exporter.tokenize("x" * 4096 + " C++"), [])
         self.assertEqual(exporter.tokenize("x" * 100 + " Rust"), ["rust"])
+        self.assertEqual(
+            exporter.tokenize("東京AIニュース速報"),
+            ["東京", "ai", "ニュ", "ュー", "ース", "ス速", "速報"],
+        )
 
     def test_ignores_html_attributes_and_script_text(self) -> None:
         self.assertEqual(

@@ -69,11 +69,15 @@ export function normalizeToken(text: string): string {
 // fallback includes combining marks that cannot be composed by NFKC.
 const WORD =
   /(?<![\p{L}\p{N}])(?:c\+\+|c#|f#|\.net|node\.js)(?![\p{L}\p{N}])|[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu;
-const CJK = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+$/u;
+const CJK = /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]+)/u;
+const CJK_RUNS = new RegExp(CJK, 'gu');
 
 /** Bound feed-supplied text and each stored preference label. */
 export function preferenceTerms(text: string, limit: number): string[] {
-  const clean = stripHtml(text.slice(0, 4096)).normalize('NFKC').toLowerCase();
+  const clean = stripHtml(text.slice(0, 4096))
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(CJK_RUNS, ' $1 ');
   const tokens: string[] = [];
   for (const [word] of clean.matchAll(WORD)) {
     if (tokens.length >= limit) break;
