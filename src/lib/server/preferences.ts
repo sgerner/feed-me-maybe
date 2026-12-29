@@ -3485,6 +3485,7 @@ function scoreLoadedArticlesBatch(
   db: Database.Database,
   now: number,
   ignoreBodyContentIds?: ReadonlySet<string>,
+  skipUnchanged = false,
 ): Map<string, PreferenceState> {
   if (!rows.length) return new Map();
 
@@ -3543,8 +3544,7 @@ function scoreLoadedArticlesBatch(
            combined_score = scores.combined_score
        FROM scores
        WHERE articles.id = scores.id
-         AND (articles.heuristic_score IS NOT scores.heuristic_score
-           OR articles.combined_score IS NOT scores.combined_score)`,
+         ${skipUnchanged ? 'AND (articles.heuristic_score IS NOT scores.heuristic_score OR articles.combined_score IS NOT scores.combined_score)' : ''}`,
     ).run(...params);
   }
   recordScoreChangesFromBeforeMap(db, beforeScores, { now, afterScores });
@@ -3796,7 +3796,9 @@ function scoreArticlesBatch(
 /** Batch-recompute heuristic_score and combined_score for a set of articles. */
 export function updateHeuristicScores(
   articleIds: string[],
-  dbOrOptions?: Database.Database | { now?: number; db?: Database.Database },
+  dbOrOptions?:
+    | Database.Database
+    | { now?: number; db?: Database.Database; skipUnchanged?: boolean },
 ): void {
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return;
@@ -3806,6 +3808,17 @@ export function updateHeuristicScores(
       : (dbOrOptions ?? {});
   const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
+  if (options.skipUnchanged) {
+    // Keep the no-op guard even on the one-item tail of a background pass.
+    scoreLoadedArticlesBatch(
+      loadBatchScoringRows(uniqueIds, db),
+      db,
+      now,
+      undefined,
+      true,
+    );
+    return;
+  }
   if (uniqueIds.length === 1) {
     updateHeuristicScore(uniqueIds[0], { now, db });
     return;

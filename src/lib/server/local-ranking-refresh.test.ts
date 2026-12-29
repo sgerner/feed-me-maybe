@@ -8,9 +8,12 @@ import {
 import { applyArticleState, undoArticleState } from './article-state';
 import { calculateHeuristicScore } from './preferences';
 import { refreshLocalRankingBatch } from './local-ranking-refresh';
-import { getRankingFeedbackRevision } from './ranking-freshness';
+import {
+  getRankingFeedbackRevision,
+  refreshRankingAfterGlobalProfileMutation,
+} from './ranking-freshness';
 import { saveReadingCheckpoint } from './interactions';
-import { pollFeeds } from './poller';
+import { pollFeeds, startPolling, stopPolling } from './poller';
 
 let handle: TestDbHandle;
 let feedId: string;
@@ -119,7 +122,9 @@ it('seeks through tied timestamps and catches up after a burst without starving 
     .map((r) => r.detail)
     .join(' ');
   expect(plan).toContain('SEARCH a USING INDEX idx_articles_visible_order');
-  expect(plan).toContain('SEARCH a USING INDEX idx_articles_saved_order');
+  expect(
+    queries.some((query) => query.includes('idx_articles_saved_order')),
+  ).toBe(false);
   expect(plan).not.toContain('TEMP B-TREE');
   revision(3);
   expect(refreshLocalRankingBatch()).toEqual({
@@ -195,15 +200,17 @@ it('preserves provider evidence, hidden and saved state and skips ineligible or 
   article('hidden', { hidden: true });
   article('saved', { hidden: true, saved: true });
   article('scored', { jevScore: 0.8, combinedScore: 64 });
-  expect(refreshLocalRankingBatch().scored).toBe(2);
-  for (const id of [
-    'hidden',
-    'snoozed',
-    'partial',
-    'rejected',
-    'disabled',
-    'cleared',
-  ])
+  article('paused-save', { saved: true, feedId: disabled });
+  expect(refreshLocalRankingBatch().scored).toBe(4);
+  expect(stored('paused-save')).toBe(60);
+  expect(stored('snoozed')).toBe(50);
+  expect(
+    db
+      .prepare("SELECT snoozed_until FROM articles WHERE id='snoozed'")
+      .pluck()
+      .get(),
+  ).toBe(now + day);
+  for (const id of ['hidden', 'partial', 'rejected', 'disabled', 'cleared'])
     expect(stored(id)).toBe(15);
   expect(
     db
@@ -265,7 +272,115 @@ it('rescores after qualifying reading progress and on expiry without incrementin
   saveReadingCheckpoint('one', { ratio: 0.5 });
   expect(refreshLocalRankingBatch().scored).toBe(16);
   expect(stored('candidate')).toBe(before);
+  expect(refreshLocalRankingBatch(now + day).scanned).toBe(0);
+  expect(refreshLocalRankingBatch(now + 7 * day).scanned).toBe(16);
   expect(refreshLocalRankingBatch(now + 91 * day).scored).toBe(16);
+  expect(refreshLocalRankingBatch(now + 100 * day).scanned).toBe(0);
   expect(stored('candidate')).toBe(50);
   expect(getRankingFeedbackRevision()).toBe(0);
+});
+
+it('does not rescan bookmarks on each visible page or write unchanged scores at the end of a pass', () => {
+  const { db } = handle;
+  items('saved', 130);
+  db.prepare('UPDATE articles SET saved=1').run();
+  db.prepare("UPDATE articles SET hidden=1 WHERE id='saved0000'").run();
+  revision(1);
+  const batches = [];
+  for (let i = 0; i < 6; i++) {
+    const result = refreshLocalRankingBatch();
+    batches.push(result);
+    if (!result.pending) break;
+  }
+  expect(batches.map((b) => b.scanned)).toEqual([64, 64, 64, 64, 3]);
+  expect(batches.reduce((sum, b) => sum + b.scored, 0)).toBe(130);
+  expect(stored('saved0000')).toBe(60);
+  db.prepare('UPDATE articles SET saved=0,hidden=0,heuristic_score=50').run();
+  db.prepare('DELETE FROM articles WHERE id>=?').run('saved0065');
+  revision(2);
+  db.exec(`CREATE TEMP TRIGGER reject_noops BEFORE UPDATE OF heuristic_score ON articles
+    BEGIN SELECT RAISE(ABORT,'rewrote unchanged score'); END`);
+  try {
+    expect(refreshLocalRankingBatch().scored).toBe(64);
+    expect(refreshLocalRankingBatch().scored).toBe(1);
+  } finally {
+    db.exec('DROP TRIGGER reject_noops');
+  }
+});
+it('honors a completed global rebuild and does not rescan reset training on the next timer', () => {
+  items('reset', 85);
+  revision(1);
+  expect(refreshLocalRankingBatch().pending).toBe(true);
+  refreshRankingAfterGlobalProfileMutation({ interactionsCleared: true });
+  expect(refreshLocalRankingBatch().scanned).toBe(0);
+  expect(refreshLocalRankingBatch(now + 100 * day).scanned).toBe(0);
+});
+it('ignores progress on withdrawn, reset, dismissed, superseded and expired choices', () => {
+  const { db } = handle;
+  items('old', 8);
+  const add =
+    db.prepare(`INSERT INTO user_interactions(id,article_id,interaction_type,timestamp,metadata)
+    VALUES (?,?,?,?,?)`);
+  const log = (i: number, type = 'open', extra = {}, at = now - 500) => {
+    const id = 'old000' + i;
+    add.run(
+      id + type,
+      id,
+      type,
+      at,
+      JSON.stringify({ preference_deltas: [], ...extra }),
+    );
+  };
+  for (let i = 0; i < 5; i++) log(i);
+  log(3, 'save');
+  log(4, 'hide');
+  log(5, 'open', { undone_at: now });
+  log(6, 'open', { training_reset_at: now });
+  log(7, 'open', {}, now - 91 * day);
+  refreshLocalRankingBatch();
+  for (let i = 3; i <= 7; i++)
+    saveReadingCheckpoint('old000' + i, { ratio: 0.85 });
+  expect(refreshLocalRankingBatch().scanned).toBe(0);
+});
+it('drains separate local batches without waking the feed worker and cancels them on stop', async () => {
+  const { db } = handle;
+  items('many', 160);
+  db.prepare('UPDATE articles SET heuristic_score=8').run();
+  revision(1);
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.setSystemTime(now);
+  try {
+    startPolling();
+    await pollFeeds(now);
+    expect(stored('many0159')).toBe(50);
+    expect(stored('many0000')).toBe(8);
+    const prepare = db.prepare.bind(db);
+    const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      if (sql.includes('fetch_count_since_change'))
+        throw new Error('Unexpected feed poll');
+      return prepare(sql);
+    }) as typeof db.prepare);
+    try {
+      await vi.advanceTimersByTimeAsync(510);
+      expect(stored('many0050')).toBe(50);
+      expect(
+        spy.mock.calls.some(([sql]) =>
+          String(sql).includes('fetch_count_since_change'),
+        ),
+      ).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+    stopPolling();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(stored('many0000')).toBe(8);
+    expect(refreshLocalRankingBatch().scanned).toBe(32);
+    expect(stored('many0000')).toBe(50);
+  } finally {
+    stopPolling();
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(now);
+  }
 });

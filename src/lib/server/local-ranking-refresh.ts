@@ -2,7 +2,8 @@ import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 import { sqlArticleCrawlUnsettled } from '#lib/server/feed/enrichment-sql.ts';
 import { updateHeuristicScores } from '#lib/server/preferences.ts';
-import { getRankingFeedbackRevision } from '#lib/server/ranking-freshness.ts';
+import { getRankingFeedbackRevision } from '#lib/server/db/ranking-revision.ts';
+import { nextReadingInterestExpiry } from '#lib/server/reading-interests.ts';
 import { withScoreMutationContext } from '#lib/server/score-history.ts';
 
 const DAY = 86_400_000;
@@ -10,8 +11,8 @@ const BATCH = 64;
 const STATE = 'local_ranking_pass';
 const PROGRESS = 'local_ranking_progress_revision';
 
-type Position = { stamp: number; id: string };
-type Pass = { generation: string; after?: Position };
+type Position = { stamp: number; id: string; bookmarks?: boolean };
+type Pass = { generation: string; after?: Position; reviewAt?: number | null };
 type Batch = { scanned: number; scored: number; pending: boolean };
 const idle: Batch = Object.freeze({ scanned: 0, scored: 0, pending: false });
 
@@ -20,6 +21,12 @@ function parsePass(raw: unknown): Pass | null {
   try {
     const saved: Pass = JSON.parse(raw);
     if (typeof saved?.generation !== 'string') return null;
+    if (
+      !saved.after &&
+      saved.reviewAt !== null &&
+      !Number.isSafeInteger(saved.reviewAt)
+    )
+      return null;
     if (
       saved.after !== undefined &&
       (!Number.isSafeInteger(saved.after?.stamp) ||
@@ -43,27 +50,69 @@ export function advanceReadingProgressRevision(
   ).run(PROGRESS, now);
 }
 
-// Both streams seek existing partial indexes. Include hidden bookmarks because
-// the ranked Saved view can still display them. A range on the leading expression
-// lets SQLite seek instead of re-reading every previous page of the index.
-function candidates(db: Database.Database, after?: Position): Position[] {
-  const seek = (clock: string) =>
-    after ? ` AND ${clock} <= ? AND (${clock},a.id) < (?,?)` : '';
-  const live = 'COALESCE(a.published_at,a.fetched_at)';
-  const saved = 'COALESCE(a.saved_at,a.updated_at,a.fetched_at)';
-  const params = after ? [after.stamp, after.stamp, after.id] : [];
-  return db
-    .prepare(
-      `
-    SELECT a.id,${live} AS stamp FROM articles a INDEXED BY idx_articles_visible_order
-    WHERE a.hidden=0${seek(live)}
-    UNION ALL
-    SELECT a.id,${saved} AS stamp FROM articles a INDEXED BY idx_articles_saved_order
-    WHERE a.saved=1 AND a.hidden=1${seek(saved)}
-    ORDER BY stamp DESC,id DESC LIMIT ?
-  `,
-    )
-    .all(...params, ...params, BATCH + 1) as Position[];
+function generation(db: Database.Database, revision: number): string {
+  const progress = db
+    .prepare('SELECT value FROM app_settings WHERE key=?')
+    .pluck()
+    .get(PROGRESS);
+  return [revision, progress ?? 0].join('/');
+}
+
+function persist(db: Database.Database, state: Pass, now: number) {
+  db.prepare(
+    `INSERT INTO app_settings(key,value,updated_at) VALUES (?,?,?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`,
+  ).run(STATE, JSON.stringify(state), now);
+}
+
+// Revisit idle profiles weekly or as labels leave the 90-day window. This
+// avoids a system-wide timer boundary and leaves reset libraries idle.
+export function finishLocalRankingPass(
+  db: Database.Database,
+  revision: number,
+  now: number,
+  cleared = false,
+) {
+  const expiry = cleared ? null : nextReadingInterestExpiry(db, now);
+  const active =
+    expiry !== null ||
+    db.prepare('SELECT 1 FROM user_preference_memory LIMIT 1').get();
+  const reviewAt = active ? Math.min(now + 7 * DAY, expiry ?? Infinity) : null;
+  persist(db, { generation: generation(db, revision), reviewAt }, now);
+}
+
+type Candidate = Position & { hidden: number };
+
+// Walk the two indexes separately. Scan the saved index once, only after
+// visible stories, to avoid searching every visible bookmark in each batch.
+function candidates(db: Database.Database, after?: Position): Candidate[] {
+  function seek(
+    bookmarks: boolean,
+    limit: number,
+    where?: Position,
+  ): Candidate[] {
+    const clock = bookmarks
+      ? 'COALESCE(a.saved_at,a.updated_at,a.fetched_at)'
+      : 'COALESCE(a.published_at,a.fetched_at)';
+    const source = bookmarks
+      ? 'idx_articles_saved_order WHERE a.saved=1'
+      : 'idx_articles_visible_order WHERE a.hidden=0';
+    // The explicit range makes SQLite seek on the indexed expression too.
+    const boundary = where ? `AND ${clock} <= ? AND (${clock},a.id)<(?,?)` : '';
+    const params = where ? [where.stamp, where.stamp, where.id] : [];
+    const rows = db
+      .prepare(
+        `SELECT a.id,${clock} AS stamp,a.hidden
+      FROM articles a INDEXED BY ${source} ${boundary}
+      ORDER BY stamp DESC, a.id DESC LIMIT ?`,
+      )
+      .all(...params, limit) as Candidate[];
+    return rows.map((r) => ({ ...r, bookmarks }));
+  }
+  if (after?.bookmarks) return seek(true, BATCH + 1, after);
+  const live = seek(false, BATCH + 1, after);
+  if (live.length > BATCH) return live;
+  return live.concat(seek(true, BATCH + 1 - live.length));
 }
 
 /**
@@ -94,46 +143,55 @@ export function refreshLocalRankingBatch(
         .get()
     )
       return idle;
-    const generation = [
-      revision,
-      read.get(PROGRESS) ?? 0,
-      Math.floor(now / DAY),
-    ].join('/');
-    if (!state?.after && state?.generation === generation) return idle;
-    const started = state?.after ? state.generation : generation;
+    const current = generation(db, revision);
+    if (
+      !state?.after &&
+      state?.generation === current &&
+      (state.reviewAt === null || (state.reviewAt ?? 0) > now)
+    )
+      return idle;
+    const started = state?.after ? state.generation : current;
     const page = candidates(db, state?.after);
     const more = page.length > BATCH;
     if (more) page.pop();
+    // Visible saved rows were handled in the first pass. Snoozing affects
+    // visibility only. Refresh their scores too so they return up to date.
+    const eligible = page
+      .filter((r) => !r.bookmarks || r.hidden)
+      .map((r) => r.id);
     const ids = db
       .prepare(
         `
        SELECT a.id FROM json_each(?) item
        CROSS JOIN articles a ON a.id=item.value
        CROSS JOIN feeds f ON f.id=a.feed_id
-       WHERE f.enabled=1 AND a.cleared_at IS NULL AND a.rejected=0 AND a.thumbs_down=0
-         AND COALESCE(a.snoozed_until,0)<=? AND COALESCE(f.snoozed_until,0)<=?
+       WHERE (f.enabled=1 OR a.saved=1) AND a.cleared_at IS NULL AND a.rejected=0 AND a.thumbs_down=0
          AND NOT ${sqlArticleCrawlUnsettled('a', 'f')}
     `,
       )
       .pluck()
-      .all(JSON.stringify(page.map((r) => r.id)), now, now) as string[];
+      .all(JSON.stringify(eligible)) as string[];
     if (ids.length) {
       withScoreMutationContext({ db, reason: 'background' }, () =>
-        updateHeuristicScores(ids, { db, now }),
+        updateHeuristicScores(ids, { db, now, skipUnchanged: true }),
       );
     }
-    const next: Pass = {
-      generation: started,
-      after: more ? page.at(-1) : undefined,
-    };
-    db.prepare(
-      `INSERT INTO app_settings(key,value,updated_at) VALUES (?,?,?)
-      ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`,
-    ).run(STATE, JSON.stringify(next), now);
+    if (more) {
+      const { id, stamp, bookmarks } = page.at(-1)!;
+      persist(
+        db,
+        { generation: started, after: { id, stamp, bookmarks } },
+        now,
+      );
+    } else if (started !== current) {
+      persist(db, { generation: started, reviewAt: null }, now);
+    } else {
+      finishLocalRankingPass(db, revision, now);
+    }
     return {
       scanned: page.length,
       scored: ids.length,
-      pending: more || started !== generation,
+      pending: more || started !== current,
     };
   };
   return db.inTransaction ? run() : db.transaction(run).immediate();
