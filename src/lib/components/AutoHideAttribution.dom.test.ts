@@ -90,6 +90,15 @@ describe('AutoHideAttribution.svelte guarded focus and offline behavior', () => 
     };
   }
 
+  it('describes matches without asserting the historical cause, including offline', () => {
+    const ctx = mountAttribution({ offline: true });
+    expect(ctx.target.textContent).toContain('Related preferences');
+    expect(ctx.target.textContent).not.toContain('Hidden by');
+    expect(ctx.target.querySelectorAll('[data-attribution-chip]')).toHaveLength(
+      2,
+    );
+  });
+
   it('uses aria-disabled instead of native disabled, keeps focus while archiving, and blocks duplicate click/Enter/Space activations', async () => {
     const onArchive = vi.fn();
     const ctx = mountAttribution({ onArchive });
