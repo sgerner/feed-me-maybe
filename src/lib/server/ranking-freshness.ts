@@ -1,4 +1,8 @@
 import crypto from 'node:crypto';
+import {
+  buildReadingInterests,
+  withReadingInterestSnapshot,
+} from '#lib/server/reading-interests.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -434,9 +438,9 @@ function refreshCohortTargets(input: {
       enabledTargetIds: activeEnabledTargetIds,
     };
   };
-  const result = db.inTransaction
-    ? runTargets()
-    : db.transaction(runTargets).immediate();
+  const result = withReadingInterestSnapshot(db, () =>
+    db.inTransaction ? runTargets() : db.transaction(runTargets).immediate(),
+  );
   if (result.enabledTargetIds.length && input.wakePoller !== false) {
     wakePoller();
   }
@@ -1101,6 +1105,9 @@ export function refreshRankingAfterGlobalProfileMutation(
         ).run();
       } else {
         let overridesJson = '{}';
+        const readingInterests = interactionsCleared
+          ? null
+          : buildReadingInterests(db, now);
         if (hasPreferences) {
           const recentCandidateRows = db
             .prepare(
@@ -1123,14 +1130,16 @@ export function refreshRankingAfterGlobalProfileMutation(
             recentCandidateRows.map((row) => row.id),
             { skipHeuristicUpdate: true, now, db },
           );
+        }
 
+        if (hasPreferences || readingInterests) {
           const allArticleIds = (
             db.prepare('SELECT id FROM articles').all() as Array<{ id: string }>
           ).map((row) => row.id);
 
           const personalizedScores = calculateHeuristicScoresForArticles(
             allArticleIds,
-            { interactionsCleared, now, db },
+            { interactionsCleared, now, db, readingInterests },
           );
           overridesJson = JSON.stringify(
             Object.fromEntries(personalizedScores),

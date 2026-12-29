@@ -8,6 +8,7 @@ import {
   type ArticleSort,
   type FeedFilter,
 } from '#lib/constants/article-sort.ts';
+import { readingItemsForDeletedPreference } from '#lib/server/reading-interests.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   advanceRankingProviderRevision,
@@ -131,16 +132,21 @@ function fencePreferenceDeltasForDeletedPreference(
 ): void {
   const rows = db
     .prepare(
-      `SELECT id, metadata
+      `SELECT id, article_id, metadata
        FROM user_interactions
        WHERE json_type(
          CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
          '$.preference_deltas'
        ) = 'array'`,
     )
-    .all() as Array<{ id: string; metadata: string | null }>;
+    .all() as Array<{
+    id: string;
+    article_id: string;
+    metadata: string | null;
+  }>;
   if (!rows.length) return;
 
+  const related = readingItemsForDeletedPreference(db, target, Date.now());
   const hasFeature = Boolean(target.type && target.label);
   const updates: Array<{ id: string; metadata: string }> = [];
   for (const row of rows) {
@@ -172,7 +178,19 @@ function fencePreferenceDeltasForDeletedPreference(
       }
     }
 
-    if (fenced.length === 0) continue;
+    if (related.has(row.article_id)) {
+      // Store only the opaque archive ID. Restoring it re-enables earlier
+      // choices, while permanent removal keeps this evidence excluded.
+      const exclusions = Array.isArray(metadata.reading_interest_exclusions)
+        ? metadata.reading_interest_exclusions
+        : [];
+      metadata.reading_interest_exclusions = [...exclusions, target.prefId];
+    }
+    if (fenced.length === 0) {
+      if (related.has(row.article_id))
+        updates.push({ id: row.id, metadata: JSON.stringify(metadata) });
+      continue;
+    }
     const existingArchived = Array.isArray(metadata.archived_preference_deltas)
       ? metadata.archived_preference_deltas
       : [];
@@ -211,6 +229,15 @@ function clearTrainingResetMarkers(db: Database.Database): void {
       continue;
     }
     delete metadata.training_reset_at;
+    // A full reset removed even empty deltas. Restore that marker on
+    // recorded decisions so a later deletion can exclude these opens too.
+    if (
+      metadata.ranking_scores &&
+      !Array.isArray(metadata.preference_deltas) &&
+      !Array.isArray(metadata.archived_preference_deltas)
+    ) {
+      metadata.preference_deltas = [];
+    }
     updates.push({ id: row.id, metadata: JSON.stringify(metadata) });
   }
   batchUpdateInteractionMetadata(db, updates);
@@ -266,7 +293,7 @@ function restoreArchivedRows(
        WHERE json_type(
          CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
          '$.archived_preference_deltas'
-       ) = 'array'
+       ) = 'array' OR instr(metadata, '"reading_interest_exclusions"')>0
        ORDER BY timestamp ASC, rowid ASC`,
     )
     .all() as Array<{ id: string; timestamp: number; metadata: string | null }>;
@@ -566,11 +593,21 @@ function restoreArchivedRows(
   const metadataUpdates: Array<{ id: string; metadata: string }> = [];
   for (const item of parsedInteractions) {
     const { id, metadata, isUndone } = item;
-    if (!Array.isArray(metadata.archived_preference_deltas)) continue;
-
+    let restoredInterest = false;
+    if (Array.isArray(metadata.reading_interest_exclusions)) {
+      const remaining = metadata.reading_interest_exclusions.filter(
+        (id) => !validByOriginalId.has(id),
+      );
+      restoredInterest =
+        remaining.length !== metadata.reading_interest_exclusions.length;
+      if (remaining.length) metadata.reading_interest_exclusions = remaining;
+      else delete metadata.reading_interest_exclusions;
+    }
     const keptArchived: unknown[] = [];
     const unfenced: unknown[] = [];
-    for (const rawEntry of metadata.archived_preference_deltas) {
+    for (const rawEntry of Array.isArray(metadata.archived_preference_deltas)
+      ? metadata.archived_preference_deltas
+      : []) {
       if (
         !rawEntry ||
         typeof rawEntry !== 'object' ||
@@ -636,7 +673,11 @@ function restoreArchivedRows(
       unfenced.push(nextEntry);
     }
 
-    if (unfenced.length === 0) continue;
+    if (unfenced.length === 0) {
+      if (restoredInterest)
+        metadataUpdates.push({ id, metadata: JSON.stringify(metadata) });
+      continue;
+    }
     const existingDeltas = Array.isArray(metadata.preference_deltas)
       ? metadata.preference_deltas
       : [];

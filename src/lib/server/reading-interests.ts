@@ -1,0 +1,324 @@
+import type Database from 'better-sqlite3';
+import { parseJsonTextArray } from '#lib/server/normalization.ts';
+import {
+  normalizeToken,
+  preferenceTerms,
+} from '#lib/server/preference-terms.ts';
+
+const DAY = 86_400_000;
+const LOOKBACK = 90 * DAY;
+const MAX_EVENTS = 320;
+const MAX_ARTICLES = 224;
+const SIGNAL = new Map([
+  ['open', 1],
+  ['save', 1.5],
+  ['thumbs_up', 2],
+  ['boost', 2],
+  ['hide', 0],
+  ['thumbs_down', -1.5],
+]);
+
+type ReadingItem = {
+  id: string;
+  title: string;
+  summary: string;
+  categories: string;
+};
+
+type Event = {
+  article_id: string;
+  interaction_type: string;
+  timestamp: number;
+  metadata: string | null;
+};
+
+type Choice = { value: number; at: number };
+
+export type ReadingInterests = {
+  terms: Map<string, number>;
+  evidence: Set<string>;
+  confidence: number;
+};
+
+// Read a bounded slice of the manual feedback index. A story contributes
+// at most one label. Bulk read, passive visibility and automatic actions
+// provide no evidence of interest.
+function recentChoices(
+  db: Database.Database,
+  now: number,
+): Map<string, Choice> {
+  const rows = db
+    .prepare(
+      `
+    SELECT article_id, interaction_type, timestamp, metadata
+      FROM user_interactions
+     WHERE timestamp BETWEEN ? AND ?
+       AND +interaction_type IN ('open','save','thumbs_up','boost','hide','thumbs_down')
+       AND CASE WHEN json_valid(metadata) = 1 AND (metadata ->> '$.auto') IS NOT NULL
+                THEN (metadata ->> '$.auto') ELSE 0 END = 0
+     ORDER BY timestamp DESC, rowid DESC
+     LIMIT ?`,
+    )
+    .all(now - LOOKBACK, now, MAX_EVENTS) as Event[];
+  const choices = new Map<string, Choice>();
+  const forgotten = new Set<string>();
+  for (const row of rows) {
+    const { article_id: id, interaction_type: type, timestamp: at } = row;
+    const value = SIGNAL.get(type);
+    if (forgotten.has(id) || value === undefined) continue;
+    let meta: Record<string, unknown>;
+    try {
+      meta = JSON.parse(row.metadata || 'null');
+    } catch {
+      continue;
+    }
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta) || meta.auto)
+      continue;
+    // An older delta-free open must not resurrect a manually forgotten
+    // interest. A fresh action after deletion can teach it again.
+    if (
+      meta.training_reset_at ||
+      (Array.isArray(meta.reading_interest_exclusions) &&
+        meta.reading_interest_exclusions.length) ||
+      (Array.isArray(meta.archived_preference_deltas) &&
+        meta.archived_preference_deltas.length)
+    ) {
+      forgotten.add(id);
+      continue;
+    }
+    if (
+      meta.undone_at ||
+      !Array.isArray(meta.preference_deltas) ||
+      meta.preference_deltas.some((d: { reversed?: boolean }) => d?.reversed)
+    )
+      continue;
+    const previous = choices.get(id);
+    // Active dismissals take precedence over an earlier open. Otherwise
+    // use the strongest active signal and decay it from its actual date.
+    if (
+      !previous ||
+      (value <= 0
+        ? value < previous.value
+        : previous.value > 0 && value > previous.value)
+    ) {
+      choices.set(id, { value, at });
+    }
+  }
+  return choices;
+}
+
+function itemTerms(
+  item: ReadingItem,
+  ignoreSummary = false,
+): Map<string, number> {
+  // One vote per term per story. Repetition in the lead adds no weight
+  // to words already in the title.
+  const terms = new Map<string, number>();
+  if (!ignoreSummary) {
+    for (const word of preferenceTerms((item.summary || '').slice(0, 600), 48))
+      terms.set(word, 0.45);
+  }
+  for (const word of preferenceTerms(item.title || '', 16)) terms.set(word, 1);
+  for (const tag of parseJsonTextArray(item.categories, 5)) {
+    const category = normalizeToken(tag.slice(0, 128));
+    if (category) terms.set('topic:' + category, 1);
+  }
+  return terms;
+}
+
+function interestTerm(target: { type: string; label: string }): string | null {
+  if (target.type === 'topic') return target.label;
+  if (target.type === 'phrase' && target.label.startsWith('phrase:'))
+    return target.label.slice(7);
+  return null;
+}
+
+/**
+ * Opens can support a word without creating a stored preference delta.
+ * On deletion, find their source stories so older actions cannot recreate
+ * the forgotten interest. New choices are unaffected.
+ */
+export function readingItemsForDeletedPreference(
+  db: Database.Database,
+  target: { type: string; label: string },
+  now: number,
+): Set<string> {
+  const result = new Set<string>();
+  const term = interestTerm(target);
+  if (!term) return result;
+  const rows = db
+    .prepare(
+      `
+    SELECT a.id, substr(a.title,1,4096) AS title, substr(a.summary,1,600) AS summary, a.categories
+    FROM (
+      SELECT DISTINCT article_id FROM user_interactions
+      WHERE timestamp >= ?
+        AND +interaction_type IN ('open','save','thumbs_up','boost','thumbs_down')
+        AND CASE WHEN json_valid(metadata) = 1 AND (metadata ->> '$.auto') IS NOT NULL
+                 THEN (metadata ->> '$.auto') ELSE 0 END = 0
+    ) ui CROSS JOIN articles a ON a.id = ui.article_id`,
+    )
+    .iterate(now - LOOKBACK) as Iterable<ReadingItem>;
+  for (const row of rows) {
+    if (itemTerms(row).has(term)) result.add(row.id);
+  }
+  return result;
+}
+
+type Sample = ReadingItem & {
+  reading_progress_ratio: number | null;
+  reading_checkpoint_updated_at: number | null;
+};
+
+// Ingestion and feedback each run several scoring passes synchronously in
+// one SQLite transaction. Share a lazily built snapshot for exactly that
+// operation. Never cache a reader's choices across writes, undo or rollback.
+let snapshot:
+  { db: Database.Database; profile?: ReadingInterests | null } | undefined;
+
+export function withReadingInterestSnapshot<T>(
+  db: Database.Database,
+  run: () => T,
+): T {
+  const outer = snapshot;
+  snapshot = { db };
+  try {
+    return run();
+  } finally {
+    snapshot = outer;
+  }
+}
+
+export function buildReadingInterests(
+  db: Database.Database,
+  now: number,
+): ReadingInterests | null {
+  if (snapshot?.db === db && snapshot.profile !== undefined)
+    return snapshot.profile;
+  const profile = readInterests(db, now);
+  if (snapshot?.db === db) snapshot.profile = profile;
+  return profile;
+}
+
+function readInterests(
+  db: Database.Database,
+  now: number,
+): ReadingInterests | null {
+  const choices = recentChoices(db, now);
+  const positives = [...choices.values()].filter((c) => c.value > 0);
+  if (positives.length < 3) return null;
+  const last = Math.max(...positives.map((c) => c.at));
+  // Use the publication index to bound work even for large libraries. Only
+  // articles already in the catalog by the last decision count as background.
+  const rows = db
+    .prepare(
+      `
+    WITH recent AS MATERIALIZED (
+      SELECT id, fetched_at FROM articles
+       WHERE COALESCE(published_at, fetched_at) BETWEEN ? AND ?
+         AND fetched_at <= ?
+       ORDER BY COALESCE(published_at, fetched_at) DESC LIMIT ?
+    ), sample AS (
+      SELECT id FROM recent
+      UNION SELECT value FROM json_each(?)
+    )
+    SELECT a.id, substr(a.title, 1, 4096) AS title, substr(a.summary, 1, 600) AS summary,
+           a.categories, a.reading_progress_ratio, a.reading_checkpoint_updated_at
+      FROM sample CROSS JOIN articles a ON a.id = sample.id
+     WHERE a.fetched_at <= ?`,
+    )
+    .all(
+      now - LOOKBACK,
+      last,
+      last,
+      MAX_ARTICLES,
+      JSON.stringify([...choices.keys()]),
+      now,
+    ) as Sample[];
+  if (!rows.length) return null;
+
+  // Older installations did not mark delta-free events at deletion. Honor
+  // existing archive cutoffs for those terms while still allowing new choices.
+  const cutoffs = new Map<string, number>();
+  const archive = db
+    .prepare(
+      `
+    SELECT label,type,MAX(archived_at) AS cutoff FROM user_preference_memory_archive
+     WHERE archive_reason = 'user_deleted' AND archived_at BETWEEN ? AND ?
+       AND type IN ('phrase','topic') GROUP BY type,label`,
+    )
+    .iterate(now - LOOKBACK, now) as Iterable<{
+    label: string;
+    type: string;
+    cutoff: number;
+  }>;
+  for (const row of archive) {
+    const term = interestTerm(row);
+    if (term) cutoffs.set(term, row.cutoff);
+  }
+  const counts = new Map<
+    string,
+    { df: number; background: number; selected: number }
+  >();
+  let selections = 0;
+  let positiveCount = 0;
+  const evidence = new Set<string>();
+  for (const row of rows) {
+    const choice = choices.get(row.id);
+    let value = 0;
+    if (choice?.value) {
+      const completed =
+        choice.value === 1 &&
+        (row.reading_progress_ratio ?? 0) >= 0.75 &&
+        (row.reading_checkpoint_updated_at ?? 0) >= choice.at &&
+        (row.reading_checkpoint_updated_at ?? Infinity) <= now;
+      value =
+        (completed ? 1.3 : choice.value) *
+        2 ** ((choice.at - now) / (45 * DAY));
+      evidence.add(row.id);
+      if (value > 0) {
+        positiveCount++;
+        selections += Math.min(1, value);
+      }
+    }
+    for (const [term, weight] of itemTerms(row)) {
+      const count = counts.get(term) || { df: 0, background: 0, selected: 0 };
+      count.df++;
+      count.background += weight;
+      if (choice && choice.at > (cutoffs.get(term) ?? -Infinity))
+        count.selected += value * weight;
+      counts.set(term, count);
+    }
+  }
+  if (positiveCount < 3) return null;
+  // Contrast selected stories with the reader's own subscriptions. Unopened
+  // stories estimate term frequency, they are never stored as dislikes.
+  const rate = Math.min(0.5, (selections + 1) / (rows.length + 5));
+  const terms = new Map<string, number>();
+  for (const [term, count] of counts) {
+    if (count.df >= rows.length * 0.8) continue;
+    const residual = count.selected - rate * count.background;
+    if (residual <= 0) continue;
+    terms.set(
+      term,
+      residual / Math.sqrt(count.df + (term.startsWith('topic:') ? 8 : 4)),
+    );
+  }
+  return { terms, evidence, confidence: Math.min(1, selections / 5) };
+}
+
+// This is a ranking signal only. It never contributes to auto-hiding or
+// permanent preference memory, nor is the text profile sent to a provider.
+export function readingInterestAdjustment(
+  item: ReadingItem,
+  profile: ReadingInterests | null,
+  ignoreSummary = false,
+): number {
+  if (!profile || profile.evidence.has(item.id)) return 0;
+  let score = 0;
+  for (const [term, weight] of itemTerms(item, ignoreSummary)) {
+    score += (profile.terms.get(term) ?? 0) * weight;
+  }
+  // Quantize to hundredths so tiny age changes don't churn score history.
+  return Math.round(Math.min(6, 3 * profile.confidence * score) * 100) / 100;
+}

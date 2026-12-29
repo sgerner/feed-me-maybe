@@ -1,3 +1,8 @@
+import {
+  buildReadingInterests,
+  readingInterestAdjustment,
+  type ReadingInterests,
+} from '#lib/server/reading-interests.ts';
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
@@ -2537,6 +2542,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
   );
   const activeIds = activeCandidates.map((row) => row.id);
   const prefStates = computePreferenceStatesBatch(activeCandidates, db, now);
+  const interests = skipScoreUpdate ? null : buildReadingInterests(db, now);
   const explicitlyHidden = getExplicitlyHiddenArticleIds(activeIds, db);
   const openHidden = getActiveOpenHiddenArticleIds(activeIds, db);
 
@@ -2614,6 +2620,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
             row,
             prefStates.get(row.id),
             false,
+            interests,
           );
           afterUnhiddenScores.set(
             row.id,
@@ -2662,6 +2669,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
           row,
           prefStates.get(row.id),
           false,
+          interests,
         );
         afterRemainingScores.set(
           row.id,
@@ -3186,6 +3194,7 @@ export function calculateHeuristicScoresForArticles(
   articleIds: string[],
   options: {
     interactionsCleared?: boolean;
+    readingInterests?: ReadingInterests | null;
     now?: number;
     db?: Database.Database;
   } = {},
@@ -3196,6 +3205,11 @@ export function calculateHeuristicScoresForArticles(
 
   const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
+  const interests = options.interactionsCleared
+    ? null
+    : options.readingInterests === undefined
+      ? buildReadingInterests(db, now)
+      : options.readingInterests;
   const prefRows = db
     .prepare(
       `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
@@ -3223,7 +3237,7 @@ export function calculateHeuristicScoresForArticles(
     offset += SQLITE_IN_CHUNK_SIZE
   ) {
     const ids = uniqueIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
-    if (resolvedByKey.size > 0) {
+    if (resolvedByKey.size > 0 || interests) {
       const rows = db
         .prepare(
           `SELECT a.id, a.read, a.saved, a.thumbs_up, a.thumbs_down,
@@ -3252,15 +3266,15 @@ export function calculateHeuristicScoresForArticles(
           features,
           resolvedByKey,
         );
-        const score =
-          50 +
-          (row.read ? 2 : 0) +
-          (row.saved ? 10 : 0) +
-          (row.thumbs_up ? 25 : 0) -
-          (row.thumbs_down ? 20 : 0) -
-          (explicitHides.has(row.id) ? 10 : 0) +
-          preferenceState.adjustment;
-        scores.set(row.id, Math.max(0, Math.min(100, score)));
+        scores.set(
+          row.id,
+          heuristicScore(
+            row,
+            explicitHides.has(row.id),
+            preferenceState.adjustment +
+              readingInterestAdjustment(row, interests),
+          ),
+        );
       }
     } else {
       const rows = db
@@ -3277,14 +3291,7 @@ export function calculateHeuristicScoresForArticles(
         thumbs_down: number;
       }>;
       for (const row of rows) {
-        const score =
-          50 +
-          (row.read ? 2 : 0) +
-          (row.saved ? 10 : 0) +
-          (row.thumbs_up ? 25 : 0) -
-          (row.thumbs_down ? 20 : 0) -
-          (explicitHides.has(row.id) ? 10 : 0);
-        scores.set(row.id, Math.max(0, Math.min(100, score)));
+        scores.set(row.id, heuristicScore(row, explicitHides.has(row.id), 0));
       }
     }
   }
@@ -3301,32 +3308,43 @@ export function calculateHeuristicScore(
   } = {},
 ): number {
   const db = options.db ?? getDb();
-  const article = db
-    .prepare(
-      'SELECT read, saved, thumbs_up, thumbs_down FROM articles WHERE id = ?',
-    )
-    .get(articleId) as
-    | {
-        read: number;
-        saved: number;
-        thumbs_up: number;
-        thumbs_down: number;
-      }
-    | undefined;
+  const now = options.now ?? Date.now();
+  const [row] = loadBatchScoringRows([articleId], db);
+  if (!row) return 50;
+  const ignored = options.ignoreBodyContent ? new Set([articleId]) : undefined;
+  const prefs = computePreferenceStatesBatch([row], db, now, ignored).get(
+    articleId,
+  );
+  return heuristicScore(
+    row,
+    hasExplicitHide(articleId, db, { excludeTrainingReset: true }),
+    (prefs?.adjustment ?? 0) +
+      readingInterestAdjustment(
+        row,
+        buildReadingInterests(db, now),
+        options.ignoreBodyContent,
+      ),
+  );
+}
 
-  if (!article) return 50;
-
-  const preferenceState = getPreferenceStateForArticle(articleId, options);
-  const score =
-    50 +
-    (article.read ? 2 : 0) +
-    (article.saved ? 10 : 0) +
-    (article.thumbs_up ? 25 : 0) -
-    (article.thumbs_down ? 20 : 0) -
-    (hasExplicitHide(articleId, db, { excludeTrainingReset: true }) ? 10 : 0) +
-    preferenceState.adjustment;
-
-  return Math.max(0, Math.min(100, score));
+function heuristicScore(
+  row: Pick<BatchScoringRow, 'read' | 'saved' | 'thumbs_up' | 'thumbs_down'>,
+  explicitlyHidden: boolean,
+  adjustment: number,
+): number {
+  return Math.max(
+    0,
+    Math.min(
+      100,
+      50 +
+        (row.read ? 2 : 0) +
+        (row.saved ? 10 : 0) +
+        (row.thumbs_up ? 25 : 0) -
+        (row.thumbs_down ? 20 : 0) -
+        (explicitlyHidden ? 10 : 0) +
+        adjustment,
+    ),
+  );
 }
 
 export function updateHeuristicScore(
@@ -3437,27 +3455,21 @@ function computeBatchArticleScore(
   row: BatchScoringRow,
   preferenceState: PreferenceState | undefined,
   isExplicitlyHidden: boolean,
+  interests: ReadingInterests | null,
+  ignoreSummary = false,
 ): { heuristicScore: number; combinedScore: number | null } {
-  const adjustment = preferenceState?.adjustment ?? 0;
-  const heuristicScore = Math.max(
-    0,
-    Math.min(
-      100,
-      50 +
-        (row.read ? 2 : 0) +
-        (row.saved ? 10 : 0) +
-        (row.thumbs_up ? 25 : 0) -
-        (row.thumbs_down ? 20 : 0) -
-        (isExplicitlyHidden ? 10 : 0) +
-        adjustment,
-    ),
+  const localScore = heuristicScore(
+    row,
+    isExplicitlyHidden,
+    (preferenceState?.adjustment ?? 0) +
+      readingInterestAdjustment(row, interests, ignoreSummary),
   );
   const aiComposite =
     Number(row.ai_relevance_score || 0) * 0.7 +
     Number(row.quality_score || 0) * 0.2 +
     Number(row.novelty_score || 0) * 0.1;
   const combinedScore = calculateCombinedScore({
-    heuristic: heuristicScore,
+    heuristic: localScore,
     aiComposite,
     jevScore:
       row.jev_score == null || !Number.isFinite(Number(row.jev_score))
@@ -3465,7 +3477,7 @@ function computeBatchArticleScore(
         : Number(row.jev_score),
     hasAiAnalysis: row.has_ai_analysis === 1,
   });
-  return { heuristicScore, combinedScore };
+  return { heuristicScore: localScore, combinedScore };
 }
 
 function scoreLoadedArticlesBatch(
@@ -3498,11 +3510,14 @@ function scoreLoadedArticlesBatch(
     heuristicScore: number;
     combinedScore: number | null;
   }> = [];
+  const interests = buildReadingInterests(db, now);
   for (const row of rows) {
     const { heuristicScore, combinedScore } = computeBatchArticleScore(
       row,
       preferenceStates.get(row.id),
       explicitlyHidden.has(row.id),
+      interests,
+      ignoreBodyContentIds?.has(row.id),
     );
     afterScores.set(
       row.id,
