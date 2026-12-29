@@ -7,6 +7,7 @@ import {
 
 const DAY = 86_400_000;
 const LOOKBACK = 90 * DAY;
+const DEEP_READ_RATIO = 0.75;
 const MAX_EVENTS = 320;
 const MAX_ARTICLES = 224;
 const SIGNAL = new Map([
@@ -108,6 +109,43 @@ function recentChoices(
   return choices;
 }
 
+/** Avoid scheduling a library pass for a passive scroll or a superseded open. */
+export function readingDepthChanged(
+  db: Database.Database,
+  id: string,
+  previous:
+    | {
+        reading_progress_ratio: number | null;
+        reading_checkpoint_updated_at: number | null;
+      }
+    | undefined,
+  next: { ratio: number; updatedAt: number },
+  now: number,
+): boolean {
+  const wasDeep = (previous?.reading_progress_ratio ?? 0) >= DEEP_READ_RATIO;
+  const isDeep = next.ratio >= DEEP_READ_RATIO;
+  if (wasDeep === isDeep) return false;
+  const choices = recentChoices(db, now);
+  const choice = choices.get(id);
+  if (
+    choice?.value !== 1 ||
+    [...choices.values()].filter((c) => c.value > 0).length < 3
+  )
+    return false;
+  const at = wasDeep ? previous?.reading_checkpoint_updated_at : next.updatedAt;
+  return at != null && at >= choice.at && at <= now;
+}
+
+/** When the next currently active label will leave the bounded profile. */
+export function nextReadingInterestExpiry(
+  db: Database.Database,
+  now: number,
+): number | null {
+  const choices = [...recentChoices(db, now).values()];
+  if (choices.filter((c) => c.value > 0).length < 3) return null;
+  return Math.min(...choices.map((c) => c.at)) + LOOKBACK + 1;
+}
+
 function itemTerms(
   item: ReadingItem,
   ignoreSummary = false,
@@ -127,43 +165,86 @@ function itemTerms(
   return terms;
 }
 
-function interestTerm(target: { type: string; label: string }): string | null {
-  if (target.type === 'topic') return target.label;
-  if (target.type === 'phrase' && target.label.startsWith('phrase:'))
-    return target.label.slice(7);
-  return null;
+export type DeletedInterest = {
+  type: string;
+  label: string;
+  original_id: string;
+  archived_at: number;
+};
+
+function interestCutoffs(targets: Iterable<DeletedInterest>, now: number) {
+  const cutoffs = new Map<string, DeletedInterest>();
+  for (const target of targets) {
+    const { type, label, archived_at } = target;
+    if (archived_at < now - LOOKBACK || (type !== 'topic' && type !== 'phrase'))
+      continue;
+    const prefix = type + ':';
+    if (!label.startsWith(prefix)) continue;
+    // Match exact tokens only. A multi-word topic does not forget each word.
+    const word = label.slice(prefix.length);
+    if (!word) continue;
+    for (const term of [word, 'topic:' + word]) {
+      if ((cutoffs.get(term)?.archived_at ?? -Infinity) < archived_at)
+        cutoffs.set(term, target);
+    }
+  }
+  return cutoffs;
 }
 
 /**
- * Opens can support a word without creating a stored preference delta.
- * On deletion, find their source stories so older actions cannot recreate
- * the forgotten interest. New choices are unaffected.
+ * Match manual choices independently of active deltas. A prior archive or
+ * training reset can remove even the empty array from a restorable event.
+ * When permanently clearing multiple archives, one matching opaque ID
+ * suffices to keep that event excluded.
  */
-export function readingItemsForDeletedPreference(
+export function* readingExclusionsForDeletedPreferences(
   db: Database.Database,
-  target: { type: string; label: string },
+  targets: DeletedInterest[],
   now: number,
-): Set<string> {
-  const result = new Set<string>();
-  const term = interestTerm(target);
-  if (!term) return result;
+) {
+  const cutoffs = interestCutoffs(targets, now);
+  if (!cutoffs.size) return;
+
   const rows = db
     .prepare(
       `
-    SELECT a.id, substr(a.title,1,4096) AS title, substr(a.summary,1,600) AS summary, a.categories
-    FROM (
-      SELECT DISTINCT article_id FROM user_interactions
-      WHERE timestamp >= ?
-        AND +interaction_type IN ('open','save','thumbs_up','boost','thumbs_down')
-        AND CASE WHEN json_valid(metadata) = 1 AND (metadata ->> '$.auto') IS NOT NULL
-                 THEN (metadata ->> '$.auto') ELSE 0 END = 0
-    ) ui CROSS JOIN articles a ON a.id = ui.article_id`,
+    SELECT ui.id AS interaction_id, ui.timestamp, ui.metadata, a.id,
+           substr(a.title,1,4096) AS title, substr(a.summary,1,600) AS summary, a.categories
+    FROM user_interactions ui CROSS JOIN articles a ON a.id = ui.article_id
+    WHERE ui.timestamp BETWEEN ? AND ?
+      AND +ui.interaction_type IN ('open','save','thumbs_up','boost','thumbs_down')
+      AND CASE WHEN json_valid(ui.metadata) = 1 AND (ui.metadata ->> '$.auto') IS NOT NULL
+               THEN (ui.metadata ->> '$.auto') ELSE 0 END = 0`,
     )
-    .iterate(now - LOOKBACK) as Iterable<ReadingItem>;
+    .iterate(now - LOOKBACK, now) as Iterable<
+    ReadingItem & {
+      interaction_id: string;
+      timestamp: number;
+      metadata: string | null;
+    }
+  >;
+  // Tokenize each story once even if it has many interactions. Individual
+  // actions after the last matching cutoff can still teach the term.
+  const matches = new Map<string, DeletedInterest | null>();
   for (const row of rows) {
-    if (itemTerms(row).has(term)) result.add(row.id);
+    let match = matches.get(row.id);
+    if (match === undefined) {
+      match = null;
+      for (const term of itemTerms(row).keys()) {
+        const target = cutoffs.get(term);
+        if (target && (!match || target.archived_at > match.archived_at))
+          match = target;
+      }
+      matches.set(row.id, match);
+    }
+    if (match && row.timestamp <= match.archived_at) {
+      yield {
+        id: row.interaction_id,
+        metadata: row.metadata,
+        prefId: match.original_id,
+      };
+    }
   }
-  return result;
 }
 
 type Sample = ReadingItem & {
@@ -240,23 +321,15 @@ function readInterests(
 
   // Older installations did not mark delta-free events at deletion. Honor
   // existing archive cutoffs for those terms while still allowing new choices.
-  const cutoffs = new Map<string, number>();
   const archive = db
     .prepare(
       `
-    SELECT label,type,MAX(archived_at) AS cutoff FROM user_preference_memory_archive
+    SELECT original_id,label,type,archived_at FROM user_preference_memory_archive
      WHERE archive_reason = 'user_deleted' AND archived_at BETWEEN ? AND ?
-       AND type IN ('phrase','topic') GROUP BY type,label`,
+       AND type IN ('phrase','topic')`,
     )
-    .iterate(now - LOOKBACK, now) as Iterable<{
-    label: string;
-    type: string;
-    cutoff: number;
-  }>;
-  for (const row of archive) {
-    const term = interestTerm(row);
-    if (term) cutoffs.set(term, row.cutoff);
-  }
+    .iterate(now - LOOKBACK, now) as Iterable<DeletedInterest>;
+  const cutoffs = interestCutoffs(archive, now);
   const counts = new Map<
     string,
     { df: number; background: number; selected: number }
@@ -270,7 +343,7 @@ function readInterests(
     if (choice?.value) {
       const completed =
         choice.value === 1 &&
-        (row.reading_progress_ratio ?? 0) >= 0.75 &&
+        (row.reading_progress_ratio ?? 0) >= DEEP_READ_RATIO &&
         (row.reading_checkpoint_updated_at ?? 0) >= choice.at &&
         (row.reading_checkpoint_updated_at ?? Infinity) <= now;
       value =
@@ -286,7 +359,7 @@ function readInterests(
       const count = counts.get(term) || { df: 0, background: 0, selected: 0 };
       count.df++;
       count.background += weight;
-      if (choice && choice.at > (cutoffs.get(term) ?? -Infinity))
+      if (choice && choice.at > (cutoffs.get(term)?.archived_at ?? -Infinity))
         count.selected += value * weight;
       counts.set(term, count);
     }

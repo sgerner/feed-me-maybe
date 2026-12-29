@@ -73,6 +73,19 @@ function log(
     );
 }
 
+function preferenceId(label: string): string {
+  const id = library.db
+    .prepare('SELECT id FROM user_preference_memory WHERE label = ?')
+    .pluck()
+    .get(label);
+  expect(id).toBeTruthy();
+  return String(id);
+}
+
+function mutate(key: string) {
+  expect(applySettingsMutation(key, 'true').success).toBe(true);
+}
+
 function score(
   title: string,
   summary = '',
@@ -253,18 +266,16 @@ describe('reader-specific interest relative to subscription volume', () => {
     ).toBe(6);
   });
 
-  it('does not fall back to an earlier open when its later save is forgotten', () => {
-    for (const id of ['a', 'b', 'c']) log(id);
-    log(
-      'c',
-      'save',
-      { archived_preference_deltas: [{ label: 'phrase:telescope' }] },
-      now - 500,
-    );
-    expect(score('Telescope')).toBe(0);
-    log('c', 'thumbs_up', {}, now);
-    expect(score('Telescope')).toBeGreaterThan(0);
-  });
+  it.each(['phrase:telescope', 'author:jane'])(
+    'does not fall back to an earlier open when %s from its later save is forgotten',
+    (label) => {
+      for (const id of ['a', 'b', 'c']) log(id);
+      log('c', 'save', { archived_preference_deltas: [{ label }] }, now - 500);
+      expect(score('Telescope')).toBe(0);
+      log('c', 'thumbs_up', {}, now);
+      expect(score('Telescope')).toBeGreaterThan(0);
+    },
+  );
 
   it('keeps weak title interests out of auto-hide, stored preference memory and ignored crawl bodies', () => {
     for (const id of ['a', 'b', 'c']) log(id);
@@ -362,6 +373,124 @@ describe('reader-specific interest relative to subscription volume', () => {
       expect(target()).toBeGreaterThan(0);
     },
   );
+
+  it('keeps a permanently forgotten lead excluded when the only title delta is restored', () => {
+    for (const id of ['a', 'b', 'c']) log(id);
+    const first = article('first', 'Alpha', 'Beta');
+    const second = article('second', 'Beta');
+    applyArticleState({ articleIds: [first, second], action: 'save' });
+    const alpha = preferenceId('phrase:alpha');
+    const beta = preferenceId('phrase:beta');
+    expect(score('Beta')).toBeGreaterThan(0);
+
+    mutate('delete_pref_' + alpha);
+    mutate('delete_pref_' + beta);
+    const exclusions = library.db
+      .prepare(
+        `SELECT metadata -> '$.reading_interest_exclusions' FROM user_interactions
+          WHERE article_id = ? AND interaction_type = 'save'`,
+      )
+      .pluck()
+      .get(first);
+    expect(exclusions).toBe(JSON.stringify([alpha, beta]));
+    mutate('delete_archived_pref_' + beta);
+    mutate('restore_pref_' + alpha);
+    expect(preferenceId('phrase:alpha')).toBe(alpha);
+    expect(score('Beta')).toBe(0);
+    expect(score('Telescope')).toBeGreaterThan(0);
+  });
+
+  it.each(['phrase', 'topic'])(
+    'forgets exact %s matches in titles, leads and categories together',
+    (type) => {
+      for (const id of ['a', 'b', 'c']) log(id);
+      log(article('title', 'Quantum'));
+      log(article('lead', 'Optics', 'Quantum'));
+      log(article('category', 'Photons', '', ['Quantum']));
+      log(article('unrelated', 'Quantumly'));
+      const saved = article(
+        'saved',
+        type === 'phrase' ? 'Quantum' : 'Particles',
+      );
+      if (type === 'topic') {
+        library.db
+          .prepare(
+            `INSERT INTO article_ai_metadata (id, article_id, topics, analysis_status, created_at)
+             VALUES ('ready', ?, '["Quantum"]', 'ready', ?)`,
+          )
+          .run(saved, now);
+      }
+      applyArticleState({ articleIds: [saved], action: 'save' });
+      const pref = preferenceId(type + ':quantum');
+      expect(score('quantum')).toBeGreaterThan(0);
+      expect(score('', '', ['Quantum'])).toBeGreaterThan(0);
+      mutate('delete_pref_' + pref);
+      expect(buildReadingInterests(library.db, now)?.evidence).toEqual(
+        new Set(['a', 'b', 'c', 'unrelated']),
+      );
+      mutate('restore_pref_' + pref);
+      expect(score('quantum')).toBeGreaterThan(0);
+      expect(score('', '', ['Quantum'])).toBeGreaterThan(0);
+    },
+  );
+
+  it.each(['delete_archived_pref_newer', 'clear_archived_training'])(
+    'keeps legacy cutoffs through %s without suppressing newer opens',
+    (key) => {
+      for (const id of ['a', 'b', 'c']) log(id);
+      log(article('old', 'Quantum', '', ['Quantum']));
+      const archive = library.db.prepare(
+        `INSERT INTO user_preference_memory_archive
+          (original_id,label,type,polarity,strength,evidence_count,last_reinforced,created_at,archive_reason,archived_at)
+          VALUES (?,?,?,'positive',0.75,3,?,?,'user_deleted',?)`,
+      );
+      archive.run(
+        'older',
+        'phrase:quantum',
+        'phrase',
+        now - 3000,
+        now - 3000,
+        now - 2000,
+      );
+      archive.run(
+        'newer',
+        'topic:quantum',
+        'topic',
+        now - 3000,
+        now - 3000,
+        now - 500,
+      );
+      expect(score('Quantum')).toBe(0);
+      expect(score('', '', ['Quantum'])).toBe(0);
+      log(article('new', 'Photons', 'Quantum'), 'open', {}, now - 1000);
+      log('new', 'open', {}, now);
+      mutate(key);
+      const evidence = buildReadingInterests(library.db, now)?.evidence;
+      expect(evidence).toEqual(new Set(['a', 'b', 'c', 'new']));
+      expect(score('', '', ['Quantum'])).toBe(0);
+    },
+  );
+
+  it('keeps reset-only opens excluded when another preference restores training', () => {
+    const old = article('old', 'Optics', 'Quantum');
+    applyArticleState({ articleIds: [old, 'a', 'b', 'c'], action: 'open' });
+    applyArticleState({
+      articleIds: [article('saved', 'Alpha')],
+      action: 'save',
+    });
+    expect(score('Quantum')).toBeGreaterThan(0);
+    mutate('reset_training');
+    applyArticleState({
+      articleIds: [article('later', 'Quantum')],
+      action: 'save',
+    });
+    const pref = preferenceId('phrase:quantum');
+    mutate('delete_pref_' + pref);
+    mutate('delete_archived_pref_' + pref);
+    mutate('restore_archived_training');
+    expect(score('Telescope')).toBeGreaterThan(0);
+    expect(score('Quantum')).toBe(0);
+  });
 
   it('restores title-only opens with the rest of archived training', () => {
     for (let i = 0; i < 3; i++) {

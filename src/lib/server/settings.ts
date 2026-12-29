@@ -8,7 +8,10 @@ import {
   type ArticleSort,
   type FeedFilter,
 } from '#lib/constants/article-sort.ts';
-import { readingItemsForDeletedPreference } from '#lib/server/reading-interests.ts';
+import {
+  readingExclusionsForDeletedPreferences,
+  type DeletedInterest,
+} from '#lib/server/reading-interests.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   advanceRankingProviderRevision,
@@ -126,13 +129,38 @@ function batchUpdateInteractionMetadata(
   }
 }
 
+function excludeDeletedReadingInterests(
+  db: Database.Database,
+  targets: DeletedInterest[],
+  now: number,
+): void {
+  const updates: Array<{ id: string; metadata: string }> = [];
+  for (const row of readingExclusionsForDeletedPreferences(db, targets, now)) {
+    const metadata = parseSafeInteractionMetadata(row.metadata);
+    if (
+      !Array.isArray(metadata.preference_deltas) &&
+      !Array.isArray(metadata.archived_preference_deltas) &&
+      !Array.isArray(metadata.reading_interest_exclusions) &&
+      !(metadata.training_reset_at && metadata.ranking_scores)
+    )
+      continue;
+    const exclusions = Array.isArray(metadata.reading_interest_exclusions)
+      ? metadata.reading_interest_exclusions
+      : [];
+    if (exclusions.includes(row.prefId)) continue;
+    metadata.reading_interest_exclusions = [...exclusions, row.prefId];
+    updates.push({ id: row.id, metadata: JSON.stringify(metadata) });
+  }
+  batchUpdateInteractionMetadata(db, updates);
+}
+
 function fencePreferenceDeltasForDeletedPreference(
   db: Database.Database,
   target: { prefId: string; type: string; label: string },
 ): void {
   const rows = db
     .prepare(
-      `SELECT id, article_id, metadata
+      `SELECT id, metadata
        FROM user_interactions
        WHERE json_type(
          CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
@@ -141,12 +169,10 @@ function fencePreferenceDeltasForDeletedPreference(
     )
     .all() as Array<{
     id: string;
-    article_id: string;
     metadata: string | null;
   }>;
   if (!rows.length) return;
 
-  const related = readingItemsForDeletedPreference(db, target, Date.now());
   const hasFeature = Boolean(target.type && target.label);
   const updates: Array<{ id: string; metadata: string }> = [];
   for (const row of rows) {
@@ -178,19 +204,7 @@ function fencePreferenceDeltasForDeletedPreference(
       }
     }
 
-    if (related.has(row.article_id)) {
-      // Store only the opaque archive ID. Restoring it re-enables earlier
-      // choices, while permanent removal keeps this evidence excluded.
-      const exclusions = Array.isArray(metadata.reading_interest_exclusions)
-        ? metadata.reading_interest_exclusions
-        : [];
-      metadata.reading_interest_exclusions = [...exclusions, target.prefId];
-    }
-    if (fenced.length === 0) {
-      if (related.has(row.article_id))
-        updates.push({ id: row.id, metadata: JSON.stringify(metadata) });
-      continue;
-    }
+    if (!fenced.length) continue;
     const existingArchived = Array.isArray(metadata.archived_preference_deltas)
       ? metadata.archived_preference_deltas
       : [];
@@ -1394,6 +1408,11 @@ export function applySettingsMutation(
           type: target.type,
           label: target.label,
         });
+        excludeDeletedReadingInterests(
+          db,
+          [{ ...target, original_id: prefId, archived_at: now }],
+          now,
+        );
         const refreshResult = refreshRankingAfterGlobalProfileMutation();
         restoredCount = refreshResult.unhiddenCount;
       }
@@ -1508,22 +1527,17 @@ export function applySettingsMutation(
           .get(prefId) as { type: string; label: string } | undefined;
         if (!target) return 0;
 
-        if (target.type && target.label) {
-          return db
-            .prepare(
-              `DELETE FROM user_preference_memory_archive
-               WHERE type = ? AND label = ?
-                 AND ${USER_ARCHIVED_PREFERENCE_WHERE}`,
-            )
-            .run(target.type, target.label).changes;
-        }
-        return db
+        const removed = db
           .prepare(
             `DELETE FROM user_preference_memory_archive
-             WHERE original_id = ?
-               AND ${USER_ARCHIVED_PREFERENCE_WHERE}`,
+             WHERE type = ? AND label = ?
+               AND ${USER_ARCHIVED_PREFERENCE_WHERE}
+             RETURNING original_id, type, label, archived_at`,
           )
-          .run(prefId).changes;
+          .all(target.type, target.label) as DeletedInterest[];
+        // Legacy opens may still rely on the archive cutoff alone.
+        excludeDeletedReadingInterests(db, removed, Date.now());
+        return removed.length;
       })
       .immediate();
     if (deleted === 0) {
@@ -1538,18 +1552,15 @@ export function applySettingsMutation(
   if (key === 'clear_archived_training' && value === 'true') {
     const cleared = db
       .transaction(() => {
-        const countRow = db
+        const removed = db
           .prepare(
-            `SELECT COUNT(DISTINCT type || '|' || label) AS count
-             FROM user_preference_memory_archive
-             WHERE ${USER_ARCHIVED_PREFERENCE_WHERE}`,
+            `DELETE FROM user_preference_memory_archive
+             WHERE ${USER_ARCHIVED_PREFERENCE_WHERE}
+             RETURNING original_id, type, label, archived_at`,
           )
-          .get() as { count?: number } | undefined;
-        db.prepare(
-          `DELETE FROM user_preference_memory_archive
-           WHERE ${USER_ARCHIVED_PREFERENCE_WHERE}`,
-        ).run();
-        return Number(countRow?.count || 0);
+          .all() as DeletedInterest[];
+        excludeDeletedReadingInterests(db, removed, Date.now());
+        return new Set(removed.map((row) => row.type + '|' + row.label)).size;
       })
       .immediate();
     if (cleared === 0) {

@@ -453,6 +453,65 @@ class TemporalExportTests(unittest.TestCase):
         )
         self.assertEqual(profile["avoided_sources"], [])
 
+    def test_current_and_temporal_source_affinity_match_provider_ranking(self) -> None:
+        # Mirror the Jev provider fixture at the same snapshot for both export modes.
+        self.connection.execute("DELETE FROM user_interactions WHERE timestamp < ?", (self.cutoff,))
+        history_at = self.cutoff - 1_000
+        for name, wins, losses in (
+            ("Firehose", 64, 36),
+            ("Steady", 8, 2),
+            ("Niche", 5, 0),
+            ("C", 1, 0),
+            ("B", 1, 0),
+            ("A", 1, 0),
+        ):
+            for feed, positive in ((name, wins), (f"Anti-{name}", losses)):
+                self.connection.execute(
+                    "INSERT INTO feeds VALUES (?, ?, ?, 'news')",
+                    (feed, feed, f"https://example.test/{feed}.xml"),
+                )
+                for i in range(wins + losses):
+                    story = f"{feed}-{i}"
+                    self._article(story, history_at - 1, story)
+                    self.connection.execute(
+                        "UPDATE articles SET feed_id = ? WHERE id = ?", (feed, story)
+                    )
+                    self._interaction(story, "save" if i < positive else "hide", history_at)
+
+        self._interaction("Niche-0", "read", history_at)
+        self._interaction("Niche-0", "thumbs_down", self.cutoff)
+        self.connection.executemany(
+            "INSERT INTO user_interactions VALUES (?, ?, ?, ?, ?)",
+            [
+                ("auto-down", "Niche-1", "thumbs_down", history_at, '{"auto":1}'),
+                ("auto-up", "Anti-Niche-1", "boost", history_at, '{"auto":true}'),
+                ("undone", "Niche-2", "hide", history_at, '{"undone_at":1}'),
+                ("reset", "Anti-Niche-2", "thumbs_up", history_at, '{"training_reset_at":1}'),
+            ],
+        )
+        self.connection.commit()
+        current = exporter.export_cohort(
+            Namespace(
+                input=str(self.db_path),
+                profile="current",
+                cutoff=exporter.iso_timestamp(self.cutoff - 2),
+                as_of=exporter.iso_timestamp(self.cutoff - 1),
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+        expected = [("Niche", 5), ("Steady", 8), ("Firehose", 64), ("A", 1), ("B", 1)]
+        for cohort in (current, self._export()):
+            profile = cohort["rows"][0]["state"]["reader_profile"]
+            self.assertEqual(
+                profile["preferred_sources"],
+                [{"source": name, "interactions": count} for name, count in expected],
+            )
+            self.assertEqual(
+                profile["avoided_sources"],
+                [{"source": f"Anti-{name}", "interactions": count} for name, count in expected],
+            )
+
     def test_undo_is_applied_as_of_the_profile_or_label_snapshot(self) -> None:
         vote_at = self.cutoff + 220_000
         undone_at = vote_at + 60_000
@@ -1157,12 +1216,11 @@ assert.ok(parsed.rows.some((row) => row.id === 'truncated-wal-live-open'));
         self.assertIn("author:alice", pos_values)
         self.assertIn("author:dave", pos_values)
         self.assertNotIn("author:eve", pos_values)
-        self.assertIn(
-            {"source": "https://blank.test/rss", "interactions": 1}, profile["preferred_sources"]
+        # One positive and one negative decision on the same source cancel out.
+        self.assertEqual(
+            profile["preferred_sources"], [{"source": "Example Wire", "interactions": 263}]
         )
-        self.assertIn(
-            {"source": "https://blank.test/rss", "interactions": 1}, profile["avoided_sources"]
-        )
+        self.assertEqual(profile["avoided_sources"], [])
 
         # Current mode: no LIMIT 250 truncation, no log1p magnification,
         # polarity-specific evidence_count

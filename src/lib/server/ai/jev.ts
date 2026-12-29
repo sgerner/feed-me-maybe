@@ -204,6 +204,62 @@ export function isRankingProviderConfigured(
   return Boolean(readApiKey(provider));
 }
 
+type SourceCounts = { source: string; positive: number; negative: number };
+
+function rankSources(rows: SourceCounts[]) {
+  // Combine feeds that the provider cannot distinguish after URL redaction and clipping.
+  const sources = new Map<string, SourceCounts>();
+  let totalPositive = 0;
+  let totalNegative = 0;
+  for (const row of rows) {
+    const source = compactText(sanitizeOutboundUrl(row.source), 100);
+    if (!source) continue;
+    const counts = sources.get(source) ?? { source, positive: 0, negative: 0 };
+    counts.positive += row.positive;
+    counts.negative += row.negative;
+    sources.set(source, counts);
+    totalPositive += row.positive;
+    totalNegative += row.negative;
+  }
+
+  // Match rank_sources in export-decision-cohort.py. Rank by the gap from the reader's
+  // positive rate, shrunk toward zero (half weight at four distinct decisions). The
+  // cross product omits a common denominator and keeps exact ties at zero. With only
+  // one polarity in the entire history, retain unambiguous sources by support.
+  const ranked: Array<{
+    source: string;
+    interactions: number;
+    preferred: boolean;
+    strength: number;
+  }> = [];
+  for (const { source, positive, negative } of sources.values()) {
+    const gap =
+      totalPositive && totalNegative
+        ? positive * totalNegative - negative * totalPositive
+        : positive - negative;
+    // Don't call a mostly liked feed avoided merely because the reader likes others more.
+    if (gap * (positive - negative) <= 0) continue;
+    ranked.push({
+      source,
+      interactions: Math.max(positive, negative),
+      preferred: gap > 0,
+      strength: Math.abs(gap) / (positive + negative + 4),
+    });
+  }
+  ranked.sort(
+    (a, b) =>
+      b.strength - a.strength ||
+      b.interactions - a.interactions ||
+      (a.source < b.source ? -1 : a.source > b.source ? 1 : 0),
+  );
+  const top = (preferred: boolean) =>
+    ranked
+      .filter((row) => row.preferred === preferred)
+      .slice(0, 5)
+      .map(({ source, interactions }) => ({ source, interactions }));
+  return { preferred_sources: top(true), avoided_sources: top(false) };
+}
+
 function getReaderProfile(): Record<string, unknown> {
   const db = getDb();
   const now = Date.now();
@@ -242,7 +298,8 @@ function getReaderProfile(): Record<string, unknown> {
                ) AS INTEGER
              ) AS undone_at
            FROM user_interactions
-           WHERE ${notResetMeta('metadata')}
+           WHERE timestamp <= ?
+             AND ${notResetMeta('metadata')}
              AND ${notAutoMeta('metadata')}
          )
        ) ui,
@@ -254,7 +311,7 @@ function getReaderProfile(): Record<string, unknown> {
          WHERE evidence_count > 0
        ) pm`,
     )
-    .get() as {
+    .get(now) as {
     interaction_count: number;
     interaction_max_rowid: number;
     undone_count: number;
@@ -338,101 +395,44 @@ function getReaderProfile(): Record<string, unknown> {
     .slice(0, 14)
     .map(formatPreference);
 
+  // One decision per acted-on story. A manual hide/reject overrides an open,
+  // read or save. Conflicting explicit votes contribute to neither side.
   const sourceRows = db
     .prepare(
       `
-        SELECT COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS source,
-               COUNT(DISTINCT a.id) AS interaction_count
-        FROM user_interactions ui
-        JOIN articles a ON a.id = ui.article_id
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE ui.interaction_type IN ('open', 'read', 'thumbs_up', 'boost', 'save')
-          AND ${notResetMeta('ui.metadata')}
-          AND ${notAutoMeta('ui.metadata')}
-          AND COALESCE(a.thumbs_down, 0) = 0
-          AND COALESCE(a.rejected, 0) = 0
-          AND COALESCE(
-            json_extract(
-              CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-              '$.undone_at'
-            ),
-            0
-          ) = 0
-          AND NOT EXISTS (
-            SELECT 1 FROM user_interactions ui_neg
-            WHERE ui_neg.article_id = a.id
-              AND ui_neg.interaction_type IN ('thumbs_down', 'hide')
-              AND ${notResetMeta('ui_neg.metadata')}
-              AND COALESCE(
-                json_extract(
-                  CASE WHEN json_valid(ui_neg.metadata) THEN ui_neg.metadata ELSE '{}' END,
-                  '$.undone_at'
-                ),
-                0
-              ) = 0
-              AND (
-                ui_neg.interaction_type = 'thumbs_down'
-                OR COALESCE(
-                  json_extract(
-                    CASE WHEN json_valid(ui_neg.metadata) THEN ui_neg.metadata ELSE '{}' END,
-                    '$.auto'
-                  ),
-                  0
-                ) = 0
-              )
+        WITH source_decisions AS (
+          SELECT ui.article_id,
+                 MAX(ui.interaction_type IN ('thumbs_down', 'hide')) AS negative,
+                 MAX(ui.interaction_type IN ('thumbs_up', 'boost')) AS endorsed
+          FROM user_interactions ui
+          WHERE ui.interaction_type IN (
+            'open', 'read', 'thumbs_up', 'boost', 'save', 'thumbs_down', 'hide'
           )
+            AND ui.timestamp <= ?
+            AND ${notResetMeta('ui.metadata')}
+            AND ${notAutoMeta('ui.metadata')}
+            AND COALESCE(json_extract(
+              CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.undone_at'
+            ), 0) = 0
+          GROUP BY ui.article_id
+        )
+        SELECT COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS source,
+               COUNT(*) FILTER (WHERE NOT d.negative AND COALESCE(a.thumbs_down, 0) = 0
+                                AND COALESCE(a.rejected, 0) = 0) AS positive,
+               COUNT(*) FILTER (WHERE d.negative AND NOT d.endorsed
+                                AND COALESCE(a.thumbs_up, 0) = 0) AS negative
+        FROM source_decisions d
+        JOIN articles a ON a.id = d.article_id
+        JOIN feeds f ON f.id = a.feed_id
         GROUP BY f.id
-        ORDER BY interaction_count DESC
-        LIMIT 5
       `,
     )
-    .all() as Array<{ source: string; interaction_count: number }>;
-  const avoidedSourceRows = db
-    .prepare(
-      `
-        SELECT COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS source,
-               COUNT(DISTINCT a.id) AS interaction_count
-        FROM user_interactions ui
-        JOIN articles a ON a.id = ui.article_id
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE ui.interaction_type IN ('thumbs_down', 'hide')
-          AND ${notResetMeta('ui.metadata')}
-          AND COALESCE(a.thumbs_up, 0) = 0
-          AND COALESCE(
-            json_extract(
-              CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-              '$.undone_at'
-            ),
-            0
-          ) = 0
-          AND (
-            ui.interaction_type = 'thumbs_down'
-            OR COALESCE(
-              json_extract(
-                CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-                '$.auto'
-              ),
-              0
-            ) = 0
-          )
-        GROUP BY f.id
-        ORDER BY interaction_count DESC
-        LIMIT 5
-      `,
-    )
-    .all() as Array<{ source: string; interaction_count: number }>;
+    .all(now) as SourceCounts[];
 
   const profile = {
     positive_preferences: positivePreferences,
     negative_preferences: negativePreferences,
-    preferred_sources: sourceRows.map((row) => ({
-      source: compactText(sanitizeOutboundUrl(row.source), 100),
-      interactions: Number(row.interaction_count || 0),
-    })),
-    avoided_sources: avoidedSourceRows.map((row) => ({
-      source: compactText(sanitizeOutboundUrl(row.source), 100),
-      interactions: Number(row.interaction_count || 0),
-    })),
+    ...rankSources(sourceRows),
   };
 
   readerProfileCache = {

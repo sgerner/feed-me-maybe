@@ -4,6 +4,7 @@ import {
   type ReadingInterests,
 } from '#lib/server/reading-interests.ts';
 import type Database from 'better-sqlite3';
+import { ACTIVE_PREFERENCE_HIDE } from '#lib/server/db/preference-hide.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import crypto from 'node:crypto';
@@ -2439,28 +2440,9 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
     COALESCE(am.signals, '[]') AS ai_signals
   `;
   const autoHideExistsClause = `
-        AND EXISTS (
-          SELECT 1 FROM user_interactions ui
-          WHERE ui.article_id = a.id
-            AND ui.interaction_type = 'hide'
-            AND COALESCE(
-              json_extract(
-                CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-                '$.auto'
-              ),
-              0
-            ) = 1
-            AND json_extract(
-              CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-              '$.reason'
-            ) = 'preference_model'
-            AND COALESCE(
-              json_extract(
-                CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-                '$.undone_at'
-              ),
-              0
-            ) = 0
+        AND a.id IN (
+          SELECT article_id FROM user_interactions INDEXED BY idx_interactions_preference_hide
+          WHERE ${ACTIVE_PREFERENCE_HIDE}
         )
   `;
 
@@ -3485,6 +3467,7 @@ function scoreLoadedArticlesBatch(
   db: Database.Database,
   now: number,
   ignoreBodyContentIds?: ReadonlySet<string>,
+  skipUnchanged = false,
 ): Map<string, PreferenceState> {
   if (!rows.length) return new Map();
 
@@ -3542,7 +3525,8 @@ function scoreLoadedArticlesBatch(
        SET heuristic_score = scores.heuristic_score,
            combined_score = scores.combined_score
        FROM scores
-       WHERE articles.id = scores.id`,
+       WHERE articles.id = scores.id
+         ${skipUnchanged ? 'AND (articles.heuristic_score IS NOT scores.heuristic_score OR articles.combined_score IS NOT scores.combined_score)' : ''}`,
     ).run(...params);
   }
   recordScoreChangesFromBeforeMap(db, beforeScores, { now, afterScores });
@@ -3794,7 +3778,9 @@ function scoreArticlesBatch(
 /** Batch-recompute heuristic_score and combined_score for a set of articles. */
 export function updateHeuristicScores(
   articleIds: string[],
-  dbOrOptions?: Database.Database | { now?: number; db?: Database.Database },
+  dbOrOptions?:
+    | Database.Database
+    | { now?: number; db?: Database.Database; skipUnchanged?: boolean },
 ): void {
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return;
@@ -3804,6 +3790,17 @@ export function updateHeuristicScores(
       : (dbOrOptions ?? {});
   const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
+  if (options.skipUnchanged) {
+    // Keep the no-op guard even on the one-item tail of a background pass.
+    scoreLoadedArticlesBatch(
+      loadBatchScoringRows(uniqueIds, db),
+      db,
+      now,
+      undefined,
+      true,
+    );
+    return;
+  }
   if (uniqueIds.length === 1) {
     updateHeuristicScore(uniqueIds[0], { now, db });
     return;
