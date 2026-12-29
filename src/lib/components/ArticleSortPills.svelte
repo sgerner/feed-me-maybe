@@ -11,6 +11,7 @@
     type FeedFilter,
   } from '#lib/constants/article-sort.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import { disclosureMenu } from '#lib/utils/disclosure-menu.ts';
   import { createFocusGuard, handoffFocus } from '#lib/utils/focus.ts';
 
   type SaveDefaultSortResult = {
@@ -246,7 +247,7 @@
 
 <div
   bind:this={sortTabsEl}
-  class="feed-sort-tabs"
+  class="feed-sort-tabs relative"
   role="group"
   aria-label={ariaLabel}
 >
@@ -261,6 +262,35 @@
       {option.label}
     </button>
   {/each}
+  <details data-ranking-explanation use:disclosureMenu>
+    <summary
+      class="feed-sort-tab list-none px-2 text-sm focus-visible:outline-2"
+      aria-label="How ranking works"
+      title="How ranking works"
+    >
+      <span aria-hidden="true">?</span>
+    </summary>
+    <div
+      class="absolute left-0 top-full z-40 mt-1 w-[min(20rem,calc(100vw-2rem))] border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] p-4 text-sm text-[var(--fmm-ink)] shadow-md"
+    >
+      <p>
+        Ranked combines relevance and recency. Likes, saves, dislikes and recent
+        reading can influence relevance. Updates may take time. Unopened
+        articles are not treated as dislikes.
+      </p>
+      <div class="mt-3 flex flex-wrap gap-x-4 gap-y-2">
+        <a
+          href="/settings/memory"
+          class="text-[var(--fmm-accent-fg)] underline"
+        >
+          Manage preferences
+        </a>
+        <a href="/recovery" class="text-[var(--fmm-accent-fg)] underline">
+          Review hidden articles
+        </a>
+      </div>
+    </div>
+  </details>
 </div>
 {#if showSaveDefaultButton}
   <!-- Narrow screens set the default sort in Settings to keep the toolbar on one row. -->
