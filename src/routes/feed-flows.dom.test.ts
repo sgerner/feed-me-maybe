@@ -4217,6 +4217,254 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     }
   });
 
+  it('renders a read-only article note in cachedReader, escapes HTML, preserves caller fallback on hydration, and omits empty notes', async () => {
+    const originalEventSource = globalThis.EventSource;
+    globalThis.EventSource = class {
+      addEventListener() {}
+      close() {}
+    } as unknown as typeof EventSource;
+
+    try {
+      let openCachedArticle:
+        | ((
+            article: Record<string, unknown>,
+            options?: { origin?: string | null },
+          ) => Promise<void>)
+        | undefined;
+
+      const children = createRawSnippet(() => ({
+        render: () => '<div id="cached-note-probe">List</div>',
+        setup: () => {
+          openCachedArticle = getContext('openCachedArticle');
+        },
+      }));
+
+      const withNote = {
+        id: 'cached-note-multiline',
+        title: 'Offline Note Story',
+        url: 'https://example.com/offline-note',
+        content: '<p>Cached article body.</p>',
+        summary: '',
+        note: '  Line 1\n<img src=x onerror=alert(1)>  ',
+        note_updated_at: '2026-05-10T12:00:00.000Z',
+        read: false,
+        saved: true,
+        hidden: false,
+        thumbs_down: false,
+      };
+      const emptyBodyWithNote = {
+        id: 'cached-note-empty-body',
+        title: 'Note Without Body',
+        url: 'https://example.com/note-without-body',
+        content: '',
+        summary: '',
+        note: 'Remember to read when back online.',
+        read: false,
+        saved: true,
+        hidden: false,
+        thumbs_down: false,
+      };
+      const legacyMatchedWithoutNoteField = {
+        id: 'cached-note-legacy-fallback',
+        title: 'Legacy Cached Record',
+        url: 'https://example.com/legacy',
+        content: '<p>Legacy cached body.</p>',
+        summary: '',
+        read: false,
+        saved: true,
+        hidden: false,
+        thumbs_down: false,
+      };
+      const clearedMatchedNote = {
+        id: 'cached-note-cleared',
+        title: 'Cleared Cached Note',
+        url: 'https://example.com/cleared',
+        content: '<p>Cleared body.</p>',
+        summary: '',
+        note: null,
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+      };
+      const emptyStringNote = {
+        id: 'cached-note-empty',
+        title: 'Empty Note Story',
+        url: 'https://example.com/empty-note',
+        content: '<p>Body.</p>',
+        summary: '',
+        note: '',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+      };
+      const whitespaceOnlyNote = {
+        id: 'cached-note-whitespace',
+        title: 'Whitespace Note Story',
+        url: 'https://example.com/whitespace-note',
+        content: '<p>Body.</p>',
+        summary: '',
+        note: '   \n\t  ',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+      };
+      const nullNote = {
+        id: 'cached-note-null',
+        title: 'Null Note Story',
+        url: 'https://example.com/null-note',
+        content: '<p>Body.</p>',
+        summary: '',
+        note: null,
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+      };
+
+      offlineMocks.getCachedArticles.mockResolvedValue([
+        withNote,
+        emptyBodyWithNote,
+        legacyMatchedWithoutNoteField,
+        clearedMatchedNote,
+        emptyStringNote,
+        whitespaceOnlyNote,
+        nullNote,
+      ]);
+      offlineMocks.applyMutationToArticle.mockImplementation(
+        (article: Record<string, unknown>) => ({ ...article }),
+      );
+
+      pageState.page.url = new URL('http://localhost/inbox');
+      pageState.page.route = { id: '/inbox' };
+      const layoutData = {
+        sessionId: 'sess-note',
+        userId: 'admin',
+        feeds: [],
+        pinnedSearches: [],
+        totalFeeds: 1,
+        pausedFeeds: 0,
+        feedCategories: ['Tech'],
+        globalSettings: { articleOpenMode: 'app' as const, hideOnOpen: false },
+      };
+      pageState.page.data = layoutData;
+
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          children,
+          data: layoutData,
+        },
+      });
+      flushSync();
+
+      const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
+      Object.defineProperty(dialog, 'open', {
+        configurable: true,
+        get: () => dialog.hasAttribute('open'),
+      });
+      dialog.showModal = vi.fn(() => {
+        dialog.setAttribute('open', '');
+      });
+      dialog.close = vi.fn(() => {
+        dialog.removeAttribute('open');
+        dialog.dispatchEvent(new Event('close'));
+      });
+
+      await openCachedArticle!(withNote, { origin: '/inbox' });
+      await tick();
+      flushSync();
+
+      const noteSection = dialog.querySelector<HTMLElement>(
+        '[data-offline-article-note="true"]',
+      );
+      expect(noteSection).not.toBeNull();
+      expect(noteSection?.getAttribute('aria-label')).toBe('Article note');
+      expect(noteSection?.hasAttribute('data-tts-ignore')).toBe(true);
+      expect(noteSection?.textContent).toContain('Article note');
+      expect(noteSection?.querySelector('img')).toBeNull();
+      const noteParagraph = noteSection?.querySelector('p');
+      expect(noteParagraph?.classList.contains('whitespace-pre-wrap')).toBe(
+        true,
+      );
+      expect(noteParagraph?.classList.contains('break-words')).toBe(true);
+      expect(noteParagraph?.textContent).toBe(
+        'Line 1\n<img src=x onerror=alert(1)>',
+      );
+
+      // Keep note visible even when offlineBody is empty.
+      await openCachedArticle!(emptyBodyWithNote, { origin: '/inbox' });
+      await tick();
+      flushSync();
+
+      const emptyBodyNoteSection = dialog.querySelector<HTMLElement>(
+        '[data-offline-article-note="true"]',
+      );
+      expect(emptyBodyNoteSection).not.toBeNull();
+      expect(emptyBodyNoteSection?.querySelector('p')?.textContent).toBe(
+        'Remember to read when back online.',
+      );
+      expect(dialog.textContent).toContain(
+        'This article’s text is unavailable offline.',
+      );
+
+      // Preserve caller note fallback when hydrated record has note === undefined.
+      await openCachedArticle!(
+        {
+          ...legacyMatchedWithoutNoteField,
+          note: 'Caller fallback note',
+        },
+        { origin: '/inbox' },
+      );
+      await tick();
+      flushSync();
+
+      expect(
+        dialog.querySelector('[data-offline-article-note="true"] p')
+          ?.textContent,
+      ).toBe('Caller fallback note');
+
+      // Switching to a cleared (null) hydrated note omits the section.
+      await openCachedArticle!(
+        {
+          ...clearedMatchedNote,
+          note: 'Stale caller note that was cleared in IndexedDB',
+        },
+        { origin: '/inbox' },
+      );
+      await tick();
+      flushSync();
+      expect(
+        dialog.querySelector('[data-offline-article-note="true"]'),
+      ).toBeNull();
+
+      // Re-open an article with a note, then switch to empty, whitespace, and null notes.
+      for (const emptyCase of [emptyStringNote, whitespaceOnlyNote, nullNote]) {
+        await openCachedArticle!(withNote, { origin: '/inbox' });
+        await tick();
+        flushSync();
+        expect(
+          dialog.querySelector('[data-offline-article-note="true"]'),
+        ).not.toBeNull();
+
+        await openCachedArticle!(emptyCase, { origin: '/inbox' });
+        await tick();
+        flushSync();
+        expect(
+          dialog.querySelector('[data-offline-article-note="true"]'),
+        ).toBeNull();
+      }
+    } finally {
+      if (originalEventSource === undefined) {
+        delete (globalThis as unknown as Record<string, unknown>).EventSource;
+      } else {
+        globalThis.EventSource = originalEventSource;
+      }
+    }
+  });
+
   it('hoists the OPML blogroll preview outside Add New Feed, isolates inert/aria-modal state, forwards non-admin userId on confirm, and supports two-step Escape', async () => {
     const actualFeeds =
       await vi.importActual<typeof import('#lib/feeds.ts')>('#lib/feeds.ts');
