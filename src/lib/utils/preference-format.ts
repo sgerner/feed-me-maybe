@@ -114,3 +114,26 @@ export function formatPreferenceType(
       );
   }
 }
+
+/** Keep optimistic restores in the same search results as a page reload. */
+export function matchesActivePreference(
+  item: {
+    label: string;
+    type: string;
+    polarity: 'positive' | 'negative';
+    explanation?: string;
+  },
+  normalizedQuery: string,
+): boolean {
+  return (
+    !normalizedQuery ||
+    [
+      formatPreferenceLabel(item.label, item.type),
+      item.label,
+      formatPreferenceType(item.type, item.polarity),
+      item.type,
+      item.polarity,
+      item.explanation ?? '',
+    ].some((field) => field.toLowerCase().includes(normalizedQuery))
+  );
+}

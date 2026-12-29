@@ -10,6 +10,7 @@ import { USER_ARCHIVED_PREFERENCE_WHERE } from '#lib/server/settings.ts';
 import {
   formatPreferenceLabel,
   formatPreferenceType,
+  matchesActivePreference,
 } from '#lib/utils/preference-format.ts';
 
 type GroupKey = { type: string; label: string };
@@ -31,10 +32,16 @@ export type PreferenceCounts = Record<
  */
 export function loadStrongestPreferences(
   db: Database.Database,
-  options: { now?: number; limit?: number; pinnedId?: string | null } = {},
+  options: {
+    now?: number;
+    limit?: number;
+    pinnedId?: string | null;
+    query?: string;
+  } = {},
 ) {
   const now = options.now ?? Date.now();
   const limit = options.limit ?? ACTIVE_BUCKET_LIMIT;
+  const query = (options.query ?? '').trim().toLowerCase();
   const counts: PreferenceCounts = {
     primary: { positive: 0, negative: 0 },
     phrase: { positive: 0, negative: 0 },
@@ -45,6 +52,7 @@ export function loadStrongestPreferences(
     b.item.strength - a.item.strength || a.first - b.first;
   const buckets = new Map<string, Ranked[]>();
   let pinned: Ranked | undefined;
+  let matches = 0;
 
   let group: (PreferenceMemoryInputRow & { row: number })[] = [];
   const flush = () => {
@@ -58,6 +66,8 @@ export function loadStrongestPreferences(
     buckets.set(key, top);
     const isPinned = group.some((row) => row.id === options.pinnedId);
     if (isPinned) pinned = ranked;
+    if (!matchesActivePreference(item, query)) return;
+    matches += 1;
     if (top.length === limit && compare(ranked, top[limit - 1]!) > 0) return;
     top.push(ranked);
     top.sort(compare);
@@ -100,7 +110,7 @@ export function loadStrongestPreferences(
     displayType: formatPreferenceType(item.type, item.polarity),
   }));
 
-  return { preferences, counts };
+  return { preferences, counts, matches };
 }
 
 /**
