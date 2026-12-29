@@ -471,8 +471,12 @@
 
   async function setReadingInterestMode(select: HTMLSelectElement) {
     const previous = readingInterestMode;
-    if (!pending) {
-      readingInterestMode = select.value;
+    const value = select.value;
+    if (
+      !pending &&
+      (value === 'reading' || value === 'highlights' || value === 'off')
+    ) {
+      readingInterestMode = value;
       if (
         await saveRankingSetting('reading_interest_mode', readingInterestMode)
       ) {
