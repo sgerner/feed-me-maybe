@@ -547,6 +547,35 @@ describe('Drizzle schema parity with runtime migrations', () => {
     }
   });
 
+  it('upgrades the feed score index to seek by read state', async () => {
+    const { initializeDatabase } = await import('./migrate');
+    const { db, cleanup } = createTestDb('fmm-score-partition-');
+    try {
+      const feedId = insertTestFeed(db);
+      insertTestArticle(db, { feedId, read: true, heuristicScore: 95 });
+      insertTestArticle(db, { feedId, read: false, heuristicScore: 15 });
+      const prefix = () =>
+        (
+          db.pragma("index_info('idx_articles_feed_visible_rank')") as {
+            name: string | null;
+          }[]
+        ).map((row) => row.name);
+      const fresh = prefix();
+      db.exec(`DROP INDEX idx_articles_feed_visible_rank;
+        CREATE INDEX idx_articles_feed_visible_rank ON articles(
+          feed_id, COALESCE(NULLIF(combined_score, 0), heuristic_score, 0) DESC, published_at DESC
+        ) WHERE hidden = 0;
+        DELETE FROM schema_migrations WHERE version = 265;`);
+      initializeDatabase();
+      initializeDatabase();
+      expect(prefix()).toEqual(['feed_id', 'read', null, 'published_at']);
+      expect(prefix()).toEqual(fresh);
+      expect(db.pragma('integrity_check', { simple: true })).toBe('ok');
+    } finally {
+      cleanup();
+    }
+  });
+
   it('backfills and maintains indexed story identity without changing article state', async () => {
     const { initializeDatabase } = await import('./migrate');
     const { db, cleanup } = createTestDb('fmm-story-keys-');

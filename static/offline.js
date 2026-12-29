@@ -6249,45 +6249,6 @@
   }
 
   /**
-   * @param {CachedArticle[]} articles
-   * @param {CachedArticle} currentArticle
-   * @returns {{ prev: CachedArticle | null, next: CachedArticle | null }}
-   */
-  function resolveOfflineNeighborArticles(articles, currentArticle) {
-    /** @type {Map<string, CachedArticle>} */
-    const byId = new Map();
-    for (const item of articles) {
-      byId.set(item.id, item);
-    }
-    const queueIds = readOfflineQueueIds();
-    if (queueIds.length > 1) {
-      const queuePool = queueIds
-        .map((id) => byId.get(id))
-        .filter(
-          /** @param {CachedArticle | undefined} item @returns {item is CachedArticle} */ (
-            item,
-          ) => Boolean(item),
-        );
-      const qIdx = queuePool.findIndex((item) => item.id === currentArticle.id);
-      if (qIdx >= 0) {
-        return {
-          prev: qIdx > 0 ? queuePool[qIdx - 1] : null,
-          next: qIdx + 1 < queuePool.length ? queuePool[qIdx + 1] : null,
-        };
-      }
-    }
-    const visiblePool = articles.filter(
-      (item) => item.id === currentArticle.id || isVisibleInFeed(item),
-    );
-    const idx = visiblePool.findIndex((item) => item.id === currentArticle.id);
-    if (idx < 0) return { prev: null, next: null };
-    return {
-      prev: idx > 0 ? visiblePool[idx - 1] : null,
-      next: idx + 1 < visiblePool.length ? visiblePool[idx + 1] : null,
-    };
-  }
-
-  /**
    * @param {string} url
    * @returns {string}
    */
@@ -6796,6 +6757,7 @@
 
   /**
    * @param {CachedArticle[]} articles
+   * @param {CachedArticle | undefined} article
    * @param {IDBDatabase} database
    * @param {string | null} scope
    * @param {boolean} [autoRead]
@@ -6803,6 +6765,7 @@
    */
   function renderReader(
     articles,
+    article,
     database,
     scope,
     autoRead = true,
@@ -6818,8 +6781,6 @@
     const focusedAction = active ? findActionName(active, results) : null;
 
     results.replaceChildren();
-    const id = decodeURIComponent(path.slice('/articles/'.length));
-    const article = articles.find((item) => item.id === id);
     if (!article) {
       if (status) {
         status.textContent = 'This article is unavailable offline.';
@@ -6923,7 +6884,8 @@
       readerBaseUrl,
     );
 
-    const neighbors = resolveOfflineNeighborArticles(articles, article);
+    const index = articles.indexOf(article);
+    const neighbors = { prev: articles[index - 1], next: articles[index + 1] };
     /**
      * @param {CachedArticle} targetArticle
      * @param {boolean} autoStart
@@ -6944,7 +6906,7 @@
       } catch {
         // Ignore history update errors in sandboxed/test contexts.
       }
-      renderReader(articles, database, scope, true, {
+      renderReader(articles, targetArticle, database, scope, true, {
         autoStartSpeech: autoStart,
       });
     };
@@ -9646,7 +9608,7 @@
    * @param {number} nowMs
    * @returns {number}
    */
-  function computeOfflineSavedRankScore(article, nowMs) {
+  function computeOfflineBaseRankScore(article, nowMs) {
     if (isFiniteNum(article.offline_base_rank_score)) {
       return article.offline_base_rank_score;
     }
@@ -11070,47 +11032,84 @@
          * @param {CachedArticle[]} items
          * @param {string | null} sortMode
          * @param {boolean} [allowHiddenGlobally]
+         * @param {boolean} [groupStories]
          * @returns {CachedArticle[]}
          */
-        const sortStreamArticles = (items, sortMode, allowHiddenGlobally) => {
+        const sortStreamArticles = (
+          items,
+          sortMode,
+          allowHiddenGlobally,
+          groupStories,
+        ) => {
           const nowMs = Date.now();
-          return [...items].sort((left, right) => {
-            if (sortMode === 'newest' || sortMode === 'recent') {
-              return (
-                (right.published_at ||
-                  right.fetched_at ||
-                  right.updatedAt ||
-                  0) -
-                  (left.published_at ||
-                    left.fetched_at ||
-                    left.updatedAt ||
-                    0) || right.id.localeCompare(left.id)
-              );
-            }
-            if (sortMode === 'oldest') {
-              return (
-                (left.published_at || left.fetched_at || left.updatedAt || 0) -
-                  (right.published_at ||
-                    right.fetched_at ||
-                    right.updatedAt ||
-                    0) || left.id.localeCompare(right.id)
-              );
-            }
-            const leftUnread =
-              !left.read && isVisibleInFeed(left, allowHiddenGlobally) ? 1 : 0;
-            const rightUnread =
-              !right.read && isVisibleInFeed(right, allowHiddenGlobally)
-                ? 1
-                : 0;
-            if (leftUnread !== rightUnread) return rightUnread - leftUnread;
-            return (
-              computeOfflinePersonalizedRankScore(right, nowMs) -
-                computeOfflinePersonalizedRankScore(left, nowMs) ||
-              (right.published_at || right.fetched_at || 0) -
-                (left.published_at || left.fetched_at || 0) ||
-              right.id.localeCompare(left.id)
+          const feed = path.startsWith('/feeds/');
+          const chronological =
+            sortMode === 'oldest' ||
+            sortMode === 'newest' ||
+            sortMode === 'recent';
+          /**
+           * @param {CachedArticle} item
+           * @param {boolean} chooseCopy
+           */
+          const timestamp = (item, chooseCopy) =>
+            effectivePublicationTimestamp(item) ??
+            (chronological && !chooseCopy ? item.updatedAt : 0);
+          /** @param {CachedArticle} item */
+          const unread = (item) =>
+            Number(
+              !item.read &&
+                (feed || isVisibleInFeed(item, allowHiddenGlobally)),
             );
-          });
+          /**
+           * @param {CachedArticle} item
+           * @param {boolean} base
+           */
+          const rank = (item, base) => {
+            const leader = item.offline_story_leader_id;
+            // Keep the shared global rank when only the cache limit excludes the leader.
+            const lostLeader =
+              groupStories &&
+              leader &&
+              leader !== item.id &&
+              (item.read || allowHiddenGlobally || cachedIds.has(leader));
+            return item.offline_story_key && (base || feed || lostLeader)
+              ? computeOfflineBaseRankScore(item, nowMs)
+              : computeOfflinePersonalizedRankScore(item, nowMs);
+          };
+          /**
+           * @param {CachedArticle} left
+           * @param {CachedArticle} right
+           * @param {boolean} [chooseCopy]
+           */
+          const compare = (left, right, chooseCopy = false) => {
+            if (!chronological) {
+              const diff =
+                unread(right) - unread(left) ||
+                rank(right, chooseCopy) - rank(left, chooseCopy);
+              if (diff) return diff;
+            }
+            const newest =
+              timestamp(right, chooseCopy) - timestamp(left, chooseCopy) ||
+              (chooseCopy
+                ? left.id < right.id
+                  ? 1
+                  : left.id > right.id
+                    ? -1
+                    : 0
+                : right.id.localeCompare(left.id));
+            return !chooseCopy && sortMode === 'oldest' ? -newest : newest;
+          };
+          if (!groupStories) return [...items].sort(compare);
+          // Choose among eligible copies before ordering stories by their stream score.
+          /** @type {Map<string | CachedArticle, CachedArticle>} */
+          const stories = new Map();
+          for (const article of items) {
+            const key = article.offline_story_key || article;
+            const previous = stories.get(key);
+            if (!previous || compare(article, previous, true) < 0)
+              stories.set(key, article);
+          }
+          return [...stories.values()].sort(compare);
         };
 
         /**
@@ -11129,8 +11128,8 @@
             }
             if (sortMode === 'ranked') {
               const scoreDiff =
-                computeOfflineSavedRankScore(right, nowMs) -
-                computeOfflineSavedRankScore(left, nowMs);
+                computeOfflineBaseRankScore(right, nowMs) -
+                computeOfflineBaseRankScore(left, nowMs);
               if (scoreDiff !== 0) return scoreDiff;
             }
             return (
@@ -11197,10 +11196,41 @@
             );
           }
         }
+        const cachedIds = new Set(ownedArticles.map((item) => item.id));
         const ownArticles = sortStreamArticles(
           ownedArticles,
           resolveEffectiveSort(initialSearchParams.get('sort')),
         );
+
+        /**
+         * Resolve the queue once, before opening an article can hide it and
+         * promote a different copy of the same story during playback.
+         * @param {CachedArticle} current
+         * @param {string | null} sortMode
+         * @returns {CachedArticle[]}
+         */
+        const resolveReaderQueue = (current, sortMode) => {
+          const ids = readOfflineQueueIds();
+          if (ids.includes(current.id)) {
+            const byId = new Map(ownArticles.map((item) => [item.id, item]));
+            return ids
+              .map((id) => byId.get(id))
+              .filter((item) => item !== undefined);
+          }
+
+          const visible = ownArticles.filter(
+            (item) => item === current || isVisibleInFeed(item),
+          );
+          // A direct link to another copy still opens that exact article in
+          // the position occupied by its story in the global stream.
+          return sortStreamArticles(visible, sortMode, false, true).map(
+            (item) =>
+              current.offline_story_key &&
+              item.offline_story_key === current.offline_story_key
+                ? current
+                : item,
+          );
+        };
 
         if (status) {
           status.textContent =
@@ -11499,7 +11529,12 @@
           }
 
           if (path.startsWith('/articles/')) {
-            renderReader(ownArticles, database, scope, true, { hideOnOpen });
+            const id = decodeURIComponent(path.slice('/articles/'.length));
+            const article = ownArticles.find((item) => item.id === id);
+            const queue = article
+              ? resolveReaderQueue(article, liveSort ?? defaultSort)
+              : [];
+            renderReader(queue, article, database, scope, true, { hideOnOpen });
           } else if (path === '/digest') {
             renderDigest(
               digests.filter(isOwned),
@@ -11722,29 +11757,21 @@
           } else if (isLoginPath) {
             renderOfflineLoginNotice();
           } else {
-            const rawCategory = (liveParams.get('category') || '').trim();
+            const rawCategory = normalizeCategoryValue(
+              liveParams.get('category'),
+            );
             const categoryFilter = rawCategory.toLowerCase();
-            const allowHiddenGlobally = !!categoryFilter;
-            const orderedStream = sortStreamArticles(
-              ownArticles,
-              liveSort,
-              allowHiddenGlobally,
+            if (heading && rawCategory) heading.textContent = rawCategory;
+            const visible = ownArticles.filter(
+              (article) =>
+                isVisibleInFeed(article, !!categoryFilter) &&
+                (!categoryFilter ||
+                  normalizeCategoryKeyValue(article.feed_category) ===
+                    categoryFilter),
             );
-            const visible = orderedStream.filter((article) =>
-              isVisibleInFeed(article, allowHiddenGlobally),
+            renderRouteArticles(
+              sortStreamArticles(visible, liveSort, !!categoryFilter, true),
             );
-            if (heading && rawCategory) {
-              heading.textContent = rawCategory;
-            }
-            const categoryVisible = categoryFilter
-              ? visible.filter(
-                  (article) =>
-                    String(article.feed_category || '')
-                      .trim()
-                      .toLowerCase() === categoryFilter,
-                )
-              : visible;
-            renderRouteArticles(categoryVisible);
           }
         };
 

@@ -5800,6 +5800,80 @@ describe('offline PWA contract', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
+    it('keeps a direct offline copy in a stable queue of distinct stories as opening hides each article', async () => {
+      const actions = new Map<string, (() => void) | null>();
+      const utterances: Array<{ onend: () => void }> = [];
+      const first = {
+        offline_story_key: 'first',
+        offline_rank_score: 80,
+        offline_base_rank_score: 90,
+      };
+      const second = {
+        offline_story_key: 'second',
+        offline_rank_score: 60,
+        offline_base_rank_score: 70,
+      };
+      const env = await bootOfflinePage({
+        pathname: '/articles/alternate',
+        metaEntries: [{ key: 'hide-on-open:admin', value: true }],
+        navigatorExtras: {
+          mediaSession: {
+            setActionHandler: (name: string, action: (() => void) | null) =>
+              actions.set(name, action),
+          },
+        },
+        windowExtras: {
+          speechSynthesis: {
+            getVoices: () => [],
+            cancel: vi.fn(),
+            speak: (speech: { onend: () => void }) => utterances.push(speech),
+          },
+          SpeechSynthesisUtterance: class {},
+        },
+        articles: [
+          {
+            id: 'alternate',
+            ...first,
+            offline_base_rank_score: 5,
+            published_at: 10,
+            content: '<p>Body.</p>',
+          },
+          { id: 'first-leader', ...first, published_at: 20 },
+          { id: 'hidden', offline_rank_score: 75, feed_hide_globally: true },
+          {
+            id: 'second-copy',
+            ...second,
+            offline_base_rank_score: 10,
+            published_at: 40,
+          },
+          { id: 'second-leader', ...second, published_at: 30 },
+          { id: 'last', offline_rank_score: 50 },
+        ],
+      });
+      expect(env.heading.textContent).toBe('Title alternate');
+      env.results
+        .querySelector<HTMLButtonElement>('[data-offline-speech-auto-advance]')!
+        .click();
+      env.results
+        .querySelector<HTMLButtonElement>('[data-offline-speech-toggle]')!
+        .click();
+      expect(actions.get('previoustrack')).toBeNull();
+      utterances.at(-1)!.onend(); // title
+      utterances.at(-1)!.onend(); // body
+      await env.flush();
+      expect(env.heading.textContent).toBe('Title second-leader');
+      actions.get('nexttrack')?.();
+      await env.flush();
+      expect(env.heading.textContent).toBe('Title last');
+      expect(actions.get('nexttrack')).toBeNull();
+      actions.get('previoustrack')?.();
+      await env.flush();
+      expect(env.heading.textContent).toBe('Title second-leader');
+      actions.get('previoustrack')?.();
+      await env.flush();
+      expect(env.heading.textContent).toBe('Title alternate');
+    });
+
     it('navigates between offline neighbors via MediaSession nexttrack and previoustrack using history.replaceState without location.pathname writes', async () => {
       const fetchSpy = vi.fn(async () => {
         throw new Error('Unexpected network request while offline');
@@ -5894,6 +5968,7 @@ describe('offline PWA contract', () => {
         articles: [
           {
             id: 'off-1',
+            offline_story_key: 'same-explicit-queue-story',
             title: 'First Offline Essay',
             feed_title: 'Systems Weekly',
             url: 'https://example.com/off-1',
@@ -5902,6 +5977,7 @@ describe('offline PWA contract', () => {
           },
           {
             id: 'off-2',
+            offline_story_key: 'same-explicit-queue-story',
             title: 'Second Offline Essay',
             feed_title: 'Systems Weekly',
             url: 'https://example.com/off-2',
@@ -6795,6 +6871,157 @@ describe('offline PWA contract', () => {
           lastError: 'Expired session',
         },
       ]);
+    });
+
+    it('groups visible offline stories after pending actions and category filtering while preserving feed and saved copies', async () => {
+      const copy = {
+        offline_story_key: 'shared',
+        offline_rank_score: 80,
+        offline_base_rank_score: 10,
+        feed_id: 'tech',
+        feed_category: 'Tech',
+        saved: true,
+        published_at: 30,
+      };
+      const articles = [
+        { ...copy, id: 'new-a' },
+        { ...copy, id: 'new-b' },
+        {
+          ...copy,
+          id: 'leader',
+          feed_id: 'news',
+          feed_category: 'News',
+          published_at: 10,
+          offline_base_rank_score: 90,
+        },
+        {
+          ...copy,
+          id: 'other',
+          offline_story_key: 'other',
+          offline_rank_score: 50,
+          offline_base_rank_score: 50,
+          published_at: 20,
+        },
+      ];
+      const ids = async (options: TestOfflineEnvOptions = {}) => {
+        const env = await bootOfflinePage({
+          pathname: '/',
+          articles,
+          onLine: false,
+          ...options,
+        });
+        return Array.from(env.results.querySelectorAll('article'), (el) =>
+          el.getAttribute('data-article-id'),
+        );
+      };
+      expect(await ids()).toEqual(['leader', 'other']);
+      expect(await ids({ search: '?sort=oldest' })).toEqual(['other', 'new-b']);
+      expect(await ids({ search: '?sort=newest' })).toEqual(['new-b', 'other']);
+      expect(await ids({ search: '?category=Tech' })).toEqual([
+        'new-b',
+        'other',
+      ]);
+      expect(
+        await ids({
+          outbox: [
+            {
+              id: 'hide',
+              articleId: 'leader',
+              type: 'hide',
+              state: 'pending',
+              sequence: 1,
+            },
+          ],
+        }),
+      ).toEqual(['new-b', 'other']);
+      expect(
+        await ids({
+          search: '?category=%20TECH%20&unread=1&sort=newest',
+          articles: [
+            ...articles,
+            { ...copy, id: 'read', read: true, published_at: 40 },
+          ],
+        }),
+      ).toEqual(['read', 'other']);
+      expect(await ids({ pathname: '/feeds/tech' })).toEqual([
+        'other',
+        'new-b',
+        'new-a',
+      ]);
+      expect(await ids({ pathname: '/saved', search: '?sort=ranked' })).toEqual(
+        ['leader', 'other', 'new-b', 'new-a'],
+      );
+      expect(await ids({ pathname: '/search' })).toHaveLength(4);
+    });
+
+    it('uses cached leader identity to rank fallback copies only within the eligible stream', async () => {
+      const copy = {
+        id: 'copy',
+        feed_id: 'wire',
+        feed_category: 'Tech',
+        offline_story_key: 'shared',
+        offline_story_leader_id: 'leader',
+        offline_base_rank_score: 60,
+        offline_rank_score: 96,
+      };
+      const leader = {
+        ...copy,
+        id: 'leader',
+        feed_category: 'News',
+        feed_id: 'news',
+        offline_base_rank_score: 98,
+      };
+      const peer = {
+        id: 'peer',
+        feed_id: 'wire',
+        feed_category: 'Tech',
+        offline_rank_score: 85,
+      };
+      const ids = async (options: TestOfflineEnvOptions = {}) => {
+        const env = await bootOfflinePage({
+          pathname: '/',
+          articles: [copy, leader, peer],
+          ...options,
+        });
+        return Array.from(env.results.querySelectorAll('article'), (el) =>
+          el.getAttribute('data-article-id'),
+        );
+      };
+      expect(await ids()).toEqual(['leader', 'peer']);
+      expect(await ids({ articles: [copy, peer] })).toEqual(['copy', 'peer']);
+      expect(await ids({ search: '?category=Tech' })).toEqual(['peer', 'copy']);
+      for (const type of ['read', 'hide']) {
+        expect(
+          await ids({
+            outbox: [
+              {
+                id: 'action',
+                articleId: 'leader',
+                type,
+                state: 'pending',
+                sequence: 1,
+              },
+            ],
+          }),
+        ).toEqual(['peer', 'copy']);
+      }
+      expect(
+        await ids({
+          pathname: '/feeds/wire',
+          articles: [
+            { ...copy, feed_hide_globally: true },
+            { ...peer, feed_hide_globally: true, read: true },
+          ],
+        }),
+      ).toEqual(['copy', 'peer']);
+      expect(
+        await ids({
+          articles: [
+            { ...copy, id: 'Z' },
+            { ...copy, id: 'a' },
+          ],
+        }),
+      ).toEqual(['a']);
     });
 
     it('defaults /saved to newest by saved_at, ranks /saved?sort=ranked uniformly, and uses finite rank fallback on streams in static/offline.js', async () => {
