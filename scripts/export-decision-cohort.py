@@ -3,8 +3,10 @@
 
 The emitted ``state`` matches the shape sent to Jev by ``src/lib/server/ai/jev.ts``.
 Temporal mode reconstructs preference memory from pre-cutoff interactions instead
-of reading the mutable ``user_preference_memory`` table. Current mode reproduces
-the present profile builder and selects a recent, still-unlabeled candidate pool.
+of reading the mutable ``user_preference_memory`` table. Its ranking baselines
+come only from the first active manual open or downvote's pre-action scores.
+Missing scores remain null. Current mode reproduces the present profile builder
+and selects a recent, still-unlabeled candidate pool.
 
 Only Python's standard library is used. The SQLite connection is opened in
 read-only/query-only mode by default (pass ``--immutable`` for detached snapshots
@@ -459,7 +461,7 @@ def validate_schema(connection: sqlite3.Connection) -> dict[str, set[str]]:
             "jev_score",
         },
         "feeds": {"id", "title", "url", "category"},
-        "user_interactions": {"article_id", "interaction_type", "timestamp"},
+        "user_interactions": {"article_id", "interaction_type", "timestamp", "metadata"},
     }
     missing = sorted(
         f"{table}.{column}" for table, cols in required.items() for column in cols - tables[table]
@@ -569,9 +571,15 @@ def profile_from_current_memory(
 
 def active_interaction_sql(alias: str, timestamp_ms: int) -> str:
     metadata = f"{alias}.metadata" if alias else "metadata"
-    return f"""COALESCE(CAST(json_extract(
+    return f"""COALESCE(CAST(NULLIF(json_extract(
         CASE WHEN json_valid({metadata}) THEN {metadata} ELSE '{{}}' END,
-        '$.undone_at') AS INTEGER) > {int(timestamp_ms)}, 1)"""
+        '$.undone_at'), 0) AS INTEGER) > {int(timestamp_ms)}, 1)"""
+
+
+def manual_interaction_sql(alias: str) -> str:
+    return f"""COALESCE(json_extract(
+        CASE WHEN json_valid({alias}.metadata) THEN {alias}.metadata ELSE '{{}}' END,
+        '$.auto'), 0) = 0"""
 
 
 def active_profile_interaction_sql(alias: str, timestamp_ms: int) -> str:
@@ -726,7 +734,7 @@ def interaction_features(
             "COALESCE(am.signals, '[]') AS ai_signals"
         )
 
-    sql = f"""SELECT ui.article_id, ui.interaction_type, ui.timestamp, ui.metadata,
+    sql = f"""SELECT ui.article_id, ui.interaction_type, ui.timestamp,
                      a.title, a.summary, substr(a.content, 1, 8000) AS content,
                      a.author, a.categories,
                      f.id AS feed_id, COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS source,
@@ -737,6 +745,7 @@ def interaction_features(
               {ai_join}
               WHERE ui.timestamp < ?
                 AND {active_profile_interaction_sql("ui", cutoff_ms)}
+                AND {manual_interaction_sql("ui")}
               ORDER BY ui.timestamp ASC, ui.rowid ASC"""
     params = (cutoff_ms, cutoff_ms) if ai_join else (cutoff_ms,)
     return connection.execute(sql, params).fetchall()
@@ -776,14 +785,6 @@ def temporal_profile(
             continue
         interaction_type = str(event["interaction_type"])
         timestamp = int(event["timestamp"])
-        metadata = {}
-        try:
-            metadata = json.loads(event["metadata"] or "{}")
-        except (TypeError, json.JSONDecodeError):
-            pass
-        if interaction_type == "hide" and isinstance(metadata, dict) and metadata.get("auto"):
-            continue
-
         article_id = str(event["article_id"])
         feed_id = str(event["feed_id"])
         if interaction_type in ("open", "read", "thumbs_up", "boost", "save"):
@@ -905,24 +906,45 @@ def state_for_article(
     }
 
 
-def baseline_for(row: sqlite3.Row) -> dict[str, Any]:
-    relevance = float(row["ai_relevance_score"] or 0)
-    quality = float(row["quality_score"] or 0)
-    novelty = float(row["novelty_score"] or 0)
-    heuristic = row["heuristic_score"]
+def bounded_score(value: Any, maximum: int) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if 0 <= value <= maximum else None
+
+
+def baseline_for(row: sqlite3.Row, *, temporal: bool) -> dict[str, float | None]:
+    if temporal:
+        # Read only the chosen event. Even a later open can reflect the first one's feedback.
+        try:
+            metadata = json.loads(row["first_action_metadata"] or "{}")
+        except (ValueError, TypeError, RecursionError):
+            metadata = {}
+        scores = metadata.get("ranking_scores") if isinstance(metadata, dict) else None
+        if not isinstance(scores, dict):
+            scores = {}
+        jev = bounded_score(scores.get("jev"), 1)
+        heuristic = bounded_score(scores.get("heuristic"), 100)
+        # The serving query treats a stored zero as unscored and uses the heuristic instead.
+        combined = bounded_score(scores.get("combined"), 100) or None
+    else:
+        jev = finite_or_none(row["jev_score"])
+        heuristic = (
+            50.0 if row["heuristic_score"] is None else finite_or_none(row["heuristic_score"])
+        )
+        combined = finite_or_none(row["combined_score"])
+
     ai_composite = None
     if row["ai_processed_at"] is not None:
-        ai_composite = round(
-            relevance * AI_COMPOSITE_WEIGHTS[0]
-            + quality * AI_COMPOSITE_WEIGHTS[1]
-            + novelty * AI_COMPOSITE_WEIGHTS[2],
-            6,
-        )
+        components = [row["ai_relevance_score"], row["quality_score"], row["novelty_score"]]
+        if not temporal:
+            components = [float(value or 0) for value in components]
+        if not temporal or all(bounded_score(value, 1) is not None for value in components):
+            ai_composite = round(sum(v * w for v, w in zip(components, AI_COMPOSITE_WEIGHTS)), 6)
     return {
-        "jevScore": finite_or_none(row["jev_score"]),
-        "heuristic": 50.0 if heuristic is None else finite_or_none(heuristic),
+        "jevScore": jev,
+        "heuristic": heuristic,
         "aiComposite": ai_composite,
-        "storedCombinedScore": finite_or_none(row["combined_score"]),
+        "storedCombinedScore": combined,
     }
 
 
@@ -953,7 +975,7 @@ def candidate_select(
     ai_join = ""
     if tables["article_ai_metadata"]:
         cutoff_condition = (
-            "AND am.processed_at IS NOT NULL AND am.processed_at <= ui.first_action_at"
+            "AND am.processed_at IS NOT NULL AND am.processed_at <= ui.timestamp"
             if cutoff_ms is not None
             else ""
         )
@@ -972,9 +994,7 @@ def candidate_select(
             "COALESCE(am.entities, '[]') AS ai_entities, "
             "COALESCE(am.content_type, '') AS ai_content_type, "
             "COALESCE(am.signals, '[]') AS ai_signals, "
-            "COALESCE(am.ai_relevance_score, 0) AS ai_relevance_score, "
-            "COALESCE(am.quality_score, 0) AS quality_score, "
-            "COALESCE(am.novelty_score, 0) AS novelty_score"
+            "am.ai_relevance_score, am.quality_score, am.novelty_score"
         )
 
     base_join = """FROM articles a
@@ -1018,26 +1038,24 @@ def candidate_select(
 
     # Holdout candidates arrived after the frozen profile cutoff and were
     # labelled by a later open/down event no later than the snapshot.
+    # Pick the event before sampling. A later downvote changes the outcome but must never
+    # replace the timestamp or the score snapshot used to predict it.
     action_rows = connection.execute(
-        f"""SELECT a.id, a.feed_id, MIN(ui.timestamp) AS first_action_at,
-              MAX(CASE WHEN ui.interaction_type = 'open' THEN 1 ELSE 0 END) AS has_open,
-              MAX(CASE WHEN ui.interaction_type = 'thumbs_down' THEN 1 ELSE 0 END) AS has_down,
-              SUM(CASE WHEN ui.interaction_type = 'open' THEN 1 ELSE 0 END) AS open_count,
-              SUM(CASE WHEN ui.interaction_type = 'thumbs_down' THEN 1 ELSE 0 END) AS down_count,
-              (SELECT ui2.interaction_type FROM user_interactions ui2
-               WHERE ui2.article_id = a.id
-                 AND ui2.interaction_type IN ('open', 'thumbs_down')
-                 AND ui2.timestamp > ? AND ui2.timestamp <= ?
-                 AND {active_interaction_sql("ui2", as_of_ms)}
-               ORDER BY ui2.timestamp ASC, ui2.rowid ASC LIMIT 1) AS first_action_type
-           FROM articles a JOIN user_interactions ui ON ui.article_id = a.id
-           WHERE ui.interaction_type IN ('open', 'thumbs_down')
-             AND ui.timestamp > ? AND ui.timestamp <= ?
-             AND {active_interaction_sql("ui", as_of_ms)}
-             AND a.fetched_at > ? AND a.fetched_at <= ?
-           GROUP BY a.id, a.feed_id
-           ORDER BY first_action_at DESC, a.id ASC""",
-        (cutoff_ms, as_of_ms, cutoff_ms, as_of_ms, cutoff_ms, as_of_ms),
+        f"""WITH actions AS (
+              SELECT ui.article_id AS id, ui.rowid AS first_rowid,
+                     ROW_NUMBER() OVER (article ORDER BY ui.timestamp, ui.rowid) AS position,
+                     MAX(ui.interaction_type = 'open') OVER article AS has_open,
+                     MAX(ui.interaction_type = 'thumbs_down') OVER article AS has_down
+              FROM user_interactions ui JOIN articles a ON a.id = ui.article_id
+              WHERE ui.interaction_type IN ('open', 'thumbs_down')
+                AND ui.timestamp > ? AND ui.timestamp <= ?
+                AND {active_interaction_sql("ui", as_of_ms)}
+                AND {manual_interaction_sql("ui")}
+                AND a.fetched_at > ? AND a.fetched_at <= ?
+              WINDOW article AS (PARTITION BY ui.article_id)
+            )
+            SELECT id, first_rowid, has_open, has_down FROM actions WHERE position = 1""",
+        (cutoff_ms, as_of_ms, cutoff_ms, as_of_ms),
     ).fetchall()
     by_label: dict[int, list[sqlite3.Row]] = {0: [], 1: []}
     mixed = 0
@@ -1055,56 +1073,32 @@ def candidate_select(
         for label, items in by_label.items()
     }
     selected_actions = sampled[0] + sampled[1]
-    ids = [str(row["id"]) for row in selected_actions]
-    if not ids:
-        return [], {
-            "eligible_postcutoff_with_label": 0,
-            "eligible_negative": len(by_label[0]),
-            "eligible_positive": len(by_label[1]),
-            "selected_negative": 0,
-            "selected_positive": 0,
-            "mixed_open_and_down": mixed,
-        }
-
-    placeholders = ",".join("?" for _ in ids)
-    candidates = connection.execute(
-        f"""SELECT a.id, a.feed_id, a.url, a.image_url, a.title, a.author, a.summary,
-                   a.content, a.categories, a.published_at, a.fetched_at,
-                   a.heuristic_score, a.combined_score, a.jev_score,
-                   COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS feed_title,
-                   f.category AS feed_category,
-                   ui.first_action_at, ui.has_open, ui.has_down, ui.open_count, ui.down_count,
-                   (SELECT ui2.interaction_type FROM user_interactions ui2
-                    WHERE ui2.article_id = a.id
-                      AND ui2.interaction_type IN ('open', 'thumbs_down')
-                      AND ui2.timestamp > ? AND ui2.timestamp <= ?
-                     AND {active_interaction_sql("ui2", as_of_ms)}
-                    ORDER BY ui2.timestamp ASC, ui2.rowid ASC LIMIT 1) AS first_action_type,
-                   {ai_select}
-            FROM articles a JOIN feeds f ON f.id = a.feed_id
-            JOIN (
-              SELECT article_id, MIN(timestamp) AS first_action_at,
-                     MAX(CASE WHEN interaction_type = 'open' THEN 1 ELSE 0 END) AS has_open,
-                     MAX(CASE WHEN interaction_type = 'thumbs_down' THEN 1 ELSE 0 END) AS has_down,
-                     SUM(CASE WHEN interaction_type = 'open' THEN 1 ELSE 0 END) AS open_count,
-                     SUM(CASE WHEN interaction_type = 'thumbs_down' THEN 1 ELSE 0 END) AS down_count
-              FROM user_interactions
-              WHERE interaction_type IN ('open', 'thumbs_down')
-                AND timestamp > ? AND timestamp <= ?
-                AND {active_interaction_sql("", as_of_ms)}
-              GROUP BY article_id
-            ) ui ON ui.article_id = a.id
-            {ai_join}
-            WHERE a.id IN ({placeholders})
-            ORDER BY ui.first_action_at DESC, a.id ASC""",
-        (cutoff_ms, as_of_ms, cutoff_ms, as_of_ms, *ids),
-    ).fetchall()
+    candidates: list[sqlite3.Row] = []
+    if selected_actions:
+        placeholders = ",".join("(?, ?, ?)" for _ in selected_actions)
+        params = [
+            row[key] for row in selected_actions for key in ("first_rowid", "has_open", "has_down")
+        ]
+        candidates = connection.execute(
+            f"""WITH selected(first_rowid, has_open, has_down) AS (VALUES {placeholders})
+                SELECT a.id, a.feed_id, a.url, a.image_url, a.title, a.author, a.summary,
+                       a.content, a.categories, a.published_at, a.fetched_at,
+                       COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS feed_title,
+                       f.category AS feed_category, selected.has_open, selected.has_down,
+                       ui.timestamp AS first_action_at, ui.interaction_type AS first_action_type,
+                       ui.metadata AS first_action_metadata, {ai_select}
+                FROM selected JOIN user_interactions ui ON ui.rowid = selected.first_rowid
+                JOIN articles a ON a.id = ui.article_id JOIN feeds f ON f.id = a.feed_id
+                {ai_join}
+                ORDER BY ui.timestamp DESC, a.id ASC""",
+            params,
+        ).fetchall()
     return candidates, {
         "eligible_postcutoff_with_label": len(action_rows),
         "eligible_negative": len(by_label[0]),
         "eligible_positive": len(by_label[1]),
-        "selected_negative": min(max_per_label, len(by_label[0])),
-        "selected_positive": min(max_per_label, len(by_label[1])),
+        "selected_negative": len(sampled[0]),
+        "selected_positive": len(sampled[1]),
         "mixed_open_and_down": mixed,
     }
 
@@ -1113,6 +1107,8 @@ def export_cohort(args: argparse.Namespace) -> dict[str, Any]:
     input_path = Path(args.input)
     connection = open_readonly(input_path, immutable=bool(getattr(args, "immutable", False)))
     try:
+        # Keep the sampled interaction rowids and their scores in the same SQLite snapshot.
+        connection.execute("BEGIN")
         tables = validate_schema(connection)
         cutoff_ms = parse_timestamp(args.cutoff)
         as_of_ms = (
@@ -1186,7 +1182,7 @@ def export_cohort(args: argparse.Namespace) -> dict[str, Any]:
                 "id": str(article["id"]),
                 "label": label,
                 "state": state,
-                "baseline": baseline_for(article),
+                "baseline": baseline_for(article, temporal=temporal),
                 "imageUrl": article["image_url"],
             }
             if label_context is not None:
@@ -1212,19 +1208,17 @@ def export_cohort(args: argparse.Namespace) -> dict[str, Any]:
             ),
             "profileReconstruction": (
                 (
-                    "Replayed only pre-cutoff interactions; excludes the candidate's own history; "
-                    "interaction-derived AI features require processed_at <= that interaction and "
-                    "< cutoff"
+                    "Replayed active manual interactions before cutoff, excluding the candidate. "
+                    "AI features require processed_at <= the interaction and < cutoff."
                 )
                 if temporal
                 else "Mirrors current user_preference_memory and all-time source counts from jev.ts"
             ),
             "labelSemantics": (
                 (
-                    "label=1 when an article's first post-cutoff open/down event set has open and "
-                    "no thumbs_down; label=0 when any thumbs_down exists (down overrides mixed "
-                    "open/down). Open is a weak positive; absent open is not a negative. The "
-                    "database has no impression/rank log."
+                    "Only active manual opens and downvotes count. Any downvote yields label=0, "
+                    "otherwise an open yields label=1. Opens are weak positives. There is no "
+                    "impression log."
                 )
                 if temporal
                 else (
@@ -1234,10 +1228,21 @@ def export_cohort(args: argparse.Namespace) -> dict[str, Any]:
                 )
             ),
             "baselineSemantics": (
-                "baseline values come from the current stored snapshot and are descriptive only in "
-                "temporal mode; Jev/combined scores may use future profile feedback or be stale. "
-                "aiComposite = 0.7*relevance + 0.2*quality + 0.1*novelty."
+                (
+                    "Jev, heuristic and combined scores come from ranking_scores recorded before "
+                    "the first active manual open or downvote (timestamp, then rowid). Missing "
+                    "or invalid scores and the combined zero sentinel are null. "
+                    "Logged scores can reflect feedback since cutoff. "
+                    "aiComposite requires all three scores at the first action."
+                )
+                if temporal
+                else "Baseline scores reflect the current stored snapshot."
             ),
+            "aiCompositeFormula": "0.7*relevance + 0.2*quality + 0.1*novelty",
+            "baselineScoredRows": {
+                key: sum(row["baseline"][key] is not None for row in rows)
+                for key in ("jevScore", "heuristic", "storedCombinedScore", "aiComposite")
+            },
             "aiMetadataPolicy": (
                 (
                     "Temporal history requires processed_at <= each interaction and before cutoff; "
