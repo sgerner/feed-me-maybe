@@ -89,6 +89,7 @@ function recentChoices(
     }
     if (
       meta.undone_at ||
+      meta.preference_suppressed ||
       !Array.isArray(meta.preference_deltas) ||
       meta.preference_deltas.some((d: { reversed?: boolean }) => d?.reversed)
     )
