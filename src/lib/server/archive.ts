@@ -5,6 +5,7 @@ import {
   MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
 } from '#lib/constants/article-extraction.ts';
 import {
+  decodeHtmlBytes,
   decodeHtmlEntities,
   findTagEnd,
   formatContent,
@@ -456,7 +457,12 @@ async function fetchPage(
         ...(retryAt !== undefined ? { retryAt } : {}),
       };
     }
-    const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
+    const responseContentType = response.headers.get('content-type') || '';
+    const html = await readResponseText(
+      response,
+      MAX_HTML_RESPONSE_BYTES,
+      (bytes) => decodeHtmlBytes(bytes, responseContentType),
+    );
     return {
       ok: true,
       url: finalUrl,
