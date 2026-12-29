@@ -63,6 +63,39 @@ describe('ArticleSortPills 401 session-expiry recovery', () => {
     env.cleanup();
   });
 
+  it('offers a keyboard-accessible explanation and links for steering ranking', async () => {
+    mounted = mount(ArticleSortPills, {
+      target: env.container,
+      props: { sort: 'ranked' },
+    });
+    flushSync();
+
+    const details = env.container.querySelector<HTMLDetailsElement>(
+      '[data-ranking-explanation]',
+    )!;
+    const summary = details.querySelector<HTMLElement>('summary')!;
+    expect(summary.getAttribute('aria-label')).toBe('How ranking works');
+    expect(details.hasAttribute('open')).toBe(false);
+    summary.focus();
+    // The DOM test environment does not implement native summary activation.
+    details.setAttribute('open', '');
+    expect(details.textContent).toMatch(
+      /Unopened\s+articles are not treated as dislikes/,
+    );
+    expect(details.querySelector('a[href="/settings/memory"]')).not.toBeNull();
+    const recovery = details.querySelector<HTMLAnchorElement>(
+      'a[href="/recovery"]',
+    )!;
+    recovery.focus();
+    recovery.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+    );
+    expect(details.hasAttribute('open')).toBe(false);
+    expect(document.activeElement).toBe(summary);
+    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(navMocks.goto).not.toHaveBeenCalled();
+  });
+
   it('marks session expired and shows actionable toast without raw Unauthorized text on HTTP 401', async () => {
     csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
       Response.json({ error: 'Unauthorized' }, { status: 401 }),
