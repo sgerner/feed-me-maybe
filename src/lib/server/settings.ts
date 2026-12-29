@@ -27,6 +27,7 @@ import { clearProviderScoresAndRefreshCombinedScores } from '#lib/server/scoring
 import {
   applyPreferenceModelToArticles,
   getDecayMultiplier,
+  readStoredEvidenceMass,
   readStoredStrengthAndMass,
   reconcileAutoHiddenArticlesWithDetails,
   resolveNetPreferences,
@@ -67,6 +68,7 @@ type ArchivedPreferenceRow = {
   strength: number;
   raw_mass: number | null;
   evidence_count: number;
+  evidence_mass: number | null;
   last_reinforced: number;
   explanation: string | null;
   created_at: number;
@@ -269,6 +271,7 @@ type ActivePreferenceRowState = {
   strength: number;
   raw_mass: number | null;
   evidence_count: number;
+  evidence_mass: number | null;
   last_reinforced: number;
   explanation: string | null;
   created_at: number;
@@ -397,7 +400,7 @@ function restoreArchivedRows(
     const params = chunk.flatMap(([type, label]) => [type, label]);
     const existingRows = db
       .prepare(
-        `SELECT id, label, type, polarity, strength, raw_mass, evidence_count,
+        `SELECT id, label, type, polarity, strength, raw_mass, evidence_count, evidence_mass,
                 last_reinforced, explanation, created_at
          FROM user_preference_memory
          WHERE (type, label) IN (${placeholders})
@@ -411,6 +414,7 @@ function restoreArchivedRows(
       strength: number;
       raw_mass: number | null;
       evidence_count: number;
+      evidence_mass: number | null;
       last_reinforced: number;
       explanation: string | null;
       created_at: number;
@@ -433,14 +437,15 @@ function restoreArchivedRows(
   );
   const insertRestored = db.prepare(
     `INSERT INTO user_preference_memory
-       (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, label, type, polarity, strength, raw_mass, evidence_count, evidence_mass, last_reinforced, explanation, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const updateMerged = db.prepare(
     `UPDATE user_preference_memory
      SET strength = ?,
          raw_mass = ?,
          evidence_count = ?,
+         evidence_mass = ?,
          last_reinforced = ?,
          explanation = ?,
          created_at = ?
@@ -458,6 +463,10 @@ function restoreArchivedRows(
     const rawEvidence = Number(row.evidence_count);
     let remainingEvidence =
       Number.isFinite(rawEvidence) && rawEvidence > 0 ? rawEvidence : 1;
+    let remainingEvidenceMass = readStoredEvidenceMass(
+      remainingEvidence,
+      row.evidence_mass,
+    );
     const rawLastReinforced = Number(row.last_reinforced);
     const restoredLastReinforced =
       Number.isFinite(rawLastReinforced) && rawLastReinforced > 0
@@ -509,6 +518,10 @@ function restoreArchivedRows(
         restoredLastReinforced,
       );
       remainingMass = Math.max(0, remainingMass - discount.delta * decayFactor);
+      remainingEvidenceMass = Math.max(
+        0,
+        Math.min(remainingEvidence, remainingEvidenceMass - decayFactor),
+      );
     }
 
     deleteArchived.run(row.original_id);
@@ -558,6 +571,13 @@ function restoreArchivedRows(
         ),
       );
       const mergedEvidence = (existing.evidence_count || 0) + remainingEvidence;
+      const mergedEvidenceMass =
+        readStoredEvidenceMass(
+          existing.evidence_count,
+          existing.evidence_mass,
+        ) *
+          existingScale +
+        remainingEvidenceMass * restoredScale;
       const mergedCreatedAt = Math.min(existing.created_at, restoredCreatedAt);
       const mergedExplanation = existing.explanation?.trim()
         ? existing.explanation
@@ -567,6 +587,7 @@ function restoreArchivedRows(
         mergedStrength,
         mergedMass,
         mergedEvidence,
+        mergedEvidenceMass,
         mergedLastReinforced,
         mergedExplanation,
         mergedCreatedAt,
@@ -575,6 +596,7 @@ function restoreArchivedRows(
       existing.strength = mergedStrength;
       existing.raw_mass = mergedMass;
       existing.evidence_count = mergedEvidence;
+      existing.evidence_mass = mergedEvidenceMass;
       existing.last_reinforced = mergedLastReinforced;
       existing.explanation = mergedExplanation;
       existing.created_at = mergedCreatedAt;
@@ -592,6 +614,7 @@ function restoreArchivedRows(
         nextStrength,
         nextMass,
         remainingEvidence,
+        remainingEvidenceMass,
         restoredLastReinforced,
         explanation,
         restoredCreatedAt,
@@ -604,6 +627,7 @@ function restoreArchivedRows(
         strength: nextStrength,
         raw_mass: nextMass,
         evidence_count: remainingEvidence,
+        evidence_mass: remainingEvidenceMass,
         last_reinforced: restoredLastReinforced,
         explanation,
         created_at: restoredCreatedAt,
@@ -716,7 +740,7 @@ function restoreArchivedRows(
 
   const activeRows = db
     .prepare(
-      `SELECT id, label, type, polarity, strength, raw_mass, evidence_count,
+      `SELECT id, label, type, polarity, strength, raw_mass, evidence_count, evidence_mass,
               last_reinforced, explanation, created_at
        FROM user_preference_memory`,
     )
@@ -1232,7 +1256,7 @@ export function applySettingsMutation(
     db.transaction(() => {
       db.prepare(
         `INSERT OR REPLACE INTO user_preference_memory_archive
-         (original_id, label, type, polarity, strength, raw_mass, evidence_count,
+         (original_id, label, type, polarity, strength, raw_mass, evidence_count, evidence_mass,
           last_reinforced, explanation, created_at, archive_reason, archived_at)
          SELECT id, label, type, polarity,
                 MIN(1.0, MAX(0.0, COALESCE(strength, 0))),
@@ -1240,7 +1264,7 @@ export function applySettingsMutation(
                   MIN(1.0, MAX(0.0, COALESCE(strength, 0))),
                   COALESCE(raw_mass, strength, 0)
                 ),
-                evidence_count, last_reinforced, explanation, created_at,
+                evidence_count, evidence_mass, last_reinforced, explanation, created_at,
                 'reset_training', ?
          FROM user_preference_memory`,
       ).run(now);
@@ -1367,7 +1391,7 @@ export function applySettingsMutation(
       if (target.type && target.label) {
         db.prepare(
           `INSERT OR REPLACE INTO user_preference_memory_archive
-           (original_id, label, type, polarity, strength, raw_mass, evidence_count,
+           (original_id, label, type, polarity, strength, raw_mass, evidence_count, evidence_mass,
             last_reinforced, explanation, created_at, archive_reason, archived_at)
            SELECT id, label, type, polarity,
                   MIN(1.0, MAX(0.0, COALESCE(strength, 0))),
@@ -1375,7 +1399,7 @@ export function applySettingsMutation(
                     MIN(1.0, MAX(0.0, COALESCE(strength, 0))),
                     COALESCE(raw_mass, strength, 0)
                   ),
-                  evidence_count, last_reinforced, explanation, created_at,
+                  evidence_count, evidence_mass, last_reinforced, explanation, created_at,
                   'user_deleted', ?
            FROM user_preference_memory
            WHERE type = ? AND label = ?`,
@@ -1388,7 +1412,7 @@ export function applySettingsMutation(
       } else {
         db.prepare(
           `INSERT OR REPLACE INTO user_preference_memory_archive
-           (original_id, label, type, polarity, strength, raw_mass, evidence_count,
+           (original_id, label, type, polarity, strength, raw_mass, evidence_count, evidence_mass,
             last_reinforced, explanation, created_at, archive_reason, archived_at)
            SELECT id, label, type, polarity,
                   MIN(1.0, MAX(0.0, COALESCE(strength, 0))),
@@ -1396,7 +1420,7 @@ export function applySettingsMutation(
                     MIN(1.0, MAX(0.0, COALESCE(strength, 0))),
                     COALESCE(raw_mass, strength, 0)
                   ),
-                  evidence_count, last_reinforced, explanation, created_at,
+                  evidence_count, evidence_mass, last_reinforced, explanation, created_at,
                   'user_deleted', ?
            FROM user_preference_memory
            WHERE id = ?`,
@@ -1442,7 +1466,7 @@ export function applySettingsMutation(
 
         const rows = db
           .prepare(
-            `SELECT original_id, label, type, polarity, strength, raw_mass, evidence_count,
+            `SELECT original_id, label, type, polarity, strength, raw_mass, evidence_count, evidence_mass,
                     last_reinforced, explanation, created_at, archive_reason, archived_at
              FROM user_preference_memory_archive
              WHERE type = ? AND label = ?
@@ -1478,7 +1502,7 @@ export function applySettingsMutation(
       .transaction(() => {
         const rows = db
           .prepare(
-            `SELECT original_id, label, type, polarity, strength, raw_mass, evidence_count,
+            `SELECT original_id, label, type, polarity, strength, raw_mass, evidence_count, evidence_mass,
                     last_reinforced, explanation, created_at, archive_reason, archived_at
              FROM user_preference_memory_archive
              WHERE ${USER_ARCHIVED_PREFERENCE_WHERE}

@@ -484,6 +484,7 @@ export function refreshRankingAfterFeedback(input: {
     const { changedFeatureKeys, deltasByItem } =
       updatePreferenceMemoryFromInteractions(
         articleIds.map((articleId) => ({ articleId, type: input.type })),
+        now,
       );
     for (const featureKey of changedFeatureKeys) {
       learnedFeatures.add(featureKey);
