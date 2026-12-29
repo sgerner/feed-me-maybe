@@ -49,11 +49,16 @@ const MAX_SUMMARY_CHARS = 3000;
 const MAX_BODY_CHARS = 30_000;
 const MAX_TARGETED_IDS = 50;
 const MAX_TARGETED_BODY_CHARS = 512 * 1024;
-const TIME_DECAYED_KEYS = new Set([
-  'offline_base_rank_score',
-  'offline_rank_score',
-  'contribution',
-]);
+function snapshotHashValue(key: string, value: unknown): unknown {
+  if (key === 'contribution') return undefined;
+  if (
+    (key === 'offline_base_rank_score' || key === 'offline_rank_score') &&
+    typeof value === 'number'
+  )
+    return Math.round(value * 2);
+  return value;
+}
+
 function buildOfflineUnreadVisibleWhere(referenceTimeMs: number): string {
   const safeNow = Math.trunc(referenceTimeMs);
   return `
@@ -98,6 +103,7 @@ function normalizeOfflineArticleRow<T extends OfflineArticle>(
     ...row,
     // A bounded identity works across partial syncs and changes of leader.
     // Avoid duplicating long URLs in each offline response.
+    offline_story_leader_id: row.offline_story_leader_id ?? null,
     offline_story_key: row.offline_story_key
       ? createHash('sha256').update(row.offline_story_key).digest('base64url')
       : null,
@@ -368,10 +374,14 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
     0,
     DEFAULT_OFFLINE_LIMITS.articles - briefingReadArticles.length,
   );
-  type StreamRank = { id: string; offline_rank_score: number };
+  type StreamRank = {
+    id: string;
+    leader_id: string;
+    offline_rank_score: number;
+  };
   const savedIds = JSON.stringify(eligibleSavedUnreadIds);
-  const savedScores = new Map<string, number>();
-  const unreadScores = new Map<string, number>();
+  const savedScores = new Map<string, StreamRank>();
+  const unreadScores = new Map<string, StreamRank>();
   if (unreadLimit > 0) {
     // Compute the global unread order once, including saved stories. Use
     // spare slots for additional copies so they remain available by feed.
@@ -387,7 +397,12 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
         SELECT id, saved, effective_score, effective_ts, id AS leader_id, 1 AS cluster_rank
         FROM ranked_stories
         UNION ALL
-        SELECT c.id, c.saved, p.effective_score, p.effective_ts, p.id, c.cluster_rank
+        -- A saved leader may fall outside the saved cache. Its first
+        -- unsaved copy must still compete with the other representatives.
+        SELECT c.id, c.saved, p.effective_score, p.effective_ts, p.id,
+               (1 - p.saved) + ROW_NUMBER() OVER (
+                 PARTITION BY p.id, c.saved ORDER BY c.cluster_rank
+               )
         FROM ranked_stories p
         CROSS JOIN clustered c ON c.cluster_key = p.cluster_key AND c.cluster_rank > 1
       )
@@ -402,11 +417,11 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
       .all(
         savedIds,
         unreadLimit + 2 * eligibleSavedUnreadIds.length,
-      ) as (StreamRank & { saved: number; leader_id: string })[];
+      ) as (StreamRank & { saved: number })[];
     const covered = new Set<string>();
     const selected = new Set<string>();
     for (const row of ranks) {
-      if (row.saved) savedScores.set(row.id, row.offline_rank_score);
+      if (row.saved) savedScores.set(row.id, row);
       else if (!covered.has(row.leader_id) && selected.size < unreadLimit)
         selected.add(row.id);
       covered.add(row.leader_id);
@@ -419,7 +434,7 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
         if (!spare) continue;
         spare--;
       }
-      unreadScores.set(row.id, row.offline_rank_score);
+      unreadScores.set(row.id, row);
     }
   } else if (eligibleSavedUnreadIds.length) {
     const scoped = buildRequestedStoryScoresCte(
@@ -429,15 +444,17 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
     const ranks = db
       .prepare(
         `WITH ${scoped}
-      SELECT id, effective_score AS offline_rank_score FROM requested_scores`,
+      SELECT id, leader_id, effective_score AS offline_rank_score FROM requested_scores`,
       )
       .all(savedIds) as StreamRank[];
-    for (const row of ranks) savedScores.set(row.id, row.offline_rank_score);
+    for (const row of ranks) savedScores.set(row.id, row);
   }
-  for (const row of savedArticles) {
-    const rank = savedScores.get(row.id);
-    if (rank !== undefined) row.offline_rank_score = rank;
-  }
+  const attachRank = (row: OfflineArticle, rank?: StreamRank) => {
+    row.offline_rank_score =
+      rank?.offline_rank_score ?? row.offline_base_rank_score ?? null;
+    row.offline_story_leader_id = rank?.leader_id ?? null;
+  };
+  for (const row of savedArticles) attachRank(row, savedScores.get(row.id));
 
   let unreadArticles: OfflineArticle[] = [];
   if (unreadScores.size) {
@@ -460,9 +477,7 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
         MAX_BODY_CHARS,
         JSON.stringify([...unreadScores.keys()]),
       ) as OfflineArticle[];
-    for (const row of unreadArticles)
-      row.offline_rank_score =
-        unreadScores.get(row.id) ?? row.offline_base_rank_score ?? null;
+    for (const row of unreadArticles) attachRank(row, unreadScores.get(row.id));
   }
 
   const articles = [...unreadArticles, ...briefingReadArticles];
@@ -569,7 +584,7 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
       ? resolveFilterRuleAttributionForArticles(db, filterRuleHiddenIds)
       : undefined;
 
-  const stateSnapshot = captureStateSnapshot(db, Date.now());
+  const stateSnapshot = captureStateSnapshot(db, referenceTimeMs);
   const snapshotAt = stateSnapshot.snapshotAt;
   const serverRevision = stateSnapshot.revision;
   const serverStateAt = getServerStateWatermark();
@@ -624,17 +639,12 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
     stateHistoryAnchor: stateSnapshot.historyAnchor,
   };
   // The capture timestamp and the client's anchor check are request metadata.
-  // Rank scores and attribution contributions decay continuously, so hashing
-  // them would change the tag between requests on an unchanged database. Rank
-  // order, stored scores and every other field are hashed; the day bucket
-  // bounds how old the cached decayed values can get.
+  // Hash offline scores in half-point steps to capture freshness or source
+  // penalty changes even in fixed saved order. Tiny continuous age changes
+  // should not invalidate every poll. Bound any remaining drift to one day.
   const etag = `W/"${createHash('sha256')
     .update(String(Math.floor(referenceTimeMs / 86_400_000)))
-    .update(
-      JSON.stringify(snapshot, (key, value: unknown) =>
-        TIME_DECAYED_KEYS.has(key) ? undefined : value,
-      ),
-    )
+    .update(JSON.stringify(snapshot, snapshotHashValue))
     .digest('hex')}"`;
   const headers = { ...NO_STORE_HEADERS, ETag: etag };
   const candidates = request?.headers.get('if-none-match')?.split(',') ?? [];
@@ -734,6 +744,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
               a.reading_checkpoint_heading_text, a.reading_checkpoint_updated_at,
               (${scoreExpr}) AS offline_base_rank_score,
               COALESCE(r.effective_score, (${scoreExpr})) AS offline_rank_score,
+              r.leader_id AS offline_story_leader_id,
               f.title AS feed_title, f.url AS feed_url,
               f.site_url AS feed_site_url, f.category AS feed_category,
               f.language AS feed_language,

@@ -2549,6 +2549,12 @@ describe('/api/offline/articles', () => {
     ]);
     const [lead, independent, another, alternate] = full.articles;
     const [bookmark] = full.savedArticles;
+    for (const copy of [lead, bookmark, alternate])
+      expect(copy.offline_story_leader_id).toBe('lead');
+    expect(independent.offline_story_leader_id).toBe('independent');
+    expect((await snapshot(0)).savedArticles[0].offline_story_leader_id).toBe(
+      'lead',
+    );
     expect(lead.offline_story_key).toBeTruthy();
     expect(lead.offline_story_key).not.toContain('example.org');
     expect(alternate.offline_story_key).toBe(lead.offline_story_key);
@@ -2581,6 +2587,9 @@ describe('/api/offline/articles', () => {
     for (const item of [alternate, independent, bookmark]) {
       const targeted = articles.find((a) => a.id === item.id)!;
       expect(targeted.offline_story_key).toBe(item.offline_story_key);
+      expect(targeted.offline_story_leader_id).toBe(
+        item.offline_story_leader_id,
+      );
       expect(targeted.offline_rank_score).toBeCloseTo(
         item.offline_rank_score!,
         5,
@@ -2589,6 +2598,60 @@ describe('/api/offline/articles', () => {
         item.offline_base_rank_score!,
         5,
       );
+    }
+  });
+
+  it('represents an uncached saved leader once through its strongest available copy', async () => {
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db);
+    const story = 'https://example.org/lead';
+    insertTestArticle(db, {
+      id: 'uncached',
+      feedId,
+      now: now - 20000,
+      externalUrl: story,
+      heuristicScore: 99,
+      saved: true,
+    });
+    for (let i = 0; i < DEFAULT_OFFLINE_LIMITS.savedArticles; i++)
+      insertTestArticle(db, {
+        id: 'retained-' + i,
+        feedId,
+        now,
+        saved: true,
+        read: true,
+      });
+    const others = insertTestFeed(db);
+    for (const [id, score] of [
+      ['available', 80],
+      ['spare', 70],
+      ['distinct', 60],
+      ['another', 50],
+    ] as const)
+      insertTestArticle(db, {
+        id,
+        feedId: others,
+        now,
+        externalUrl: score >= 70 ? story : '',
+        heuristicScore: score,
+      });
+    const limits = DEFAULT_OFFLINE_LIMITS as { articles: number };
+    const previous = limits.articles;
+    try {
+      limits.articles = 2;
+      const response = await GET({ locals: { sessionId: 'test' } } as never);
+      const body = await response.json();
+      expect(body.savedArticles.map((a: OfflineArticle) => a.id)).not.toContain(
+        'uncached',
+      );
+      expect(body.articles.map((a: OfflineArticle) => a.id)).toEqual([
+        'available',
+        'distinct',
+      ]);
+      expect(body.articles[0].offline_story_leader_id).toBe('uncached');
+    } finally {
+      limits.articles = previous;
     }
   });
 
@@ -4009,6 +4072,45 @@ describe('/api/offline/articles', () => {
                VALUES ('kind-mark', 'kind-a', 'Body', 1, 1)`),
         ),
       ).toBe(304);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('refreshes a saved score at a freshness step even when the snapshot order stays the same', async () => {
+    const db = testDb.db;
+    const start = Date.UTC(2026, 8, 7, 8);
+    const hour = 3_600_000;
+    const feedId = insertTestFeed(db);
+    insertTestArticle(db, {
+      id: 'clock-saved',
+      feedId,
+      saved: true,
+      heuristicScore: 50,
+      now: start - 23 * hour,
+    });
+    let now = start;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const read = (etag?: string) =>
+      GET({
+        locals: { sessionId: 'test' },
+        request: new Request('http://localhost/api/offline/articles', {
+          headers: etag ? { 'If-None-Match': etag } : {},
+        }),
+      } as never);
+    try {
+      const first = await read();
+      const etag = first.headers.get('etag')!;
+      const score = (await first.json()).savedArticles[0].offline_rank_score;
+      now += 30000;
+      expect((await read(etag)).status).toBe(304);
+      now += 2 * hour;
+      const updated = await read(etag);
+      expect(updated.status).toBe(200);
+      expect(
+        (await updated.json()).savedArticles[0].offline_rank_score,
+      ).toBeLessThan(score - 3);
+      expect((await read(updated.headers.get('etag')!)).status).toBe(304);
     } finally {
       clock.mockRestore();
     }
