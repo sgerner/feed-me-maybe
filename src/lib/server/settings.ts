@@ -310,7 +310,11 @@ function restoreArchivedRows(
   const pendingDiscountsByTriple = new Map<string, PendingUndoneDiscount[]>();
   const parsedInteractions = archivedInteractionRows.map((interaction) => {
     const metadata = parseSafeInteractionMetadata(interaction.metadata);
-    const isUndone = Number(metadata.undone_at || 0) !== 0;
+    // Suppressed interactions are still in history, but their deltas must
+    // remain subtracted until the rejection is withdrawn.
+    const isUndone =
+      Number(metadata.undone_at || 0) !== 0 ||
+      Boolean(metadata.preference_suppressed);
     const rawArchived = Array.isArray(metadata.archived_preference_deltas)
       ? metadata.archived_preference_deltas
       : [];
