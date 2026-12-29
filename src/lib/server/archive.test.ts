@@ -3665,4 +3665,622 @@ describe('archive fetching safety and challenge detection', () => {
     const elapsedMs = performance.now() - start;
     expect(elapsedMs).toBeLessThan(50);
   });
+
+  it('decodes non-UTF-8 publisher HTML via HTTP headers, meta tags, and unknown-charset fallback', async () => {
+    const toBytes = (parts: Array<string | number>) => {
+      const out: number[] = [];
+      for (const part of parts) {
+        if (typeof part === 'number') {
+          out.push(part);
+        } else {
+          for (let i = 0; i < part.length; i += 1) {
+            out.push(part.charCodeAt(i));
+          }
+        }
+      }
+      return new Uint8Array(out);
+    };
+
+    // 1. Windows-1252 declared via HTTP Content-Type header
+    const win1252Bytes = toBytes([
+      '<!doctype html><html><head><title>Caf',
+      0xe9,
+      ' Report</title></head><body><article><h1>',
+      0x93,
+      'Caf',
+      0xe9,
+      ' ',
+      0x97,
+      ' Edition',
+      0x94,
+      '</h1><p>M',
+      0xfc,
+      'nchen correspondents reported a 5',
+      0x80,
+      ' ticket update for regional rail commuters across Bavaria this morning.</p><p>Additional editorial commentary ensures Readability extracts the complete article body without dropping the opening paragraph.</p></article></body></html>',
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(win1252Bytes, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=windows-1252' },
+          }),
+      ),
+    );
+
+    const win1252Article = await fetchPublisherArticle(
+      'https://93.184.216.34/win1252',
+    );
+    expect(win1252Article).not.toBeNull();
+    expect(win1252Article?.title).toBe('Café Report');
+    expect(win1252Article?.content).toContain('“Café — Edition”');
+    expect(win1252Article?.content).toContain('München');
+    expect(win1252Article?.content).toContain('5€');
+    expect(win1252Article?.content).not.toContain('\uFFFD');
+
+    const win1252Preview = await previewPublisherArticle(
+      'https://93.184.216.34/win1252',
+    );
+    expect(win1252Preview).not.toBeNull();
+    expect(win1252Preview?.title).toBe('Café Report');
+    expect(win1252Preview?.content).toContain('München');
+    expect(win1252Preview?.content).toContain('5€');
+    expect(win1252Preview?.content).not.toContain('\uFFFD');
+
+    // 2. Shift_JIS declared via <meta charset="shift_jis">
+    // 東京 = 0x93 0x8c 0x8b 0x9e, 日本語 = 0x93 0xfa 0x96 0x7b 0x8c 0xea, 記事 = 0x8b 0x4c 0x8e 0x96
+    const shiftJisBytes = toBytes([
+      '<!doctype html><html><head><meta charset="shift_jis"><title>',
+      0x93,
+      0x8c,
+      0x8b,
+      0x9e,
+      ' ',
+      0x8b,
+      0x4c,
+      0x8e,
+      0x96,
+      '</title></head><body><article><h1>',
+      0x93,
+      0x8c,
+      0x8b,
+      0x9e,
+      ' ',
+      0x8b,
+      0x4c,
+      0x8e,
+      0x96,
+      '</h1><p>',
+      0x93,
+      0xfa,
+      0x96,
+      0x7b,
+      0x8c,
+      0xea,
+      ' publisher dispatch covering regional transit schedules and infrastructure upgrades in central districts.</p><p>Second paragraph with enough prose to guarantee clean article extraction across both fetch and preview paths.</p></article></body></html>',
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(shiftJisBytes, {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+      ),
+    );
+
+    const shiftJisArticle = await fetchPublisherArticle(
+      'https://93.184.216.34/shift-jis',
+    );
+    expect(shiftJisArticle).not.toBeNull();
+    expect(shiftJisArticle?.title).toBe('東京 記事');
+    expect(shiftJisArticle?.content).toContain('日本語');
+    expect(shiftJisArticle?.content).not.toContain('\uFFFD');
+
+    const shiftJisPreview = await previewPublisherArticle(
+      'https://93.184.216.34/shift-jis',
+    );
+    expect(shiftJisPreview).not.toBeNull();
+    expect(shiftJisPreview?.title).toBe('東京 記事');
+    expect(shiftJisPreview?.content).toContain('日本語');
+    expect(shiftJisPreview?.content).not.toContain('\uFFFD');
+
+    // 3. ISO-8859-1 declared via <meta http-equiv="Content-Type" ...>
+    const iso88591Bytes = toBytes([
+      '<!doctype html><html><head><meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1"><title>R',
+      0xe9,
+      'sum',
+      0xe9,
+      ' Archive</title></head><body><article><h1>',
+      0xdc,
+      'ber Na',
+      0xef,
+      've Guide</h1><p>A thorough r',
+      0xe9,
+      'sum',
+      0xe9,
+      ' of historical typography and legacy character encodings priced at ',
+      0xa3,
+      '12 in print editions.</p><p>Further paragraphs provide ample context for Readability extraction and selector preview verification.</p></article></body></html>',
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(iso88591Bytes, {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+      ),
+    );
+
+    const isoArticle = await fetchPublisherArticle(
+      'https://93.184.216.34/iso-8859-1',
+    );
+    expect(isoArticle).not.toBeNull();
+    expect(isoArticle?.title).toBe('Résumé Archive');
+    expect(isoArticle?.content).toContain('Über Naïve Guide');
+    expect(isoArticle?.content).toContain('£12');
+    expect(isoArticle?.content).not.toContain('\uFFFD');
+
+    const isoPreview = await previewPublisherArticle(
+      'https://93.184.216.34/iso-8859-1',
+    );
+    expect(isoPreview).not.toBeNull();
+    expect(isoPreview?.title).toBe('Résumé Archive');
+    expect(isoPreview?.content).toContain('Über Naïve Guide');
+    expect(isoPreview?.content).toContain('£12');
+    expect(isoPreview?.content).not.toContain('\uFFFD');
+
+    // 4. Unknown charset header falls back cleanly to UTF-8 without throwing
+    const utf8FallbackBytes = new TextEncoder().encode(
+      '<!doctype html><html><head><title>Fallback Café</title></head><body><article><h1>Fallback Café</h1><p>Valid UTF-8 prose with naïve résumé accents and €20 pricing still decodes cleanly when the publisher sends an unrecognized charset label.</p><p>Additional paragraph ensuring Readability extracts the full fallback article body without errors.</p></article></body></html>',
+    );
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(utf8FallbackBytes, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=x-unknown-charset' },
+          }),
+      ),
+    );
+
+    const fallbackArticle = await fetchPublisherArticle(
+      'https://93.184.216.34/unknown-charset',
+    );
+    expect(fallbackArticle).not.toBeNull();
+    expect(fallbackArticle?.title).toBe('Fallback Café');
+    expect(fallbackArticle?.content).toContain('naïve résumé accents and €20');
+    expect(fallbackArticle?.content).not.toContain('\uFFFD');
+
+    const fallbackPreview = await previewPublisherArticle(
+      'https://93.184.216.34/unknown-charset',
+    );
+    expect(fallbackPreview).not.toBeNull();
+    expect(fallbackPreview?.title).toBe('Fallback Café');
+    expect(fallbackPreview?.content).toContain('naïve résumé accents and €20');
+    expect(fallbackPreview?.content).not.toContain('\uFFFD');
+  });
+});
+
+describe('HTML base[href] resolution in article extraction', () => {
+  beforeEach(() => {
+    linkedomTracker.parseHtmlCalls = 0;
+    vi.spyOn(dns, 'lookup').mockImplementation(async (hostname: string) => {
+      if (hostname.includes('private') || hostname.includes('127.0.0.1')) {
+        return [{ address: '127.0.0.1', family: 4 }] as never;
+      }
+      return [{ address: '93.184.216.34', family: 4 }] as never;
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const buildArticleHtml = (
+    baseTag: string,
+    pageUrl: string,
+  ) => `<!doctype html>
+    <html>
+      <head>
+        <title>Base Href Article</title>
+        ${baseTag}
+        <meta property="og:image" content="images/og-hero.jpg" />
+      </head>
+      <body>
+        <article class="story-body">
+          <h1>Base Href Article</h1>
+          <p>
+            First paragraph with enough prose to satisfy both CSS selector and Readability thresholds,
+            linking to <a href="related/deep-dive.html">a related story</a> and
+            <a href="${pageUrl}#section-2">same-page section</a>.
+          </p>
+          <p>
+            Second paragraph with additional narrative context and an illustration showing how relative
+            assets resolve against the validated document base URL cleanly.
+          </p>
+          <p>
+            <img
+              src="images/chart.png"
+              srcset="images/chart-1x.png 1x, images/chart-2x.png 2x"
+              alt="Chart"
+            />
+          </p>
+          <p id="section-2">
+            Third paragraph wrapping up the story body so Readability scores this container reliably
+            without falling back or dropping media elements.
+          </p>
+        </article>
+      </body>
+    </html>`;
+
+  it('resolves absolute, root-relative, and path-relative base href in previewHtmlWithSelectors and extractWithCssSelector', () => {
+    const pageUrl = 'https://example.com/news/2026/post.html';
+    const cases = [
+      {
+        label: 'absolute base href',
+        baseTag: '<base href="https://cdn.example.org/editorial/2026/" />',
+        expectedPrefix: 'https://cdn.example.org/editorial/2026/',
+      },
+      {
+        label: 'root-relative base href',
+        baseTag: '<base href="/static/articles/" />',
+        expectedPrefix: 'https://example.com/static/articles/',
+      },
+      {
+        label: 'path-relative base href',
+        baseTag: '<base href="../shared/" />',
+        expectedPrefix: 'https://example.com/news/shared/',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const html = buildArticleHtml(testCase.baseTag, pageUrl);
+
+      const selectorExtracted = extractWithCssSelector(
+        html,
+        pageUrl,
+        'article.story-body',
+      );
+      expect(selectorExtracted, testCase.label).not.toBeNull();
+      expect(selectorExtracted?.content, testCase.label).toContain(
+        `href="${testCase.expectedPrefix}related/deep-dive.html"`,
+      );
+      expect(selectorExtracted?.content, testCase.label).toContain(
+        `src="${testCase.expectedPrefix}images/chart.png"`,
+      );
+      expect(selectorExtracted?.content, testCase.label).toContain(
+        `${testCase.expectedPrefix}images/chart-2x.png 2x`,
+      );
+      expect(selectorExtracted?.content, testCase.label).toContain(
+        'href="#user-content-section-2"',
+      );
+
+      const selectorPreview = previewHtmlWithSelectors(html, pageUrl, {
+        cssSelector: 'article.story-body',
+      });
+      expect(selectorPreview?.mode, testCase.label).toBe('selector');
+      expect(selectorPreview?.content, testCase.label).toContain(
+        `href="${testCase.expectedPrefix}related/deep-dive.html"`,
+      );
+      expect(selectorPreview?.content, testCase.label).toContain(
+        `src="${testCase.expectedPrefix}images/chart.png"`,
+      );
+      expect(selectorPreview?.content, testCase.label).toContain(
+        `${testCase.expectedPrefix}images/chart-1x.png 1x`,
+      );
+      expect(selectorPreview?.content, testCase.label).toContain(
+        'href="#user-content-section-2"',
+      );
+
+      const readabilityPreview = previewHtmlWithSelectors(html, pageUrl);
+      expect(readabilityPreview?.mode, testCase.label).toBe('readability');
+      expect(readabilityPreview?.content, testCase.label).toContain(
+        `href="${testCase.expectedPrefix}related/deep-dive.html"`,
+      );
+      expect(readabilityPreview?.content, testCase.label).toContain(
+        `src="${testCase.expectedPrefix}images/chart.png"`,
+      );
+      expect(readabilityPreview?.content, testCase.label).toContain(
+        `${testCase.expectedPrefix}images/chart-2x.png 2x`,
+      );
+      expect(readabilityPreview?.content, testCase.label).toContain(
+        'href="#user-content-section-2"',
+      );
+    }
+  });
+
+  it('resolves validated base href for og:image, CSS selector, and Readability in fetchPublisherArticle', async () => {
+    const pageUrl = 'https://93.184.216.34/news/2026/post.html';
+    const html = buildArticleHtml('<base href="../shared/" />', pageUrl);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(html, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    const readabilityResult = await fetchPublisherArticle(pageUrl);
+    expect(readabilityResult).not.toBeNull();
+    expect(readabilityResult?.finalUrl).toBe(pageUrl);
+    expect(readabilityResult?.imageUrl).toBe(
+      'https://93.184.216.34/news/shared/images/og-hero.jpg',
+    );
+    expect(readabilityResult?.content).toContain(
+      'href="https://93.184.216.34/news/shared/related/deep-dive.html"',
+    );
+    expect(readabilityResult?.content).toContain(
+      'src="https://93.184.216.34/news/shared/images/chart.png"',
+    );
+    expect(readabilityResult?.content).toContain(
+      'https://93.184.216.34/news/shared/images/chart-2x.png 2x',
+    );
+    expect(readabilityResult?.content).toContain(
+      'href="#user-content-section-2"',
+    );
+
+    const selectorResult = await fetchPublisherArticle(
+      pageUrl,
+      undefined,
+      'article.story-body',
+    );
+    expect(selectorResult?.selectorMatched).toBe(true);
+    expect(selectorResult?.imageUrl).toBe(
+      'https://93.184.216.34/news/shared/images/og-hero.jpg',
+    );
+    expect(selectorResult?.content).toContain(
+      'href="https://93.184.216.34/news/shared/related/deep-dive.html"',
+    );
+    expect(selectorResult?.content).toContain(
+      'src="https://93.184.216.34/news/shared/images/chart.png"',
+    );
+    expect(selectorResult?.content).toContain('href="#user-content-section-2"');
+  });
+
+  it('uses only the first head base[href] and ignores body base tags or unsafe base hrefs', async () => {
+    const pageUrl = 'https://93.184.216.34/news/2026/post.html';
+
+    // Multiple <base> tags: first head base[href] wins
+    const multiBaseHtml = buildArticleHtml(
+      '<base target="_blank" /><base href="/first-base/" /><base href="/second-base/" />',
+      pageUrl,
+    );
+    const multiPreview = previewHtmlWithSelectors(multiBaseHtml, pageUrl);
+    expect(multiPreview?.content).toContain(
+      'href="https://93.184.216.34/first-base/related/deep-dive.html"',
+    );
+    expect(multiPreview?.content).not.toContain('/second-base/');
+
+    // <base> outside <head> is ignored
+    const bodyBaseHtml = `<!doctype html>
+      <html>
+        <head><title>Body Base</title></head>
+        <body>
+          <base href="https://cdn.example.org/ignored/" />
+          <article class="story-body">
+            <p>First paragraph with enough narrative prose for Readability extraction and <a href="local.html">a local link</a>.</p>
+            <p>Second paragraph adding more sentences to ensure Readability keeps the full article body intact.</p>
+            <p>Third paragraph concluding the story with an image <img src="pic.png" alt="pic" />.</p>
+          </article>
+        </body>
+      </html>`;
+    const bodyBasePreview = previewHtmlWithSelectors(bodyBaseHtml, pageUrl);
+    expect(bodyBasePreview?.content).toContain(
+      'href="https://93.184.216.34/news/2026/local.html"',
+    );
+    expect(bodyBasePreview?.content).not.toContain('cdn.example.org');
+
+    // Unsafe and empty base href values fall back to pageUrl
+    const unsafeBases = [
+      '<base href="http://127.0.0.1/internal/" />',
+      '<base href="http://localhost:8080/internal/" />',
+      '<base href="http://169.254.169.254/latest/" />',
+      '<base href="javascript:alert(1)" />',
+      '<base href="data:text/html,evil" />',
+      '<base href="   " />',
+    ];
+
+    for (const unsafeBaseTag of unsafeBases) {
+      const html = buildArticleHtml(unsafeBaseTag, pageUrl);
+
+      const selectorPreview = previewHtmlWithSelectors(html, pageUrl, {
+        cssSelector: 'article.story-body',
+      });
+      expect(selectorPreview?.content, unsafeBaseTag).toContain(
+        'href="https://93.184.216.34/news/2026/related/deep-dive.html"',
+      );
+      expect(selectorPreview?.content, unsafeBaseTag).not.toContain(
+        '127.0.0.1',
+      );
+
+      const readabilityPreview = previewHtmlWithSelectors(html, pageUrl);
+      expect(readabilityPreview?.content, unsafeBaseTag).toContain(
+        'href="https://93.184.216.34/news/2026/related/deep-dive.html"',
+      );
+      expect(readabilityPreview?.content, unsafeBaseTag).toContain(
+        'src="https://93.184.216.34/news/2026/images/chart.png"',
+      );
+      expect(readabilityPreview?.content, unsafeBaseTag).not.toContain(
+        '127.0.0.1',
+      );
+      expect(readabilityPreview?.content, unsafeBaseTag).not.toContain(
+        '169.254.169.254',
+      );
+      expect(readabilityPreview?.content, unsafeBaseTag).not.toContain(
+        'localhost',
+      );
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () =>
+            new Response(html, {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            }),
+        ),
+      );
+      const publisherResult = await fetchPublisherArticle(pageUrl);
+      expect(publisherResult?.imageUrl, unsafeBaseTag).toBe(
+        'https://93.184.216.34/news/2026/images/og-hero.jpg',
+      );
+      expect(publisherResult?.content, unsafeBaseTag).not.toContain(
+        '127.0.0.1',
+      );
+    }
+  });
+
+  it('honors validated base href in fetchArchivedArticle direct fallback while isolating archive mirror snapshots', async () => {
+    const originalUrl = 'https://93.184.216.34/news/2026/post.html';
+    const directHtml = buildArticleHtml(
+      '<base href="https://cdn.example.org/direct-base/" />',
+      originalUrl,
+    );
+
+    // 1. Direct-origin fallback honors validated <base href>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === originalUrl) {
+          return new Response(directHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const directFallback = await fetchArchivedArticle(
+      originalUrl,
+      'Fallback Title',
+    );
+    expect(directFallback).not.toBeNull();
+    expect(directFallback?.archiveUrl).toBe(originalUrl);
+    expect(directFallback?.imageUrl).toBe(
+      'https://cdn.example.org/direct-base/images/og-hero.jpg',
+    );
+    expect(directFallback?.content).toContain(
+      'href="https://cdn.example.org/direct-base/related/deep-dive.html"',
+    );
+    expect(directFallback?.content).toContain(
+      'src="https://cdn.example.org/direct-base/images/chart.png"',
+    );
+
+    // 2. Archive mirror snapshots ignore <base href> (both public and private) and resolve against mirror URL
+    const mirrorSnapshotUrl = `https://archive.is/${originalUrl}`;
+    const mirrorHtmlWithPublicBase = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head>
+          <title>Mirror Snapshot</title>
+          <base href="https://origin.example.org/should-not-override/" />
+          <meta property="og:image" content="/mirror-assets/og.jpg" />
+        </head>
+        <body>
+          <article>
+            <h1>Mirror Snapshot</h1>
+            <p>First mirror paragraph with rich prose so Readability extracts this archived snapshot reliably and links to <a href="/mirror-assets/doc.html">mirror doc</a>.</p>
+            <p>Second mirror paragraph with additional sentences and an archived image <img src="/mirror-assets/photo.png" alt="photo" />.</p>
+            <p>Third mirror paragraph wrapping up the archived content cleanly.</p>
+          </article>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('https://archive.is/')) {
+          const response = new Response(mirrorHtmlWithPublicBase, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+          Object.defineProperty(response, 'url', {
+            value: mirrorSnapshotUrl,
+          });
+          return response;
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const mirrorArticle = await fetchArchivedArticle(
+      originalUrl,
+      'Fallback Title',
+    );
+    expect(mirrorArticle).not.toBeNull();
+    expect(mirrorArticle?.archiveUrl).toBe(mirrorSnapshotUrl);
+    expect(mirrorArticle?.imageUrl).toBe(
+      'https://archive.is/mirror-assets/og.jpg',
+    );
+    expect(mirrorArticle?.content).toContain(
+      'href="https://archive.is/mirror-assets/doc.html"',
+    );
+    expect(mirrorArticle?.content).toContain(
+      'src="https://archive.is/mirror-assets/photo.png"',
+    );
+    expect(mirrorArticle?.content).not.toContain('should-not-override');
+
+    // 3. Archive mirror snapshot with unsafe private <base href> still strips <base> before Readability
+    const mirrorHtmlWithPrivateBase = mirrorHtmlWithPublicBase.replace(
+      'https://origin.example.org/should-not-override/',
+      'http://127.0.0.1/internal/',
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('https://archive.is/')) {
+          const response = new Response(mirrorHtmlWithPrivateBase, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+          Object.defineProperty(response, 'url', {
+            value: mirrorSnapshotUrl,
+          });
+          return response;
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const safeMirrorArticle = await fetchArchivedArticle(
+      originalUrl,
+      'Fallback Title',
+    );
+    expect(safeMirrorArticle).not.toBeNull();
+    expect(safeMirrorArticle?.imageUrl).toBe(
+      'https://archive.is/mirror-assets/og.jpg',
+    );
+    expect(safeMirrorArticle?.content).toContain(
+      'href="https://archive.is/mirror-assets/doc.html"',
+    );
+    expect(safeMirrorArticle?.content).not.toContain('127.0.0.1');
+  });
 });

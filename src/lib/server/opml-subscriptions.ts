@@ -11,6 +11,7 @@ import {
   OpmlValidationError,
   sanitizeOpmlTitle,
 } from './opml.ts';
+import type { RemoteOpmlFetchResult } from './opml.ts';
 import { normalizeExplicitFeedUriOrHandle } from './source-url.ts';
 
 export const DEFAULT_OPML_SYNC_MAX_ADDITIONS = 50;
@@ -312,6 +313,36 @@ type SyncOpmlSubscriptionOptions = {
   shouldContinue?: () => boolean;
 };
 
+function resolveNextSubscriptionUrl(
+  db: ReturnType<typeof getDb>,
+  id: string,
+  currentUrl: string,
+  remote: Pick<
+    RemoteOpmlFetchResult,
+    | 'subscriptionUrl'
+    | 'resolvedUrl'
+    | 'permanentRedirect'
+    | 'discoveredFromUrl'
+  >,
+): string {
+  const candidateUrl =
+    remote.subscriptionUrl ||
+    (remote.permanentRedirect || remote.discoveredFromUrl
+      ? remote.resolvedUrl
+      : '');
+  if (!candidateUrl) {
+    return currentUrl;
+  }
+  const redactedCandidate = redactUrlCredentials(candidateUrl);
+  if (!redactedCandidate || redactedCandidate === currentUrl) {
+    return currentUrl;
+  }
+  const collision = db
+    .prepare('SELECT id FROM opml_subscriptions WHERE url = ? AND id != ?')
+    .get(redactedCandidate, id) as { id: string } | undefined;
+  return collision ? currentUrl : redactedCandidate;
+}
+
 async function syncOpmlSubscriptionInternal(
   id: string,
   options: SyncOpmlSubscriptionOptions = {},
@@ -353,15 +384,18 @@ async function syncOpmlSubscriptionInternal(
     }
 
     if (remote.notModified) {
+      const nextUrl = resolveNextSubscriptionUrl(db, id, existing.url, remote);
       db.prepare(
         `UPDATE opml_subscriptions
-         SET last_synced_at = ?,
+         SET url = ?,
+             last_synced_at = ?,
              etag = ?,
              last_modified = ?,
              last_error = '',
              updated_at = ?
          WHERE id = ?`,
       ).run(
+        nextUrl,
         now,
         remote.etag ?? existing.etag,
         remote.lastModified ?? existing.last_modified,
@@ -391,18 +425,7 @@ async function syncOpmlSubscriptionInternal(
       ? active.title
       : extractOpmlDocumentTitle(remote.xml);
 
-    const resolvedUrl = redactUrlCredentials(
-      remote.resolvedUrl || existing.url,
-    );
-    let nextUrl = existing.url;
-    if (resolvedUrl && resolvedUrl !== existing.url) {
-      const collision = db
-        .prepare('SELECT id FROM opml_subscriptions WHERE url = ? AND id != ?')
-        .get(resolvedUrl, id) as { id: string } | undefined;
-      if (!collision) {
-        nextUrl = resolvedUrl;
-      }
-    }
+    const nextUrl = resolveNextSubscriptionUrl(db, id, existing.url, remote);
 
     db.prepare(
       `UPDATE opml_subscriptions

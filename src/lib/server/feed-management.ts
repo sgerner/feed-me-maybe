@@ -19,6 +19,7 @@ import {
 import { withFallbackIcon } from '#lib/server/feed/favicon.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
+import { excludeWebhookFeedSql } from '#lib/server/webhook-ingest.ts';
 import {
   fetchRedditSource,
   isRedditUrl,
@@ -984,13 +985,14 @@ export function findExistingRedditFeedId(
 
 export function getFeedExists(
   feedId: string,
-): { id: string; enabled: number } | undefined {
+): { id: string; enabled: number; source_type: string | null } | undefined {
   const db = getDb();
   return db
     .prepare(
-      `SELECT id, enabled FROM feeds WHERE id = ? AND ${excludeSavedPagesFeedSql(undefined, db)}`,
+      `SELECT id, enabled, source_type FROM feeds WHERE id = ? AND ${excludeSavedPagesFeedSql(undefined, db)}`,
     )
-    .get(feedId) as { id: string; enabled: number } | undefined;
+    .get(feedId) as
+    { id: string; enabled: number; source_type: string | null } | undefined;
 }
 
 export async function parseRefreshOptions(request: Request): Promise<{
@@ -1219,7 +1221,8 @@ export function dispatchAllFeedsRefresh(options: { force: boolean }): {
   const feeds = db
     .prepare(
       `SELECT id FROM feeds WHERE enabled = 1 AND COALESCE(poll_suspended_reason, '') = ''
-         AND ${excludeSavedPagesFeedSql(undefined, db)}`,
+         AND ${excludeSavedPagesFeedSql(undefined, db)}
+         AND ${excludeWebhookFeedSql(undefined, db)}`,
     )
     .all() as {
     id: string;

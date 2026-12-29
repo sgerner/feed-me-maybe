@@ -11,6 +11,7 @@ import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import type { Plugin, PluginOption } from 'vite';
 import { describe, expect, it } from 'vitest';
+import { OFFLINE_CAPABLE_STATIC_PATHS } from '../src/lib/offline/data-envelope.ts';
 import viteConfig, {
   collectBuildImmutableUrls,
   collectOfflinePrecacheAllowlist,
@@ -35,6 +36,8 @@ describe('PWA selective precache manifest transforms', () => {
       '/feeds',
       '/feeds/[id]',
       '/articles/[id]',
+      '/highlights',
+      '/snoozed',
     ]);
     expect(normalizeSvelteKitPrecacheUrl('client/offline.html')).toBe(
       'offline',
@@ -56,13 +59,15 @@ export const dictionary = {
   "/digest": [~5],
   "/feeds": [~6],
   "/feeds/[id]": [~7],
+  "/highlights": [~16],
   "/history": [~11],
   "/login": [~9],
   "/onboarding": [~10],
   "/recovery": [15],
   "/saved": [~12],
   "/search": [~13],
-  "/settings": [~14,[2]]
+  "/settings": [~14,[2]],
+  "/snoozed": [~17]
 };
 `;
 
@@ -104,6 +109,8 @@ export const dictionary = {
           '.svelte-kit/generated/build/client-optimized/nodes/13.js',
           '.svelte-kit/generated/build/client-optimized/nodes/14.js',
           '.svelte-kit/generated/build/client-optimized/nodes/15.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/16.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/17.js',
           '.svelte-kit/generated/build/shared/error-template.js',
         ],
       },
@@ -181,6 +188,14 @@ export const dictionary = {
         file: '_app/immutable/nodes/15.abc.js',
         isEntry: true,
       },
+      '.svelte-kit/generated/build/client-optimized/nodes/16.js': {
+        file: '_app/immutable/nodes/16.abc.js',
+        isEntry: true,
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/17.js': {
+        file: '_app/immutable/nodes/17.abc.js',
+        isEntry: true,
+      },
       '.svelte-kit/generated/build/shared/error-template.js': {
         file: '_app/immutable/chunks/error-template.abc.js',
         isDynamicEntry: true,
@@ -228,6 +243,8 @@ export const dictionary = {
         { url: 'client/_app/immutable/nodes/13.abc.js', revision: null },
         { url: 'client/_app/immutable/nodes/14.abc.js', revision: null },
         { url: 'client/_app/immutable/nodes/15.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/16.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/17.abc.js', revision: null },
         { url: 'client/_app/immutable/chunks/shared.abc.js', revision: null },
         { url: 'client/_app/immutable/chunks/stream.abc.js', revision: null },
         {
@@ -275,6 +292,8 @@ export const dictionary = {
       '_app/immutable/nodes/12.abc.js',
       '_app/immutable/nodes/13.abc.js',
       '_app/immutable/nodes/15.abc.js',
+      '_app/immutable/nodes/16.abc.js',
+      '_app/immutable/nodes/17.abc.js',
       '_app/immutable/chunks/shared.abc.js',
       '_app/immutable/chunks/stream.abc.js',
       '_app/immutable/assets/StreamHeader.abc.css',
@@ -286,6 +305,13 @@ export const dictionary = {
       'favicon-16x16.png',
       'favicon.ico',
     ]);
+  });
+
+  it('precaches every static route declared in OFFLINE_CAPABLE_STATIC_PATHS', () => {
+    const precachedRoutes = new Set<string>(OFFLINE_SHELL_ROUTES);
+    for (const staticPath of OFFLINE_CAPABLE_STATIC_PATHS) {
+      expect(precachedRoutes.has(staticPath)).toBe(true);
+    }
   });
 
   it('collects sorted current-build immutable URLs across JS, CSS, and static assets', () => {

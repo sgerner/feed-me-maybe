@@ -308,6 +308,8 @@ describe('global print stylesheet in src/app.css', () => {
       '[data-reader-return-pill]',
       '[data-reader-swipe-hint]',
       '.reader-code-header',
+      '.article-image-placeholder',
+      "[data-reader-image-placeholder='true']",
       '.reader-highlight-actions',
       '.reader-highlight-editor-inline',
     ];

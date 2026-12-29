@@ -91,6 +91,17 @@ import {
   excludeSavedPagesFeedSql,
   isSavedPagesFeedRow,
 } from '#lib/server/saved-pages.ts';
+import {
+  NO_REFERRER_POLICY,
+  PRIVATE_NO_STORE_CACHE_CONTROL,
+} from '#lib/server/auth/tokens.ts';
+import {
+  buildWebhookIngestPath,
+  buildWebhookIngestUrl,
+  generateWebhookIngestToken,
+  isWebhookFeedRow,
+  WEBHOOK_SOURCE_TYPE,
+} from '#lib/server/webhook-ingest.ts';
 
 function readFeedWithCounts(feedId: string) {
   const db = getDb();
@@ -172,6 +183,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const body = await readJsonObject(request);
   if (!body) {
     return Response.json({ error: 'Invalid request body' }, { status: 400 });
+  }
+
+  const isWebhookFeed = isWebhookFeedRow(existing);
+  if (
+    isWebhookFeed &&
+    body.url !== undefined &&
+    (typeof body.url !== 'string' || body.url.trim() !== existing.url)
+  ) {
+    return Response.json(
+      { error: 'Webhook feed URL cannot be modified', field: 'url' },
+      { status: 400 },
+    );
   }
 
   const updates: string[] = [];
@@ -1898,6 +1921,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   if (
+    !isWebhookFeed &&
     !unreadableAfterPatchError &&
     (urlChanged ||
       useProxyChanged ||
@@ -1916,7 +1940,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     nextEnabled
   ) {
     wakePoller();
-  } else if (pollIntervalChanged && nextEnabled) {
+  } else if (!isWebhookFeed && pollIntervalChanged && nextEnabled) {
     scheduleNextPoll();
   }
   const feed = readFeedWithCounts(params.id);
@@ -1925,6 +1949,75 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     health: getFeedHealth(params.id),
     queuedCrawls,
   });
+};
+
+export const POST: RequestHandler = async ({
+  params,
+  request,
+  locals,
+  url,
+}) => {
+  if (!locals.sessionId) {
+    return Response.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const body = await readJsonObject(request);
+  if (!body || body.action !== 'rotate_webhook_token') {
+    return Response.json(
+      { error: 'Invalid action', field: 'action' },
+      { status: 400 },
+    );
+  }
+
+  const db = getDb();
+  const existing = db
+    .prepare('SELECT id, url, source_type FROM feeds WHERE id = ?')
+    .get(params.id) as
+    { id: string; url: string; source_type: string | null } | undefined;
+  if (!existing || isSavedPagesFeedRow(existing)) {
+    return Response.json({ error: 'Feed not found' }, { status: 404 });
+  }
+  if (existing.source_type !== WEBHOOK_SOURCE_TYPE) {
+    return Response.json(
+      { error: 'Token rotation is only supported for webhook feeds' },
+      { status: 400 },
+    );
+  }
+
+  const { secret, tokenPrefix, tokenHash } = generateWebhookIngestToken();
+  const now = Date.now();
+  const result = db
+    .prepare(
+      `UPDATE feeds
+       SET webhook_token_prefix = ?, webhook_token_hash = ?, updated_at = ?
+       WHERE id = ? AND source_type = ?`,
+    )
+    .run(tokenPrefix, tokenHash, now, params.id, WEBHOOK_SOURCE_TYPE);
+
+  if (result.changes === 0) {
+    return Response.json({ error: 'Feed not found' }, { status: 404 });
+  }
+
+  const feed = readFeedWithCounts(params.id);
+  const webhookPath = buildWebhookIngestPath(secret);
+  const webhookUrl = buildWebhookIngestUrl(url.origin, secret);
+
+  return new Response(
+    JSON.stringify({
+      feed,
+      webhookToken: secret,
+      webhookPath,
+      webhookUrl,
+    }),
+    {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': PRIVATE_NO_STORE_CACHE_CONTROL,
+        'Referrer-Policy': NO_REFERRER_POLICY,
+      },
+    },
+  );
 };
 
 export const DELETE: RequestHandler = async ({ params, locals }) => {

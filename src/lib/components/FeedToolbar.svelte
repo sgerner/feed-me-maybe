@@ -4,6 +4,8 @@
   export type FeedToolbarMarkAllReadConfig = {
     feedId?: string | null;
     category?: string | null;
+    searchQuery?: string | null;
+    savedSearchId?: string | null;
     scopeLabel?: string;
     snapshotAt?: number;
     getLoadedArticleIds?: () => string[];
@@ -116,6 +118,8 @@
       bind:busy={markReadBusy}
       feedId={markAllRead.feedId}
       category={markAllRead.category}
+      searchQuery={markAllRead.searchQuery}
+      savedSearchId={markAllRead.savedSearchId}
       scopeLabel={markAllRead.scopeLabel}
       snapshotAt={markAllRead.snapshotAt}
       getLoadedArticleIds={markAllRead.getLoadedArticleIds}
