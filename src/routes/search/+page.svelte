@@ -7,7 +7,9 @@
   import ArticleList from '#lib/components/ArticleList.svelte';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
-  import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import FeedToolbar, {
+    type FeedToolbarMarkAllReadConfig,
+  } from '#lib/components/FeedToolbar.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
@@ -36,10 +38,12 @@
     restorePaginationFocus,
   } from '#lib/utils/focus.ts';
   import {
+    applyTriageActionToArticle,
     invalidateReaderCounts,
     matchesSearchStateFilters,
     OFFLINE_SYNC_RECONCILED_EVENT,
     type ReaderHideReason,
+    type ScopedMarkReadResponse,
   } from '#lib/client/triage.ts';
   import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
   import {
@@ -313,6 +317,8 @@
   let saveSearchFormEl = $state<HTMLFormElement | null>(null);
   let saveSearchNameInputEl = $state<HTMLInputElement | null>(null);
   let loadMoreButtonEl = $state<HTMLButtonElement | null>(null);
+  let toolbarRef = $state<{ triggerMarkAllRead: () => void } | null>(null);
+  let lastMarkReadArticles: Article[] = [];
   let editingSavedSearchQuery = $state('');
   let editingSavedSearchSort = $state<SearchSort>('relevance');
   let editingSavedSearchPinned = $state(false);
@@ -1600,6 +1606,68 @@
         })
       : null,
   );
+
+  const activeSavedSearch = $derived(
+    loadedSavedSearchId
+      ? (savedSearches.find((item) => item.id === loadedSavedSearchId) ?? null)
+      : null,
+  );
+
+  function handleScopedMarkReadApplied(result: ScopedMarkReadResponse): void {
+    const affected = new Set(
+      result.loadedAffectedArticleIds?.length
+        ? result.loadedAffectedArticleIds
+        : result.affectedArticleIds,
+    );
+    lastMarkReadArticles = articles;
+    articles = articles.map((item) =>
+      affected.has(item.id) ? applyTriageActionToArticle(item, 'read') : item,
+    );
+    if (isActiveUnreadOnlySearch && result.markedCount > 0) {
+      handleSnapshotCountDelta(-result.markedCount);
+    }
+    void loadSavedSearches().catch(() => {});
+  }
+
+  function handleScopedMarkReadUndo(restoredArticleIds: string[]): void {
+    const restored = new Set(restoredArticleIds);
+    const previousById = new Map(
+      lastMarkReadArticles.map((item) => [item.id, item]),
+    );
+    articles = articles.map((item) => {
+      if (!restored.has(item.id)) return item;
+      return (
+        previousById.get(item.id) ?? applyTriageActionToArticle(item, 'unread')
+      );
+    });
+    if (
+      !offlineResults &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
+      void runSearch(false, { silent: true });
+    }
+    void loadSavedSearches().catch(() => {});
+  }
+
+  const markAllReadConfig = $derived.by<
+    FeedToolbarMarkAllReadConfig | undefined
+  >(() => {
+    const activeQuery = activeSearchQuery.trim();
+    if (!searched || !activeQuery || isReadOnlySearchQuery(activeQuery)) {
+      return undefined;
+    }
+    const scopeLabel = activeSavedSearch?.name?.trim()
+      ? `“${activeSavedSearch.name.trim()}”`
+      : `“${activeQuery}”`;
+    return {
+      savedSearchId: loadedSavedSearchId ?? undefined,
+      searchQuery: loadedSavedSearchId ? undefined : activeQuery,
+      scopeLabel,
+      getLoadedArticleIds: () => articles.map((item) => item.id),
+      onApplied: handleScopedMarkReadApplied,
+      onUndo: handleScopedMarkReadUndo,
+    };
+  });
 
   let searchFeedFormat = $state<SyndicationFormat>('rss');
   let cachedFeedToken = $state(readSessionFeedToken());
@@ -3204,7 +3272,7 @@
     </div>
   </form>
 
-  <FeedToolbar>
+  <FeedToolbar bind:this={toolbarRef} markAllRead={markAllReadConfig}>
     <div class="feed-sort-tabs" role="group" aria-label="Sort search results">
       {#each SORT_OPTIONS as option (option.value)}
         {@const isRelevanceDisabled =
@@ -4120,6 +4188,9 @@
       }}
       queuePagination={searchQueuePagination}
       streamOrigin={activeSearchOrigin}
+      onMarkAllRead={markAllReadConfig
+        ? () => toolbarRef?.triggerMarkAllRead()
+        : undefined}
       emptyTitle={offlineResults
         ? isActiveUnreadOnlySearch
           ? 'No unread cached stories matched'

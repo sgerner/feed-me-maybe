@@ -3745,6 +3745,8 @@ const MAX_RETURNED_AFFECTED_ARTICLE_IDS = 500;
 export type ScopedMarkReadInput = {
   feedId?: string | null;
   category?: string | null;
+  searchQuery?: string | null;
+  savedSearchId?: string | null;
   olderThanDays?: number | null;
   snapshotAt?: number | null;
   dryRun?: boolean;
@@ -3815,6 +3817,49 @@ export function markArticlesReadByScope(
     }
   }
 
+  let searchQuery: string | undefined;
+  if (input.searchQuery !== undefined && input.searchQuery !== null) {
+    if (typeof input.searchQuery !== 'string') {
+      throw new ArticleStateError('searchQuery must be a string', 400);
+    }
+    const trimmed = input.searchQuery.trim();
+    if (!trimmed) {
+      throw new ArticleStateError(EMPTY_SEARCH_QUERY_MESSAGE, 400);
+    }
+    if (trimmed.length > 2000) {
+      throw new ArticleStateError(
+        'searchQuery must be at most 2000 characters',
+        400,
+      );
+    }
+    searchQuery = trimmed;
+  }
+
+  let savedSearchId: string | undefined;
+  if (input.savedSearchId !== undefined && input.savedSearchId !== null) {
+    if (typeof input.savedSearchId !== 'string') {
+      throw new ArticleStateError('savedSearchId must be a string', 400);
+    }
+    const trimmed = input.savedSearchId.trim();
+    if (!trimmed || trimmed.length > 200) {
+      throw new ArticleStateError('Invalid savedSearchId', 400);
+    }
+    savedSearchId = trimmed;
+  }
+
+  if (searchQuery && savedSearchId) {
+    throw new ArticleStateError(
+      'Cannot specify both searchQuery and savedSearchId',
+      400,
+    );
+  }
+  if ((searchQuery || savedSearchId) && (feedId || category)) {
+    throw new ArticleStateError(
+      'Cannot combine searchQuery or savedSearchId with feedId or category',
+      400,
+    );
+  }
+
   let olderThanDays: ScopedMarkReadOlderThanDays | undefined;
   if (input.olderThanDays !== undefined && input.olderThanDays !== null) {
     if (
@@ -3855,14 +3900,55 @@ export function markArticlesReadByScope(
       ? Math.floor(input.now)
       : Date.now();
 
-  const filter = buildGlobalStreamFilter({
-    unreadOnly: true,
-    feedId,
-    category,
-    snapshotAt,
-  });
-  const whereParts = [filter.whereClause];
-  const params: Array<string | number> = [...filter.params];
+  let fromSql = 'FROM articles a INNER JOIN feeds f ON f.id = a.feed_id';
+  let whereParts: string[];
+  let params: Array<string | number>;
+
+  if (searchQuery || savedSearchId) {
+    let resolvedQuery = searchQuery;
+    if (savedSearchId) {
+      const savedRow = db
+        .prepare('SELECT query FROM saved_searches WHERE id = ?')
+        .get(savedSearchId) as { query: string } | undefined;
+      if (!savedRow) {
+        throw new ArticleStateError('Saved search not found', 404);
+      }
+      resolvedQuery = savedRow.query;
+    }
+
+    let parsedSearch: ParsedSearchQuery;
+    try {
+      parsedSearch = parseSearchQuery(resolvedQuery ?? '');
+    } catch (error: unknown) {
+      if (error instanceof SearchQueryError) {
+        throw new ArticleStateError(error.message, 400);
+      }
+      throw error;
+    }
+
+    const searchClauses = appendSearchFilterClauses(parsedSearch, {
+      constrainToVisibleStream: true,
+    });
+    if (searchClauses.searchJoin) {
+      fromSql = `${fromSql} ${searchClauses.searchJoin}`;
+    }
+    whereParts = [...searchClauses.whereParts, 'a.read = 0'];
+    params = [...searchClauses.params];
+    if (snapshotAt !== undefined) {
+      whereParts.push('a.fetched_at <= ?');
+      params.push(snapshotAt);
+    }
+  } else {
+    const filter = buildGlobalStreamFilter({
+      unreadOnly: true,
+      feedId,
+      category,
+      snapshotAt,
+    });
+    whereParts = [filter.whereClause];
+    params = [...filter.params];
+  }
+
   if (olderThanDays !== undefined) {
     const cutoffMs = now - olderThanDays * MS_PER_DAY;
     whereParts.push(
@@ -3876,8 +3962,7 @@ export function markArticlesReadByScope(
     const countRow = db
       .prepare(
         `SELECT COUNT(*) AS count
-         FROM articles a
-         INNER JOIN feeds f ON f.id = a.feed_id
+         ${fromSql}
          WHERE ${whereSql}`,
       )
       .get(...params) as { count: number } | undefined;
@@ -3956,8 +4041,7 @@ export function markArticlesReadByScope(
           `SELECT a.id, a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
                   a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.rejected_at,
                   a.cleared_at, a.snoozed_until, a.state_version
-           FROM articles a
-           INNER JOIN feeds f ON f.id = a.feed_id
+           ${fromSql}
            WHERE ${whereSql}`,
         )
         .all(...params) as RawArticleState[];
