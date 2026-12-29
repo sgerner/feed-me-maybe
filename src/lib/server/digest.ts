@@ -99,6 +99,7 @@ function isDigestAiCooldownActive(
 }
 
 const DIGEST_THEME_ARTICLE_LIMIT = 3;
+const BRIEFING_TOP_SIGNAL_LIMIT = 3;
 
 export const WEEKLY_DIGEST_WINDOW_DAYS = 7;
 export const CALM_BRIEFING_MIN_DAYS = 1;
@@ -287,7 +288,7 @@ const DIGEST_PROJECTED_SUMMARY_MAX_CHARS = 300;
 const SNAPSHOT_MAX_ARTICLE_IDS = 5000;
 const SNAPSHOT_SQL_CHUNK_SIZE = 500;
 
-function buildFeedArticleSelect(): string {
+function buildFeedArticleSelect(referenceNow?: number): string {
   return `
     SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary,
            am.summary AS ai_summary,
@@ -300,7 +301,7 @@ function buildFeedArticleSelect(): string {
            a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.boosted, a.thumbs_down,
            a.rejected, a.cleared_at, a.snoozed_until,
            a.heuristic_score, a.combined_score,
-           ${rankingScoreExpression('a')} AS rank_score,
+           ${rankingScoreExpression('a', referenceNow)} AS rank_score,
            f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode,
            f.category as feed_category
     FROM articles a
@@ -544,14 +545,16 @@ function canonicalCoverageUrls(article: FeedArticleRow): string[] {
 
 export function deduplicateDigestArticles(
   articles: FeedArticleRow[],
-  options: { preserveOrder?: boolean } = {},
+  options: { preserveOrder?: boolean; now?: number } = {},
 ): {
   representatives: FeedArticleRow[];
   clusters: DigestCluster[];
 } {
   const ordered = options.preserveOrder
     ? [...articles]
-    : [...articles].sort((a, b) => scoreArticle(b) - scoreArticle(a));
+    : [...articles].sort(
+        (a, b) => scoreArticle(b, options.now) - scoreArticle(a, options.now),
+      );
   const representatives: FeedArticleRow[] = [];
   const clusters: DigestCluster[] = [];
   const repTokenSizes: number[] = [];
@@ -2200,6 +2203,7 @@ function buildThemePhrasesForArticle(article: FeedArticleRow): string[] {
 
 function deriveHeuristicThemes(
   articles: FeedArticleRow[],
+  now: number,
 ): WeeklyDigestRawTheme[] {
   const phraseStats = new Map<
     string,
@@ -2207,7 +2211,7 @@ function deriveHeuristicThemes(
   >();
 
   for (const article of articles) {
-    const score = scoreArticle(article);
+    const score = scoreArticle(article, now);
     const phrases = new Set(buildThemePhrasesForArticle(article));
 
     for (const phrase of phrases) {
@@ -2250,7 +2254,7 @@ function deriveHeuristicThemes(
     .map((theme) => {
       const matchingArticles = articles
         .filter((article) => theme.articleIds.includes(article.id))
-        .sort((a, b) => scoreArticle(b) - scoreArticle(a))
+        .sort((a, b) => scoreArticle(b, now) - scoreArticle(a, now))
         .slice(0, 4);
       if (matchingArticles.length < 2) return null;
       const title = toTitleCase(theme.phrase);
@@ -2629,7 +2633,8 @@ async function buildWeeklyDigestRaw(
 export function buildDeterministicBriefing(
   articles: FeedArticleRow[],
   now = Date.now(),
-  clusters: DigestCluster[] = deduplicateDigestArticles(articles).clusters,
+  clusters: DigestCluster[] = deduplicateDigestArticles(articles, { now })
+    .clusters,
   windowDays = WEEKLY_DIGEST_WINDOW_DAYS,
 ): WeeklyDigestRaw {
   const clusterMap = clusterLookup(clusters);
@@ -2637,52 +2642,67 @@ export function buildDeterministicBriefing(
     const cluster = clusterMap.get(article.id);
     return !cluster || cluster.representativeId === article.id;
   });
-  const heuristics = deriveHeuristicThemes(representatives);
-  const topSignal = selectHeuristicTopStories(representatives).map(
-    (article) => {
-      const summary = resolveArticleSummary(article);
-      return {
-        articleId: article.id,
-        status: getStoryStatus(article, clusterMap.get(article.id), now),
-        reason: summary
-          ? clipPlainText(summary, 160)
-          : `Representative article from ${article.feed_title?.trim() || 'this feed'}.`,
-      };
-    },
-  );
-  const worthYourTime = selectHeuristicWorthStories(representatives).map(
-    (article) => {
-      const summary = resolveArticleSummary(article);
-      return {
-        articleId: article.id,
-        status: getStoryStatus(article, clusterMap.get(article.id), now),
-        reason: summary
-          ? `${article.read ? 'Worth revisiting' : 'Unread and worth a look'}: ${clipPlainText(summary, 130)}`
-          : article.read
-            ? 'A useful story to revisit.'
-            : 'Unread article worth a look.',
-      };
-    },
-  );
-  const whatChanged = selectHeuristicWhatChanged(representatives, now).map(
-    (article) => {
-      const summary = resolveArticleSummary(article);
-      const lead = summary
-        ? clipPlainText(summary, 140)
-        : clipText(article.title, 140);
-      return {
-        articleId: article.id,
-        status: getStoryStatus(article, clusterMap.get(article.id), now),
-        reason: `Published ${formatWindowLabel(getArticleTime(article))}; ${lead}.`,
-      };
-    },
-  );
+  const heuristics = deriveHeuristicThemes(representatives, now);
+  const leaders = selectHeuristicTopStories(representatives, now);
+  const topStory = (article: FeedArticleRow) => {
+    const summary = resolveArticleSummary(article);
+    return {
+      articleId: article.id,
+      status: getStoryStatus(article, clusterMap.get(article.id), now),
+      reason: summary
+        ? clipPlainText(summary, 160)
+        : `Representative article from ${article.feed_title?.trim() || 'this feed'}.`,
+    };
+  };
+  // Reserve recent stories for What Changed, keeping the leading signals when
+  // other recent coverage is available.
+  const leadingSignals = leaders.slice(0, BRIEFING_TOP_SIGNAL_LIMIT);
+  const leadingIds = new Set(leadingSignals.map((article) => article.id));
+  const changed = selectHeuristicWhatChanged(representatives, now, leadingIds);
+  const usedIds = new Set(changed.map((article) => article.id));
+  const signals = leadingSignals.some((article) => usedIds.has(article.id))
+    ? selectHeuristicTopStories(
+        representatives,
+        now,
+        BRIEFING_TOP_SIGNAL_LIMIT,
+        usedIds,
+      )
+    : leadingSignals;
+  const topSignal = signals.map(topStory);
+  for (const article of signals) usedIds.add(article.id);
+  const worthYourTime = selectHeuristicWorthStories(
+    representatives,
+    now,
+    usedIds,
+  ).map((article) => {
+    const summary = resolveArticleSummary(article);
+    return {
+      articleId: article.id,
+      status: getStoryStatus(article, clusterMap.get(article.id), now),
+      reason: summary
+        ? `${article.read ? 'Worth revisiting' : 'Unread and worth a look'}: ${clipPlainText(summary, 130)}`
+        : article.read
+          ? 'A useful story to revisit.'
+          : 'Unread article worth a look.',
+    };
+  });
+  const whatChanged = changed.map((article) => {
+    const summary = resolveArticleSummary(article);
+    const lead = summary
+      ? clipPlainText(summary, 140)
+      : clipText(article.title, 140);
+    return {
+      articleId: article.id,
+      status: getStoryStatus(article, clusterMap.get(article.id), now),
+      reason: `Published ${formatWindowLabel(getArticleTime(article))}; ${lead}.`,
+    };
+  });
   const uncertainty = clusters.some((cluster) => cluster.feedIds.length > 1)
     ? [
         'Some storylines are covered by multiple feeds; open the source links to compare the details.',
       ]
     : [];
-  const missedStories = selectHeuristicMissedStories(representatives).map(
+  const missedStories = selectHeuristicMissedStories(representatives, now).map(
     (article) => {
       const summary = resolveArticleSummary(article);
       return {
@@ -2705,7 +2725,7 @@ export function buildDeterministicBriefing(
       .slice(0, 3)
       .map((theme) => `${theme.name}: ${theme.summary}`),
     themes: heuristics,
-    topStories: topSignal,
+    topStories: leaders.map(topStory),
     missedStories,
     topSignal,
     worthYourTime,
@@ -2722,12 +2742,34 @@ export function extractDigestJson(value: string): unknown {
   }
 }
 
+// Keep every unused candidate ahead of repeats, backfilling only to the
+// section limit when the eligible pool is small.
+function preferUnusedStories(
+  ranked: FeedArticleRow[],
+  usedIds: ReadonlySet<string> | undefined,
+  limit: number,
+): FeedArticleRow[] {
+  if (!usedIds?.size) return ranked;
+  const unused = ranked.filter((article) => !usedIds.has(article.id));
+  if (unused.length === 0) return ranked;
+  if (unused.length >= limit) return unused;
+  return unused.concat(
+    ranked
+      .filter((article) => usedIds.has(article.id))
+      .slice(0, limit - unused.length),
+  );
+}
+
 const selectUniqueByFeed = (
   articles: FeedArticleRow[],
   limit: number,
+  compare: (a: FeedArticleRow, b: FeedArticleRow) => number,
+  usedIds?: ReadonlySet<string>,
 ): FeedArticleRow[] => {
-  const sorted = [...articles].sort(
-    (a, b) => scoreArticle(b) - scoreArticle(a),
+  const sorted = preferUnusedStories(
+    [...articles].sort(compare),
+    usedIds,
+    limit,
   );
   const selected: FeedArticleRow[] = [];
   const selectedIds = new Set<string>();
@@ -2769,57 +2811,65 @@ const selectUniqueByFeed = (
     }
   }
 
-  return selected
-    .sort(
-      (a, b) =>
-        scoreArticle(b) - scoreArticle(a) ||
-        getArticleTime(b) - getArticleTime(a),
-    )
-    .slice(0, limit);
+  return selected.sort(compare);
 };
 
 function selectHeuristicTopStories(
   articles: FeedArticleRow[],
+  now: number,
+  limit = 5,
+  usedIds?: ReadonlySet<string>,
 ): FeedArticleRow[] {
-  return selectUniqueByFeed(articles, 5);
+  return selectUniqueByFeed(
+    articles,
+    limit,
+    (a, b) =>
+      scoreArticle(b, now) - scoreArticle(a, now) ||
+      getArticleTime(b) - getArticleTime(a),
+    usedIds,
+  );
 }
 
 function selectHeuristicWorthStories(
   articles: FeedArticleRow[],
+  now: number,
+  usedIds?: ReadonlySet<string>,
 ): FeedArticleRow[] {
   return selectUniqueByFeed(
-    [...articles].sort(
-      (a, b) =>
-        Number(b.read === 0 || b.saved) - Number(a.read === 0 || a.saved) ||
-        scoreArticle(b) - scoreArticle(a),
-    ),
+    articles,
     5,
+    (a, b) =>
+      Number(b.read === 0 || b.saved) - Number(a.read === 0 || a.saved) ||
+      scoreArticle(b, now) - scoreArticle(a, now) ||
+      getArticleTime(b) - getArticleTime(a),
+    usedIds,
   );
 }
 
 function selectHeuristicWhatChanged(
   articles: FeedArticleRow[],
-  now = Date.now(),
+  now: number,
+  usedIds?: ReadonlySet<string>,
 ): FeedArticleRow[] {
-  return [...articles]
-    .sort(
-      (a, b) =>
-        getArticleTime(b) - getArticleTime(a) ||
-        scoreArticle(b) - scoreArticle(a),
-    )
+  const newestFirst = (a: FeedArticleRow, b: FeedArticleRow) =>
+    getArticleTime(b) - getArticleTime(a) ||
+    scoreArticle(b, now) - scoreArticle(a, now);
+  const recent = articles
     .filter((article) => getArticleTime(article) >= now - 3 * DAY_MS)
-    .slice(0, 5);
+    .sort(newestFirst);
+  return preferUnusedStories(recent, usedIds, 5).slice(0, 5).sort(newestFirst);
 }
 
 function selectHeuristicMissedStories(
   articles: FeedArticleRow[],
+  now: number,
 ): FeedArticleRow[] {
   const unread = [...articles]
     .filter((article) => !article.read)
-    .sort((a, b) => scoreArticle(b) - scoreArticle(a));
+    .sort((a, b) => scoreArticle(b, now) - scoreArticle(a, now));
   const read = [...articles]
     .filter((article) => Boolean(article.read))
-    .sort((a, b) => scoreArticle(b) - scoreArticle(a));
+    .sort((a, b) => scoreArticle(b, now) - scoreArticle(a, now));
   return [...unread, ...read].slice(0, 2);
 }
 
@@ -2907,15 +2957,17 @@ function resolveBriefing(
   const topSignal = resolveStories(
     rawTopSignal,
     articleMap,
-    preserveExactStories ? [] : selectHeuristicTopStories(representatives),
+    preserveExactStories ? [] : selectHeuristicTopStories(representatives, now),
     preserveExactStories ? 0 : 1,
     clusterMap,
     now,
-  ).slice(0, 3);
+  ).slice(0, BRIEFING_TOP_SIGNAL_LIMIT);
   const worthYourTime = resolveStories(
     rawWorth,
     articleMap,
-    preserveExactStories ? [] : selectHeuristicWorthStories(representatives),
+    preserveExactStories
+      ? []
+      : selectHeuristicWorthStories(representatives, now),
     preserveExactStories ? 0 : 2,
     clusterMap,
     now,
@@ -2977,7 +3029,7 @@ function buildDigestResult(
   const resolvedThemes = resolveThemes(raw.themes, articleMap);
   const fallbackThemes = preserveSavedIssue
     ? []
-    : resolveThemes(deriveHeuristicThemes(representatives), articleMap);
+    : resolveThemes(deriveHeuristicThemes(representatives, now), articleMap);
   const hasRecordedStories =
     (raw.topSignal?.length ?? 0) > 0 ||
     (raw.topStories?.length ?? 0) > 0 ||
@@ -2996,7 +3048,7 @@ function buildDigestResult(
   const topStories = resolveStories(
     raw.topStories,
     articleMap,
-    preserveExactStories ? [] : selectHeuristicTopStories(representatives),
+    preserveExactStories ? [] : selectHeuristicTopStories(representatives, now),
     preserveExactStories ? 0 : 1,
     clusterLookup(clusters),
     now,
@@ -3004,7 +3056,9 @@ function buildDigestResult(
   const missedStories = resolveStories(
     raw.missedStories,
     articleMap,
-    preserveExactStories ? [] : selectHeuristicMissedStories(representatives),
+    preserveExactStories
+      ? []
+      : selectHeuristicMissedStories(representatives, now),
     preserveExactStories ? 0 : 2,
     clusterLookup(clusters),
     now,
@@ -3089,7 +3143,7 @@ function queryWindowArticles(
     whereParts.push('(f.snoozed_until IS NULL OR f.snoozed_until <= ?)');
     params.push(windowEnd);
   }
-  const select = `${buildFeedArticleSelect()} WHERE ${whereParts.join(' AND ')} ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
+  const select = `${buildFeedArticleSelect(now)} WHERE ${whereParts.join(' AND ')} ORDER BY ${rankingOrderExpression('a', now)} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
   const rows = db.prepare(select).all(...params) as DigestQueryArticleRow[];
   return rows.map(normalizeDigestArticleRow);
 }
