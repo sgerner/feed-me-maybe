@@ -678,7 +678,7 @@ describe('Settings inline feedback, memory archive controls, and status retry in
         data: {
           rankingProvider: 'jev',
           rankingProviderConfigured: { jev: true, subq: true },
-        },
+        } as never,
         form: null,
       },
     });
