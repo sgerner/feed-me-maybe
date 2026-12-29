@@ -266,6 +266,12 @@ export const articles = sqliteTable(
       index('idx_articles_feed_visible_order')
         .on(table.feedId, visibleOrderExpr, sql`${table.id} DESC`)
         .where(sql`${table.hidden} = 0`),
+      index('idx_articles_feed_hidden_order')
+        .on(table.feedId, visibleOrderExpr, sql`${table.id} DESC`)
+        .where(
+          sql`${table.hidden} = 1 AND ${table.clearedAt} IS NULL
+            AND COALESCE(${table.rejected}, 0) = 0 AND COALESCE(${table.thumbsDown}, 0) = 0`,
+        ),
       index('idx_articles_search_counts')
         .on(
           table.read,
