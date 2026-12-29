@@ -23,6 +23,12 @@ function ensurePreferenceHideIndex(db: Database): void {
     ON user_interactions(article_id) WHERE ${ACTIVE_PREFERENCE_HIDE}`);
 }
 
+function ensureFeedRankIndex(db: Database): void {
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_articles_feed_visible_rank
+    ON articles(feed_id, read, COALESCE(NULLIF(combined_score, 0), heuristic_score, 0) DESC, published_at DESC)
+    WHERE hidden = 0`);
+}
+
 const initializedConnections = new WeakSet<Database>();
 
 type Migration = {
@@ -2747,6 +2753,16 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 265,
+    name: 'feed_rank_read_partition',
+    apply: (db) => {
+      // A story competes only with leaders in the same read partition.
+      // Skip high-scoring read archives when seeking unread predecessors.
+      db.exec('DROP INDEX IF EXISTS idx_articles_feed_visible_rank');
+      ensureFeedRankIndex(db);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2956,9 +2972,7 @@ export function initializeDatabase(): void {
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_visible_rank ON articles(COALESCE(NULLIF(combined_score, 0), heuristic_score, 0) DESC, published_at DESC) WHERE hidden = 0',
   ).run();
-  db.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_articles_feed_visible_rank ON articles(feed_id, COALESCE(NULLIF(combined_score, 0), heuristic_score, 0) DESC, published_at DESC) WHERE hidden = 0',
-  ).run();
+  ensureFeedRankIndex(db);
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_saved_published ON articles(published_at DESC) WHERE saved = 1',
   ).run();

@@ -404,7 +404,7 @@ describe('ranking recency boost for undated articles', () => {
         const details = plan.map((r) => r.detail).join('\n');
         expect(details).toContain('idx_articles_canonical_url');
         expect(details).toMatch(
-          /SEARCH a USING INDEX idx_articles_feed_visible_rank \(feed_id=\?/,
+          /SEARCH a USING INDEX idx_articles_feed_visible_rank \(feed_id=\? AND read=\?/,
         );
       }
   });

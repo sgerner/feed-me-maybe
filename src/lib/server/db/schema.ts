@@ -224,7 +224,12 @@ export const articles = sqliteTable(
         .on(visibleRankExpr, sql`${table.publishedAt} DESC`)
         .where(sql`${table.hidden} = 0`),
       index('idx_articles_feed_visible_rank')
-        .on(table.feedId, visibleRankExpr, sql`${table.publishedAt} DESC`)
+        .on(
+          table.feedId,
+          table.read,
+          visibleRankExpr,
+          sql`${table.publishedAt} DESC`,
+        )
         .where(sql`${table.hidden} = 0`),
       index('idx_articles_saved_published')
         .on(sql`${table.publishedAt} DESC`)
