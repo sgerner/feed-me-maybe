@@ -21,6 +21,7 @@ import {
 import { applyArticleState, undoArticleState } from './article-state';
 import {
   applyPreferenceModelToArticles,
+  reconcileFeedArticlesPreferences,
   calculateHeuristicScore,
   calculateHeuristicScoresForArticles,
   getPreferenceStateForArticle,
@@ -94,7 +95,14 @@ function score(
 ) {
   const profile = buildReadingInterests(library.db, time);
   return readingInterestAdjustment(
-    { id: 'candidate', title, summary, categories: JSON.stringify(categories) },
+    {
+      id: 'candidate',
+      url: '',
+      external_url: null,
+      title,
+      summary,
+      categories: JSON.stringify(categories),
+    },
     profile,
   );
 }
@@ -136,7 +144,14 @@ describe('reader-specific interest relative to subscription volume', () => {
     expect(score('telescope', '', [], now + 91 * day)).toBe(0);
     expect(
       readingInterestAdjustment(
-        { id: 'a', title: 'Telescope', summary: '', categories: '' },
+        {
+          id: 'a',
+          url: '',
+          external_url: null,
+          title: 'Telescope',
+          summary: '',
+          categories: '',
+        },
         buildReadingInterests(library.db, now),
       ),
     ).toBe(0);
@@ -182,7 +197,14 @@ describe('reader-specific interest relative to subscription volume', () => {
     ).run(now + 1, outside);
     expect(
       readingInterestAdjustment(
-        { id: outside, title: 'Telescope', summary: '', categories: '' },
+        {
+          id: outside,
+          url: '',
+          external_url: 'https://news.example/Story',
+          title: 'Telescope',
+          summary: '',
+          categories: '',
+        },
         buildReadingInterests(db, now),
       ),
     ).toBe(0);
@@ -190,6 +212,13 @@ describe('reader-specific interest relative to subscription volume', () => {
     expect(calculateHeuristicScoresForArticles([outside]).get(outside)).toBe(
       50,
     );
+    reconcileFeedArticlesPreferences([feedId], { now, db });
+    expect(
+      db
+        .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+        .pluck()
+        .get(outside),
+    ).toBe(50);
   });
 
   it('preserves the strongest active choice and its timestamp across copies', () => {
@@ -365,11 +394,18 @@ describe('reader-specific interest relative to subscription volume', () => {
       readingInterestAdjustment(
         {
           id: 'candidate',
+          url: '',
+          external_url: null,
           title: [...many.keys()].join(' '),
           summary: '',
           categories: '',
         },
-        { terms: many, evidence: new Set(), confidence: 1 },
+        {
+          terms: many,
+          evidence: new Set(),
+          evidenceStories: new Set(),
+          confidence: 1,
+        },
       ),
     ).toBe(6);
   });

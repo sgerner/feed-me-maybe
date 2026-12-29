@@ -25,8 +25,6 @@ type ReadingItem = {
   title: string;
   summary: string;
   categories: string;
-  url?: string | null;
-  external_url?: string | null;
 };
 
 type Event = {
@@ -47,11 +45,9 @@ function strongerChoice(choice: Choice, prior: Choice): boolean {
   );
 }
 
-function storyKey(row: {
-  id: string;
-  url?: string | null;
-  external_url?: string | null;
-}): string {
+type StoryRef = { id: string; url: string | null; external_url: string | null };
+
+function storyKey(row: StoryRef): string {
   const url = resolveCanonicalStoryUrl(row);
   return url ? 'url:' + url : 'id:' + row.id;
 }
@@ -60,7 +56,7 @@ export type ReadingInterests = {
   terms: Map<string, number>;
   evidence: Set<string>;
   confidence: number;
-  isEvidenceStory?: (item: ReadingItem) => boolean;
+  evidenceStories: Set<string>;
 };
 
 // Read a bounded slice of the manual feedback index. A story contributes
@@ -118,12 +114,7 @@ function recentChoices(
     const previous = choices.get(id);
     // Active dismissals take precedence over an earlier open. Otherwise
     // use the strongest active signal and decay it from its actual date.
-    if (
-      !previous ||
-      (value <= 0
-        ? value < previous.value
-        : previous.value > 0 && value > previous.value)
-    ) {
+    if (!previous || strongerChoice({ value, at }, previous)) {
       choices.set(id, { value, at });
     }
   }
@@ -268,10 +259,11 @@ export function* readingExclusionsForDeletedPreferences(
   }
 }
 
-type Sample = ReadingItem & {
-  reading_progress_ratio: number | null;
-  reading_checkpoint_updated_at: number | null;
-};
+type Sample = ReadingItem &
+  StoryRef & {
+    reading_progress_ratio: number | null;
+    reading_checkpoint_updated_at: number | null;
+  };
 
 // Ingestion and feedback each run several scoring passes synchronously in
 // one SQLite transaction. Share a lazily built snapshot for exactly that
@@ -316,11 +308,7 @@ function readInterests(
     CROSS JOIN articles a ON a.id = ids.value WHERE a.fetched_at <= ?
   `,
     )
-    .all(JSON.stringify([...choices.keys()]), now) as Array<{
-    id: string;
-    url: string | null;
-    external_url: string | null;
-  }>;
+    .all(JSON.stringify([...choices.keys()]), now) as StoryRef[];
   const chosenStories = new Map<string, Choice>();
   for (const row of chosenRows) {
     const key = storyKey(row);
@@ -433,33 +421,18 @@ function readInterests(
       residual / Math.sqrt(count.df + (term.startsWith('topic:') ? 8 : 4)),
     );
   }
-  const evidenceStories = new Set(
-    storyRows.filter((row) => choices.has(row.id)).map(storyKey),
-  );
-  const lookup = db.prepare(
-    'SELECT url, external_url FROM articles WHERE id = ?',
-  );
   return {
     terms,
     evidence,
+    evidenceStories: new Set(chosenStories.keys()),
     confidence: Math.min(1, selections / 5),
-    isEvidenceStory: (item) => {
-      const source =
-        item.url !== undefined || item.external_url !== undefined
-          ? item
-          : (lookup.get(item.id) as
-              { url: string | null; external_url: string | null } | undefined);
-      return source
-        ? evidenceStories.has(storyKey({ ...item, ...source }))
-        : false;
-    },
   };
 }
 
 // This is a ranking signal only. It never contributes to auto-hiding or
 // permanent preference memory, nor is the text profile sent to a provider.
 export function readingInterestAdjustment(
-  item: ReadingItem,
+  item: ReadingItem & StoryRef,
   profile: ReadingInterests | null,
   ignoreSummary = false,
 ): number {
@@ -468,7 +441,7 @@ export function readingInterestAdjustment(
   for (const [term, weight] of itemTerms(item, ignoreSummary)) {
     score += (profile.terms.get(term) ?? 0) * weight;
   }
+  if (score > 0 && profile.evidenceStories.has(storyKey(item))) return 0;
   // Quantize to hundredths so tiny age changes don't churn score history.
-  if (score > 0 && profile.isEvidenceStory?.(item)) return 0;
   return Math.round(Math.min(6, 3 * profile.confidence * score) * 100) / 100;
 }

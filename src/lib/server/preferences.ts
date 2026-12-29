@@ -33,8 +33,6 @@ import {
 
 type ArticleContext = {
   id: string;
-  url: string;
-  external_url: string | null;
   title: string;
   summary: string;
   content: string;
@@ -425,7 +423,7 @@ function getArticleContext(
   return db
     .prepare(
       `
-    SELECT a.id, a.url, a.external_url, a.title, a.summary, substr(a.content, 1, 8000) AS content,
+    SELECT a.id, a.title, a.summary, substr(a.content, 1, 8000) AS content,
            substr(a.author, 1, 512) AS author, a.categories,
            COALESCE(am.topics, '[]') as ai_topics,
            COALESCE(am.entities, '[]') as ai_entities,
@@ -460,7 +458,7 @@ function getArticleContexts(
     const rows = db
       .prepare(
         `
-        SELECT a.id, a.url, a.external_url, a.title, a.summary, substr(a.content, 1, 8000) AS content,
+        SELECT a.id, a.title, a.summary, substr(a.content, 1, 8000) AS content,
                substr(a.author, 1, 512) AS author, a.categories,
                COALESCE(am.topics, '[]') AS ai_topics,
                COALESCE(am.entities, '[]') AS ai_entities,
@@ -2289,7 +2287,7 @@ export function reconcileFeedArticlesPreferences(
   const rows = db
     .prepare(
       `
-        SELECT a.id,
+        SELECT a.id, a.url, a.external_url,
                COALESCE(a.read, 0) AS read,
                COALESCE(a.saved, 0) AS saved,
                COALESCE(a.hidden, 0) AS hidden,
@@ -2440,7 +2438,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
 
   const db = options?.db ?? getDb();
   const candidateColumns = `
-    a.id,
+    a.id, a.url, a.external_url,
     COALESCE(a.read, 0) AS read,
     COALESCE(a.saved, 0) AS saved,
     0 AS hidden,
@@ -3258,6 +3256,8 @@ export function calculateHeuristicScoresForArticles(
         )
         .all(...ids) as Array<
         ArticleContext & {
+          url: string;
+          external_url: string | null;
           read: number;
           saved: number;
           thumbs_up: number;
@@ -3379,6 +3379,8 @@ export function updateHeuristicScore(
 }
 
 type BatchScoringRow = ArticleContext & {
+  url: string;
+  external_url: string | null;
   read: number;
   saved: number;
   hidden: number;
@@ -3867,8 +3869,6 @@ export function resolveAutoHideAttributionForArticles(
       row.id,
       extractFeatures({
         id: row.id,
-        url: row.url,
-        external_url: row.external_url,
         title: row.title || '',
         summary: row.summary || '',
         content: row.content || '',
