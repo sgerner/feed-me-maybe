@@ -86,7 +86,9 @@ it('describes the strongest net matches and score drift without training or scor
     title: 'Rust compilers',
     author: 'Morgan',
     saved: true,
-    categories: '["AI", "Robots", "Satellites"]',
+    // A repeated feed category also appears in the analysis. Only one
+    // link per matched preference can be keyed in the dialog.
+    categories: '["AI", "Robots", "Satellites", "Space", "Space"]',
     content: 'private body',
     jevScore: 0.75,
   });
@@ -130,6 +132,32 @@ it('describes the strongest net matches and score drift without training or scor
     'p2',
     'p4',
   ]);
+});
+
+it('flags only outstanding score or refresh work for this article', async () => {
+  const db = library.db;
+  const id = insertTestArticle(db, { feedId, now, jevScore: 0.62 });
+  updateHeuristicScores([id], { now, db });
+  const job = db.prepare(
+    "INSERT INTO jobs (id,type,payload,status,created_at) VALUES (?, 'jev_process', ?, ?, ?)",
+  );
+  job.run('other', JSON.stringify({ articleId: 'other' }), 'queued', now);
+  job.run('invalid', '{', 'processing', now);
+  job.run('done', JSON.stringify({ articleId: id }), 'completed', now);
+  expect((await explain(id)).pending).toBe(false);
+  db.prepare(
+    'INSERT INTO ranking_refresh_queue (article_id, requested_revision, not_before, created_at) VALUES (?, 2, ?, ?)',
+  ).run(id, now + 60_000, now);
+  expect((await explain(id)).pending).toBe(true);
+  db.prepare('DELETE FROM ranking_refresh_queue WHERE article_id = ?').run(id);
+  job.run('pending', JSON.stringify({ articleId: id }), 'queued', now);
+  expect((await explain(id)).pending).toBe(true);
+  db.prepare(
+    "UPDATE jobs SET status = 'processing' WHERE id = 'pending'",
+  ).run();
+  expect((await explain(id)).pending).toBe(true);
+  db.prepare("DELETE FROM jobs WHERE id = 'pending'").run();
+  expect((await explain(id)).pending).toBe(false);
 });
 
 it('only names terms from the candidate that actually earn a recent interest bonus', async () => {

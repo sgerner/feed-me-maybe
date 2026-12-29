@@ -3440,13 +3440,25 @@ export function getArticleRankingReasons(
     .prepare(
       `
     SELECT a.published_at,
+           (EXISTS (SELECT 1 FROM ranking_refresh_queue q WHERE q.article_id = a.id)
+            OR EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.type = 'jev_process' AND j.status IN ('queued', 'processing')
+                AND CASE WHEN json_valid(j.payload) = 1
+                         THEN json_extract(j.payload, '$.articleId') END = +a.id
+            )) AS refresh_pending,
            CASE WHEN a.read = 0 AND a.saved = 0 AND ${sqlArticleCrawlUnsettled('a', 'f')}
                 THEN 1 ELSE 0 END AS unsettled
       FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?
   `,
     )
     .get(articleId) as
-    { published_at: number | null; unsettled: number } | undefined;
+    | {
+        published_at: number | null;
+        unsettled: number;
+        refresh_pending: number;
+      }
+    | undefined;
   if (!info) return null;
 
   const matches: { item: ResolvedNetPreference; impact: number }[] = [];
@@ -3499,8 +3511,9 @@ export function getArticleRankingReasons(
     hasArticleAnalysis: row.has_ai_analysis === 1,
     hasProviderScore: row.jev_score != null && Number.isFinite(row.jev_score),
     pending:
+      Boolean(info.refresh_pending) ||
       computeEffectiveArticleScore(heuristicScore, combinedScore) !==
-      row.effective_score,
+        row.effective_score,
   };
 }
 
