@@ -6797,6 +6797,87 @@ describe('offline PWA contract', () => {
       ]);
     });
 
+    it('groups visible offline stories after pending actions and category filtering while preserving feed and saved copies', async () => {
+      const copy = {
+        offline_story_key: 'shared',
+        offline_rank_score: 80,
+        offline_base_rank_score: 10,
+        feed_id: 'tech',
+        feed_category: 'Tech',
+        saved: true,
+        published_at: 30,
+      };
+      const articles = [
+        { ...copy, id: 'new-a' },
+        { ...copy, id: 'new-b' },
+        {
+          ...copy,
+          id: 'leader',
+          feed_id: 'news',
+          feed_category: 'News',
+          published_at: 10,
+          offline_base_rank_score: 90,
+        },
+        {
+          ...copy,
+          id: 'other',
+          offline_story_key: 'other',
+          offline_rank_score: 50,
+          offline_base_rank_score: 50,
+          published_at: 20,
+        },
+      ];
+      const ids = async (options: TestOfflineEnvOptions = {}) => {
+        const env = await bootOfflinePage({
+          pathname: '/',
+          articles,
+          onLine: false,
+          ...options,
+        });
+        return Array.from(env.results.querySelectorAll('article'), (el) =>
+          el.getAttribute('data-article-id'),
+        );
+      };
+      expect(await ids()).toEqual(['leader', 'other']);
+      expect(await ids({ search: '?sort=oldest' })).toEqual(['other', 'new-b']);
+      expect(await ids({ search: '?sort=newest' })).toEqual(['new-b', 'other']);
+      expect(await ids({ search: '?category=Tech' })).toEqual([
+        'new-b',
+        'other',
+      ]);
+      expect(
+        await ids({
+          outbox: [
+            {
+              id: 'hide',
+              articleId: 'leader',
+              type: 'hide',
+              state: 'pending',
+              sequence: 1,
+            },
+          ],
+        }),
+      ).toEqual(['new-b', 'other']);
+      expect(
+        await ids({
+          search: '?unread=1&sort=newest',
+          articles: [
+            ...articles,
+            { ...copy, id: 'read', read: true, published_at: 40 },
+          ],
+        }),
+      ).toEqual(['new-b', 'other']);
+      expect(await ids({ pathname: '/feeds/tech' })).toEqual([
+        'other',
+        'new-b',
+        'new-a',
+      ]);
+      expect(await ids({ pathname: '/saved', search: '?sort=ranked' })).toEqual(
+        ['leader', 'other', 'new-b', 'new-a'],
+      );
+      expect(await ids({ pathname: '/search' })).toHaveLength(4);
+    });
+
     it('defaults /saved to newest by saved_at, ranks /saved?sort=ranked uniformly, and uses finite rank fallback on streams in static/offline.js', async () => {
       const savedFixtures = [
         {

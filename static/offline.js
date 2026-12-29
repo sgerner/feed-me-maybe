@@ -9646,7 +9646,7 @@
    * @param {number} nowMs
    * @returns {number}
    */
-  function computeOfflineSavedRankScore(article, nowMs) {
+  function computeOfflineBaseRankScore(article, nowMs) {
     if (isFiniteNum(article.offline_base_rank_score)) {
       return article.offline_base_rank_score;
     }
@@ -11070,47 +11070,66 @@
          * @param {CachedArticle[]} items
          * @param {string | null} sortMode
          * @param {boolean} [allowHiddenGlobally]
+         * @param {boolean} [groupStories]
          * @returns {CachedArticle[]}
          */
-        const sortStreamArticles = (items, sortMode, allowHiddenGlobally) => {
+        const sortStreamArticles = (
+          items,
+          sortMode,
+          allowHiddenGlobally,
+          groupStories,
+        ) => {
           const nowMs = Date.now();
-          return [...items].sort((left, right) => {
-            if (sortMode === 'newest' || sortMode === 'recent') {
-              return (
-                (right.published_at ||
-                  right.fetched_at ||
-                  right.updatedAt ||
-                  0) -
-                  (left.published_at ||
-                    left.fetched_at ||
-                    left.updatedAt ||
-                    0) || right.id.localeCompare(left.id)
-              );
+          const chronological =
+            sortMode === 'oldest' ||
+            sortMode === 'newest' ||
+            sortMode === 'recent';
+          /**
+           * @param {CachedArticle} item
+           * @param {boolean} chooseCopy
+           */
+          const timestamp = (item, chooseCopy) =>
+            effectivePublicationTimestamp(item) ??
+            (chronological && !chooseCopy ? item.updatedAt : 0);
+          /** @param {CachedArticle} item */
+          const unread = (item) =>
+            Number(!item.read && isVisibleInFeed(item, allowHiddenGlobally));
+          /**
+           * @param {CachedArticle} item
+           * @param {boolean} base
+           */
+          const rank = (item, base) =>
+            item.offline_story_key && (base || path.startsWith('/feeds/'))
+              ? computeOfflineBaseRankScore(item, nowMs)
+              : computeOfflinePersonalizedRankScore(item, nowMs);
+          /**
+           * @param {CachedArticle} left
+           * @param {CachedArticle} right
+           * @param {boolean} [chooseCopy]
+           */
+          const compare = (left, right, chooseCopy = false) => {
+            if (!chronological) {
+              const diff =
+                unread(right) - unread(left) ||
+                rank(right, chooseCopy) - rank(left, chooseCopy);
+              if (diff) return diff;
             }
-            if (sortMode === 'oldest') {
-              return (
-                (left.published_at || left.fetched_at || left.updatedAt || 0) -
-                  (right.published_at ||
-                    right.fetched_at ||
-                    right.updatedAt ||
-                    0) || left.id.localeCompare(right.id)
-              );
-            }
-            const leftUnread =
-              !left.read && isVisibleInFeed(left, allowHiddenGlobally) ? 1 : 0;
-            const rightUnread =
-              !right.read && isVisibleInFeed(right, allowHiddenGlobally)
-                ? 1
-                : 0;
-            if (leftUnread !== rightUnread) return rightUnread - leftUnread;
-            return (
-              computeOfflinePersonalizedRankScore(right, nowMs) -
-                computeOfflinePersonalizedRankScore(left, nowMs) ||
-              (right.published_at || right.fetched_at || 0) -
-                (left.published_at || left.fetched_at || 0) ||
-              right.id.localeCompare(left.id)
-            );
-          });
+            const newest =
+              timestamp(right, chooseCopy) - timestamp(left, chooseCopy) ||
+              right.id.localeCompare(left.id);
+            return !chooseCopy && sortMode === 'oldest' ? -newest : newest;
+          };
+          if (!groupStories) return [...items].sort(compare);
+          // Choose among eligible copies before ordering stories by their stream score.
+          /** @type {Map<string | CachedArticle, CachedArticle>} */
+          const stories = new Map();
+          for (const article of items) {
+            const key = article.offline_story_key || article;
+            const previous = stories.get(key);
+            if (!previous || compare(article, previous, true) < 0)
+              stories.set(key, article);
+          }
+          return [...stories.values()].sort(compare);
         };
 
         /**
@@ -11129,8 +11148,8 @@
             }
             if (sortMode === 'ranked') {
               const scoreDiff =
-                computeOfflineSavedRankScore(right, nowMs) -
-                computeOfflineSavedRankScore(left, nowMs);
+                computeOfflineBaseRankScore(right, nowMs) -
+                computeOfflineBaseRankScore(left, nowMs);
               if (scoreDiff !== 0) return scoreDiff;
             }
             return (
@@ -11722,29 +11741,23 @@
           } else if (isLoginPath) {
             renderOfflineLoginNotice();
           } else {
-            const rawCategory = (liveParams.get('category') || '').trim();
+            const rawCategory = normalizeCategoryValue(
+              liveParams.get('category'),
+            );
             const categoryFilter = rawCategory.toLowerCase();
-            const allowHiddenGlobally = !!categoryFilter;
-            const orderedStream = sortStreamArticles(
-              ownArticles,
-              liveSort,
-              allowHiddenGlobally,
+            if (heading && rawCategory) heading.textContent = rawCategory;
+            const unreadOnly = liveParams.get('unread') === '1';
+            const visible = ownArticles.filter(
+              (article) =>
+                isVisibleInFeed(article, !!categoryFilter) &&
+                (!unreadOnly || !article.read) &&
+                (!categoryFilter ||
+                  normalizeCategoryKeyValue(article.feed_category) ===
+                    categoryFilter),
             );
-            const visible = orderedStream.filter((article) =>
-              isVisibleInFeed(article, allowHiddenGlobally),
+            renderRouteArticles(
+              sortStreamArticles(visible, liveSort, !!categoryFilter, true),
             );
-            if (heading && rawCategory) {
-              heading.textContent = rawCategory;
-            }
-            const categoryVisible = categoryFilter
-              ? visible.filter(
-                  (article) =>
-                    String(article.feed_category || '')
-                      .trim()
-                      .toLowerCase() === categoryFilter,
-                )
-              : visible;
-            renderRouteArticles(categoryVisible);
           }
         };
 

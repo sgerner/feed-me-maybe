@@ -984,11 +984,15 @@ function mergeArticleWithPrevious(
     : previousHasBaseRankScore
       ? previous.offline_base_rank_score
       : withExtra.offline_base_rank_score;
+  // Another copy can lead the story, so its stream score can exceed this
+  // article's own score. A partial refresh may only supply the latter.
   const previousHasDiversifiedScore =
     previousHasRankScore &&
     previousHasBaseRankScore &&
-    (previous.offline_rank_score as number) <
-      (previous.offline_base_rank_score as number);
+    (previous.offline_story_key
+      ? previous.offline_rank_score !== previous.offline_base_rank_score
+      : (previous.offline_rank_score as number) <
+        (previous.offline_base_rank_score as number));
   const isStillUnreadVisible =
     !withExtra.read && matchesOfflineVisibility(withExtra);
   const preserveDiversifiedRankScore =
@@ -1295,6 +1299,7 @@ function hasCachedArticleChanged(
       (next.reading_checkpoint_updated_at ?? null) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
+    (previous.offline_story_key ?? null) !== (next.offline_story_key ?? null) ||
     (previous.offline_base_rank_score ?? null) !==
       (next.offline_base_rank_score ?? null) ||
     (previous.offline_rank_score ?? null) !==
@@ -1460,7 +1465,17 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
   };
 }
 
-function getArticleRankScore(article: OfflineArticle): number | null {
+function getArticleRankScore(
+  article: OfflineArticle,
+  useBase = false,
+): number | null {
+  if (
+    useBase &&
+    typeof article.offline_base_rank_score === 'number' &&
+    Number.isFinite(article.offline_base_rank_score)
+  ) {
+    return article.offline_base_rank_score;
+  }
   if (
     typeof article.offline_rank_score === 'number' &&
     Number.isFinite(article.offline_rank_score)
@@ -1483,9 +1498,13 @@ function getArticleRankScore(article: OfflineArticle): number | null {
   return null;
 }
 
-function sortArticles(a: CachedArticle, b: CachedArticle): number {
-  const aScore = getArticleRankScore(a);
-  const bScore = getArticleRankScore(b);
+function sortArticles(
+  a: CachedArticle,
+  b: CachedArticle,
+  feedOnly = false,
+): number {
+  const aScore = getArticleRankScore(a, feedOnly && !!a.offline_story_key);
+  const bScore = getArticleRankScore(b, feedOnly && !!b.offline_story_key);
   if (aScore !== null || bScore !== null) {
     const aUnread = !a.read && matchesOfflineVisibility(a) ? 1 : 0;
     const bUnread = !b.read && matchesOfflineVisibility(b) ? 1 : 0;
@@ -1507,19 +1526,9 @@ function getSavedSortTimestamp(article: CachedArticle): number {
   );
 }
 
-function getSavedArticleRankScore(article: OfflineArticle): number | null {
-  if (
-    typeof article.offline_base_rank_score === 'number' &&
-    Number.isFinite(article.offline_base_rank_score)
-  ) {
-    return article.offline_base_rank_score;
-  }
-  return getArticleRankScore(article);
-}
-
 function sortSavedArticlesByRank(a: CachedArticle, b: CachedArticle): number {
-  const aScore = getSavedArticleRankScore(a);
-  const bScore = getSavedArticleRankScore(b);
+  const aScore = getArticleRankScore(a, true);
+  const bScore = getArticleRankScore(b, true);
   if (aScore !== null || bScore !== null) {
     const scoreDiff = (bScore ?? -Infinity) - (aScore ?? -Infinity);
     if (scoreDiff !== 0) return scoreDiff;
@@ -1534,6 +1543,7 @@ function compareCachedArticlesBySort(
   b: CachedArticle,
   sort: OfflineArticleSort,
   savedOnly = false,
+  feedOnly = false,
 ): number {
   if (savedOnly) {
     if (sort === 'ranked') {
@@ -1560,7 +1570,57 @@ function compareCachedArticlesBySort(
       aDate - bDate || a.updatedAt - b.updatedAt || a.id.localeCompare(b.id)
     );
   }
-  return sortArticles(a, b);
+  return sortArticles(a, b, feedOnly);
+}
+
+// Pick a copy independently of the final order. Both chronological directions
+// use the newest copy. Only the ranked stream prefers an unread, higher-scoring copy.
+function compareStoryCopies(
+  a: CachedArticle,
+  b: CachedArticle,
+  sort: OfflineArticleSort,
+): number {
+  if (sort === 'ranked') {
+    const readDiff = Number(Boolean(a.read)) - Number(Boolean(b.read));
+    if (readDiff) return readDiff;
+    const rankDiff =
+      (getArticleRankScore(b, true) ?? -Infinity) -
+      (getArticleRankScore(a, true) ?? -Infinity);
+    if (rankDiff) return rankDiff;
+  }
+  return (
+    (b.published_at ?? b.fetched_at ?? 0) -
+      (a.published_at ?? a.fetched_at ?? 0) || b.id.localeCompare(a.id)
+  );
+}
+
+function secondaryStoryCopies(
+  articles: CachedArticle[],
+  sort: OfflineArticleSort,
+  retained: CachedArticle[] = [],
+): Set<CachedArticle> {
+  const covered = new Set(
+    retained
+      .filter((a) => !a.read && matchesOfflineVisibility(a))
+      .map((a) => a.offline_story_key),
+  );
+  const leaders = new Map<string, CachedArticle>();
+  const copies = new Set<CachedArticle>();
+  for (const article of articles) {
+    const key = article.offline_story_key;
+    if (!key) continue;
+    const leader = leaders.get(key);
+    if (
+      covered.has(key) ||
+      (leader && compareStoryCopies(leader, article, sort) <= 0)
+    ) {
+      copies.add(article);
+    } else {
+      if (leader) copies.add(leader);
+      leaders.set(key, article);
+    }
+  }
+  return copies;
 }
 
 function isActiveOutboxMutation(mutation: OfflineMutation): boolean {
@@ -1748,9 +1808,19 @@ function trimArticles(
   const remainingVisible = visiblePool.filter(
     (article) => !pendingVisibleKeys.has(article.key),
   );
-  const unreadVisible = remainingVisible
-    .filter((article) => !article.read && matchesOfflineVisibility(article))
-    .sort(sortArticles);
+  const unreadVisible = remainingVisible.filter(
+    (article) => !article.read && matchesOfflineVisibility(article),
+  );
+  // Keep other copies for feed views when space permits. Saved and pending
+  // articles already have a slot, so do not allocate a second one first.
+  const copies = secondaryStoryCopies(unreadVisible, 'ranked', [
+    ...saved,
+    ...protectedVisible,
+  ]);
+  unreadVisible.sort(
+    (a, b) =>
+      Number(copies.has(a)) - Number(copies.has(b)) || sortArticles(a, b),
+  );
   const restVisible = remainingVisible
     .filter((article) => article.read || !matchesOfflineVisibility(article))
     .sort(sortArticles);
@@ -3535,6 +3605,7 @@ export async function getCachedArticles(
   const scope = normalizeOfflineScope(userScope);
   const categoryKey = normalizeCategoryKey(options.category);
   const savedOnly = Boolean(options.savedOnly);
+  const feedOnly = Boolean(options.feedId);
   const preserveReadIdSet =
     options.preserveReadIds && options.preserveReadIds.length > 0
       ? new Set(
@@ -3580,10 +3651,18 @@ export async function getCachedArticles(
       }
       return true;
     })
-    .sort((a, b) => compareCachedArticlesBySort(a, b, sort, savedOnly));
+    .sort((a, b) =>
+      compareCachedArticlesBySort(a, b, sort, savedOnly, feedOnly),
+    );
+  const globalStream =
+    options.visibleOnly && !savedOnly && !options.showHidden && !feedOnly;
+  const copies = globalStream ? secondaryStoryCopies(articles, sort) : null;
+  const visible = copies?.size
+    ? articles.filter((article) => !copies.has(article))
+    : articles;
   return options.limit === undefined
-    ? articles
-    : articles.slice(0, Math.max(0, options.limit));
+    ? visible
+    : visible.slice(0, Math.max(0, options.limit));
 }
 
 export async function getCachedArticleById(
