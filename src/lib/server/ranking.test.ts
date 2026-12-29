@@ -330,6 +330,85 @@ describe('ranking recency boost for undated articles', () => {
     }
   });
 
+  it('matches full story scores on targeted refreshes across ties, read partitions and visibility filters', async () => {
+    const {
+      buildRequestedStoryScoresCte,
+      buildRankedStoryClustersCte,
+      buildGlobalStreamFilter,
+    } = await import('./ranking');
+    const { db } = testDb;
+    const now = 1_830_000_000_000;
+    const day = 86_400_000;
+    const ids: string[] = [];
+    db.transaction(() => {
+      for (let f = 0; f < 8; f++) {
+        const feedId = insertTestFeed(db, {
+          category: f % 2 ? 'Local' : 'Science',
+          enabled: f !== 7,
+          now,
+        });
+        for (let n = 0; n < 56; n++) {
+          const i = n * 8 + f;
+          const id = 'entry-' + i;
+          const score = 60 + ((7 * n + 3 * f) % 13);
+          const copy = n % 4 === 1 && f > 0;
+          insertTestArticle(db, {
+            id,
+            feedId,
+            now,
+            read: i % 7 === 0,
+            hidden: i % 19 === 0,
+            thumbsDown: i % 23 === 0,
+            clearedAt: i % 29 === 0 ? now - 10 : null,
+            url: 'https://example.net/' + i + '?ref=source',
+            externalUrl: copy ? 'https://example.net/' + (i - 1) + '#copy' : '',
+            publishedAt: i % 13 === 0 ? null : now - (n % 9) * day,
+            heuristicScore: score,
+            combinedScore: i % 3 === 0 ? 67.33 : 0,
+          });
+          if (n % 5 === 0 || n === 1) ids.push(id);
+        }
+      }
+      db.prepare('UPDATE articles SET snoozed_until=? WHERE id IN (?,?)').run(
+        now + day,
+        'entry-10',
+        'entry-11',
+      );
+      db.exec('ANALYZE');
+    })();
+    const batch = JSON.stringify([...ids, 'missing', ids[0]]);
+    for (const category of [undefined, 'Science'])
+      for (const unreadOnly of [true, false]) {
+        const { whereClause, params } = buildGlobalStreamFilter({
+          category,
+          unreadOnly,
+          snapshotAt: now,
+        });
+        const scoped = `WITH ${buildRequestedStoryScoresCte(whereClause, now)}
+        SELECT id,cluster_rank,leader_id,effective_score,effective_ts FROM requested_scores ORDER BY id`;
+        const actual = db.prepare(scoped).all(batch, ...params);
+        const expected = db
+          .prepare(
+            `
+        WITH ${buildRankedStoryClustersCte(whereClause, { referenceTimeMs: now })}
+        SELECT c.id,c.cluster_rank,p.id AS leader_id,p.effective_score,p.effective_ts FROM clustered c
+        JOIN ranked_stories p ON p.cluster_key=c.cluster_key
+        WHERE c.id IN (SELECT value FROM json_each(?)) ORDER BY c.id`,
+          )
+          .all(...params, batch);
+        expect(expected.length).toBeGreaterThan(16);
+        expect(actual).toEqual(expected);
+        const plan = db
+          .prepare('EXPLAIN QUERY PLAN ' + scoped)
+          .all(batch, ...params) as { detail: string }[];
+        const details = plan.map((r) => r.detail).join('\n');
+        expect(details).toContain('idx_articles_canonical_url');
+        expect(details).toMatch(
+          /SEARCH a USING INDEX idx_articles_feed_visible_rank \(feed_id=\?/,
+        );
+      }
+  });
+
   it('filters newly snoozed alternate links out of a retained story', async () => {
     const db = seedSyndicatedNews();
     const { queryGlobalArticlePage } = await import('./ranking');
