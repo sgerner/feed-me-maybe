@@ -553,10 +553,12 @@ export function readingInterestAdjustment(
   item: ReadingItem & StoryRef,
   profile: ReadingInterests | null,
   ignoreSummary = false,
+  matches?: Map<string, number>,
 ): number {
   if (!profile || profile.evidence.has(item.id)) return 0;
   let score = 0;
-  for (const [term, weight] of itemTerms(item, ignoreSummary)) {
+  const terms = itemTerms(item, ignoreSummary);
+  for (const [term, weight] of terms) {
     score += (profile.terms.get(term) ?? 0) * weight;
   }
   if (score <= 0 || profile.evidenceStories.has(item.story_key)) return 0;
@@ -567,5 +569,14 @@ export function readingInterestAdjustment(
   )
     return 0;
   // Quantize to hundredths so tiny age changes don't churn score history.
-  return Math.round(Math.min(6, 3 * profile.confidence * score) * 100) / 100;
+  const adjustment =
+    Math.round(Math.min(6, 3 * profile.confidence * score) * 100) / 100;
+  // Expose matches only for a real bonus, after self and reprint checks.
+  if (matches && adjustment > 0) {
+    for (const [term, weight] of terms) {
+      const impact = (profile.terms.get(term) ?? 0) * weight;
+      if (impact > 0) matches.set(term, impact);
+    }
+  }
+  return adjustment;
 }

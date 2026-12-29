@@ -33,7 +33,7 @@ const SPECIAL_TOKENS: Record<string, string> = {
 
 function formatWord(word: string): string {
   const lower = word.toLowerCase();
-  if (SPECIAL_TOKENS[lower]) return SPECIAL_TOKENS[lower];
+  if (Object.hasOwn(SPECIAL_TOKENS, lower)) return SPECIAL_TOKENS[lower];
   return lower.charAt(0).toUpperCase() + lower.slice(1);
 }
 
@@ -70,7 +70,7 @@ export function formatPreferenceLabel(rawLabel: string, type = ''): string {
     if (parts.length > 0) return parts.join(' · ');
   }
 
-  if (SPECIAL_TOKENS[stripped.toLowerCase()]) {
+  if (Object.hasOwn(SPECIAL_TOKENS, stripped.toLowerCase())) {
     return SPECIAL_TOKENS[stripped.toLowerCase()];
   }
 
