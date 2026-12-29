@@ -2,6 +2,7 @@ import {
   hasNormalizedArticleTag,
   normalizeArticleTagLabel,
 } from '#lib/article-tags.ts';
+import { scoreWithFreshness } from '#lib/publication-freshness.ts';
 import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
 
 export const MAX_SEARCH_LENGTH = 500;
@@ -3414,22 +3415,7 @@ function computeOfflinePersonalizedRankScore(
           Number.isFinite(article.heuristic_score)
         ? article.heuristic_score
         : 0;
-  const pubTs = effectivePublicationTimestamp(article);
-  if (pubTs === null) {
-    return baseScore;
-  }
-  const ageMs = nowMs - pubTs;
-  const recentBoost =
-    ageMs <= 86_400_000
-      ? 8
-      : ageMs <= 3 * 86_400_000
-        ? 4
-        : ageMs <= 7 * 86_400_000
-          ? 2
-          : 0;
-  const ageDays = Math.max(0, ageMs / 86_400_000);
-  const decay = Math.min(10, ageDays / 45);
-  return baseScore + recentBoost - decay;
+  return scoreWithFreshness(baseScore, article, nowMs);
 }
 
 function scorePositiveFtsRelevance(

@@ -25,6 +25,31 @@ describe('ranking recency boost for undated articles', () => {
     testDb.cleanup();
   });
 
+  it('only awards freshness to plausible publication dates at the ranking snapshot', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { rankingScoreExpression } = await import('./ranking');
+    const now = 1_750_000_000_000;
+    const day = 86_400_000;
+    const score = getDb().prepare(`
+      SELECT ${rankingScoreExpression('a', now + 999)} AS score
+        FROM (SELECT 0 AS combined_score, 50 AS heuristic_score,
+          ? AS published_at, ? AS fetched_at) a
+    `);
+    const results = [
+      [now + 300_000, now, 58],
+      [now + 300_001, now - 45 * day, 49],
+      [now + 900 * day, now - 900 * day, 40],
+      [null, now, 50],
+      [null, now - 90 * day, 48],
+      [now - day, now, 58 - 1 / 45],
+      [now - day - 1, now, 54 - (day + 1) / day / 45],
+    ] as const;
+    for (const [published, fetched, expected] of results) {
+      const row = score.get(published, fetched) as { score: number };
+      expect(row.score).toBeCloseTo(expected, 9);
+    }
+  });
+
   it('gives zero recency boost when published_at is null so fresh dated stories outrank undated archives', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { queryGlobalArticlePage } = await import('./ranking');

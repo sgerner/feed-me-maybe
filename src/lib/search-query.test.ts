@@ -2275,6 +2275,22 @@ describe('lazy offline field tokenization and revision/hash token cache', () => 
     const now = 1_750_000_000_000;
     const corpus: CachedSearchableArticle[] = [
       {
+        id: 'undated',
+        url: 'https://example.com/undated',
+        title: 'Freshness benchmark story',
+        published_at: null,
+        fetched_at: now,
+        combined_score: 49,
+      },
+      {
+        id: 'future',
+        url: 'https://example.com/future',
+        title: 'Freshness benchmark story',
+        published_at: now + DAY_MS,
+        fetched_at: now - 90 * DAY_MS,
+        combined_score: 50,
+      },
+      {
         id: 'boost-1d',
         url: 'https://example.com/boost-1d',
         title: 'Freshness benchmark story',
@@ -2335,6 +2351,8 @@ describe('lazy offline field tokenization and revision/hash token cache', () => 
       'boost-7d',
       'no-boost-10d',
       'capped-decay-900d',
+      'undated',
+      'future',
       'below-capped-20d',
     ]);
   });

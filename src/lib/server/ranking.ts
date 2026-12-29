@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { canonicalUrlBucketSqlExpression } from '#lib/server/source-url.ts';
+import { PUBLICATION_CLOCK_SKEW_MS } from '#lib/publication-freshness.ts';
 import { normalizeCategory } from '#lib/category.ts';
 import {
   ArticleCursorError,
@@ -85,14 +86,6 @@ function resolveReferenceTimeExpression(referenceTimeMs?: number): string {
   return "strftime('%s', 'now') * 1000";
 }
 
-function articleAgeDaysExpression(
-  alias = 'a',
-  referenceTimeMs?: number,
-): string {
-  const nowExpr = resolveReferenceTimeExpression(referenceTimeMs);
-  return `(MAX(0.0, (${nowExpr} - ${effectiveTimestampExpression(alias)}) / 86400000.0))`;
-}
-
 export function rankingScoreExpression(
   alias = 'a',
   referenceTimeMs?: number,
@@ -100,9 +93,13 @@ export function rankingScoreExpression(
 ): string {
   const effective = effectiveScoreExpression(alias, scoreWatermark);
   const nowExpr = resolveReferenceTimeExpression(referenceTimeMs);
-  const ageDays = articleAgeDaysExpression(alias, referenceTimeMs);
+  // Keep in sync with scoreWithFreshness. Chronological queries still use
+  // the indexed effectiveTimestampExpression unchanged.
+  const undated = `${alias}.published_at IS NULL OR ${alias}.published_at > ${nowExpr} + ${PUBLICATION_CLOCK_SKEW_MS}`;
+  const timestamp = `CASE WHEN ${undated} THEN ${alias}.fetched_at ELSE ${alias}.published_at END`;
+  const ageDays = `MAX(0.0, (${nowExpr} - (${timestamp})) / 86400000.0)`;
   const recentBoost = `CASE
-    WHEN ${alias}.published_at IS NULL THEN 0
+    WHEN ${undated} THEN 0
     WHEN ${alias}.published_at >= ${nowExpr} - 86400000 THEN 8
     WHEN ${alias}.published_at >= ${nowExpr} - 259200000 THEN 4
     WHEN ${alias}.published_at >= ${nowExpr} - 604800000 THEN 2
