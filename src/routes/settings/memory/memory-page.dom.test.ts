@@ -354,4 +354,78 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
     expect(found.archivedTotal).toBe(60);
     expect(found.archivedPreferences?.map((item) => item.id)).toEqual(['a0']);
   });
+
+  it('exposes keyboard usable search and clear actions while matches are shown', async () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO user_preference_memory
+        (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at)
+       VALUES ('search-visible', 'searchable topic', 'topic', 'positive', 0.8, 0.8, 1, ?, ?)`,
+    ).run(now, now);
+    const data = (await load({
+      locals: { sessionId: 'test-session' },
+      url: new URL('http://localhost/settings/memory?active=searchable'),
+    } as never)) as PageData;
+    mounted = mount(MemoryPage, { target: domEnv.container, props: { data } });
+    flushSync();
+
+    const input = domEnv.document.getElementById(
+      'active-preferences-search',
+    ) as HTMLInputElement | null;
+    const form = input?.closest('form') as HTMLFormElement | null;
+    const submit = form?.querySelector('button[type="submit"]');
+    const clear = [...(form?.querySelectorAll('button') ?? [])].find((button) =>
+      button.textContent?.includes('Clear search'),
+    );
+    expect(
+      domEnv.document.querySelector('label[for="active-preferences-search"]')
+        ?.textContent,
+    ).toContain('Search all learned preferences');
+    expect(submit?.textContent).toContain('Search');
+    expect(clear).not.toBeUndefined();
+    expect(normalizedText(domEnv.container)).toContain('Found 1 active match');
+
+    const avoidedFilter = [...domEnv.document.querySelectorAll('button')].find(
+      (button) => button.textContent?.includes('Avoided'),
+    );
+    avoidedFilter?.dispatchEvent(
+      new domEnv.window.MouseEvent('click', { bubbles: true }),
+    );
+    await tick();
+    flushSync();
+    expect(normalizedText(domEnv.container)).toContain(
+      'No avoided preferences match this filter.',
+    );
+    const resetPolarity = [...domEnv.document.querySelectorAll('button')].find(
+      (button) => button.textContent?.includes('Show all matching preferences'),
+    );
+    expect(resetPolarity).toBeDefined();
+    resetPolarity?.dispatchEvent(
+      new domEnv.window.MouseEvent('click', { bubbles: true }),
+    );
+    await tick();
+    expect(
+      domEnv.document.getElementById('delete-pref-search-visible'),
+    ).not.toBeNull();
+
+    let submitted = false;
+    form?.addEventListener('submit', (event) => {
+      event.preventDefault();
+      submitted = true;
+    });
+    form?.dispatchEvent(
+      new domEnv.window.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    expect(submitted).toBe(true);
+
+    const requestSubmit = vi.fn();
+    if (form) form.requestSubmit = requestSubmit;
+    clear?.dispatchEvent(
+      new domEnv.window.MouseEvent('click', { bubbles: true }),
+    );
+    await tick();
+    expect(input?.value).toBe('');
+    expect(requestSubmit).toHaveBeenCalledTimes(1);
+  });
 });

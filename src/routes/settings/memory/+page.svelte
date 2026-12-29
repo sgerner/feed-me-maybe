@@ -46,6 +46,19 @@
     return a.type === b.type && a.label === b.label;
   }
 
+  function matchesActiveQuery(item: PreferenceItem, query: string): boolean {
+    const normalized = query.trim().toLowerCase();
+    if (!normalized) return true;
+    return [
+      item.displayLabel || formatPreferenceLabel(item.label, item.type),
+      item.label,
+      item.displayType || formatPreferenceType(item.type, item.polarity),
+      item.type,
+      item.polarity,
+      item.explanation || '',
+    ].some((field) => field.toLowerCase().includes(normalized));
+  }
+
   function formatReinforcedAgo(timestamp?: number): string {
     if (!timestamp || !Number.isFinite(timestamp)) return '';
     const days = Math.max(
@@ -121,8 +134,16 @@
   let activeSearchQuery = $state(
     untrack(() => (pageData?.activeQuery ?? '') as string),
   );
+  let activeMatchesAdjustment = $state(0);
+  const serverActiveMatches = $derived(
+    (pageData?.activeMatches ??
+      counts.primary.positive +
+        counts.primary.negative +
+        counts.phrase.positive +
+        counts.phrase.negative) as number,
+  );
   const activeMatches = $derived(
-    (pageData?.activeMatches ?? activeTotal) as number,
+    Math.max(0, serverActiveMatches + activeMatchesAdjustment),
   );
   let confirmingDeleteId = $state<string | null>(null);
   let confirmingReset = $state(false);
@@ -207,6 +228,7 @@
     if (pageData !== undefined) {
       trainingResetLocally = false;
       activeSearchQuery = serverActiveQuery;
+      activeMatchesAdjustment = 0;
     }
   });
 
@@ -451,6 +473,9 @@
             !(removedItem && samePreferenceGroup(preference, removedItem)),
         );
         if (removedItem) {
+          if (matchesActiveQuery(removedItem, serverActiveQuery)) {
+            activeMatchesAdjustment -= 1;
+          }
           adjustCount(removedItem, -1);
           archivedTotal += 1;
           archivedPreferences = [
@@ -468,6 +493,7 @@
           ];
         }
       } else {
+        activeMatchesAdjustment = -serverActiveMatches;
         const newlyArchived = previousPreferences
           .filter(
             (item, index, arr) =>
@@ -592,6 +618,9 @@
           )
         ) {
           adjustCount(restoredActive, 1);
+        }
+        if (matchesActiveQuery(restoredActive, serverActiveQuery)) {
+          activeMatchesAdjustment += 1;
         }
         preferences = [
           ...preferences.filter(
@@ -905,19 +934,34 @@
     >
       Search all learned preferences
     </label>
-    <input
-      id="active-preferences-search"
-      type="search"
-      name="active"
-      bind:value={activeSearchQuery}
-      placeholder="Search topics, phrases, explanations…"
-      class="input glass-input w-full text-xs"
-    />
+    <div class="flex flex-wrap items-center gap-2">
+      <input
+        id="active-preferences-search"
+        type="search"
+        name="active"
+        bind:value={activeSearchQuery}
+        placeholder="Search topics, phrases, explanations…"
+        class="input glass-input min-w-0 flex-1 text-xs"
+      />
+      <button
+        type="submit"
+        class="btn preset-filled-primary-500 px-3 py-2 text-xs font-semibold"
+      >
+        Search
+      </button>
+      {#if activeSearchQuery}
+        <button
+          type="button"
+          class="btn preset-tonal px-3 py-2 text-xs font-semibold"
+          onclick={(event) => void clearActiveSearch(event.currentTarget)}
+        >
+          Clear search
+        </button>
+      {/if}
+    </div>
     {#if serverActiveQuery}
       <p class="mt-2 text-xs text-[var(--fmm-ink-muted)]" role="status">
-        {#if activeMatches === 0}
-          No active preferences match “{serverActiveQuery}”.
-        {:else}
+        {#if activeMatches > 0}
           Found {activeMatches} active {activeMatches === 1
             ? 'match'
             : 'matches'}
@@ -1178,20 +1222,23 @@
       <p class="font-medium" style="color: var(--fmm-ink);">
         {#if serverActiveQuery && activeMatches === 0}
           No active preferences match “{serverActiveQuery}”.
+        {:else if serverActiveQuery}
+          No {polarityFilter === 'positive' ? 'preferred' : 'avoided'} preferences
+          match this filter.
         {:else}
           No {polarityFilter === 'positive' ? 'preferred' : 'avoided'} preferences
           match this filter.
         {/if}
       </p>
-      {#if serverActiveQuery}
+      {#if serverActiveQuery && activeMatches > 0}
         <button
           type="button"
           class="btn preset-tonal mt-4 px-3 py-1.5 text-xs font-semibold"
-          onclick={(event) => void clearActiveSearch(event.currentTarget)}
+          onclick={(event) => void resetPolarityFilter(event.currentTarget)}
         >
-          Clear search
+          Show all matching preferences
         </button>
-      {:else}
+      {:else if !serverActiveQuery}
         <p class="mt-1 text-xs">
           Switch back to view all {activeTotal} learned {activeTotal === 1
             ? 'preference'
