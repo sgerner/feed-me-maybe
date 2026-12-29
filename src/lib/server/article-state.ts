@@ -1874,6 +1874,17 @@ export function applyArticleState(
             wakePoller: false,
           });
           shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
+        } else if (reversedFeatures.size > 0) {
+          const refresh = refreshRankingAfterReversal({
+            articleIds: changedArticleIds,
+            changedFeatureKeys: [...reversedFeatures],
+            visibleArticleIds: input.visibleArticleIds,
+            includeFeedSiblings: false,
+            preserveHiddenArticleIds,
+            allowAutoHideReconcileUnhide: reversedNegativeFeedback,
+            wakePoller: false,
+          });
+          shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
         }
       } else if (input.action === 'open') {
         const autoHideRows: InteractionInsertRow[] = [];
