@@ -94,6 +94,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   const plainDescription = stripHtml(coerceText(rawFeed.description)).trim();
   const safeSiteUrl = sanitizeExternalHttpUrl(rawFeed.site_url);
   const safeBlogrollUrl = sanitizeExternalHttpUrl(rawFeed.blogroll_url);
+  const safeNextPageUrl = sanitizeExternalHttpUrl(rawFeed.next_page_url);
   const blogrollSubscription = safeBlogrollUrl
     ? getOpmlSubscriptionByUrl(safeBlogrollUrl)
     : null;
@@ -109,6 +110,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     ...redactedFeed,
     site_url: safeSiteUrl ?? '',
     blogroll_url: safeBlogrollUrl ?? null,
+    next_page_url: safeNextPageUrl ?? null,
     description: plainDescription,
     last_error: feedHealth?.lastError || safeLastError,
   };

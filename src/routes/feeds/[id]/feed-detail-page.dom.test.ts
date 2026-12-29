@@ -4871,4 +4871,228 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     // Feed B has sort='newest' and default_sort='ranked', so Save as default must remain visible
     expect(target.querySelector('[data-save-stream-default]')).not.toBeNull();
   });
+
+  it('renders Fetch older posts only when next_page_url is set and enabled, shows busy state, refreshes articles, and hides when archive ends', async () => {
+    const target = document.getElementById('app')!;
+    const baseData = {
+      feedId: 'feed-alpha',
+      page: 1,
+      totalPages: 1,
+      sort: 'newest' as const,
+      articles: [],
+      feed: {
+        id: 'feed-alpha',
+        url: 'https://alpha.example.com/feed.xml',
+        title: 'Alpha Feed',
+        description: 'Alpha description',
+        site_url: 'https://alpha.example.com',
+        category: 'Tech',
+        enabled: 1,
+        error_count: 0,
+        default_sort: null,
+        last_error: null,
+        next_page_url: null as string | null,
+      },
+      fetchLogs: [],
+    };
+    const withoutCursor = {
+      ...baseData,
+      feed: {
+        ...baseData.feed,
+        enabled: 1,
+        next_page_url: null,
+      },
+    };
+    const hostExports = svelteClient.mount(FeedDetailHostComponent, {
+      target,
+      props: { initialData: withoutCursor },
+    }) as { setData: (nextData: unknown) => void };
+    mountedInstance = hostExports;
+    await flushUi();
+
+    const findBackfillButton = () =>
+      Array.from(target.querySelectorAll<HTMLButtonElement>('button')).find(
+        (btn) =>
+          btn.textContent?.includes('Fetch older posts') ||
+          btn.textContent?.includes('Fetching older posts'),
+      ) ?? null;
+
+    // Hidden when next_page_url is null
+    expect(findBackfillButton()).toBeNull();
+
+    // Hidden when feed is paused even if next_page_url is set
+    hostExports.setData({
+      ...baseData,
+      feed: {
+        ...baseData.feed,
+        enabled: 0,
+        next_page_url: 'https://alpha.example.com/feed.xml?page=2',
+      },
+    });
+    await flushUi();
+    expect(findBackfillButton()).toBeNull();
+
+    // Visible when enabled and next_page_url is set
+    hostExports.setData({
+      ...baseData,
+      feed: {
+        ...baseData.feed,
+        enabled: 1,
+        next_page_url: 'https://alpha.example.com/feed.xml?page=2',
+      },
+    });
+    await flushUi();
+
+    const backfillBtn = findBackfillButton();
+    expect(backfillBtn).not.toBeNull();
+    expect(backfillBtn!.textContent).toContain('Fetch older posts');
+
+    // Click and verify busy state while request is in flight
+    let resolveBackfill!: (value: Response) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveBackfill = resolve;
+        }),
+    );
+
+    backfillBtn!.click();
+    await flushUi();
+
+    const busyBtn = findBackfillButton();
+    expect(busyBtn).not.toBeNull();
+    expect(busyBtn!.textContent).toContain('Fetching older posts');
+    expect(busyBtn!.getAttribute('aria-busy')).toBe('true');
+    expect(busyBtn!.getAttribute('aria-disabled')).toBe('true');
+
+    // Resolve with new posts and archive end (nextPageUrl: null) plus autoMarkReadDays notice
+    resolveBackfill(
+      Response.json({
+        ok: true,
+        pagesFetched: 2,
+        articlesFound: 4,
+        articlesNew: 4,
+        nextPageUrl: null,
+        exhausted: true,
+        autoMarkReadDays: 14,
+      }),
+    );
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      `/api/feeds/${encodeURIComponent(baseData.feedId)}/backfill`,
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      expect.stringContaining('Added 4 older posts'),
+      'success',
+    );
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      expect.stringContaining('auto-mark-read after 14 days'),
+      'success',
+    );
+    // Button disappears when archive ends
+    expect(findBackfillButton()).toBeNull();
+  });
+
+  it('hides Fetch older posts on 422 error when server clears nextPageUrl and resets backfilling on feed navigation', async () => {
+    const target = document.getElementById('app')!;
+    const makeFeedData = (id: string, nextPageUrl: string | null) => ({
+      feedId: id,
+      page: 1,
+      totalPages: 1,
+      sort: 'newest' as const,
+      articles: [],
+      feed: {
+        id,
+        url: `https://${id}.example.com/feed.xml`,
+        title: `Feed ${id}`,
+        description: `Description ${id}`,
+        site_url: `https://${id}.example.com`,
+        category: 'Tech',
+        enabled: 1,
+        error_count: 0,
+        default_sort: null,
+        last_error: null,
+        next_page_url: nextPageUrl,
+      },
+      fetchLogs: [],
+    });
+
+    const hostExports = svelteClient.mount(FeedDetailHostComponent, {
+      target,
+      props: {
+        initialData: makeFeedData(
+          'feed-a',
+          'https://feed-a.example.com/feed.xml?page=2',
+        ),
+      },
+    }) as { setData: (nextData: unknown) => void };
+    mountedInstance = hostExports;
+    await flushUi();
+
+    const findBackfillButton = () =>
+      Array.from(target.querySelectorAll<HTMLButtonElement>('button')).find(
+        (btn) =>
+          btn.textContent?.includes('Fetch older posts') ||
+          btn.textContent?.includes('Fetching older posts'),
+      ) ?? null;
+
+    // 1. Start backfill on feed-a, then navigate to feed-b while in flight
+    let resolveFeedA!: (value: Response) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFeedA = resolve;
+        }),
+    );
+
+    findBackfillButton()!.click();
+    await flushUi();
+    expect(findBackfillButton()!.getAttribute('aria-busy')).toBe('true');
+
+    // Navigate to feed-b -> button should reset to idle (not busy)
+    hostExports.setData(
+      makeFeedData('feed-b', 'https://feed-b.example.com/feed.xml?page=2'),
+    );
+    await flushUi();
+
+    const feedBButton = findBackfillButton();
+    expect(feedBButton).not.toBeNull();
+    expect(feedBButton!.getAttribute('aria-busy')).not.toBe('true');
+    expect(feedBButton!.textContent).toContain('Fetch older posts');
+
+    // Even when feed-a's stale request finishes with nextPageUrl: null, feed-b must keep its button
+    resolveFeedA(
+      Response.json(
+        {
+          error: 'Blocked private network target',
+          nextPageUrl: null,
+        },
+        { status: 422 },
+      ),
+    );
+    await flushUi();
+    expect(findBackfillButton()).not.toBeNull();
+
+    // 2. Now click backfill on feed-b and receive a 422 with nextPageUrl: null -> button disappears and error toast shows
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          error: 'Blocked private network target',
+          nextPageUrl: null,
+        },
+        { status: 422 },
+      ),
+    );
+    findBackfillButton()!.click();
+    await flushUi();
+
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Blocked private network target',
+      'error',
+    );
+    expect(findBackfillButton()).toBeNull();
+  });
 });

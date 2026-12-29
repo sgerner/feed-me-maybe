@@ -1451,3 +1451,121 @@ export async function retryFailedCrawls(
     return false;
   }
 }
+
+export type BackfillFeedArchiveResponse = {
+  pagesFetched: number;
+  articlesFound: number;
+  articlesNew: number;
+  nextPageUrl: string | null;
+  exhausted: boolean;
+  autoMarkReadDays: number;
+};
+
+export async function backfillFeedOlderPosts(
+  feedId: string,
+  options?: {
+    onCursorUpdate?: (nextPageUrl: string | null) => void;
+  },
+): Promise<BackfillFeedArchiveResponse | false> {
+  if (isOffline()) {
+    addToast('Reconnect to fetch older posts', 'warning');
+    return false;
+  }
+  try {
+    const res = await fetchWithCsrf(
+      `/api/feeds/${encodeURIComponent(feedId)}/backfill`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      },
+    );
+    if (res.status === 401) {
+      await redirectToLoginOnUnauthorized();
+      return false;
+    }
+    const payload = (await res.json().catch(() => null)) as {
+      pagesFetched?: unknown;
+      articlesFound?: unknown;
+      articlesNew?: unknown;
+      nextPageUrl?: unknown;
+      exhausted?: unknown;
+      autoMarkReadDays?: unknown;
+      error?: unknown;
+    } | null;
+    if (!res.ok) {
+      if (
+        payload &&
+        Object.prototype.hasOwnProperty.call(payload, 'nextPageUrl')
+      ) {
+        const updatedNextPageUrl =
+          typeof payload.nextPageUrl === 'string' && payload.nextPageUrl.trim()
+            ? payload.nextPageUrl.trim()
+            : null;
+        options?.onCursorUpdate?.(updatedNextPageUrl);
+      }
+      throw new Error(
+        typeof payload?.error === 'string' && payload.error
+          ? payload.error
+          : 'Failed to fetch older posts',
+      );
+    }
+    const pagesFetched =
+      typeof payload?.pagesFetched === 'number' &&
+      Number.isFinite(payload.pagesFetched)
+        ? Math.max(0, Math.floor(payload.pagesFetched))
+        : 0;
+    const articlesFound =
+      typeof payload?.articlesFound === 'number' &&
+      Number.isFinite(payload.articlesFound)
+        ? Math.max(0, Math.floor(payload.articlesFound))
+        : 0;
+    const articlesNew =
+      typeof payload?.articlesNew === 'number' &&
+      Number.isFinite(payload.articlesNew)
+        ? Math.max(0, Math.floor(payload.articlesNew))
+        : 0;
+    const nextPageUrl =
+      typeof payload?.nextPageUrl === 'string' && payload.nextPageUrl.trim()
+        ? payload.nextPageUrl.trim()
+        : null;
+    const exhausted = Boolean(payload?.exhausted || !nextPageUrl);
+    const autoMarkReadDays =
+      typeof payload?.autoMarkReadDays === 'number' &&
+      Number.isFinite(payload.autoMarkReadDays) &&
+      payload.autoMarkReadDays > 0
+        ? Math.floor(payload.autoMarkReadDays)
+        : 0;
+
+    if (articlesNew > 0) {
+      const baseMessage = `Added ${articlesNew} older ${articlesNew === 1 ? 'post' : 'posts'}`;
+      if (autoMarkReadDays > 0) {
+        addToast(
+          `${baseMessage}. Note: auto-mark-read after ${autoMarkReadDays} ${autoMarkReadDays === 1 ? 'day' : 'days'} is active on this feed.`,
+          'success',
+        );
+      } else {
+        addToast(baseMessage, 'success');
+      }
+    } else {
+      addToast('No older posts available', 'info');
+    }
+
+    return {
+      pagesFetched,
+      articlesFound,
+      articlesNew,
+      nextPageUrl,
+      exhausted,
+      autoMarkReadDays,
+    };
+  } catch (error) {
+    addToast(
+      error instanceof Error && error.message
+        ? error.message
+        : 'Failed to fetch older posts',
+      'error',
+    );
+    return false;
+  }
+}
