@@ -626,6 +626,7 @@ export function reconcileResumedFeeds(
 
     const effectiveJevScore = staleScoredIds.has(row.id) ? null : row.jev_score;
     const shouldQueueRefresh =
+      rankingProviderSnapshot.provider !== 'local' &&
       !isHidden &&
       (staleScoredIds.has(row.id) ||
         (isUnreadOrSaved &&

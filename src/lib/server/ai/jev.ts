@@ -155,7 +155,9 @@ function compactText(value: unknown, limit: number): string {
     .trim();
 }
 
-function readApiKey(provider: RankingProvider): string {
+type ExternalRankingProvider = Exclude<RankingProvider, 'local'>;
+
+function readApiKey(provider: ExternalRankingProvider): string {
   const direct =
     provider === 'jev'
       ? readPrivateEnv('TYPESAFE_API_KEY')?.trim() ||
@@ -197,10 +199,11 @@ export function isSubqConfigured(): boolean {
   return Boolean(readApiKey('subq'));
 }
 
+/** Whether external ranking jobs can run. Local never needs a provider key. */
 export function isRankingProviderConfigured(
   provider = getRankingProviderSnapshot().provider,
 ): boolean {
-  return Boolean(readApiKey(provider));
+  return provider !== 'local' && Boolean(readApiKey(provider));
 }
 
 type SourceCounts = { source: string; positive: number; negative: number };
@@ -539,8 +542,17 @@ type RankingScoreResult = {
   feedbackTimestamp?: number;
 };
 
+// Cancel outstanding requests in this process as soon as Local is saved.
+// The persisted revision also protects against late replies from other workers.
+let rankingRequests = new AbortController();
+
+export function cancelRankingRequests(): void {
+  rankingRequests.abort();
+  rankingRequests = new AbortController();
+}
+
 async function requestRankingScore(
-  provider: RankingProvider,
+  provider: ExternalRankingProvider,
   state: Record<string, unknown>,
   apiKey: string,
 ): Promise<RankingScoreResult> {
@@ -561,7 +573,10 @@ async function requestRankingScore(
         model,
         questions: { would_open: JEV_DECISION_QUESTIONS.would_open },
       }),
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.any([
+        rankingRequests.signal,
+        AbortSignal.timeout(20_000),
+      ]),
     },
     { maxRedirects: 0, maxBytes: MAX_JSON_RESPONSE_BYTES },
   );
@@ -655,7 +670,9 @@ async function scoreArticleWithJevInternal(
   if (observer) observer.entered = true;
 
   const providerSnapshot = getRankingProviderSnapshot();
-  const apiKey = readApiKey(providerSnapshot.provider);
+  const { provider } = providerSnapshot;
+  if (provider === 'local') return null;
+  const apiKey = readApiKey(provider);
   if (!apiKey) return null;
 
   const article = getArticle(articleId);
@@ -671,15 +688,15 @@ async function scoreArticleWithJevInternal(
   const providerChanged = () => {
     const current = getRankingProviderSnapshot();
     return (
-      current.provider !== providerSnapshot.provider ||
+      current.provider !== provider ||
       current.revision !== providerSnapshot.revision ||
-      readApiKey(current.provider) !== apiKey
+      readApiKey(provider) !== apiKey
     );
   };
 
   try {
     const outcome = await requestRankingScore(
-      providerSnapshot.provider,
+      provider,
       buildState(article),
       apiKey,
     );
@@ -757,7 +774,7 @@ async function scoreArticleWithJevInternal(
       .immediate();
     if (suppressError) return null;
     throw new Error(
-      `${providerSnapshot.provider === 'jev' ? 'Jev' : 'SubQ'} scoring failed for ${articleId}: ${message}`,
+      `${provider === 'jev' ? 'Jev' : 'SubQ'} scoring failed for ${articleId}: ${message}`,
       { cause: error },
     );
   }

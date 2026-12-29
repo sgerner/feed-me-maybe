@@ -22,7 +22,10 @@ import {
   getRankingProviderSnapshot,
   isRankingProvider,
 } from '#lib/server/ranking-provider.ts';
-import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
+import {
+  cancelRankingRequests,
+  isRankingProviderConfigured,
+} from '#lib/server/ai/jev.ts';
 import { clearProviderScoresAndRefreshCombinedScores } from '#lib/server/scoring.ts';
 import {
   applyPreferenceModelToArticles,
@@ -797,6 +800,12 @@ function updateRankingProvider(value: string): {
       // old provider scores are never reused under the new selection.
       clearProviderScoresAndRefreshCombinedScores();
       db.prepare('DELETE FROM ranking_refresh_queue').run();
+      if (value === 'local') {
+        // Retire active leases too. A late response cannot requeue work or
+        // restore a score after the revision changed.
+        db.prepare("DELETE FROM jobs WHERE type = 'jev_process'").run();
+        return true;
+      }
       db.prepare(
         "DELETE FROM jobs WHERE type = 'jev_process' AND status != 'processing'",
       ).run();
@@ -813,7 +822,8 @@ function updateRankingProvider(value: string): {
     .immediate();
 
   if (changed) {
-    wakePoller();
+    if (value === 'local') cancelRankingRequests();
+    else wakePoller();
   }
 
   return {
@@ -821,9 +831,11 @@ function updateRankingProvider(value: string): {
     provider: value,
     configured: isRankingProviderConfigured(value),
     changed,
-    message: changed
-      ? 'Ranking provider updated; article scores are being recalculated'
-      : 'Ranking provider is already selected',
+    message: !changed
+      ? 'Ranking provider is already selected'
+      : value === 'local'
+        ? 'Local ranking is active. External ranking scores have been cleared.'
+        : 'Ranking provider updated. Article scores are being recalculated.',
   };
 }
 

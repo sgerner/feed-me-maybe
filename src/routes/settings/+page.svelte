@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import type { RankingProvider } from '#lib/server/ranking-provider.ts';
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
   import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
@@ -63,8 +64,15 @@
   } from '#lib/utils/reader-tts.ts';
 
   let { data, form } = $props();
-  let rankingProvider = $state<'jev' | 'subq'>('jev');
-  let savedRankingProvider = $state<'jev' | 'subq'>('jev');
+  const providerNames: Record<RankingProvider, string> = {
+    local: 'Local',
+    jev: 'Jev',
+    subq: 'SubQ Snap',
+  };
+  let savedRankingProvider = $derived<RankingProvider>(
+    data.rankingProvider ?? 'jev',
+  );
+  let rankingProvider = $derived<RankingProvider>(savedRankingProvider);
   let rankingProviderAvailability = $derived(
     data.rankingProviderConfigured ?? { jev: false, subq: false },
   );
@@ -123,12 +131,6 @@
       globalAutoSaveRules !== savedGlobalAutoSaveRules ||
       globalAutoTagRules !== savedGlobalAutoTagRules,
   );
-
-  $effect(() => {
-    const currentProvider = data.rankingProvider ?? 'jev';
-    rankingProvider = currentProvider;
-    savedRankingProvider = currentProvider;
-  });
 
   $effect(() => {
     const nextBlock = data.globalBlockRules ?? '';
@@ -356,7 +358,7 @@
         success?: boolean;
         message?: string;
         error?: string;
-        provider?: 'jev' | 'subq';
+        provider?: RankingProvider;
         configured?: boolean;
       } | null;
       if (response.status === 401) {
@@ -374,9 +376,10 @@
       }
       savedRankingProvider = result.provider || targetProvider;
       rankingProvider = savedRankingProvider;
-      rankingProviderMessage = result.configured
-        ? result.message || 'Ranking provider saved.'
-        : 'Provider saved, but its server-side API key is missing. Scores remain queued until a key is configured.';
+      rankingProviderMessage =
+        savedRankingProvider === 'local' || result.configured
+          ? result.message || 'Ranking provider saved.'
+          : 'Provider saved. Ranking stays local until its API key is configured.';
     } catch {
       rankingProviderMessage = 'Could not save ranking provider.';
     } finally {
@@ -741,9 +744,10 @@
         Article ranking provider
       </h2>
       <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
-        Choose which model produces personalized article scores. Changing the
-        provider clears old model scores and queues articles for rescoring. The
-        app combines provider scores with local heuristic scores.
+        Local ranking uses your feedback, reading history and available article
+        metadata on this server. Jev and SubQ add external scores.
+        <a class="underline" href="/settings/ai">AI summaries and metadata</a>
+        have a separate setting.
       </p>
     </div>
     <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
@@ -755,7 +759,13 @@
           class="select glass-input text-sm"
           bind:value={rankingProvider}
           aria-describedby="ranking-provider-status"
+          disabled={savingRankingProvider}
+          onchange={() => {
+            confirmingProviderChange = false;
+            rankingProviderMessage = '';
+          }}
         >
+          <option value="local">Local · no external ranking requests</option>
           <option value="jev">
             Jev · {rankingProviderAvailability.jev
               ? 'configured'
@@ -805,14 +815,23 @@
           onEscape: () => void cancelRankingProviderSwitch(),
         }}
       >
-        <span>
-          Switch to {rankingProvider === 'subq' ? 'SubQ Snap' : 'Jev'}? Existing
-          provider scores will be cleared and queued for recalculation.
+        <span id="ranking-switch-effects">
+          Switch to {providerNames[rankingProvider]}? This clears existing
+          provider scores.
+          {#if rankingProvider === 'local'}
+            New requests to Jev and SubQ will stop. AI processing stays
+            unchanged.
+          {:else}
+            Once configured, {providerNames[rankingProvider]} will receive article
+            excerpts, source details and your reading preferences to rescore articles,
+            even when AI processing is paused.
+          {/if}
         </span>
         <div class="flex items-center gap-2">
           <button
             type="button"
             id="confirm-ranking-provider-switch"
+            aria-describedby="ranking-switch-effects"
             class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
             aria-disabled={savingRankingProvider}
             aria-busy={savingRankingProvider}
@@ -846,15 +865,16 @@
       class="mt-3 text-xs leading-5 text-[var(--fmm-ink-muted)]"
       aria-live="polite"
     >
+      Saved provider is {providerNames[savedRankingProvider]}.
       {#if rankingProviderMessage}
         {rankingProviderMessage}
+      {:else if rankingProvider === 'local'}
+        Local ranking makes no requests to Jev or SubQ.
       {:else if !rankingProviderAvailability[rankingProvider]}
-        The selected provider has no server-side API key configured. Scores will
-        remain queued until its key is available.
+        The selected provider needs a server-side API key for external scoring.
       {:else}
-        Ready to score articles with {rankingProvider === 'subq'
-          ? 'SubQ Snap'
-          : 'Jev'}.
+        {providerNames[rankingProvider]} can score articles even when AI processing
+        is paused.
       {/if}
     </p>
   </section>
@@ -1982,12 +2002,12 @@
         </h3>
         <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
           The app stores its data in SQLite on this server. RSS/Atom sources are
-          contacted to fetch feeds. If configured, Jev or SubQ receives article
-          details and reader preference signals to produce personalized scores;
-          your AI model provider receives article text for enrichment. Webhook
-          destinations receive the event payloads you select. The model catalog
-          and provider logos load from models.dev. Review these services and
-          destinations before configuring them.
+          contacted to fetch feeds. If selected and configured, Jev or SubQ
+          receives article details and reader preferences for ranking.
+          Separately, your AI provider receives article text for enrichment when
+          enabled. Webhook destinations receive the event payloads you select.
+          The model catalog and provider logos load from models.dev. Review
+          these services and destinations before configuring them.
         </p>
       </section>
 
