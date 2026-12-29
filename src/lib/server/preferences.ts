@@ -2287,7 +2287,7 @@ export function reconcileFeedArticlesPreferences(
   const rows = db
     .prepare(
       `
-        SELECT a.id,
+        SELECT a.id, a.url, a.external_url,
                COALESCE(a.read, 0) AS read,
                COALESCE(a.saved, 0) AS saved,
                COALESCE(a.hidden, 0) AS hidden,
@@ -2438,7 +2438,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
 
   const db = options?.db ?? getDb();
   const candidateColumns = `
-    a.id,
+    a.id, a.url, a.external_url,
     COALESCE(a.read, 0) AS read,
     COALESCE(a.saved, 0) AS saved,
     0 AS hidden,
@@ -3243,7 +3243,7 @@ export function calculateHeuristicScoresForArticles(
     if (resolvedByKey.size > 0 || interests) {
       const rows = db
         .prepare(
-          `SELECT a.id, a.read, a.saved, a.thumbs_up, a.thumbs_down,
+          `SELECT a.id, a.url, a.external_url, a.read, a.saved, a.thumbs_up, a.thumbs_down,
                   a.title, a.summary, substr(a.content, 1, 8000) AS content,
                   substr(a.author, 1, 512) AS author, a.categories,
                   COALESCE(am.topics, '[]') AS ai_topics,
@@ -3256,6 +3256,8 @@ export function calculateHeuristicScoresForArticles(
         )
         .all(...ids) as Array<
         ArticleContext & {
+          url: string;
+          external_url: string | null;
           read: number;
           saved: number;
           thumbs_up: number;
@@ -3377,6 +3379,8 @@ export function updateHeuristicScore(
 }
 
 type BatchScoringRow = ArticleContext & {
+  url: string;
+  external_url: string | null;
   read: number;
   saved: number;
   hidden: number;
@@ -3751,7 +3755,7 @@ function loadBatchScoringRows(
     const chunkRows = db
       .prepare(
         `
-        SELECT a.id, a.read, a.saved, COALESCE(a.hidden, 0) AS hidden,
+        SELECT a.id, a.url, a.external_url, a.read, a.saved, COALESCE(a.hidden, 0) AS hidden,
                COALESCE(a.rejected, 0) AS rejected, a.thumbs_up,
                COALESCE(a.boosted, 0) AS boosted, a.thumbs_down,
                a.cleared_at,
