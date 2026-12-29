@@ -34,9 +34,10 @@ Remove the temporary clone after the comparison.
   Treat the outlet as the feed. Clamp future publication dates to the decision time and hash
   article IDs to break ties independently of input order. The model never sees the study's
   display position, prediction, promotion status, demographic data or survey answers.
-- Compare newest-first and the application's local heuristic, freshness and per-feed diversity
-  SQL on identical candidates. Include days with at least five new candidates and an open on
-  an earlier day. This tests personalization given a candidate list. It omits retrieval,
+- Compare newest-first, the previous local ranker (`baseline`) and the full local ranker
+  (`ranked`). Both use the same SQL for freshness and per-feed diversity on identical
+  candidates. The baseline disables only the recent reading interest adjustment.
+  Include days with at least five new candidates and an open on an earlier day. This tests personalization given a candidate list. It omits retrieval,
   auto-hiding, canonical URL grouping and remote scores.
 - After ranking, replay the first open per story from `interactions.json`, in time order, using
   the application's preference updates. End the observation window at the next list or 24 hours,
@@ -51,6 +52,22 @@ Remove the temporary clone after the comparison.
   The unpromoted slices remove experimentally promoted articles from each returned list
   before measuring the remaining order.
 
+### Comparing readers
+
+The difference column subtracts each reader's baseline from that reader's full-model
+mean. The 95% interval is the percentile range of 2,000 deterministic bootstrap samples
+of readers, resampling their days together. Report the distinct outlet count alongside
+ranking quality to identify tradeoffs.
+
+A second diagnostic checks whether the model distinguishes two readers faced with the
+same choice. Match article pairs on day, both IDs and both original positions, using
+the position field described in the [IDEA codebook](https://github.com/Informfully/Datasets/blob/9a71a3e439daf3e0efc933b1927907235afa0575/IDEA/Codebook.pdf).
+Omit articles with ambiguous display positions from this diagnostic. Include only
+cases with one positive. Require opposite choices across readers.
+Average accuracy equally over those two directions, weighted by the smaller direction
+count (`matched`). An order identical for all readers gets 50%. Pairs share readers
+and articles, so that count is not an independent sample size.
+
 The original display order influenced what people opened. Removing promoted stories is a
 sensitivity check and cannot correct for position bias or unobserved exposure. This is a
 short UK news study. Treat improvements as offline evidence and check other signals, languages,
@@ -59,3 +76,30 @@ sparse histories, latency and undo behavior separately.
 See [Heitz et al., IDEA](https://ceur-ws.org/Vol-3898/paper1.pdf) for the dataset and
 [Mattis et al., Nudges for News Recommenders](https://doi.org/10.1093/joc/jqaf019)
 for the field experiment.
+
+## Recent reading interests
+
+For ranking, compare terms in a reader's deliberate choices with their prevalence
+in the reader's own subscription catalog. The profile is local to the scoring
+operation. It adds at most six points to the heuristic before the existing blend
+and diversity penalty. It cannot trigger hiding or create provider-bound
+preference entries.
+
+- Use up to 320 recent manual events over 90 days. Require at least three distinct
+  positive stories. Collapse repeat interactions, prefer explicit positive feedback,
+  and let active dismissals cancel support. Skip automatic events, bulk read markers,
+  undone or reset evidence, and events affected by a forgotten preference.
+  Deleting a preference excludes earlier choices on matching stories from this
+  profile, including delta-free opens. An opaque exclusion ID supports restore.
+  Permanent deletion keeps the exclusion. New choices can teach the term again.
+- Use a 45-day half-life. A reading checkpoint past three quarters adds modest
+  support only if it follows a qualifying open. Missing progress has no penalty.
+- Estimate term prevalence from a bounded sample of recent articles available
+  by the most recent positive choice, including the acted-on articles. Count
+  a term once per story. A title match has more weight than a lead match.
+- Subtract the support expected from the reader's overall selection rate. Shrink
+  rare matches and ignore ubiquitous terms. Only above-expected support can boost
+  a candidate. A story cannot boost itself.
+
+The study replay tests the open-only path. Explicit feedback, progress, reset,
+withdrawal, and score parity are covered by local database tests.

@@ -1,0 +1,447 @@
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import {
+  createTestDb,
+  insertTestArticle,
+  insertTestFeed,
+  type TestDbHandle,
+} from './db/test-db';
+import {
+  buildReadingInterests,
+  readingInterestAdjustment,
+  withReadingInterestSnapshot,
+} from './reading-interests';
+import { applyArticleState, undoArticleState } from './article-state';
+import {
+  applyPreferenceModelToArticles,
+  calculateHeuristicScore,
+  calculateHeuristicScoresForArticles,
+  getPreferenceStateForArticle,
+  updateHeuristicScores,
+} from './preferences';
+import { refreshRankingAfterGlobalProfileMutation } from './ranking-freshness';
+import { applySettingsMutation } from './settings';
+
+vi.mock('#lib/server/poller.ts', () => ({ wakePoller: vi.fn() }));
+
+const now = Date.UTC(2026, 10, 21, 12);
+const day = 86400000;
+let library: TestDbHandle;
+let feedId: string;
+let seq = 0;
+
+function article(
+  id: string,
+  title: string,
+  summary = '',
+  categories: string[] = [],
+) {
+  return insertTestArticle(library.db, {
+    id,
+    feedId,
+    title,
+    summary,
+    categories: JSON.stringify(categories),
+    now: now - 2 * day,
+  });
+}
+
+function log(
+  id: string,
+  type = 'open',
+  meta: Record<string, unknown> = {},
+  at = now - 1000,
+) {
+  library.db
+    .prepare(
+      `INSERT INTO user_interactions (id,article_id,interaction_type,timestamp,metadata)
+      VALUES (?,?,?,?,?)`,
+    )
+    .run(
+      String(++seq),
+      id,
+      type,
+      at,
+      JSON.stringify({ preference_deltas: [], ...meta }),
+    );
+}
+
+function score(
+  title: string,
+  summary = '',
+  categories: string[] = [],
+  time = now,
+) {
+  const profile = buildReadingInterests(library.db, time);
+  return readingInterestAdjustment(
+    { id: 'candidate', title, summary, categories: JSON.stringify(categories) },
+    profile,
+  );
+}
+
+beforeAll(() => {
+  library = createTestDb('reading-interests-');
+  vi.useFakeTimers({ toFake: ['Date'] });
+});
+afterAll(() => {
+  vi.useRealTimers();
+  library.cleanup();
+});
+beforeEach(() => {
+  vi.setSystemTime(now);
+  library.reset();
+  feedId = insertTestFeed(library.db, { now: now - 3 * day });
+  for (let i = 0; i < 12; i++)
+    article('background' + i, 'Daily bulletin on transport');
+  article('a', 'Daily telescope mirror', 'galaxy optics', ['Science']);
+  article('b', 'Daily telescope repair', 'galaxy lens', ['Science']);
+  article('c', 'Daily telescope upgrade', 'galaxy camera', ['Science']);
+});
+
+describe('reader-specific interest relative to subscription volume', () => {
+  it('rewards selective recurring terms across title, lead and topics without treating a missed story as a dislike', () => {
+    for (const id of ['a', 'b', 'c']) log(id);
+    expect(score('Daily bulletin')).toBe(0);
+    expect(score('Never encountered')).toBe(0);
+    expect(score('Telescope')).toBeGreaterThan(score('', 'Telescope'));
+    expect(score('', 'Telescope')).toBeGreaterThan(0);
+    expect(score('Galaxy')).toBeGreaterThan(0);
+    expect(score('', '', ['science'])).toBeGreaterThan(0);
+    expect(score('telescope telescope', 'telescope')).toEqual(
+      score('telescope'),
+    );
+    expect(score('telescope', '', [], now + 45 * day)).toBeLessThan(
+      score('telescope'),
+    );
+    expect(score('telescope', '', [], now + 91 * day)).toBe(0);
+    expect(
+      readingInterestAdjustment(
+        { id: 'a', title: 'Telescope', summary: '', categories: '' },
+        buildReadingInterests(library.db, now),
+      ),
+    ).toBe(0);
+  });
+
+  it('requires multiple independent choices and ignores bulk reads, rule actions, withdrawn, reset, malformed and future events', () => {
+    log('a');
+    log('a', 'save');
+    log('a', 'boost');
+    log('b', 'read');
+    log('b', 'save', { auto: true });
+    log('b', 'open', { undone_at: now });
+    log('c', 'open', { training_reset_at: now });
+    log('c', 'thumbs_up', { preference_deltas: [{ reversed: true }] });
+    log('c', 'open', {}, now + 1);
+    library.db
+      .prepare(
+        "INSERT INTO user_interactions (id,article_id,interaction_type,timestamp,metadata) VALUES ('bad','c','open',?,'{')",
+      )
+      .run(now);
+    expect(buildReadingInterests(library.db, now)).toBeNull();
+    log('b');
+    log('c');
+    expect(score('Telescope')).toBeGreaterThan(0);
+    log('a', 'hide', { auto: true, reason: 'hide_on_open' }, now);
+    expect(score('Telescope')).toBeGreaterThan(0);
+    log('a', 'thumbs_down', {}, now);
+    expect(score('Telescope')).toBe(0);
+  });
+
+  it('keeps checkpoints and late backfills from displacing historical evidence', () => {
+    for (const id of ['a', 'b', 'c']) log(id);
+    const original = score('Telescope');
+    expect(original).toBeGreaterThan(0);
+    const db = library.db;
+    db.transaction(() => {
+      for (let i = 0; i < 320; i++) log('a', 'reading_checkpoint', {}, now);
+      for (let i = 0; i < 225; i++) article('backfill' + i, 'Daily telescope');
+      db.prepare(
+        "UPDATE articles SET fetched_at=?, published_at=? WHERE id LIKE 'backfill%'",
+      ).run(now, now - 2000);
+    })();
+    expect(score('Telescope')).toBe(original);
+  });
+
+  it('respects deleted interests already archived before this scorer was installed', () => {
+    for (const id of ['a', 'b', 'c']) log(id);
+    expect(score('Telescope')).toBeGreaterThan(0);
+    library.db
+      .prepare(
+        `INSERT INTO user_preference_memory_archive
+      (original_id,label,type,polarity,strength,evidence_count,last_reinforced,created_at,archive_reason,archived_at)
+      VALUES ('legacy','phrase:telescope','phrase','positive',0.75,3,?,?,'user_deleted',?)`,
+      )
+      .run(now - 2000, now - 2000, now);
+    expect(score('Telescope')).toBe(0);
+    expect(score('galaxy')).toBeGreaterThan(0);
+  });
+
+  it('bounds history and background sampling to indexed queries and drops snapshots after rollback', () => {
+    const db = library.db;
+    for (const id of ['a', 'b', 'c']) log(id);
+    const prepare = db.prepare.bind(db);
+    const queries: string[] = [];
+    const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      queries.push(sql);
+      return prepare(sql);
+    }) as typeof db.prepare);
+    try {
+      expect(() =>
+        withReadingInterestSnapshot(db, () => {
+          const first = buildReadingInterests(db, now);
+          expect(first).not.toBeNull();
+          expect(buildReadingInterests(db, now)).toBe(first);
+          throw new Error('cancel import');
+        }),
+      ).toThrow('cancel import');
+    } finally {
+      spy.mockRestore();
+    }
+    const plans = queries.map((sql) =>
+      (
+        db
+          .prepare('EXPLAIN QUERY PLAN ' + sql)
+          .all(...Array(sql.split('?').length - 1).fill(0)) as Array<{
+          detail: string;
+        }>
+      )
+        .map((row) => row.detail)
+        .join(' '),
+    );
+    expect(
+      plans.filter((p) => p.includes('idx_user_interactions_manual_watermark')),
+    ).toHaveLength(1);
+    expect(
+      plans.filter((p) => p.includes('idx_articles_effective_publication')),
+    ).toHaveLength(1);
+    db.prepare('DELETE FROM user_interactions').run();
+    expect(buildReadingInterests(db, now)).toBeNull();
+  });
+
+  it('only counts progress following a qualifying open and uses a bounded boost', () => {
+    for (const id of ['a', 'b', 'c']) log(id);
+    const initial = score('telescope');
+    const progress = library.db.prepare(
+      "UPDATE articles SET reading_progress_ratio = .9, reading_checkpoint_updated_at = ? WHERE id='a'",
+    );
+    progress.run(now - 2000);
+    expect(score('telescope')).toBe(initial);
+    progress.run(now + 1000);
+    expect(score('telescope')).toBe(initial);
+    progress.run(now);
+    expect(score('telescope')).toBeGreaterThan(initial);
+    const many = new Map(
+      Array.from({ length: 20 }, (_, i) => ['term' + i, 3] as const),
+    );
+    expect(
+      readingInterestAdjustment(
+        {
+          id: 'candidate',
+          title: [...many.keys()].join(' '),
+          summary: '',
+          categories: '',
+        },
+        { terms: many, evidence: new Set(), confidence: 1 },
+      ),
+    ).toBe(6);
+  });
+
+  it('does not fall back to an earlier open when its later save is forgotten', () => {
+    for (const id of ['a', 'b', 'c']) log(id);
+    log(
+      'c',
+      'save',
+      { archived_preference_deltas: [{ label: 'phrase:telescope' }] },
+      now - 500,
+    );
+    expect(score('Telescope')).toBe(0);
+    log('c', 'thumbs_up', {}, now);
+    expect(score('Telescope')).toBeGreaterThan(0);
+  });
+
+  it('keeps weak title interests out of auto-hide, stored preference memory and ignored crawl bodies', () => {
+    for (const id of ['a', 'b', 'c']) log(id);
+    const related = article('related', 'Night sky', 'Telescope');
+    const other = article('other', 'Transport');
+    expect(getPreferenceStateForArticle(related).adjustment).toBe(0);
+    const single = calculateHeuristicScore(related);
+    expect(single).toBeGreaterThan(50);
+    expect(calculateHeuristicScore(related, { ignoreBodyContent: true })).toBe(
+      50,
+    );
+    const scores = calculateHeuristicScoresForArticles([related, other]);
+    expect(scores.get(related)).toBe(single);
+    expect(scores.get(other)).toBe(50);
+    const persisted = () =>
+      library.db
+        .prepare("SELECT heuristic_score FROM articles WHERE id='related'")
+        .pluck()
+        .get();
+    applyPreferenceModelToArticles([related, other], {
+      ignoreBodyContentIds: new Set([related]),
+    });
+    expect(persisted()).toBe(50);
+    updateHeuristicScores([related, other]);
+    expect(persisted()).toBe(single);
+    library.db.prepare('UPDATE articles SET heuristic_score=49').run();
+    refreshRankingAfterGlobalProfileMutation();
+    expect(persisted()).toBe(single);
+    expect(
+      library.db.prepare('SELECT 1 FROM user_preference_memory').get(),
+    ).toBeUndefined();
+    expect(
+      library.db.prepare('SELECT 1 FROM articles WHERE hidden=1').get(),
+    ).toBeUndefined();
+  });
+
+  it.each(['save first', 'open first'])(
+    'never resurrects a forgotten title from other opens, including %s',
+    (order) => {
+      const db = library.db;
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES ('hide_on_open','false',?)",
+      ).run(now);
+      const candidate = article('candidate', 'Telescope');
+      const act = (id: string, action: 'save' | 'open') => {
+        vi.setSystemTime(Date.now() + 10);
+        applyArticleState({
+          articleIds: [id],
+          action,
+          visibleArticleIds: [candidate],
+        });
+      };
+      for (const id of ['a', 'b', 'c', article('d', 'Telescope design')])
+        act(id, 'open');
+      for (const id of ['background1', 'background2', 'background3'])
+        act(id, 'open');
+      article('chosen', 'Telescope alignment');
+      if (order === 'save first') act('chosen', 'save');
+      act('chosen', 'open');
+      if (order === 'open first') act('chosen', 'save');
+      const saved = db
+        .prepare(
+          "SELECT id FROM user_preference_memory WHERE label='phrase:telescope'",
+        )
+        .pluck()
+        .get();
+      expect(saved).toBeTruthy();
+      const target = () => score('Telescope', '', [], Date.now());
+      expect(target()).toBeGreaterThan(0);
+      expect(
+        applySettingsMutation('delete_pref_' + saved, 'true').success,
+      ).toBe(true);
+      expect(target()).toBe(0);
+      expect(
+        applySettingsMutation('restore_pref_' + saved, 'true').success,
+      ).toBe(true);
+      expect(target()).toBeGreaterThan(0);
+      const next = db
+        .prepare(
+          "SELECT id FROM user_preference_memory WHERE label='phrase:telescope'",
+        )
+        .pluck()
+        .get();
+      expect(applySettingsMutation('delete_pref_' + next, 'true').success).toBe(
+        true,
+      );
+      expect(
+        applySettingsMutation('delete_archived_pref_' + next, 'true').success,
+      ).toBe(true);
+      expect(target()).toBe(0);
+      // Fresh activity must again stand out against catalog frequency.
+      act(article('later', 'Telescope geometry'), 'open');
+      act(article('another', 'Telescope maintenance'), 'open');
+      act(article('next', 'Telescope prototypes'), 'open');
+      expect(target()).toBeGreaterThan(0);
+    },
+  );
+
+  it('restores title-only opens with the rest of archived training', () => {
+    for (let i = 0; i < 3; i++) {
+      const id = article('unlabelled' + i, 'Orbital systems');
+      applyArticleState({ articleIds: [id], action: 'open' });
+    }
+    applyArticleState({ articleIds: ['a'], action: 'save' });
+    expect(score('Orbital')).toBeGreaterThan(0);
+    expect(applySettingsMutation('reset_training', 'true').success).toBe(true);
+    expect(score('Orbital')).toBe(0);
+    expect(
+      applySettingsMutation('restore_archived_training', 'true').success,
+    ).toBe(true);
+    expect(score('Orbital')).toBeGreaterThan(0);
+    vi.setSystemTime(now + 10);
+    applyArticleState({ articleIds: ['unlabelled0'], action: 'save' });
+    const id = library.db
+      .prepare(
+        "SELECT id FROM user_preference_memory WHERE label='phrase:orbital'",
+      )
+      .pluck()
+      .get();
+    expect(id).toBeTruthy();
+    expect(applySettingsMutation('delete_pref_' + id, 'true').success).toBe(
+      true,
+    );
+    expect(
+      applySettingsMutation('delete_archived_pref_' + id, 'true').success,
+    ).toBe(true);
+    expect(score('Orbital', '', [], Date.now())).toBe(0);
+  });
+
+  it('honors undo, preference deletion and a full training reset through the real state APIs', () => {
+    const db = library.db;
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key,value,updated_at) VALUES ('hide_on_open','false',?)",
+    ).run(now);
+    const candidate = article('candidate', 'Telescope');
+    const current = () =>
+      db
+        .prepare('SELECT heuristic_score FROM articles WHERE id=?')
+        .pluck()
+        .get(candidate);
+    const change = (id: string, action: 'open' | 'save' | 'thumbs_up') => {
+      vi.setSystemTime(Date.now() + 10);
+      return applyArticleState({
+        articleIds: [id],
+        action,
+        visibleArticleIds: [candidate],
+      });
+    };
+    change('a', 'open');
+    change('b', 'open');
+    const saved = change('c', 'save');
+    expect(current()).toBeGreaterThan(50);
+    undoArticleState({
+      operationId: saved.operationId,
+      visibleArticleIds: [candidate],
+    });
+    expect(current()).toBe(50);
+    change('c', 'open');
+    expect(current()).toBeGreaterThan(50);
+    change('c', 'save');
+    const pref = db
+      .prepare(
+        "SELECT id FROM user_preference_memory WHERE label='phrase:telescope'",
+      )
+      .pluck()
+      .get();
+    expect(pref).toBeTruthy();
+    expect(applySettingsMutation('delete_pref_' + pref, 'true').success).toBe(
+      true,
+    );
+    expect(current()).toBe(50);
+    change('c', 'thumbs_up');
+    change('b', 'thumbs_up');
+    change('a', 'thumbs_up');
+    expect(current()).toBeGreaterThan(50);
+    expect(applySettingsMutation('reset_training', 'true').success).toBe(true);
+    expect(current()).toBe(50);
+    expect(buildReadingInterests(db, Date.now())).toBeNull();
+  });
+});

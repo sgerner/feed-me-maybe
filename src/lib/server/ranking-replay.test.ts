@@ -35,6 +35,7 @@ type Recommendation = {
   informfully_id: string;
   articleId: string;
   createdAt: string;
+  prediction?: number;
   flag: string;
 };
 
@@ -51,6 +52,7 @@ type Slate = {
   time: number;
   candidates: Article[];
   unpromoted: Set<string>;
+  positions?: Map<string, number>;
   opened: Map<string, number>;
   engaged: Set<string>;
 };
@@ -90,12 +92,26 @@ function makeSlates(
       const promoted = new Set(
         rows.filter((r) => r.flag !== 'none').map((r) => r.articleId),
       );
+      // A repeated article can have different positions. Its original
+      // exposure is ambiguous, so omit it only from the matched diagnostic.
+      const positions = new Map<string, number>();
+      for (const [id, appearances] of Object.entries(
+        groupBy(rows, (r) => r.articleId),
+      )) {
+        const position = appearances[0].prediction;
+        if (
+          position !== undefined &&
+          appearances.every((r) => r.prediction === position)
+        )
+          positions.set(id, position);
+      }
       return {
         time: Math.max(...rows.map((r) => timestamp(r.createdAt))),
         candidates,
         unpromoted: new Set(
           candidates.map((a) => a.articleId).filter((id) => !promoted.has(id)),
         ),
+        positions,
         opened: new Map<string, number>(),
         engaged: new Set<string>(),
       };
@@ -149,7 +165,7 @@ function* readIdea(
   }
 }
 
-type Ordering = { newest: string[]; ranked: string[] };
+type Ordering = { newest: string[]; baseline: string[]; ranked: string[] };
 type Observations = Map<string, number[]>;
 
 function mean(values: number[]): number {
@@ -193,6 +209,73 @@ function measure(slate: Slate, orders: Ordering, scores: Observations) {
   }
 }
 
+type PairGroup = {
+  trials: number[];
+  baseline: number[];
+  ranked: number[];
+};
+
+// Match the same two articles in the same displayed positions on the same
+// day. Keep both directions so an order identical for everyone scores 50%.
+function addMatchedPairs(
+  groups: Map<string, PairGroup>,
+  slate: Slate,
+  orders: Ordering,
+  labels: Set<string>,
+) {
+  const positions = slate.positions;
+  if (!positions || !labels.size) return;
+  const { baseline, ranked } = orders;
+  const prior = new Map(baseline.map((id, i) => [id, i]));
+  for (const [i, a] of ranked.entries()) {
+    if (!positions.has(a)) continue;
+    for (let j = i + 1; j < ranked.length; j++) {
+      const b = ranked[j];
+      if (!positions.has(b) || labels.has(a) === labels.has(b)) continue;
+      const [first, second] = a < b ? [a, b] : [b, a];
+      const key = JSON.stringify([
+        Math.floor(slate.time / DAY),
+        first,
+        second,
+        positions.get(first),
+        positions.get(second),
+      ]);
+      const group = groups.get(key) ?? {
+        trials: [0, 0],
+        baseline: [0, 0],
+        ranked: [0, 0],
+      };
+      const direction = labels.has(first) ? 0 : 1;
+      group.trials[direction]++;
+      if (labels.has(a)) group.ranked[direction]++;
+      if (labels.has(a) === prior.get(a)! < prior.get(b)!)
+        group.baseline[direction]++;
+      groups.set(key, group);
+    }
+  }
+}
+
+function summarizePairs(groups: Map<string, PairGroup>) {
+  let matched = 0;
+  let baseline = 0;
+  let ranked = 0;
+  for (const group of groups.values()) {
+    const [left, right] = group.trials;
+    const n = Math.min(left, right);
+    if (!n) continue;
+    matched += n;
+    for (const dir of [0, 1]) {
+      baseline += (n * group.baseline[dir]) / group.trials[dir];
+      ranked += (n * group.ranked[dir]) / group.trials[dir];
+    }
+  }
+  return {
+    matched,
+    baseline: matched ? baseline / (2 * matched) : null,
+    ranked: matched ? ranked / (2 * matched) : null,
+  };
+}
+
 function rankedIds(
   db: Database.Database,
   ids: string[],
@@ -201,10 +284,14 @@ function rankedIds(
   const candidates = 'a.id IN (SELECT value FROM json_each(?))';
   const json = JSON.stringify(ids);
   const scores = calculateHeuristicScoresForArticles(ids, { db, now: time });
+  const baseline = calculateHeuristicScoresForArticles(ids, {
+    db,
+    now: time,
+    readingInterests: null,
+  });
   const update = db.prepare(
     'UPDATE articles SET heuristic_score = ? WHERE id = ?',
   );
-  for (const [id, score] of scores) update.run(score, id);
   const newest = db
     .prepare(
       `
@@ -214,19 +301,26 @@ function rankedIds(
     )
     .pluck()
     .all(json) as string[];
-  const ranked = db
+  const order = db
     .prepare(
       `
     WITH ${buildFeedDiversityCte(candidates, { referenceTimeMs: time })}
     SELECT id FROM ranked_article_ids ORDER BY ${diversifiedOrderByClause()}
   `,
     )
-    .pluck()
-    .all(json) as string[];
-  return { newest, ranked };
+    .pluck();
+  function rank(values: Map<string, number>) {
+    for (const [id, score] of values) update.run(score, id);
+    return order.all(json) as string[];
+  }
+  return { newest, baseline: rank(baseline), ranked: rank(scores) };
 }
 
-function replayReader(db: Database.Database, slates: Slate[]) {
+function replayReader(
+  db: Database.Database,
+  slates: Slate[],
+  pairs?: { opens: Map<string, PairGroup>; engaged: Map<string, PairGroup> },
+) {
   if (!db.memory) throw new Error('Replay requires an in-memory database');
   const feed =
     db.prepare(`INSERT OR IGNORE INTO feeds(id, url, title, created_at, updated_at)
@@ -278,14 +372,21 @@ function replayReader(db: Database.Database, slates: Slate[]) {
       if (trained && sourceIds.size >= 5) {
         const ids = rankedIds(db, [...sourceIds.keys()], now);
         const original = (id: string) => sourceIds.get(id)!;
-        measure(
-          slate,
-          {
-            newest: ids.newest.map(original),
-            ranked: ids.ranked.map(original),
-          },
-          metrics,
-        );
+        const orders = {
+          newest: ids.newest.map(original),
+          baseline: ids.baseline.map(original),
+          ranked: ids.ranked.map(original),
+        };
+        measure(slate, orders, metrics);
+        if (pairs) {
+          addMatchedPairs(
+            pairs.opens,
+            slate,
+            orders,
+            new Set(slate.opened.keys()),
+          );
+          addMatchedPairs(pairs.engaged, slate, orders, slate.engaged);
+        }
       }
       // Delay feedback until after ranking. Absence of an open is never a dislike.
       const byOriginal = new Map(
@@ -319,6 +420,27 @@ function replayReader(db: Database.Database, slates: Slate[]) {
   }
 }
 
+// The same readers and slates appear on both sides. Resample readers,
+// retaining all their days together instead of treating days as independent.
+function pairedInterval(differences: number[]) {
+  let seed = 0x1dea;
+  function randomIndex() {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    return Math.floor((seed / 2 ** 32) * differences.length);
+  }
+  const means = Array.from({ length: 2000 }, () => {
+    let sum = 0;
+    for (let i = 0; i < differences.length; i++)
+      sum += differences[randomIndex()];
+    return sum / differences.length;
+  }).sort((a, b) => a - b);
+  return {
+    difference: Number(mean(differences).toFixed(5)),
+    lower95: Number(means[49].toFixed(5)),
+    upper95: Number(means[1949].toFixed(5)),
+  };
+}
+
 function summarize(readers: Observations[]) {
   const keys = new Set(readers.flatMap((r) => [...r.keys()]));
   return [...keys].sort().map((metric) => {
@@ -329,11 +451,21 @@ function summarize(readers: Observations[]) {
       (n, r) => n + (r.get(metric)?.length ?? 0),
       0,
     );
+    const deltas = metric.startsWith('ranked.')
+      ? readers.flatMap((r) => {
+          const full = r.get(metric);
+          const base = r.get(metric.replace('ranked.', 'baseline.'));
+          if (full?.length !== base?.length)
+            throw new Error('Unpaired observations');
+          return full && base ? [mean(full) - mean(base)] : [];
+        })
+      : [];
     return {
       metric,
       readers: values.length,
       slates,
       mean: Number(mean(values).toFixed(5)),
+      ...(deltas.length ? pairedInterval(deltas) : {}),
     };
   });
 }
@@ -350,6 +482,75 @@ afterAll(() => {
   vi.useRealTimers();
   closeDb();
   vi.unstubAllEnvs();
+});
+
+it('balances opposite choices at matched display positions', () => {
+  const groups = new Map<string, PairGroup>();
+  const slate: Slate = {
+    time: DAY,
+    candidates: [],
+    positions: new Map([
+      ['a', 100],
+      ['b', 99],
+    ]),
+    unpromoted: new Set(),
+    opened: new Map(),
+    engaged: new Set(),
+  };
+  const orders = {
+    newest: ['a', 'b'],
+    baseline: ['a', 'b'],
+    ranked: ['a', 'b'],
+  };
+  for (let i = 0; i < 3; i++)
+    addMatchedPairs(groups, slate, orders, new Set(['a']));
+  addMatchedPairs(
+    groups,
+    {
+      ...slate,
+      positions: new Map([
+        ['b', 100],
+        ['a', 99],
+      ]),
+    },
+    orders,
+    new Set(['b']),
+  );
+  expect(summarizePairs(groups)).toMatchObject({ matched: 0 });
+  addMatchedPairs(
+    groups,
+    slate,
+    { ...orders, ranked: ['b', 'a'] },
+    new Set(['b']),
+  );
+  expect(summarizePairs(groups)).toEqual({
+    matched: 1,
+    baseline: 0.5,
+    ranked: 1,
+  });
+});
+
+it('pairs reader means and counts repeated days only once per reader', () => {
+  const rows = [
+    new Map([
+      ['ranked.open@5', [1, 1, 1]],
+      ['baseline.open@5', [0, 0, 0]],
+    ]),
+    new Map([
+      ['ranked.open@5', [0]],
+      ['baseline.open@5', [1]],
+    ]),
+  ];
+  expect(
+    summarize(rows).find((row) => row.metric === 'ranked.open@5'),
+  ).toMatchObject({
+    readers: 2,
+    slates: 4,
+    mean: 0.5,
+    difference: 0,
+    lower95: -1,
+    upper95: 1,
+  });
 });
 
 it('normalizes gain to reachable positives at the cutoff and skips unlabelled days', () => {
@@ -388,9 +589,9 @@ it('deduplicates lists and keeps later feedback out of an earlier evaluation win
   const [first, second] = makeSlates(
     articles,
     [
-      entry('a', '01 10:00:00'),
-      { ...entry('a', '01 10:00:01'), flag: 'popular' },
-      entry('b', '01 10:00:01'),
+      { ...entry('a', '01 10:00:00'), prediction: 100 },
+      { ...entry('a', '01 10:00:01'), flag: 'popular', prediction: 99 },
+      { ...entry('b', '01 10:00:01'), prediction: 98 },
       entry('c', '01 10:00:01'),
       entry('d', '02 08:00:00'),
     ],
@@ -403,6 +604,7 @@ it('deduplicates lists and keeps later feedback out of an earlier evaluation win
     ],
   );
   expect(first.candidates).toHaveLength(3);
+  expect(first.positions).toEqual(new Map([['b', 98]]));
   expect(first.unpromoted).toEqual(new Set(['b', 'c']));
   expect([...first.opened.keys()]).toEqual(['b', 'c']);
   expect(first.engaged).toEqual(new Set(['c']));
@@ -449,11 +651,19 @@ if (dataset) {
     const split = process.env.IDEA_SPLIT ?? 'dev';
     if (split !== 'dev' && split !== 'test')
       throw new Error('Use IDEA_SPLIT=dev or test');
+    const pairs = {
+      opens: new Map<string, PairGroup>(),
+      engaged: new Map<string, PairGroup>(),
+    };
     const readers = Array.from(readIdea(dataset, split), (rows) =>
-      replayReader(getDb(), rows),
+      replayReader(getDb(), rows, pairs),
     );
     const report = summarize(readers);
     expect(report.length).toBeGreaterThan(0);
     console.table(report);
+    console.table({
+      opens: summarizePairs(pairs.opens),
+      engaged: summarizePairs(pairs.engaged),
+    });
   });
 }

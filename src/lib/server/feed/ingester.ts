@@ -29,6 +29,7 @@ import {
   shouldRecordArticleRevision,
 } from '#lib/utils/article-diff.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { withReadingInterestSnapshot } from '#lib/server/reading-interests.ts';
 import {
   fetchFeed,
   getRawFetchedItemBodies,
@@ -4255,7 +4256,7 @@ export function commitFetchedFeedResult(options: {
     });
   });
 
-  const txOutcome = ingestTx.immediate();
+  const txOutcome = withReadingInterestSnapshot(db, () => ingestTx.immediate());
   if (txOutcome.canceled) {
     return makeCanceledIngestResult(txOutcome.disabled);
   }
