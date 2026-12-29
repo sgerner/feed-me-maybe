@@ -8,7 +8,12 @@ import {
   it,
   vi,
 } from 'vitest';
-import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+import {
+  createTestDb,
+  insertTestArticle,
+  insertTestFeed,
+  type TestDbHandle,
+} from '#lib/server/db/test-db.ts';
 
 const mocks = vi.hoisted(() => {
   const defaultGetProvider = async (id: string) =>
@@ -1027,6 +1032,87 @@ describe('weekly digest', () => {
     expect(
       result.allArticles.every((item) => item.url.startsWith('https://')),
     ).toBe(true);
+  });
+
+  it('assigns distinct eligible coverage to each section and prioritizes unread and saved recommendations', async () => {
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const now = Date.UTC(2001, 0, 10, 12);
+    const day = 86_400_000;
+    const feedId = insertTestFeed(testDb.db, { now });
+    const seed = (
+      id: string,
+      ageDays: number,
+      score: number,
+      read = true,
+      saved = false,
+      url?: string,
+    ) =>
+      insertTestArticle(testDb.db, {
+        id,
+        title: id,
+        feedId,
+        now,
+        publishedAt: now - ageDays * day,
+        heuristicScore: score,
+        read,
+        saved,
+        url,
+      });
+    // At the requested time, the one-day freshness boost makes this copy
+    // outrank the older syndicated version. Wall-clock scoring reverses them.
+    const sharedUrl = 'https://example.com/syndicated';
+    seed('older-copy', 4, 96, true, false, sharedUrl);
+    seed('fresh-copy', 1, 91, true, false, sharedUrl);
+    for (let i = 0; i < 4; i++) seed(`update-${i}`, 3, 40 - i);
+    for (let i = 0; i < 6; i++) seed(`read-${i}`, 4, 90 - i);
+    seed('saved', 4, 30, true, true);
+    for (let i = 0; i < 3; i++) seed(`unread-${i}`, 4, 20 - i, false);
+
+    const { briefing, topStories } = await getWeeklyDigestArticles({ now });
+    expect(topStories[0]?.article.id).toBe('fresh-copy');
+    expect(briefing.topSignal.map((story) => story.article.id)).toEqual([
+      'read-0',
+      'read-1',
+      'read-2',
+    ]);
+    expect(briefing.worthYourTime.map((story) => story.article.id)).toEqual([
+      'saved',
+      'unread-0',
+      'unread-1',
+      'unread-2',
+      'read-3',
+    ]);
+    expect(briefing.whatChanged.map((story) => story.article.id)).toEqual([
+      'fresh-copy',
+      'update-0',
+      'update-1',
+      'update-2',
+      'update-3',
+    ]);
+    expect(briefing.whatChanged[0]?.relatedArticleIds).toEqual([
+      'fresh-copy',
+      'older-copy',
+    ]);
+  });
+
+  it('reuses the sole representative on a small slate and keeps What Changed within three days', async () => {
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const now = Date.UTC(2001, 0, 10, 12);
+    const feedId = insertTestFeed(testDb.db, { now });
+    insertTestArticle(testDb.db, { id: 'solo', feedId, now, read: true });
+    const { briefing } = await getWeeklyDigestArticles({ now });
+    for (const section of [
+      briefing.topSignal,
+      briefing.worthYourTime,
+      briefing.whatChanged,
+    ]) {
+      expect(section.map((story) => story.article.id)).toEqual(['solo']);
+    }
+    const older = await getWeeklyDigestArticles({
+      now: now + 3 * 86_400_000 + 1,
+    });
+    expect(older.briefing.whatChanged).toEqual([]);
+    expect(older.briefing.worthYourTime[0]?.article.id).toBe('solo');
   });
 
   it('accepts case-insensitive status, null uncertainty, fenced JSON, and interleaves diverse feeds', async () => {
@@ -4184,6 +4270,7 @@ describe('weekly digest', () => {
       deduplicatedArticles: number;
       clusters?: Array<{ representativeId: string; articleIds: string[] }>;
       raw: {
+        worthYourTime: Array<{ articleId: string; reason: string }>;
         themes: Array<{ name: string; summary: string; articleIds: string[] }>;
       };
     }>;
@@ -4227,6 +4314,11 @@ describe('weekly digest', () => {
     parsedHistory[0]!.clusters = customClusters;
     parsedHistory[0]!.deduplicatedArticles = 83;
     parsedHistory[0]!.raw.themes = customThemes;
+    // Pin a recorded pick independently of today's suggestion algorithm.
+    const recordedWorth = [
+      { articleId: 'opt-002', reason: 'Saved issue recommendation.' },
+    ];
+    parsedHistory[0]!.raw.worthYourTime = recordedWorth;
     db.prepare(
       "UPDATE app_settings SET value = ? WHERE key = 'calm_daily_briefing_history'",
     ).run(JSON.stringify(parsedHistory));
@@ -4238,6 +4330,7 @@ describe('weekly digest', () => {
       raw: {
         ...JSON.parse(cacheRow.value).raw,
         themes: customThemes,
+        worthYourTime: recordedWorth,
       },
     };
     db.prepare(
@@ -4293,6 +4386,7 @@ describe('weekly digest', () => {
     );
     expect(worthTwo?.relatedArticleIds).toEqual(['opt-002', 'opt-080']);
     expect(worthTwo?.sourceCount).toBe(2);
+    expect(worthTwo?.reason).toBe('Saved issue recommendation.');
     expect(worthTwo?.article.summary).toBe('Live upgraded AI summary two.');
     expect(
       onlineSnap.allArticles.find((a) => a.id === 'opt-001'),
