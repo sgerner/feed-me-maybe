@@ -1,5 +1,4 @@
 import type Database from 'better-sqlite3';
-import { canonicalUrlBucketSqlExpression } from '#lib/server/source-url.ts';
 import { PUBLICATION_CLOCK_SKEW_MS } from '#lib/publication-freshness.ts';
 import { normalizeCategory } from '#lib/category.ts';
 import {
@@ -1006,20 +1005,13 @@ function parseClusterMembers(
   }
 }
 
-export function storyClusterKey(alias: string): string {
-  return `COALESCE(NULLIF(canonical_story_url(${alias}.url, ${alias}.external_url), ''), 'id:' || ${alias}.id)`;
-}
-
-// Oldest and newest both show a story at its newest visible copy. Match the
-// expression index before comparing canonical URLs to keep these seeks cheap.
+// Chronological views show a story at its newest visible copy in either direction.
 export function chronologicalStoryFilter(dupWhere: string): string {
   return `NOT EXISTS (
         SELECT 1
         FROM articles dup
         JOIN feeds df ON df.id = dup.feed_id
-        WHERE ${canonicalUrlBucketSqlExpression('dup')} = ${canonicalUrlBucketSqlExpression('a')}
-          AND canonical_story_url(dup.url, dup.external_url) != ''
-          AND canonical_story_url(dup.url, dup.external_url) = canonical_story_url(a.url, a.external_url)
+        WHERE dup.story_key = a.story_key
           AND ${dupWhere}
           AND (${effectiveTimestampExpression('dup')}, dup.id) > (${effectiveTimestampExpression('a')}, a.id)
       )`;
@@ -1055,14 +1047,14 @@ export function buildRankedStoryClustersCte(
     ? `1 + COUNT(*) FILTER (WHERE a.id != ?) OVER (
          ${feedOrder} ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)`
     : `ROW_NUMBER() OVER (${feedOrder})`;
-  // Materialize the normalized URL once per candidate before the two windows.
+  // Reuse the same candidate snapshot in both windows.
   return `story_candidates AS MATERIALIZED (
         SELECT a.id, a.feed_id, a.read, a.hidden, a.cleared_at, a.snoozed_until,
                COALESCE(a.rejected, 0) AS rejected, a.thumbs_down,
                ${options.partitionReadExpr ?? 'a.read'} AS rank_read,
                ${score} AS rank_score,
                ${effectiveTimestampExpression('a')} AS effective_ts,
-               ${storyClusterKey('a')} AS cluster_key
+               a.story_key AS cluster_key
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         WHERE ${whereClause}
@@ -1201,8 +1193,6 @@ function executeGlobalArticleQuery(
 
     if (clusterByCanonicalUrl && chronoClusterWhere) {
       const dupTsExpr = effectiveTimestampExpression('dup');
-      const dupBucket = canonicalUrlBucketSqlExpression('dup');
-      const aBucket = canonicalUrlBucketSqlExpression('a');
       const dupWhere = postWindowUnreadOnly
         ? `(${chronoClusterWhere}) AND dup.read = 0`
         : `(${chronoClusterWhere})`;
@@ -1237,9 +1227,7 @@ function executeGlobalArticleQuery(
                    SELECT dup.id, dup.feed_id, df.title AS feed_title, dup.url, dup.external_url, dup.comments_url, dup.read
                    FROM articles dup
                    JOIN feeds df ON df.id = dup.feed_id
-                   WHERE ${dupBucket} = ${aBucket}
-                     AND canonical_story_url(dup.url, dup.external_url) != ''
-                     AND canonical_story_url(dup.url, dup.external_url) = canonical_story_url(a.url, a.external_url)
+                   WHERE dup.story_key = a.story_key
                      AND dup.id != a.id
                      AND ${dupWhere}
                    ORDER BY ${dupTsExpr} DESC, dup.id DESC

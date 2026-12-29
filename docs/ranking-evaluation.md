@@ -100,6 +100,12 @@ preference entries.
 - Subtract the support expected from the reader's overall selection rate. Shrink
   rare matches and ignore ubiquitous terms. Only above-expected support can boost
   a candidate. A story cannot boost itself.
+- If a publisher changes the URL, withhold this bonus for an exact match to a
+  previously chosen headline and the first 600 characters of its lead. Compare
+  visible text across sources, ignoring case and spacing. Require a headline
+  and at least five distinct terms outside category tags, so short recurring
+  headings still qualify for a bonus. A changed number, different wording or
+  updated lead can still earn it. This check neither hides nor merges articles.
 
 The study replay tests the open-only path. Explicit feedback, progress, reset,
 withdrawal, and score parity are covered by local database tests.

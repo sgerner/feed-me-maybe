@@ -221,6 +221,65 @@ describe('reader-specific interest relative to subscription volume', () => {
     ).toBe(50);
   });
 
+  it('withholds the interest bonus from exact reprints but leaves new coverage eligible', () => {
+    const title = 'Telescope observatory releases 15 galaxy images';
+    const lead = 'Scientists publish an infrared map of the sky.';
+    for (const id of ['a', 'b', 'c']) log(id);
+    const source = article('original', title, '<p>' + lead + '</p>');
+    const copy = article('new-link', title, lead);
+    const otherFeed = insertTestFeed(library.db, { now: now - day });
+    library.db
+      .prepare('UPDATE articles SET feed_id=? WHERE id=?')
+      .run(otherFeed, copy);
+    log(source);
+    expect(
+      score('TELESCOPE  observatory releases 15 galaxy images', lead, [
+        'Imaging',
+      ]),
+    ).toBe(0);
+    expect(calculateHeuristicScore(copy)).toBe(50);
+    expect(calculateHeuristicScoresForArticles([copy]).get(copy)).toBe(50);
+    expect(score(title.replace('15', '16'), lead)).toBeGreaterThan(0);
+    expect(score(title, lead + ' Updated.')).toBeGreaterThan(0);
+    expect(score(title, lead.replace('infrared', 'radio'))).toBeGreaterThan(0);
+    expect(
+      calculateHeuristicScore(copy, { ignoreBodyContent: true }),
+    ).toBeGreaterThan(50);
+
+    library.db
+      .prepare(
+        "UPDATE user_interactions SET metadata=json_set(metadata,'$.undone_at',?) WHERE article_id=?",
+      )
+      .run(now, source);
+    expect(score(title, lead)).toBeGreaterThan(0);
+  });
+
+  it('matches distinctive headline-only reprints without mistaking recurring short headings or category tags for copies', () => {
+    for (const id of ['a', 'b', 'c']) log(id);
+    const heading = 'Telescope calendar';
+    const categories = ['Earth', 'Sky', 'Stars', 'Science'];
+    log(article('regular', heading, '', categories));
+    expect(score(heading, '', categories)).toBeGreaterThan(0);
+    const headline = 'Southern telescope discovers distant hidden galaxy';
+    log(article('initial', headline));
+    expect(score(headline)).toBe(0);
+    expect(score(headline, 'A new image.')).toBeGreaterThan(0);
+    expect(
+      score('Southern telescope discovers a distant hidden galaxy'),
+    ).toBeGreaterThan(0);
+  });
+
+  it.each([
+    { training_reset_at: now },
+    { reading_interest_exclusions: ['removed'] },
+    { archived_preference_deltas: [{}] },
+  ])('does not recognize reprints from excluded evidence %o', (meta) => {
+    for (const id of ['a', 'b', 'c']) log(id);
+    const title = 'Telescope observatory opens summer research program';
+    log(article('removed', title), 'open', meta);
+    expect(score(title)).toBeGreaterThan(0);
+  });
+
   it('preserves the strongest active choice and its timestamp across copies', () => {
     const db = library.db;
     const copy = article('copy', 'Daily telescope mirror', 'galaxy optics', [
@@ -331,6 +390,8 @@ describe('reader-specific interest relative to subscription volume', () => {
       .run(now - 2000, now - 2000, now);
     expect(score('Telescope')).toBe(0);
     expect(score('galaxy')).toBeGreaterThan(0);
+    // A surviving subject must not identify a copy through a forgotten term.
+    expect(score('Daily telescope mirror', 'galaxy optics')).toBeGreaterThan(0);
   });
 
   it('bounds history and background sampling to indexed queries and drops snapshots after rollback', () => {
@@ -404,6 +465,7 @@ describe('reader-specific interest relative to subscription volume', () => {
           terms: many,
           evidence: new Set(),
           evidenceStories: new Set(),
+          reprints: new Set(),
           confidence: 1,
         },
       ),
