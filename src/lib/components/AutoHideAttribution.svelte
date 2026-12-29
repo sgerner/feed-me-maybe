@@ -46,7 +46,9 @@
     onpointerup={(event) => event.stopPropagation()}
     onclick={(event) => event.stopPropagation()}
   >
-    <span class="font-medium text-[var(--fmm-ink-muted)]">Hidden by:</span>
+    <span class="font-medium text-[var(--fmm-ink-muted)]">
+      Related preferences
+    </span>
     {#each features as feature (`${feature.type}|${feature.label}|${feature.id}`)}
       {@const typeLabel = formatPreferenceType(feature.type, 'negative')}
       {@const displayLabel = formatPreferenceLabel(feature.label, feature.type)}
