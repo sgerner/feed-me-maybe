@@ -15,6 +15,7 @@ import {
 } from './db/test-db';
 import {
   buildReadingInterests,
+  nextReadingInterestExpiry,
   readingInterestAdjustment,
   withReadingInterestSnapshot,
 } from './reading-interests';
@@ -445,6 +446,73 @@ describe('reader-specific interest relative to subscription volume', () => {
       ).run(now, now - 2000);
     })();
     expect(score('Telescope')).toBe(original);
+  });
+
+  it('retains older explicit choices across a burst of opens without growing the active window', () => {
+    const db = library.db;
+    db.transaction(() => {
+      log('a', 'thumbs_up', {}, now - day);
+      log('b', 'save', {}, now - day);
+      log('c', 'boost', {}, now - day);
+      log('background0', 'thumbs_down', {}, now - day);
+      for (let i = 0; i < 320; i++) {
+        const id = article('burst-' + i, 'Sports results');
+        log(id, 'open', {}, now - 1000 + i);
+      }
+    })();
+    const profile = buildReadingInterests(db, now)!;
+    expect(profile.evidence.size).toBe(320);
+    for (const id of ['a', 'b', 'c', 'background0', 'burst-319', 'burst-4'])
+      expect(profile.evidence.has(id)).toBe(true);
+    expect(profile.evidence.has('burst-3')).toBe(false);
+    expect(score('Telescope')).toBeGreaterThan(0);
+  });
+
+  it('counts active history after filtering reversals while preserving deletion barriers', () => {
+    const db = library.db;
+    const excluded = article('excluded', 'Travel');
+    db.transaction(() => {
+      for (const id of ['a', 'b', 'c', excluded])
+        log(id, 'open', {}, now - day);
+      log(
+        excluded,
+        'open',
+        { reading_interest_exclusions: ['deleted'] },
+        now - 5000,
+      );
+      for (let i = 0; i < 320; i++) {
+        const meta = [
+          { undone_at: now },
+          { preference_suppressed: true },
+          { preference_deltas: [{ reversed: true }] },
+          { preference_deltas: null },
+        ][i % 4];
+        log('background0', 'open', meta, now - 1000 + i);
+      }
+    })();
+    expect(buildReadingInterests(db, now)?.evidence).toEqual(
+      new Set(['a', 'b', 'c']),
+    );
+    expect(nextReadingInterestExpiry(db, now)).toBe(now + 89 * day + 1);
+    // Lookback work remains bounded even with thousands of inactive actions.
+    db.transaction(() => {
+      for (let i = 0; i < 320; i++)
+        log('background0', 'open', { undone_at: now }, now);
+    })();
+    expect(buildReadingInterests(db, now)).toBeNull();
+  });
+
+  it('does not cross an older reset when scanning for reserved feedback', () => {
+    const db = library.db;
+    db.transaction(() => {
+      for (const id of ['a', 'b', 'c']) log(id, 'thumbs_up', {}, now - day);
+      log('b', 'open', { training_reset_at: now - 3000 }, now - 3000);
+      for (let i = 0; i < 320; i++)
+        log('background1', 'open', {}, now - 2000 + i);
+    })();
+    expect(buildReadingInterests(db, now)?.evidence).toEqual(
+      new Set(['a', 'c', 'background1']),
+    );
   });
 
   it('respects deleted interests already archived before this scorer was installed', () => {

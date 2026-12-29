@@ -11,6 +11,7 @@ import { validateCssSelector } from './archive.ts';
 import { validateUrlRewriteRule } from './feed/url-rewrite.ts';
 import { getDb } from './db/index.ts';
 import { excludeSavedPagesFeedSql } from './saved-pages.ts';
+import { excludeWebhookFeedSql } from './webhook-ingest.ts';
 import { isRedditUrl, normalizeRedditUrl } from './sources/reddit.ts';
 import {
   mergeWebScrapeSourceMetadata,
@@ -579,7 +580,10 @@ export function exportOpml(options: OpmlExportOptions = {}): string {
         ? 'active'
         : 'all';
 
-  const whereClauses: string[] = [excludeSavedPagesFeedSql(undefined, db)];
+  const whereClauses: string[] = [
+    excludeSavedPagesFeedSql(undefined, db),
+    excludeWebhookFeedSql(undefined, db),
+  ];
   const params: string[] = [];
 
   if (effectiveStatus === 'active') {
@@ -3984,6 +3988,8 @@ export type RemoteOpmlFetchResult = {
   xml: string;
   resolvedUrl: string;
   discoveredFromUrl?: string;
+  permanentRedirect?: boolean;
+  subscriptionUrl?: string;
   notModified?: boolean;
   etag?: string | null;
   lastModified?: string | null;
@@ -4090,7 +4096,12 @@ export async function fetchRemoteOpmlWithSource(
 
   try {
     callerSignal?.throwIfAborted();
-    const { response } = await fetchSafe(
+    const {
+      response,
+      finalUrl: fetchedFinalUrl,
+      permanentRedirect,
+      permanentRedirectUrl,
+    } = await fetchSafe(
       normalizedUrl,
       {
         headers: requestHeaders,
@@ -4101,13 +4112,21 @@ export async function fetchRemoteOpmlWithSource(
         maxRedirects: DEFAULT_MAX_REDIRECTS,
       },
     );
+    const finalUrl = fetchedFinalUrl || response.url || normalizedUrl;
+    const redactedFinalUrl = redactUrlCredentials(finalUrl);
+    const directSubscriptionUrl = permanentRedirect
+      ? redactUrlCredentials(permanentRedirectUrl || finalUrl)
+      : undefined;
 
     if (response.status === 304) {
       await response.body?.cancel();
-      const finalUrl = response.url || normalizedUrl;
       return {
         xml: '',
-        resolvedUrl: redactUrlCredentials(finalUrl),
+        resolvedUrl: redactedFinalUrl,
+        permanentRedirect: Boolean(permanentRedirect),
+        ...(directSubscriptionUrl
+          ? { subscriptionUrl: directSubscriptionUrl }
+          : {}),
         notModified: true,
         etag: response.headers.get('etag') ?? (ifNoneMatch || null),
         lastModified:
@@ -4123,7 +4142,6 @@ export async function fetchRemoteOpmlWithSource(
     }
 
     const contentType = response.headers.get('content-type') || '';
-    const finalUrl = response.url || normalizedUrl;
     const responseEtag = response.headers.get('etag');
     const responseLastModified = response.headers.get('last-modified');
     const text = await readResponseText(
@@ -4136,7 +4154,11 @@ export async function fetchRemoteOpmlWithSource(
     if (docKind === 'opml') {
       return {
         xml: text,
-        resolvedUrl: redactUrlCredentials(finalUrl),
+        resolvedUrl: redactedFinalUrl,
+        permanentRedirect: Boolean(permanentRedirect),
+        ...(directSubscriptionUrl
+          ? { subscriptionUrl: directSubscriptionUrl }
+          : {}),
         etag: responseEtag,
         lastModified: responseLastModified,
       };
@@ -4149,14 +4171,14 @@ export async function fetchRemoteOpmlWithSource(
 
       const addCandidate = (url: string | undefined) => {
         if (!url || seenCandidates.has(url)) return;
-        if (url === redactUrlCredentials(finalUrl)) return;
+        if (url === redactedFinalUrl) return;
         seenCandidates.add(url);
         candidateUrls.push(url);
       };
 
       const headerDiscovery = extractBlogrollCandidatesFromLinkHeader(
         response.headers.get('link'),
-        finalUrl,
+        redactedFinalUrl,
       );
       if (headerDiscovery.blockedPrivateOrInvalid) {
         blockedPrivateOrInvalid = true;
@@ -4166,7 +4188,10 @@ export async function fetchRemoteOpmlWithSource(
       }
 
       if (docKind === 'html') {
-        const htmlDiscovery = extractBlogrollCandidatesFromHtml(text, finalUrl);
+        const htmlDiscovery = extractBlogrollCandidatesFromHtml(
+          text,
+          redactedFinalUrl,
+        );
         if (htmlDiscovery.blockedPrivateOrInvalid) {
           blockedPrivateOrInvalid = true;
         }
@@ -4174,7 +4199,10 @@ export async function fetchRemoteOpmlWithSource(
           addCandidate(candidate);
         }
       } else {
-        const rssDiscovery = extractRssSourceBlogrollUrl(text, finalUrl);
+        const rssDiscovery = extractRssSourceBlogrollUrl(
+          text,
+          redactedFinalUrl,
+        );
         if (rssDiscovery.blockedPrivateOrInvalid) {
           blockedPrivateOrInvalid = true;
         }
@@ -4182,7 +4210,7 @@ export async function fetchRemoteOpmlWithSource(
       }
 
       try {
-        const wellKnownOrigin = new URL(finalUrl).origin;
+        const wellKnownOrigin = new URL(redactedFinalUrl).origin;
         addCandidate(
           normalizePublicBlogrollUrl(
             '/.well-known/recommendations.opml',
@@ -4199,7 +4227,12 @@ export async function fetchRemoteOpmlWithSource(
       )) {
         callerSignal?.throwIfAborted();
         try {
-          const { response: candidateResponse } = await fetchSafe(
+          const {
+            response: candidateResponse,
+            finalUrl: fetchedCandidateFinalUrl,
+            permanentRedirect: candidatePermanentRedirect,
+            permanentRedirectUrl: candidatePermanentRedirectUrl,
+          } = await fetchSafe(
             candidateUrl,
             {
               headers: {
@@ -4229,12 +4262,21 @@ export async function fetchRemoteOpmlWithSource(
             classifyLeadingDocumentKind(candidateText, candidateContentType) ===
             'opml'
           ) {
+            const candidateFinalUrl =
+              fetchedCandidateFinalUrl || candidateResponse.url || candidateUrl;
+            const redactedCandidateFinalUrl =
+              redactUrlCredentials(candidateFinalUrl);
+            const candidateSubscriptionUrl = redactUrlCredentials(
+              candidatePermanentRedirect
+                ? candidatePermanentRedirectUrl || candidateFinalUrl
+                : candidateUrl,
+            );
             return {
               xml: candidateText,
-              resolvedUrl: redactUrlCredentials(
-                candidateResponse.url || candidateUrl,
-              ),
-              discoveredFromUrl: redactUrlCredentials(finalUrl),
+              resolvedUrl: redactedCandidateFinalUrl,
+              discoveredFromUrl: redactedFinalUrl,
+              permanentRedirect: Boolean(candidatePermanentRedirect),
+              subscriptionUrl: candidateSubscriptionUrl,
               etag: candidateResponse.headers.get('etag'),
               lastModified: candidateResponse.headers.get('last-modified'),
             };
@@ -4263,7 +4305,11 @@ export async function fetchRemoteOpmlWithSource(
 
     return {
       xml: text,
-      resolvedUrl: redactUrlCredentials(finalUrl),
+      resolvedUrl: redactedFinalUrl,
+      permanentRedirect: Boolean(permanentRedirect),
+      ...(directSubscriptionUrl
+        ? { subscriptionUrl: directSubscriptionUrl }
+        : {}),
     };
   } catch (err: unknown) {
     if (callerSignal?.aborted) {

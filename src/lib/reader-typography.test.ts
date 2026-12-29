@@ -9,6 +9,7 @@ import {
   MIN_FONT_SCALE,
   parseReaderColumnWidth,
   parseReaderFontFamily,
+  parseReaderHideImages,
   parseReaderLineSpacing,
   parseReaderSurfaceTheme,
   READER_SURFACE_THEME_OPTIONS,
@@ -81,6 +82,12 @@ describe('reader-typography helper', () => {
     expect(parseReaderSurfaceTheme('high-contrast')).toBe('high-contrast');
     expect(parseReaderSurfaceTheme('solarized')).toBe('dark');
     expect(parseReaderSurfaceTheme(null)).toBe('dark');
+    expect(parseReaderHideImages(true)).toBe(true);
+    expect(parseReaderHideImages(false)).toBe(false);
+    expect(parseReaderHideImages('true')).toBe(false);
+    expect(parseReaderHideImages(1)).toBe(false);
+    expect(parseReaderHideImages(null)).toBe(false);
+    expect(parseReaderHideImages(undefined)).toBe(false);
     expect(READER_SURFACE_THEME_OPTIONS.map((option) => option.value)).toEqual([
       'dark',
       'light',
@@ -96,6 +103,7 @@ describe('reader-typography helper', () => {
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
       surfaceTheme: 'sepia',
+      hideImages: false,
     });
 
     expect(vars['--reader-font-scale']).toBe('1.2');
@@ -115,6 +123,7 @@ describe('reader-typography helper', () => {
       lineSpacing: 'default',
       columnWidth: 'wide',
       surfaceTheme: 'dark',
+      hideImages: false,
     });
 
     // Out-of-range legacy scale is clamped cleanly
@@ -146,6 +155,7 @@ describe('reader-typography helper', () => {
       lineSpacing: 'relaxed',
       columnWidth: 'medium',
       surfaceTheme: 'dark',
+      hideImages: false,
     });
 
     storage.setItem(
@@ -156,6 +166,7 @@ describe('reader-typography helper', () => {
         lineSpacing: 'default',
         columnWidth: 'wide',
         surfaceTheme: 'invalid-theme',
+        hideImages: 'yes',
       }),
     );
     expect(readReaderTypography()).toEqual(DEFAULT_READER_TYPOGRAPHY);
@@ -173,6 +184,7 @@ describe('reader-typography helper', () => {
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
       surfaceTheme: 'sepia',
+      hideImages: true,
     });
 
     expect(written).toEqual({
@@ -181,12 +193,19 @@ describe('reader-typography helper', () => {
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
       surfaceTheme: 'sepia',
+      hideImages: true,
     });
     expect(isDefaultReaderTypography(written)).toBe(false);
     expect(
       isDefaultReaderTypography({
         ...DEFAULT_READER_TYPOGRAPHY,
         surfaceTheme: 'light',
+      }),
+    ).toBe(false);
+    expect(
+      isDefaultReaderTypography({
+        ...DEFAULT_READER_TYPOGRAPHY,
+        hideImages: true,
       }),
     ).toBe(false);
     expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('1.3');
@@ -199,6 +218,7 @@ describe('reader-typography helper', () => {
     const reset = resetReaderTypography();
     expect(reset).toEqual(DEFAULT_READER_TYPOGRAPHY);
     expect(reset.surfaceTheme).toBe('dark');
+    expect(reset.hideImages).toBe(false);
     expect(isDefaultReaderTypography(reset)).toBe(true);
     expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('1');
   });
@@ -221,6 +241,7 @@ describe('reader-typography helper', () => {
         lineSpacing: 'compact',
         columnWidth: 'medium',
         surfaceTheme: 'high-contrast',
+        hideImages: true,
       }),
     ).toEqual({
       fontScale: 1.1,
@@ -228,6 +249,7 @@ describe('reader-typography helper', () => {
       lineSpacing: 'compact',
       columnWidth: 'medium',
       surfaceTheme: 'high-contrast',
+      hideImages: true,
     });
   });
 

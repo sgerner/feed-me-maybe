@@ -2019,15 +2019,20 @@ export function shouldConfirmScopedMarkRead(options: {
   matchingCount: number;
   feedId?: string | null;
   category?: string | null;
+  searchQuery?: string | null;
+  savedSearchId?: string | null;
   olderThanDays?: ScopedMarkReadOlderThanDays;
 }): boolean {
   if (options.matchingCount > SCOPED_MARK_READ_CONFIRM_THRESHOLD) {
     return true;
   }
-  const hasFeedOrCategory = Boolean(
-    options.feedId?.trim() || options.category?.trim(),
+  const hasScopedFilter = Boolean(
+    options.feedId?.trim() ||
+    options.category?.trim() ||
+    options.searchQuery?.trim() ||
+    options.savedSearchId?.trim(),
   );
-  return !hasFeedOrCategory && options.olderThanDays === undefined;
+  return !hasScopedFilter && options.olderThanDays === undefined;
 }
 
 export function formatScopedMarkReadEmptyMessage(
@@ -2061,6 +2066,8 @@ export async function submitScopedMarkRead(options: {
   scope: string;
   feedId?: string | null;
   category?: string | null;
+  searchQuery?: string | null;
+  savedSearchId?: string | null;
   olderThanDays?: ScopedMarkReadOlderThanDays;
   snapshotAt?: number;
   dryRun?: boolean;
@@ -2070,6 +2077,12 @@ export async function submitScopedMarkRead(options: {
   const body: Record<string, unknown> = {};
   if (options.feedId?.trim()) body.feedId = options.feedId.trim();
   if (options.category?.trim()) body.category = options.category.trim();
+  if (options.searchQuery?.trim()) {
+    body.searchQuery = options.searchQuery.trim();
+  }
+  if (options.savedSearchId?.trim()) {
+    body.savedSearchId = options.savedSearchId.trim();
+  }
   if (options.olderThanDays !== undefined) {
     body.olderThanDays = options.olderThanDays;
   }
@@ -2159,6 +2172,8 @@ export async function executeScopedMarkRead(options: {
   scope: string;
   feedId?: string | null;
   category?: string | null;
+  searchQuery?: string | null;
+  savedSearchId?: string | null;
   olderThanDays?: ScopedMarkReadOlderThanDays;
   snapshotAt?: number;
   loadedArticleIds?: ReadonlyArray<string>;
@@ -2170,6 +2185,8 @@ export async function executeScopedMarkRead(options: {
     scope,
     feedId,
     category,
+    searchQuery,
+    savedSearchId,
     olderThanDays,
     snapshotAt,
     loadedArticleIds,
@@ -2190,6 +2207,8 @@ export async function executeScopedMarkRead(options: {
     scope,
     feedId,
     category,
+    searchQuery,
+    savedSearchId,
     olderThanDays,
     snapshotAt,
     dryRun: false,

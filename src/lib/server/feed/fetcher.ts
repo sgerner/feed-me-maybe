@@ -423,6 +423,7 @@ function pickMediaImage(
   mediaContent: unknown,
   mediaThumbnail: unknown,
   enclosure: unknown,
+  enclosures?: unknown,
 ): { url: string; baseUrl?: string } {
   const contents = toMediaArray(mediaContent);
   const thumbnails = toMediaArray(mediaThumbnail);
@@ -441,14 +442,15 @@ function pickMediaImage(
     }
   }
 
-  const enc = enclosure as { url?: unknown; type?: unknown } | undefined;
-  if (
-    typeof enc?.url === 'string' &&
-    enc.url.trim() &&
-    typeof enc.type === 'string' &&
-    enc.type.toLowerCase().startsWith('image/')
-  ) {
-    return { url: enc.url.trim() };
+  for (const entry of [
+    ...toMediaArray(enclosure),
+    ...toMediaArray(enclosures),
+  ]) {
+    const url = getMediaUrl(entry);
+    const { type } = getMediaKind(entry);
+    if (url && type.startsWith('image/')) {
+      return { url, baseUrl: entry.baseUrl };
+    }
   }
 
   for (const entry of contents) {
@@ -459,6 +461,34 @@ function pickMediaImage(
   }
 
   return { url: '' };
+}
+
+function pickEnclosureFallbackUrl(
+  enclosure: unknown,
+  enclosures: unknown,
+  fallbackBase: string,
+): string {
+  const candidates: MediaEntry[] = [
+    ...toMediaArray(enclosure),
+    ...toMediaArray(enclosures),
+  ];
+  let firstSafeUrl = '';
+
+  for (const entry of candidates) {
+    const rawUrl = getMediaUrl(entry);
+    if (!rawUrl) continue;
+    const safeUrl = safeHttpUrl(rawUrl, entry.baseUrl || fallbackBase);
+    if (!safeUrl) continue;
+    if (!firstSafeUrl) {
+      firstSafeUrl = safeUrl;
+    }
+    const { medium, type } = getMediaKind(entry);
+    if (classifyEnclosureKind(type, safeUrl, medium)) {
+      return safeUrl;
+    }
+  }
+
+  return firstSafeUrl;
 }
 
 function collectMediaGroupContents(mediaGroup: unknown): MediaEntry[] {
@@ -1719,31 +1749,20 @@ function parseAtom(
       base: declaredBase,
     };
   };
-  const link = (index: ElementIndex) => {
-    for (const element of atomChildren(index, 'link')) {
-      const relation = getAttr(element, 'rel')?.trim();
-      if (
-        relation &&
-        relation !== 'alternate' &&
-        relation !== 'http://www.iana.org/assignments/relation/alternate'
-      ) {
-        continue;
-      }
-      const resolvedBase = resolveDeclaredXmlBase(element, baseUrl) || baseUrl;
-      const href = safeHttpUrl(getAttr(element, 'href'), resolvedBase);
-      if (href) return href;
-    }
-    return '';
-  };
   const findRelationLink = (
     index: ElementIndex,
     shortRel: string,
     ianaRel: string,
+    allowOmittedRel = false,
   ) => {
     let fallbackHref = '';
     for (const element of atomChildren(index, 'link')) {
       const relation = getAttr(element, 'rel')?.trim().toLowerCase();
-      if (relation !== shortRel && relation !== ianaRel) {
+      if (
+        relation !== shortRel &&
+        relation !== ianaRel &&
+        !(allowOmittedRel && !relation)
+      ) {
         continue;
       }
       const mimeType = normalizeAtomType(element);
@@ -1766,6 +1785,13 @@ function parseAtom(
     }
     return fallbackHref;
   };
+  const link = (index: ElementIndex) =>
+    findRelationLink(
+      index,
+      'alternate',
+      'http://www.iana.org/assignments/relation/alternate',
+      true,
+    );
   const repliesLink = (index: ElementIndex) =>
     findRelationLink(
       index,
@@ -2019,7 +2045,10 @@ export function parseJsonFeed(source: string) {
           content: contentHtmlRaw || htmlText(contentTextRaw),
           language: normalizeBcp47Tag(coerceText(item.language)) ?? undefined,
           enclosures: attachments,
-          mediaContent: { url: item.image || item.banner_image },
+          mediaContent:
+            item.image || item.banner_image
+              ? { url: item.image || item.banner_image, medium: 'image' }
+              : undefined,
           categories: item.tags,
           pubDate: date,
         },
@@ -3417,6 +3446,7 @@ export async function fetchFeed(
           item.mediaContent,
           item.mediaThumbnail,
           item.enclosure,
+          item.enclosures,
         );
         let imageUrl = pickedMedia.url;
 
@@ -3483,11 +3513,20 @@ export async function fetchFeed(
           richMediaPattern.test(summary);
 
         const identifier = coerceText(item.guid) || coerceText(item.id);
-        const enclosure = item.enclosure as { url?: unknown } | undefined;
-        const safeUrl =
+        const directUrl =
           safeHttpUrl(extractXmlLink(item.link), finalUrl) ||
-          safeHttpUrl(item['rdf:about'], finalUrl) ||
-          safeHttpUrl(enclosure?.url, finalUrl) ||
+          safeHttpUrl(item['rdf:about'], finalUrl);
+        const fallbackBase =
+          (typeof item.baseUrl === 'string' && item.baseUrl) ||
+          directUrl ||
+          finalUrl;
+        const safeUrl =
+          directUrl ||
+          pickEnclosureFallbackUrl(
+            item.enclosure,
+            item.enclosures,
+            fallbackBase,
+          ) ||
           (/^https?:\/\//i.test(identifier)
             ? safeHttpUrl(identifier, finalUrl)
             : '');

@@ -61,6 +61,21 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   if (!feed) {
     return Response.json({ error: 'Feed not found' }, { status: 404 });
   }
+  if (feed.source_type === 'webhook') {
+    return Response.json(
+      {
+        error:
+          'Webhook feeds receive pushed items and cannot be manually refreshed.',
+        queued: false,
+        skipped: true,
+        reason: 'webhook_feed',
+        job: null,
+        fetch: getLatestFeedFetchLog(feed.id),
+        health: getFeedHealth(feed.id),
+      },
+      { status: 409 },
+    );
+  }
   if (!feed.enabled) {
     return Response.json(
       {

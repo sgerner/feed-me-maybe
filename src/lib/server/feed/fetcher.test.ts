@@ -3056,6 +3056,120 @@ describe('Feed Fetcher', () => {
     expect(jsonResult.items[0]?.externalUrl).toBeUndefined();
   });
 
+  it('normalizes Atom alternate rel casing, skips discovery MIME types, prefers HTML, and preserves non-HTML fallbacks', async () => {
+    const atomWithHtmlFeedLink = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Alternate Link Precedence</title>
+        <link rel="alternate" type="application/atom+xml" href="https://site.example/feed.atom" />
+        <link rel="alternate" type="application/json" href="https://site.example/feed.json" />
+        <link rel="alternate" type="application/pdf" href="https://site.example/brochure.pdf" />
+        <link rel="Alternate" type="text/html; charset=utf-8" href="https://site.example/" />
+        <entry>
+          <id>urn:alt:pdf-before-html</id>
+          <title>PDF Before HTML</title>
+          <link rel="alternate" type="application/pdf" href="https://site.example/articles/1.pdf" />
+          <link rel="alternate" type="text/html" href="https://site.example/articles/1" />
+          <updated>2026-02-05T10:00:00Z</updated>
+          <summary>HTML should beat PDF.</summary>
+        </entry>
+        <entry>
+          <id>urn:alt:discovery-before-xhtml</id>
+          <title>Discovery Before XHTML</title>
+          <link rel="alternate" type="application/atom+xml" href="https://site.example/articles/2.atom" />
+          <link rel="alternate" type="application/json" href="https://site.example/articles/2.json" />
+          <link rel="alternate" type="application/xhtml+xml; charset=UTF-8" href="https://site.example/articles/2" />
+          <updated>2026-02-05T11:00:00Z</updated>
+          <summary>XHTML should beat discovery MIME types.</summary>
+        </entry>
+        <entry>
+          <id>urn:alt:mixed-case-rel</id>
+          <title>Mixed Case Alternate</title>
+          <link rel="Alternate" type="text/html; charset=utf-8" href="https://site.example/articles/3" />
+          <updated>2026-02-05T12:00:00Z</updated>
+          <summary>Mixed-case rel should not drop URN entry.</summary>
+        </entry>
+        <entry>
+          <id>urn:alt:upper-case-rel</id>
+          <title>Uppercase Alternate</title>
+          <link rel="ALTERNATE" href="https://site.example/articles/4" />
+          <updated>2026-02-05T13:00:00Z</updated>
+          <summary>Uppercase rel should not drop URN entry.</summary>
+        </entry>
+        <entry>
+          <id>urn:alt:omitted-rel</id>
+          <title>Omitted Rel Defaults To Alternate</title>
+          <link href="https://site.example/articles/5" />
+          <updated>2026-02-05T14:00:00Z</updated>
+          <summary>Omitted rel counts as alternate only.</summary>
+        </entry>
+        <entry>
+          <id>urn:alt:pdf-only</id>
+          <title>Single PDF Fallback</title>
+          <link rel="alternate" type="application/atom+xml" href="https://site.example/articles/6.atom" />
+          <link rel="alternate" type="application/pdf" href="https://site.example/articles/6.pdf" />
+          <updated>2026-02-05T15:00:00Z</updated>
+          <summary>PDF should be preserved when no HTML link exists.</summary>
+        </entry>
+      </feed>`;
+
+    const atomWithDiscoveryOnlyFeedLink = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Discovery Only Feed Link</title>
+        <link rel="alternate" type="application/atom+xml" href="https://discovery.example/feed.atom" />
+        <link rel="alternate" type="application/json" href="https://discovery.example/feed.json" />
+        <entry>
+          <id>urn:alt:iana-upper</id>
+          <title>IANA Alternate URI</title>
+          <link rel="http://www.iana.org/assignments/relation/ALTERNATE" type="text/html" href="https://discovery.example/post/1" />
+          <updated>2026-02-05T16:00:00Z</updated>
+          <summary>IANA URI casing normalized.</summary>
+        </entry>
+      </feed>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(atomWithHtmlFeedLink, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(atomWithDiscoveryOnlyFeedLink, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://site.example/atom.xml');
+    const discoveryOnlyResult = await fetchFeed(
+      'https://discovery.example/atom.xml',
+    );
+
+    expect(result.success).toBe(true);
+    expect(result.link).toBe('https://site.example/');
+    expect(result.items).toHaveLength(6);
+    expect(result.items[0]?.url).toBe('https://site.example/articles/1');
+    expect(result.items[1]?.url).toBe('https://site.example/articles/2');
+    expect(result.items[2]?.url).toBe('https://site.example/articles/3');
+    expect(result.items[3]?.url).toBe('https://site.example/articles/4');
+    expect(result.items[4]).toMatchObject({
+      url: 'https://site.example/articles/5',
+    });
+    expect(result.items[4]?.commentsUrl).toBeUndefined();
+    expect(result.items[4]?.externalUrl).toBeUndefined();
+    expect(result.items[5]?.url).toBe('https://site.example/articles/6.pdf');
+
+    expect(discoveryOnlyResult.success).toBe(true);
+    expect(discoveryOnlyResult.link).toBeUndefined();
+    expect(discoveryOnlyResult.items).toHaveLength(1);
+    expect(discoveryOnlyResult.items[0]?.url).toBe(
+      'https://discovery.example/post/1',
+    );
+  });
+
   it('preserves Reddit Atom footer link precedence and bodyOrigin even when rel="related" is present', async () => {
     const atom = `<?xml version="1.0" encoding="UTF-8"?>
       <feed xmlns="http://www.w3.org/2005/Atom">
@@ -5086,6 +5200,216 @@ describe('Feed Fetcher', () => {
       enclosureLength: 6291456,
     });
     expect(jsonResult.items[1]?.enclosureUrl).toBeUndefined();
+  });
+
+  it('uses plural enclosures for URL fallback and image thumbnails in Atom and JSON Feed items', async () => {
+    const credentialedAudio = [
+      'https://',
+      'listener',
+      ':',
+      'secret',
+      '@cdn.example/private.mp3',
+    ].join('');
+
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Enclosure-Only Atom</title>
+        <id>urn:enclosure-only-atom</id>
+        <updated>2026-03-02T12:00:00Z</updated>
+        <entry>
+          <id>atom-mixed-enclosure</id>
+          <title>Cover Plus Audio</title>
+          <link rel="enclosure" xml:base="https://images.atom.example/art/" href="cover.webp" type="image/webp" length="4096" />
+          <link rel="enclosure" xml:base="https://cdn.atom.example/audio/" href="episode-1.mp3" type="audio/mpeg" length="1048576" />
+          <updated>2026-03-02T12:00:00Z</updated>
+          <summary>Audio episode with cover art only.</summary>
+        </entry>
+        <entry>
+          <id>atom-unsafe-then-valid</id>
+          <title>Unsafe Then Valid</title>
+          <link rel="enclosure" href="javascript:alert(1)" type="audio/mpeg" />
+          <link rel="enclosure" href="data:audio/mpeg;base64,AAAA" type="audio/mpeg" />
+          <link rel="enclosure" href="${credentialedAudio}" type="audio/mpeg" />
+          <link rel="enclosure" href="/clips/safe-video.mp4" type="video/mp4" length="2097152" />
+          <updated>2026-03-02T12:05:00Z</updated>
+          <summary>Skips unsafe enclosures.</summary>
+        </entry>
+        <entry>
+          <id>atom-pdf-only</id>
+          <title>PDF Release</title>
+          <link rel="enclosure" href="/docs/report.pdf" type="application/pdf" length="8192" />
+          <updated>2026-03-02T12:10:00Z</updated>
+          <summary>Non-media enclosure fallback.</summary>
+        </entry>
+      </feed>`;
+
+    const jsonFeed = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Enclosure-Only JSON Feed',
+      home_page_url: 'https://json-enc.example/',
+      items: [
+        {
+          id: 'json-mixed-enclosure',
+          title: 'JSON Cover Plus Audio',
+          content_text: 'Enclosure-only JSON item',
+          attachments: [
+            {
+              url: 'https://json-enc.example/images/cover.png',
+              mime_type: 'image/png',
+              size_in_bytes: 5000,
+            },
+            {
+              url: 'https://json-enc.example/audio/show.mp3',
+              mime_type: 'audio/mpeg',
+              size_in_bytes: 3145728,
+            },
+          ],
+        },
+        {
+          id: 'json-unsafe-then-valid',
+          title: 'JSON Unsafe Then Valid',
+          content_text: 'Skips unsafe attachments',
+          attachments: [
+            {
+              url: 'javascript:alert(1)',
+              mime_type: 'audio/mpeg',
+            },
+            {
+              url: 'data:audio/mpeg;base64,AAAA',
+              mime_type: 'audio/mpeg',
+            },
+            {
+              url: credentialedAudio,
+              mime_type: 'audio/mpeg',
+            },
+            {
+              url: '/media/valid.ogg',
+              mime_type: 'audio/ogg',
+              size_in_bytes: 65536,
+            },
+          ],
+        },
+        {
+          id: 'json-pdf-only',
+          title: 'JSON Non-Media Attachment',
+          content_text: 'PDF attachment only',
+          attachments: [
+            {
+              url: 'https://json-enc.example/files/notes.pdf',
+              mime_type: 'application/pdf',
+              size_in_bytes: 12345,
+            },
+          ],
+        },
+        {
+          id: 'json-image-precedence',
+          url: 'https://json-enc.example/posts/featured',
+          title: 'Featured Image Precedence',
+          content_text: 'Featured image wins over image attachment',
+          image: 'https://json-enc.example/images/featured.jpg',
+          attachments: [
+            {
+              url: 'https://json-enc.example/images/attachment.png',
+              mime_type: 'image/png',
+              size_in_bytes: 2048,
+            },
+          ],
+        },
+        {
+          id: 'json-banner-precedence',
+          url: 'https://json-enc.example/posts/banner',
+          title: 'Banner Image Precedence',
+          content_text: 'Banner image wins over image attachment',
+          banner_image: 'https://json-enc.example/images/banner.jpg',
+          attachments: [
+            {
+              url: 'https://json-enc.example/images/attachment-2.png',
+              mime_type: 'image/png',
+              size_in_bytes: 2048,
+            },
+          ],
+        },
+      ],
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/atom.xml')) {
+          return new Response(atomXml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        return new Response(jsonFeed, {
+          headers: { 'content-type': 'application/feed+json' },
+        });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const atomResult = await fetchFeed('https://atom-enc.example/atom.xml');
+    expect(atomResult.success).toBe(true);
+    expect(atomResult.items).toHaveLength(3);
+    expect(atomResult.items[0]).toMatchObject({
+      guid: 'atom-mixed-enclosure',
+      url: 'https://cdn.atom.example/audio/episode-1.mp3',
+      imageUrl: 'https://images.atom.example/art/cover.webp',
+      enclosureUrl: 'https://cdn.atom.example/audio/episode-1.mp3',
+      enclosureType: 'audio/mpeg',
+      enclosureKind: 'audio',
+      enclosureLength: 1048576,
+    });
+    expect(atomResult.items[1]).toMatchObject({
+      guid: 'atom-unsafe-then-valid',
+      url: 'https://atom-enc.example/clips/safe-video.mp4',
+      enclosureUrl: 'https://atom-enc.example/clips/safe-video.mp4',
+      enclosureType: 'video/mp4',
+      enclosureKind: 'video',
+      enclosureLength: 2097152,
+    });
+    expect(atomResult.items[2]).toMatchObject({
+      guid: 'atom-pdf-only',
+      url: 'https://atom-enc.example/docs/report.pdf',
+    });
+    expect(atomResult.items[2]?.enclosureUrl).toBeUndefined();
+
+    const jsonResult = await fetchFeed('https://json-enc.example/feed.json');
+    expect(jsonResult.success).toBe(true);
+    expect(jsonResult.items).toHaveLength(5);
+    expect(jsonResult.items[0]).toMatchObject({
+      guid: 'json-mixed-enclosure',
+      url: 'https://json-enc.example/audio/show.mp3',
+      imageUrl: 'https://json-enc.example/images/cover.png',
+      enclosureUrl: 'https://json-enc.example/audio/show.mp3',
+      enclosureType: 'audio/mpeg',
+      enclosureKind: 'audio',
+      enclosureLength: 3145728,
+    });
+    expect(jsonResult.items[1]).toMatchObject({
+      guid: 'json-unsafe-then-valid',
+      url: 'https://json-enc.example/media/valid.ogg',
+      enclosureUrl: 'https://json-enc.example/media/valid.ogg',
+      enclosureType: 'audio/ogg',
+      enclosureKind: 'audio',
+      enclosureLength: 65536,
+    });
+    expect(jsonResult.items[2]).toMatchObject({
+      guid: 'json-pdf-only',
+      url: 'https://json-enc.example/files/notes.pdf',
+    });
+    expect(jsonResult.items[2]?.enclosureUrl).toBeUndefined();
+    expect(jsonResult.items[3]).toMatchObject({
+      guid: 'json-image-precedence',
+      url: 'https://json-enc.example/posts/featured',
+      imageUrl: 'https://json-enc.example/images/featured.jpg',
+    });
+    expect(jsonResult.items[4]).toMatchObject({
+      guid: 'json-banner-precedence',
+      url: 'https://json-enc.example/posts/banner',
+      imageUrl: 'https://json-enc.example/images/banner.jpg',
+    });
   });
 
   it('preserves MRSS medium kind for extensionless URLs with missing or generic MIME through resolveReaderEnclosure', async () => {

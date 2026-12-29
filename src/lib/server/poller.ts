@@ -24,6 +24,7 @@ import {
   recordAppError,
 } from '#lib/server/logging.ts';
 import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
+import { excludeWebhookFeedSql } from '#lib/server/webhook-ingest.ts';
 import {
   OPML_SUBSCRIPTION_SYNC_INTERVAL_MS as OPML_SYNC_INTERVAL_MS,
   syncDueOpmlSubscriptions,
@@ -198,6 +199,7 @@ export function getPollableFeeds() {
         WHERE enabled = 1
           AND COALESCE(poll_suspended_reason, '') = ''
           AND ${excludeSavedPagesFeedSql(undefined, db)}
+          AND ${excludeWebhookFeedSql(undefined, db)}
       `,
     )
     .all() as Array<{
