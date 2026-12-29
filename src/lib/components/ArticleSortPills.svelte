@@ -15,6 +15,7 @@
 
   type SaveDefaultSortResult = {
     ok: boolean;
+    stale?: boolean;
     status?: number;
     defaultSort?: ArticleSort;
     message?: string;
@@ -140,6 +141,9 @@
         }
         if (!result.ok) {
           addToast(result.message || 'Could not save default sort.', 'error');
+          return;
+        }
+        if (result.stale) {
           return;
         }
         const savedSort = normalizeSort(result.defaultSort, nextSort);

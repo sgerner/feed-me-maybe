@@ -3169,4 +3169,73 @@ describe('stream-aware reader server neighbors', () => {
       next: 'sr-3',
     });
   });
+
+  it('honors per-feed default_sort on bare /feeds/<id> origin while allowing explicit ?sort override', async () => {
+    const { resolveStreamNeighbors } =
+      await import('#lib/server/reader-neighbors.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedId = insertTestFeed(db, {
+      id: 'feed-oldest-default',
+      title: 'Chronicle Feed',
+      now,
+    });
+    db.prepare('UPDATE feeds SET default_sort = ? WHERE id = ?').run(
+      'oldest',
+      feedId,
+    );
+
+    insertTestArticle(db, {
+      id: 'ord-1',
+      feedId,
+      title: 'Part 1 (Oldest)',
+      heuristicScore: 20,
+      publishedAt: now - 30_000,
+      fetchedAt: now - 30_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'ord-2',
+      feedId,
+      title: 'Part 2 (Middle)',
+      heuristicScore: 90,
+      publishedAt: now - 20_000,
+      fetchedAt: now - 20_000,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'ord-3',
+      feedId,
+      title: 'Part 3 (Newest)',
+      heuristicScore: 50,
+      publishedAt: now - 10_000,
+      fetchedAt: now - 10_000,
+      now,
+    });
+
+    const seed = {
+      id: 'ord-2',
+      feed_id: feedId,
+      published_at: now - 20_000,
+      fetched_at: now - 20_000,
+    };
+
+    // Bare /feeds/<id> follows feeds.default_sort = 'oldest' (ord-1 -> ord-2 -> ord-3)
+    expect(
+      resolveStreamNeighbors(db, seed, `/feeds/${feedId}`).neighbors,
+    ).toEqual({
+      previous: 'ord-1',
+      next: 'ord-3',
+    });
+
+    // Explicit ?sort=newest overrides feeds.default_sort (ord-3 -> ord-2 -> ord-1)
+    expect(
+      resolveStreamNeighbors(db, seed, `/feeds/${feedId}?sort=newest`)
+        .neighbors,
+    ).toEqual({
+      previous: 'ord-3',
+      next: 'ord-1',
+    });
+  });
 });

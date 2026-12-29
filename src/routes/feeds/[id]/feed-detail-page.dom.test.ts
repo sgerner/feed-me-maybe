@@ -4741,4 +4741,134 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     };
     expect(previewBody.url_rewrite_rules).toBe(validRule);
   });
+
+  it('preserves sanitized feed fields on saveFeedDefaultSort and ignores stale cross-feed completions', async () => {
+    const target = document.getElementById('app')!;
+    const feedAData = {
+      feedId: 'feed-a',
+      page: 1,
+      totalPages: 1,
+      sort: 'oldest' as const,
+      articles: [],
+      feed: {
+        id: 'feed-a',
+        url: 'https://a.example.com/rss.xml',
+        title: 'Feed A',
+        description: 'Sanitized description A',
+        site_url: 'https://a.example.com',
+        category: 'Tech',
+        enabled: 1,
+        error_count: 0,
+        default_sort: null,
+        last_error: 'Sanitized error A',
+      },
+      fetchLogs: [],
+    };
+    const feedBData = {
+      feedId: 'feed-b',
+      page: 1,
+      totalPages: 1,
+      sort: 'newest' as const,
+      articles: [],
+      feed: {
+        id: 'feed-b',
+        url: 'https://b.example.com/rss.xml',
+        title: 'Feed B',
+        description: 'Sanitized description B',
+        site_url: 'https://b.example.com',
+        category: 'News',
+        enabled: 1,
+        error_count: 0,
+        default_sort: 'ranked',
+        last_error: null,
+      },
+      fetchLogs: [],
+    };
+
+    const hostExports = svelteClient.mount(FeedDetailHostComponent, {
+      target,
+      props: { initialData: feedAData },
+    }) as { setData: (nextData: unknown) => void };
+    mountedInstance = hostExports;
+    await flushUi();
+
+    // 1. Saving default_sort updates only default_sort and does NOT clobber sanitized description/site_url/last_error
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        feed: {
+          id: 'feed-a',
+          url: 'https://a.example.com/rss.xml',
+          title: 'Feed A',
+          description: '<script>alert(1)</script>Raw unsanitized',
+          site_url: 'javascript:alert(1)',
+          last_error: 'Raw secret token leaked',
+          default_sort: 'oldest',
+        },
+      }),
+    );
+
+    const saveDefaultBtn = target.querySelector<HTMLButtonElement>(
+      '[data-save-stream-default]',
+    );
+    expect(saveDefaultBtn).not.toBeNull();
+    saveDefaultBtn!.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-a',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ default_sort: 'oldest' }),
+      }),
+    );
+    expect(target.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(target.textContent).toContain('Sanitized description A');
+    expect(target.textContent).not.toContain('Raw unsanitized');
+    expect(target.textContent).not.toContain('Raw secret token leaked');
+
+    // 2. Stale cross-feed race: start saving default_sort on Feed A, navigate to Feed B before PATCH resolves
+    hostExports.setData({
+      ...feedAData,
+      sort: 'newest' as const,
+      feed: { ...feedAData.feed, default_sort: 'oldest' },
+    });
+    await flushUi();
+    mocks.addToast.mockClear();
+    mocks.refreshAll.mockClear();
+
+    let resolveRace!: (value: Response) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveRace = resolve;
+        }),
+    );
+
+    const raceSaveBtn = target.querySelector<HTMLButtonElement>(
+      '[data-save-stream-default]',
+    );
+    expect(raceSaveBtn).not.toBeNull();
+    raceSaveBtn!.click();
+    await flushUi();
+
+    // Navigate to Feed B while Feed A's PATCH is still in-flight
+    hostExports.setData(feedBData);
+    await flushUi();
+
+    resolveRace(
+      Response.json({
+        feed: {
+          id: 'feed-a',
+          default_sort: 'newest',
+        },
+      }),
+    );
+    await flushUi();
+
+    // Feed B must NOT receive Feed A's toast, refreshAll, or mutated default_sort
+    expect(mocks.addToast).not.toHaveBeenCalled();
+    expect(mocks.refreshAll).not.toHaveBeenCalled();
+    // Feed B has sort='newest' and default_sort='ranked', so Save as default must remain visible
+    expect(target.querySelector('[data-save-stream-default]')).not.toBeNull();
+  });
 });

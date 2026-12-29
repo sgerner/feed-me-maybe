@@ -159,4 +159,43 @@ describe('ArticleSortPills 401 session-expiry recovery', () => {
       true,
     );
   });
+
+  it('skips optimistic default update, toast, focus handoff, and refreshAll when onSaveDefault returns stale: true', async () => {
+    const onSaveDefault = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      stale: true,
+      defaultSort: 'oldest',
+    });
+
+    mounted = mount(ArticleSortPills, {
+      target: env.container,
+      props: {
+        sort: 'oldest',
+        defaultSort: 'ranked',
+        enableSaveDefault: true,
+        onSaveDefault,
+      },
+    });
+    flushSync();
+
+    const saveBtn = env.container.querySelector<HTMLButtonElement>(
+      '[data-save-stream-default]',
+    );
+    expect(saveBtn).not.toBeNull();
+    saveBtn!.focus();
+
+    saveBtn!.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(onSaveDefault).toHaveBeenCalledWith('oldest');
+    });
+    await tick();
+
+    // Button remains visible (optimisticSavedSort not applied), no toast, no refreshAll
+    expect(
+      env.container.querySelector('[data-save-stream-default]'),
+    ).not.toBeNull();
+    expect(getToasts()).toHaveLength(0);
+    expect(navMocks.refreshAll).not.toHaveBeenCalled();
+  });
 });

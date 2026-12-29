@@ -2750,8 +2750,15 @@
   }
 
   async function saveFeedDefaultSort(nextSort: ArticleSort) {
+    if (saving) {
+      return {
+        ok: false,
+        message: 'Wait for settings save to finish.',
+      };
+    }
+    const targetFeedId = pageData.feedId;
     try {
-      const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
+      const res = await fetchWithCsrf(`/api/feeds/${targetFeedId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ default_sort: nextSort }),
@@ -2780,18 +2787,22 @@
       const savedSort = isArticleSort(result.feed.default_sort)
         ? result.feed.default_sort
         : nextSort;
-      if (!unmounted) {
-        feed = {
-          ...feed,
-          ...result.feed,
-          default_sort: savedSort,
-        };
-        baseline = {
-          ...baseline,
+      if (unmounted || pageData.feedId !== targetFeedId) {
+        return {
+          ok: true,
+          stale: true,
           defaultSort: savedSort,
         };
-        defaultSort = savedSort;
       }
+      feed = {
+        ...feed,
+        default_sort: savedSort,
+      };
+      baseline = {
+        ...baseline,
+        defaultSort: savedSort,
+      };
+      defaultSort = savedSort;
       return {
         ok: true,
         defaultSort: savedSort,
