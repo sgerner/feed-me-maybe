@@ -12,7 +12,7 @@ const STATE = 'local_ranking_pass';
 const PROGRESS = 'local_ranking_progress_revision';
 
 type Position = { stamp: number; id: string; bookmarks?: boolean };
-type Pass = { generation: string; after?: Position; reviewAt?: number | null };
+type Pass = { generation: string; after?: Position; reviewAt: number | null };
 type Batch = { scanned: number; scored: number; pending: boolean };
 const idle: Batch = Object.freeze({ scanned: 0, scored: 0, pending: false });
 
@@ -21,11 +21,9 @@ function parsePass(raw: unknown): Pass | null {
   try {
     const saved: Pass = JSON.parse(raw);
     if (typeof saved?.generation !== 'string') return null;
-    if (
-      !saved.after &&
-      saved.reviewAt !== null &&
-      !Number.isSafeInteger(saved.reviewAt)
-    )
+    // Legacy cursors have no deadline. Finish their pass and catch up once.
+    if (saved.after && saved.reviewAt === undefined) saved.reviewAt = 0;
+    if (saved.reviewAt !== null && !Number.isSafeInteger(saved.reviewAt))
       return null;
     if (
       saved.after !== undefined &&
@@ -67,17 +65,22 @@ function persist(db: Database.Database, state: Pass, now: number) {
 
 // Revisit idle profiles weekly or as labels leave the 90-day window. This
 // avoids a system-wide timer boundary and leaves reset libraries idle.
+function nextReview(db: Database.Database, now: number, cleared = false) {
+  const weekly = now + 7 * DAY;
+  const expiry = cleared ? null : nextReadingInterestExpiry(db, now, weekly);
+  if (expiry !== null && expiry <= weekly) return expiry;
+  return db.prepare('SELECT 1 FROM user_preference_memory LIMIT 1').get()
+    ? weekly
+    : expiry;
+}
+
 export function finishLocalRankingPass(
   db: Database.Database,
   revision: number,
   now: number,
   cleared = false,
 ) {
-  const expiry = cleared ? null : nextReadingInterestExpiry(db, now);
-  const active =
-    expiry !== null ||
-    db.prepare('SELECT 1 FROM user_preference_memory LIMIT 1').get();
-  const reviewAt = active ? Math.min(now + 7 * DAY, expiry ?? Infinity) : null;
+  const reviewAt = nextReview(db, now, cleared);
   persist(db, { generation: generation(db, revision), reviewAt }, now);
 }
 
@@ -131,13 +134,17 @@ export function refreshLocalRankingBatch(
       .pluck();
     const state = parsePass(read.get(STATE));
     const revision = getRankingFeedbackRevision(db);
+    // Two index seeks skip passive checkpoints even in a large library.
     if (
       !state &&
       !revision &&
       !db
         .prepare(
           `
-      SELECT 1 FROM user_preference_memory UNION ALL SELECT 1 FROM user_interactions LIMIT 1
+      SELECT 1 FROM user_preference_memory
+      UNION ALL SELECT 1 FROM user_interactions WHERE interaction_type < 'reading_checkpoint'
+      UNION ALL SELECT 1 FROM user_interactions WHERE interaction_type > 'reading_checkpoint'
+      LIMIT 1
     `,
         )
         .get()
@@ -147,10 +154,13 @@ export function refreshLocalRankingBatch(
     if (
       !state?.after &&
       state?.generation === current &&
-      (state.reviewAt === null || (state.reviewAt ?? 0) > now)
+      (state.reviewAt === null || state.reviewAt > now)
     )
       return idle;
     const started = state?.after ? state.generation : current;
+    // Carry the first page's deadline through the pass. Otherwise an expiry
+    // between pages can strand old scores when the profile goes dormant.
+    const reviewAt = state?.after ? state.reviewAt : nextReview(db, now);
     const page = candidates(db, state?.after);
     const more = page.length > BATCH;
     if (more) page.pop();
@@ -180,18 +190,17 @@ export function refreshLocalRankingBatch(
       const { id, stamp, bookmarks } = page.at(-1)!;
       persist(
         db,
-        { generation: started, after: { id, stamp, bookmarks } },
+        { generation: started, reviewAt, after: { id, stamp, bookmarks } },
         now,
       );
-    } else if (started !== current) {
-      persist(db, { generation: started, reviewAt: null }, now);
     } else {
-      finishLocalRankingPass(db, revision, now);
+      persist(db, { generation: started, reviewAt }, now);
     }
     return {
       scanned: page.length,
       scored: ids.length,
-      pending: more || started !== current,
+      pending:
+        more || started !== current || (reviewAt !== null && reviewAt <= now),
     };
   };
   return db.inTransaction ? run() : db.transaction(run).immediate();

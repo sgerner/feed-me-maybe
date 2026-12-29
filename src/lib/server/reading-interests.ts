@@ -34,15 +34,34 @@ type Event = {
   metadata: string | null;
 };
 
-type Choice = { value: number; at: number };
+type Choice = {
+  id: string;
+  value: number;
+  at: number;
+  latestPositive: number;
+  latestDismissal: number;
+};
 
 function strongerChoice(choice: Choice, prior: Choice): boolean {
   return (
     (choice.value <= 0
       ? choice.value < prior.value
       : prior.value > 0 && choice.value > prior.value) ||
-    (choice.value === prior.value && choice.at > prior.at)
+    (choice.value === prior.value &&
+      (choice.at > prior.at ||
+        (choice.at === prior.at && choice.id < prior.id)))
   );
+}
+
+// Keep the most recent timestamps separately from the strongest signal.
+// A stronger but older action can expire before a weaker one.
+function mergeChoice(prior: Choice | undefined, choice: Choice): Choice {
+  if (!prior) return choice;
+  return {
+    ...(strongerChoice(choice, prior) ? choice : prior),
+    latestPositive: Math.max(prior.latestPositive, choice.latestPositive),
+    latestDismissal: Math.max(prior.latestDismissal, choice.latestDismissal),
+  };
 }
 
 type StoryRef = { id: string; url: string | null; external_url: string | null };
@@ -125,14 +144,43 @@ function recentChoices(
       meta.preference_deltas.some((d: { reversed?: boolean }) => d?.reversed)
     )
       continue;
-    const previous = choices.get(id);
-    // Active dismissals take precedence over an earlier open. Otherwise
-    // use the strongest active signal and decay it from its actual date.
-    if (!previous || strongerChoice({ value, at }, previous)) {
-      choices.set(id, { value, at });
-    }
+    choices.set(
+      id,
+      mergeChoice(choices.get(id), {
+        id,
+        value,
+        at,
+        latestPositive: value > 0 ? at : -Infinity,
+        latestDismissal: value <= 0 ? at : -Infinity,
+      }),
+    );
   }
   return choices;
+}
+
+function storyChoices(
+  db: Database.Database,
+  now: number,
+  choices: Map<string, Choice>,
+) {
+  const chosenStories = new Map<string, Choice>();
+  if (choices.size < 3) return chosenStories;
+  const chosenRows = db
+    .prepare(
+      `
+    SELECT a.id, a.url, a.external_url FROM json_each(?) ids
+    CROSS JOIN articles a ON a.id = ids.value WHERE a.fetched_at <= ?
+  `,
+    )
+    .all(JSON.stringify([...choices.keys()]), now) as StoryRef[];
+  for (const row of chosenRows) {
+    const key = storyKey(row);
+    chosenStories.set(
+      key,
+      mergeChoice(chosenStories.get(key), choices.get(row.id)!),
+    );
+  }
+  return chosenStories;
 }
 
 /** Avoid scheduling a library pass for a passive scroll or a superseded open. */
@@ -148,28 +196,71 @@ export function readingDepthChanged(
   next: { ratio: number; updatedAt: number },
   now: number,
 ): boolean {
-  const wasDeep = (previous?.reading_progress_ratio ?? 0) >= DEEP_READ_RATIO;
-  const isDeep = next.ratio >= DEEP_READ_RATIO;
-  if (wasDeep === isDeep) return false;
+  const previousAt = previous?.reading_checkpoint_updated_at;
+  const wasDeep =
+    (previous?.reading_progress_ratio ?? 0) >= DEEP_READ_RATIO &&
+    previousAt != null &&
+    previousAt <= now;
+  const isDeep = next.ratio >= DEEP_READ_RATIO && next.updatedAt <= now;
+  if (!wasDeep && !isDeep) return false;
+  // Repeated deep checkpoints only matter if the reader opened the article again.
+  if (
+    wasDeep &&
+    isDeep &&
+    !db
+      .prepare(
+        `SELECT 1 FROM user_interactions WHERE interaction_type='open'
+     AND article_id=? AND timestamp > ? AND timestamp <= ? LIMIT 1`,
+      )
+      .get(id, previousAt, next.updatedAt)
+  )
+    return false;
+
   const choices = recentChoices(db, now);
   const choice = choices.get(id);
   if (
     choice?.value !== 1 ||
-    [...choices.values()].filter((c) => c.value > 0).length < 3
+    (wasDeep && previousAt >= choice.at) ===
+      (isDeep && next.updatedAt >= choice.at)
   )
     return false;
-  const at = wasDeep ? previous?.reading_checkpoint_updated_at : next.updatedAt;
-  return at != null && at >= choice.at && at <= now;
+  const positives = [...storyChoices(db, now, choices).values()].filter(
+    (c) => c.value > 0,
+  );
+  return positives.length >= 3 && positives.some((c) => c.id === id);
 }
 
-/** When the next currently active label will leave the bounded profile. */
+/** Next effective label expiry, or the first time a dormant profile can activate. */
 export function nextReadingInterestExpiry(
   db: Database.Database,
   now: number,
+  decayAt = Infinity,
 ): number | null {
-  const choices = [...recentChoices(db, now).values()];
-  if (choices.filter((c) => c.value > 0).length < 3) return null;
-  return Math.min(...choices.map((c) => c.at)) + LOOKBACK + 1;
+  const choices = [...storyChoices(db, now, recentChoices(db, now)).values()];
+  const positives = choices.filter((c) => c.value > 0).length;
+  if (positives >= 3)
+    return Math.min(
+      decayAt,
+      Math.min(...choices.map((c) => c.at)) + LOOKBACK + 1,
+    );
+
+  // A story can contribute from the expiry of its last dismissal until
+  // its newest positive expires. Process losses before gains at equal times.
+  const changes: { at: number; delta: number }[] = [];
+  for (const { latestPositive, latestDismissal } of choices) {
+    if (latestPositive <= latestDismissal) continue;
+    if (latestDismissal !== -Infinity)
+      changes.push({ at: latestDismissal, delta: 1 });
+    changes.push({ at: latestPositive, delta: -1 });
+  }
+  let count = positives;
+  for (const { at, delta } of changes.sort(
+    (a, b) => a.at - b.at || a.delta - b.delta,
+  )) {
+    count += delta;
+    if (count >= 3) return at + LOOKBACK + 1;
+  }
+  return null;
 }
 
 function itemTerms(
@@ -315,21 +406,7 @@ function readInterests(
 ): ReadingInterests | null {
   const choices = recentChoices(db, now);
   if ([...choices.values()].filter((c) => c.value > 0).length < 3) return null;
-  const chosenRows = db
-    .prepare(
-      `
-    SELECT a.id, a.url, a.external_url FROM json_each(?) ids
-    CROSS JOIN articles a ON a.id = ids.value WHERE a.fetched_at <= ?
-  `,
-    )
-    .all(JSON.stringify([...choices.keys()]), now) as StoryRef[];
-  const chosenStories = new Map<string, Choice>();
-  for (const row of chosenRows) {
-    const key = storyKey(row);
-    const choice = choices.get(row.id)!;
-    const prior = chosenStories.get(key);
-    if (!prior || strongerChoice(choice, prior)) chosenStories.set(key, choice);
-  }
+  const chosenStories = storyChoices(db, now, choices);
   const positives = [...chosenStories.values()].filter((c) => c.value > 0);
   if (positives.length < 3) return null;
   const last = Math.max(...positives.map((c) => c.at));
