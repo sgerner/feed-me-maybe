@@ -1028,28 +1028,60 @@ export function chronologicalStoryFilter(dupWhere: string): string {
       )`;
 }
 
-// Share the exact representative order with reader navigation. Materializing
-// evaluates the URL normalizer once per visible article, before the window.
-export function buildRankedStoryClustersCte(visibleWhere = '1'): string {
-  return `visible_scored AS MATERIALIZED (
-        SELECT s.id,
-               ${diversifiedScoreExpression('s')} AS effective_score,
-               ${effectiveTimestampExpression('s')} AS effective_ts,
+// A story costs one slot in the feed that supplies its best copy. Decide
+// that copy before applying source penalties so syndicating a story cannot
+// consume another feed's slots or give a story extra chances at a high rank.
+// Keep snapshot-only rows in both windows, then filter them from delivery.
+export function buildRankedStoryClustersCte(
+  whereClause: string,
+  options: {
+    partitionReadExpr?: string;
+    referenceTimeMs?: number;
+    scoreWatermark?: number;
+    windowOrderPrefix?: string;
+    visibleWhere?: string;
+    excludeAnchorCopies?: boolean;
+  } = {},
+): string {
+  const score = rankingScoreExpression(
+    'a',
+    options.referenceTimeMs,
+    options.scoreWatermark,
+  );
+  // Materialize the normalized URL once per candidate before the two windows.
+  return `story_candidates AS MATERIALIZED (
+        SELECT a.id, a.feed_id, a.read, a.hidden, a.cleared_at, a.snoozed_until,
+               COALESCE(a.rejected, 0) AS rejected, a.thumbs_down,
+               ${options.partitionReadExpr ?? 'a.read'} AS rank_read,
+               ${score} AS rank_score,
+               ${effectiveTimestampExpression('a')} AS effective_ts,
                ${storyClusterKey('a')} AS cluster_key
-        FROM ranked_article_ids s
-        JOIN articles a ON a.id = s.id
-        WHERE ${visibleWhere}
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE ${whereClause}
       ),
       clustered AS (
-        SELECT id,
-               effective_score,
-               effective_ts,
-               cluster_key,
+        SELECT s.*, (${options.visibleWhere ?? '1'}) AS visible,
                ROW_NUMBER() OVER (
                  PARTITION BY cluster_key
-                 ORDER BY effective_score DESC, effective_ts DESC, id DESC
+                 ORDER BY rank_score DESC, effective_ts DESC, id DESC
                ) AS cluster_rank
-        FROM visible_scored
+        FROM story_candidates s
+        ${options.excludeAnchorCopies ? 'WHERE s.id = ? OR s.cluster_key != ?' : ''}
+      ),
+      ranked_article_ids AS (
+        SELECT a.id, a.feed_id, a.rank_read, a.rank_score, a.effective_ts, a.cluster_key, a.visible,
+               ROW_NUMBER() OVER (
+                 PARTITION BY a.feed_id, a.rank_read
+                 ORDER BY ${options.windowOrderPrefix ?? ''}a.rank_score DESC, a.effective_ts DESC, a.id DESC
+               ) AS feed_rank
+        FROM clustered a
+        WHERE a.cluster_rank = 1
+      ),
+      ranked_stories AS (
+        SELECT id, ${diversifiedScoreExpression()} AS effective_score, effective_ts, cluster_key
+        FROM ranked_article_ids
+        WHERE visible
       )`;
 }
 
@@ -1071,7 +1103,7 @@ const CLUSTER_MEMBERS_SELECT_SQL = `(
     JOIN articles ma ON ma.id = c.id
     JOIN feeds mf ON mf.id = ma.feed_id
     WHERE c.cluster_key = p.cluster_key
-      AND c.id != p.id
+      AND c.visible AND c.id != p.id
     ORDER BY c.cluster_rank ASC
   ) cm
 ) AS _cluster_members_json`;
@@ -1295,23 +1327,20 @@ function executeGlobalArticleQuery(
       ? 'CASE WHEN a.read = 1 AND a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0 THEN 0 ELSE 1 END ASC, '
       : '';
 
-  const diversityCte = buildFeedDiversityCte(preWindowWhere, {
-    partitionBy: `a.feed_id, ${partitionReadExpr}`,
-    referenceTimeMs,
-    scoreWatermark,
-    windowOrderPrefix,
-  });
-
   if (clusterByCanonicalUrl) {
-    const visibleWhere = visibilityWhere('s.').join(' AND ');
-    const pageWhereParts = ['cluster_rank = 1', ...cursorWhereParts];
+    const storyCte = buildRankedStoryClustersCte(preWindowWhere, {
+      partitionReadExpr,
+      referenceTimeMs,
+      scoreWatermark,
+      windowOrderPrefix,
+      visibleWhere: visibilityWhere('s.').join(' AND '),
+    });
     const query = `
-      WITH ${diversityCte},
-      ${buildRankedStoryClustersCte(visibleWhere)},
+      WITH ${storyCte},
       page AS (
         SELECT id, effective_score, effective_ts, cluster_key
-        FROM clustered
-        WHERE ${pageWhereParts.join(' AND ')}
+        FROM ranked_stories
+        ${cursorWhereParts.length ? `WHERE ${cursorWhereParts.join(' AND ')}` : ''}
         ORDER BY effective_score DESC, effective_ts DESC, id DESC
         LIMIT ? OFFSET ?
       )
@@ -1336,6 +1365,12 @@ function executeGlobalArticleQuery(
       ) as InternalScoredRow[];
   }
 
+  const diversityCte = buildFeedDiversityCte(preWindowWhere, {
+    partitionBy: `a.feed_id, ${partitionReadExpr}`,
+    referenceTimeMs,
+    scoreWatermark,
+    windowOrderPrefix,
+  });
   const postWhereParts = [...visibilityWhere(''), ...cursorWhereParts];
 
   const query = `
@@ -1589,21 +1624,42 @@ export function queryGlobalArticleRankingByIds(
   whereParams: unknown[],
   articleIds: string[],
   sort: ArticleSort = 'ranked',
+  clusterByCanonicalUrl = true,
 ): unknown[] {
   if (articleIds.length === 0) return [];
 
   const idPlaceholders = articleIds.map(() => '?').join(', ');
-  if (sort === 'newest' || sort === 'oldest') {
+  if (articleIds.length === 1 || sort === 'newest' || sort === 'oldest') {
     const query = `
       SELECT ${articleColumnsSql(db)}
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
       WHERE (${whereClause}) AND a.id IN (${idPlaceholders})
-      ORDER BY ${chronologicalOrderByClause(sort, 'a')}
+      ${sort === 'ranked' ? '' : 'ORDER BY ' + chronologicalOrderByClause(sort, 'a')}
     `;
     return db.prepare(query).all(...whereParams, ...articleIds);
   }
 
+  if (clusterByCanonicalUrl) {
+    // A targeted refresh must return even a requested alternate copy. Order
+    // those rows at the position of the story they belong to in the stream.
+    // Lower-scoring rows cannot lead any requested story or precede one
+    // in its feed. Skip normalizing their URLs, especially for new arrivals.
+    const cutoff = `(SELECT MIN(${rankingScoreExpression('requested')})
+                     FROM articles requested WHERE requested.id IN (${idPlaceholders}))`;
+    const contenders = `(${whereClause}) AND ${rankingScoreExpression('a')} >= ${cutoff}`;
+    const query = `
+      WITH ${buildRankedStoryClustersCte(contenders)}
+      SELECT ${articleColumnsSql(db)}
+      FROM clustered c
+      JOIN ranked_stories p ON p.cluster_key = c.cluster_key
+      JOIN articles a ON a.id = c.id
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE c.id IN (${idPlaceholders})
+      ORDER BY p.effective_score DESC, p.effective_ts DESC, p.id DESC, c.cluster_rank
+    `;
+    return db.prepare(query).all(...whereParams, ...articleIds, ...articleIds);
+  }
   const query = `
     WITH ${buildFeedDiversityCte(whereClause)}
     SELECT ${articleColumnsSql(db)}

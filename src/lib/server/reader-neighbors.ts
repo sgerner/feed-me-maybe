@@ -34,7 +34,6 @@ import {
   type ArticleNeighbors,
 } from '#lib/server/neighbor-window.ts';
 import {
-  buildFeedDiversityCte,
   buildGlobalStreamFilter,
   buildRankedStoryClustersCte,
   chronologicalStoryFilter,
@@ -303,8 +302,9 @@ function queryGlobalStreamNeighbors(
 
   // Restore a still-visible anchor's partition before scoring its siblings.
   // Removed anchors stay outside the window and contribute no penalty.
-  const diversityCte = buildFeedDiversityCte(whereClause, {
-    partitionBy: 'a.feed_id, CASE WHEN a.id = ? THEN ? ELSE a.read END',
+  const storyCte = buildRankedStoryClustersCte(whereClause, {
+    partitionReadExpr: 'CASE WHEN a.id = ? THEN ? ELSE a.read END',
+    excludeAnchorCopies: true,
     referenceTimeMs: scope.snapshotAt,
     scoreWatermark,
   });
@@ -312,22 +312,21 @@ function queryGlobalStreamNeighbors(
   const row = db
     .prepare(
       `
-      WITH ${diversityCte},
-      ${buildRankedStoryClustersCte()},
+      WITH ${storyCte},
       anchor AS (
         SELECT (? - MIN(COUNT(*) * 2.5, 15.0)) AS anchor_score,
                ? AS anchor_ts
         FROM ranked_article_ids s
         WHERE s.feed_id = ?
-          AND s.read = ?
+          AND s.rank_read = ?
           AND s.id != ?
-          AND (s.rank_score, ${effectiveTimestampExpression('s')}, s.id) > (?, ?, ?)
+          AND (s.rank_score, s.effective_ts, s.id) > (?, ?, ?)
       )
       SELECT
         (
           SELECT s.id
-          FROM clustered s, anchor
-          WHERE s.cluster_rank = 1 AND s.cluster_key != ?
+          FROM ranked_stories s, anchor
+          WHERE s.cluster_key != ?
             AND (s.effective_score, s.effective_ts, s.id)
               > (anchor.anchor_score, anchor.anchor_ts, ?)
           ORDER BY s.effective_score ASC, s.effective_ts ASC, s.id ASC
@@ -335,8 +334,8 @@ function queryGlobalStreamNeighbors(
         ) AS previous_id,
         (
           SELECT s.id
-          FROM clustered s, anchor
-          WHERE s.cluster_rank = 1 AND s.cluster_key != ?
+          FROM ranked_stories s, anchor
+          WHERE s.cluster_key != ?
             AND (s.effective_score, s.effective_ts, s.id)
               < (anchor.anchor_score, anchor.anchor_ts, ?)
           ORDER BY s.effective_score DESC, s.effective_ts DESC, s.id DESC
@@ -348,6 +347,8 @@ function queryGlobalStreamNeighbors(
       articleId,
       preOpenRead,
       ...whereParams,
+      articleId,
+      target.cluster_key,
       targetRankScore,
       target.effective_ts,
       target.feed_id,
