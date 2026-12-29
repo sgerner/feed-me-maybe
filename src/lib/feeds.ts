@@ -1463,6 +1463,9 @@ export type BackfillFeedArchiveResponse = {
 
 export async function backfillFeedOlderPosts(
   feedId: string,
+  options?: {
+    onCursorUpdate?: (nextPageUrl: string | null) => void;
+  },
 ): Promise<BackfillFeedArchiveResponse | false> {
   if (isOffline()) {
     addToast('Reconnect to fetch older posts', 'warning');
@@ -1491,6 +1494,16 @@ export async function backfillFeedOlderPosts(
       error?: unknown;
     } | null;
     if (!res.ok) {
+      if (
+        payload &&
+        Object.prototype.hasOwnProperty.call(payload, 'nextPageUrl')
+      ) {
+        const updatedNextPageUrl =
+          typeof payload.nextPageUrl === 'string' && payload.nextPageUrl.trim()
+            ? payload.nextPageUrl.trim()
+            : null;
+        options?.onCursorUpdate?.(updatedNextPageUrl);
+      }
       throw new Error(
         typeof payload?.error === 'string' && payload.error
           ? payload.error

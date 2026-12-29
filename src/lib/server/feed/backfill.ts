@@ -64,6 +64,7 @@ type BackfillFeedRow = {
   url: string;
   enabled: number | null;
   next_page_url: string | null;
+  next_page_offset: number | null;
   source_type: string | null;
   use_proxy: number | null;
   auth_username: string | null;
@@ -86,6 +87,12 @@ function sanitizeHttpCursorUrl(value: unknown): string | null {
   } catch {
     return null;
   }
+}
+
+function normalizeCursorOffset(value: unknown): number {
+  const num = Number(value ?? 0);
+  if (!Number.isInteger(num) || num <= 0) return 0;
+  return num;
 }
 
 function getOriginOrNull(url: string): string | null {
@@ -120,7 +127,7 @@ export async function backfillFeedArchive(options: {
 
   const feedRecord = db
     .prepare(
-      `SELECT id, url, enabled, next_page_url, source_type, use_proxy,
+      `SELECT id, url, enabled, next_page_url, next_page_offset, source_type, use_proxy,
               auth_username, auth_password, cookie_header, user_agent,
               custom_headers, auto_mark_read_days
        FROM feeds
@@ -146,12 +153,58 @@ export async function backfillFeedArchive(options: {
     getGlobalAutoMarkReadDays(db),
   );
 
+  const updateCursorIfExpected = (params: {
+    expectedCursor: string | null;
+    expectedOffset: number;
+    nextCursor: string | null;
+    nextOffset: number;
+  }): boolean => {
+    return db
+      .transaction(() => {
+        const result = db
+          .prepare(
+            `UPDATE feeds
+             SET next_page_url = ?, next_page_offset = ?, updated_at = ?
+             WHERE id = ?
+               AND enabled = 1
+               AND url = ?
+               AND next_page_url IS ?
+               AND COALESCE(next_page_offset, 0) = ?`,
+          )
+          .run(
+            params.nextCursor,
+            params.nextCursor !== null
+              ? normalizeCursorOffset(params.nextOffset)
+              : 0,
+            resolveNow(),
+            feedId,
+            feedRecord.url,
+            params.expectedCursor,
+            params.expectedOffset,
+          );
+        return result.changes > 0;
+      })
+      .immediate();
+  };
+
+  const readLiveCursor = (): string | null => {
+    const row = db
+      .prepare('SELECT url, next_page_url FROM feeds WHERE id = ?')
+      .get(feedId) as { url: string; next_page_url: string | null } | undefined;
+    if (!row || row.url !== feedRecord.url) return null;
+    return sanitizeHttpCursorUrl(row.next_page_url);
+  };
+
+  const initialOffset = normalizeCursorOffset(feedRecord.next_page_offset);
   const initialCursor = sanitizeHttpCursorUrl(feedRecord.next_page_url);
   if (!initialCursor) {
-    if (feedRecord.next_page_url) {
-      db.prepare(
-        'UPDATE feeds SET next_page_url = NULL, updated_at = ? WHERE id = ? AND url = ?',
-      ).run(resolveNow(), feedId, feedRecord.url);
+    if (feedRecord.next_page_url || initialOffset > 0) {
+      updateCursorIfExpected({
+        expectedCursor: feedRecord.next_page_url,
+        expectedOffset: initialOffset,
+        nextCursor: null,
+        nextOffset: 0,
+      });
     }
     return {
       ok: true,
@@ -193,13 +246,10 @@ export async function backfillFeedArchive(options: {
   const primaryOrigin = getOriginOrNull(feedRecord.url);
   const visitedUrls = new Set<string>([normalizeFeedSourceUrl(feedRecord.url)]);
 
-  const clearCursor = () => {
-    db.prepare(
-      'UPDATE feeds SET next_page_url = NULL, updated_at = ? WHERE id = ? AND url = ?',
-    ).run(resolveNow(), feedId, feedRecord.url);
-  };
-
   let currentUrl: string | null = initialCursor;
+  let currentOffset = initialOffset;
+  let expectedDbCursor: string | null = feedRecord.next_page_url;
+  let expectedDbOffset = initialOffset;
   let pagesFetched = 0;
   let totalArticlesFound = 0;
   let totalArticlesNew = 0;
@@ -214,7 +264,24 @@ export async function backfillFeedArchive(options: {
   ) {
     const canonicalCurrent = normalizeFeedSourceUrl(currentUrl);
     if (visitedUrls.has(canonicalCurrent)) {
-      clearCursor();
+      const cleared = updateCursorIfExpected({
+        expectedCursor: expectedDbCursor,
+        expectedOffset: expectedDbOffset,
+        nextCursor: null,
+        nextOffset: 0,
+      });
+      if (!cleared) {
+        return {
+          ok: true,
+          pagesFetched,
+          articlesFound: totalArticlesFound,
+          articlesNew: totalArticlesNew,
+          nextPageUrl: readLiveCursor(),
+          exhausted: false,
+          stopReason: 'canceled',
+          autoMarkReadDays,
+        };
+      }
       currentUrl = null;
       exhausted = true;
       stopReason = 'cycle';
@@ -258,8 +325,15 @@ export async function backfillFeedArchive(options: {
         fetchResult.errorCode === 'invalid_url' ||
         fetchResult.errorCode === 'unsafe_redirect';
       if (isSafetyOrUrlBlock) {
-        clearCursor();
-        currentUrl = null;
+        const cleared = updateCursorIfExpected({
+          expectedCursor: expectedDbCursor,
+          expectedOffset: expectedDbOffset,
+          nextCursor: null,
+          nextOffset: 0,
+        });
+        currentUrl = cleared ? null : readLiveCursor();
+      } else {
+        currentUrl = readLiveCursor();
       }
       return {
         ok: false,
@@ -275,18 +349,29 @@ export async function backfillFeedArchive(options: {
     }
 
     if (fetchResult.items.length === 0) {
-      clearCursor();
+      const cleared = updateCursorIfExpected({
+        expectedCursor: expectedDbCursor,
+        expectedOffset: expectedDbOffset,
+        nextCursor: null,
+        nextOffset: 0,
+      });
+      if (!cleared) {
+        return {
+          ok: true,
+          pagesFetched,
+          articlesFound: totalArticlesFound,
+          articlesNew: totalArticlesNew,
+          nextPageUrl: readLiveCursor(),
+          exhausted: false,
+          stopReason: 'canceled',
+          autoMarkReadDays,
+        };
+      }
       currentUrl = null;
       exhausted = true;
       stopReason = 'empty_page';
       break;
     }
-
-    const remainingCapacity = HARD_BACKFILL_MAX_ITEMS - totalItemsProcessed;
-    const hitItemCapOnPage = fetchResult.items.length > remainingCapacity;
-    const boundedItems = hitItemCapOnPage
-      ? fetchResult.items.slice(0, remainingCapacity)
-      : fetchResult.items;
 
     const rawNextCursor = sanitizeHttpCursorUrl(fetchResult.nextPageUrl);
     const nextCursorIsCycle =
@@ -295,9 +380,55 @@ export async function backfillFeedArchive(options: {
     const candidateNextUrl =
       rawNextCursor && !nextCursorIsCycle ? rawNextCursor : null;
 
-    // If this page was truncated by the hard item cap, retain currentUrl so the
-    // next backfill request can ingest the remaining items from this page.
+    if (currentOffset >= fetchResult.items.length) {
+      const advanced = updateCursorIfExpected({
+        expectedCursor: expectedDbCursor,
+        expectedOffset: expectedDbOffset,
+        nextCursor: candidateNextUrl,
+        nextOffset: 0,
+      });
+      if (!advanced) {
+        return {
+          ok: true,
+          pagesFetched,
+          articlesFound: totalArticlesFound,
+          articlesNew: totalArticlesNew,
+          nextPageUrl: readLiveCursor(),
+          exhausted: false,
+          stopReason: 'canceled',
+          autoMarkReadDays,
+        };
+      }
+      pagesFetched += 1;
+      currentUrl = candidateNextUrl;
+      currentOffset = 0;
+      expectedDbCursor = candidateNextUrl;
+      expectedDbOffset = 0;
+      if (!currentUrl) {
+        exhausted = true;
+        stopReason = nextCursorIsCycle ? 'cycle' : 'end_of_archive';
+        break;
+      }
+      continue;
+    }
+
+    const remainingCapacity = HARD_BACKFILL_MAX_ITEMS - totalItemsProcessed;
+    const remainingPageItems = fetchResult.items.length - currentOffset;
+    const hitItemCapOnPage = remainingPageItems > remainingCapacity;
+    const boundedItems = hitItemCapOnPage
+      ? fetchResult.items.slice(
+          currentOffset,
+          currentOffset + remainingCapacity,
+        )
+      : fetchResult.items.slice(currentOffset);
+
+    // If this page was truncated by the hard item cap, retain currentUrl and
+    // persist the bounded resume offset so the next backfill request ingests
+    // the remaining tail of this page.
     const nextCursorToStore = hitItemCapOnPage ? currentUrl : candidateNextUrl;
+    const nextOffsetToStore = hitItemCapOnPage
+      ? currentOffset + boundedItems.length
+      : 0;
 
     const commitOutcome = commitFetchedFeedResult({
       feedId,
@@ -307,8 +438,12 @@ export async function backfillFeedArchive(options: {
       },
       now: options.now,
       expectedUrl: feedRecord.url,
+      expectedNextPageUrl: expectedDbCursor,
+      expectedNextPageOffset: expectedDbOffset,
       archiveMode: true,
       nextPageUrl: nextCursorToStore,
+      nextPageOffset: nextOffsetToStore,
+      clearCursorIfNoNewArticles: !hitItemCapOnPage,
     });
 
     if (commitOutcome.skipped) {
@@ -317,7 +452,7 @@ export async function backfillFeedArchive(options: {
         pagesFetched,
         articlesFound: totalArticlesFound,
         articlesNew: totalArticlesNew,
-        nextPageUrl: currentUrl,
+        nextPageUrl: readLiveCursor(),
         exhausted: false,
         stopReason: 'canceled',
         autoMarkReadDays,
@@ -329,13 +464,15 @@ export async function backfillFeedArchive(options: {
     totalArticlesNew += commitOutcome.articlesNew;
     totalItemsProcessed += boundedItems.length;
 
-    if (commitOutcome.articlesNew === 0) {
-      clearCursor();
+    if (!hitItemCapOnPage && commitOutcome.articlesNew === 0) {
       currentUrl = null;
       exhausted = true;
       stopReason = 'no_new_articles';
       break;
     }
+
+    expectedDbCursor = nextCursorToStore;
+    expectedDbOffset = nextOffsetToStore;
 
     if (hitItemCapOnPage) {
       stopReason = 'item_limit';
@@ -343,6 +480,7 @@ export async function backfillFeedArchive(options: {
     }
 
     currentUrl = candidateNextUrl;
+    currentOffset = 0;
     if (!currentUrl) {
       exhausted = true;
       stopReason = nextCursorIsCycle ? 'cycle' : 'end_of_archive';

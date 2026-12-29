@@ -797,6 +797,7 @@
 
   let syncing = $state(false);
   let backfilling = $state(false);
+  let activeBackfillRunId = 0;
   let backfillButtonEl = $state<HTMLButtonElement | null>(null);
   let retryingCrawls = $state(false);
   let retryCrawlsButtonEl = $state<HTMLButtonElement | null>(null);
@@ -1105,11 +1106,22 @@
   async function handleBackfill() {
     if (backfilling || !feed.enabled || !validatedNextPageUrl) return;
     const targetFeedId = pageData.feedId;
+    const runId = ++activeBackfillRunId;
     const focusGuard = createFocusGuard(backfillButtonEl);
     backfilling = true;
     try {
-      const result = await backfillFeedOlderPosts(targetFeedId);
-      if (pageData.feedId !== targetFeedId) return;
+      const result = await backfillFeedOlderPosts(targetFeedId, {
+        onCursorUpdate: (nextPageUrl) => {
+          if (runId !== activeBackfillRunId || pageData.feedId !== targetFeedId)
+            return;
+          feed = {
+            ...feed,
+            next_page_url: nextPageUrl,
+          };
+        },
+      });
+      if (runId !== activeBackfillRunId || pageData.feedId !== targetFeedId)
+        return;
       if (result !== false) {
         feed = {
           ...feed,
@@ -1124,8 +1136,14 @@
         }
       }
     } finally {
-      backfilling = false;
-      if (pageData.feedId === targetFeedId && focusGuard.shouldRestore()) {
+      if (runId === activeBackfillRunId) {
+        backfilling = false;
+      }
+      if (
+        runId === activeBackfillRunId &&
+        pageData.feedId === targetFeedId &&
+        focusGuard.shouldRestore()
+      ) {
         await tick();
         focusGuard.restore([() => backfillButtonEl, () => refreshButtonEl]);
       }
@@ -1560,6 +1578,8 @@
         cancelActiveClientSync(previousFeedId);
         syncStatusAnnouncement = '';
       }
+      activeBackfillRunId += 1;
+      backfilling = false;
       urlCandidates = [];
       selectedCandidateUrl = '';
       submittedDiscoveryUrl = '';

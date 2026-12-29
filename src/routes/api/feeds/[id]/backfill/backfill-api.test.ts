@@ -523,4 +523,311 @@ describe('POST /api/feeds/[id]/backfill & archive ingestion', () => {
       .get(feedId) as { read: number };
     expect(article.read).toBe(0);
   });
+
+  it('persists bounded resume offset for a 201-item page so the tail item and following pages are reached across calls', async () => {
+    const feedId = insertTestFeed(testDb.db, {
+      id: 'feed-201-items',
+      url: 'https://large.example.com/feed.xml',
+    });
+    testDb.db
+      .prepare('UPDATE feeds SET next_page_url = ? WHERE id = ?')
+      .run('https://large.example.com/feed.xml?page=2', feedId);
+
+    const page2Entries = Array.from({ length: 201 }, (_, i) => ({
+      id: `large-p2-${i}`,
+      url: `https://large.example.com/posts/p2-${i}`,
+      title: `Large Page 2 Item ${i}`,
+    }));
+
+    const fetchMock = vi.fn().mockImplementation(async (input: unknown) => {
+      const url = typeof input === 'string' ? input : (input as URL).href;
+      if (url === 'https://large.example.com/feed.xml?page=2') {
+        return buildAtomPage({
+          nextUrl: 'https://large.example.com/feed.xml?page=3',
+          entries: page2Entries,
+        });
+      }
+      if (url === 'https://large.example.com/feed.xml?page=3') {
+        return buildAtomPage({
+          entries: [
+            {
+              id: 'large-p3-0',
+              url: 'https://large.example.com/posts/p3-0',
+              title: 'Large Page 3 Item 0',
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // First call ingests the first 200 items, retains page 2 cursor, and persists offset 200
+    const res1 = await callPost(feedId);
+    expect(res1.status).toBe(200);
+    const body1 = (await res1.json()) as {
+      ok: boolean;
+      pagesFetched: number;
+      articlesFound: number;
+      articlesNew: number;
+      nextPageUrl: string | null;
+      exhausted: boolean;
+      stopReason: string;
+    };
+    expect(body1).toMatchObject({
+      ok: true,
+      pagesFetched: 1,
+      articlesFound: 200,
+      articlesNew: 200,
+      nextPageUrl: 'https://large.example.com/feed.xml?page=2',
+      exhausted: false,
+      stopReason: 'item_limit',
+    });
+    const midRow = testDb.db
+      .prepare('SELECT next_page_url, next_page_offset FROM feeds WHERE id = ?')
+      .get(feedId) as {
+      next_page_url: string | null;
+      next_page_offset: number;
+    };
+    expect(midRow).toEqual({
+      next_page_url: 'https://large.example.com/feed.xml?page=2',
+      next_page_offset: 200,
+    });
+
+    // Second call resumes at offset 200 to ingest item #201, then continues to page 3 and finishes
+    const res2 = await callPost(feedId);
+    expect(res2.status).toBe(200);
+    const body2 = (await res2.json()) as {
+      ok: boolean;
+      pagesFetched: number;
+      articlesFound: number;
+      articlesNew: number;
+      nextPageUrl: string | null;
+      exhausted: boolean;
+      stopReason: string;
+    };
+    expect(body2).toMatchObject({
+      ok: true,
+      pagesFetched: 2,
+      articlesFound: 2,
+      articlesNew: 2,
+      nextPageUrl: null,
+      exhausted: true,
+      stopReason: 'end_of_archive',
+    });
+
+    const endRow = testDb.db
+      .prepare('SELECT next_page_url, next_page_offset FROM feeds WHERE id = ?')
+      .get(feedId) as {
+      next_page_url: string | null;
+      next_page_offset: number;
+    };
+    expect(endRow).toEqual({
+      next_page_url: null,
+      next_page_offset: 0,
+    });
+
+    const totalCount = testDb.db
+      .prepare('SELECT COUNT(*) as count FROM articles WHERE feed_id = ?')
+      .get(feedId) as { count: number };
+    expect(totalCount.count).toBe(202);
+
+    const tailArticle = testDb.db
+      .prepare('SELECT title FROM articles WHERE feed_id = ? AND guid = ?')
+      .get(feedId, 'large-p2-200') as { title: string } | undefined;
+    expect(tailArticle?.title).toBe('Large Page 2 Item 200');
+  });
+
+  it('protects cursor writes and clears against two overlapping requests completing out of order', async () => {
+    const feedId = insertTestFeed(testDb.db, {
+      id: 'feed-overlap',
+      url: 'https://overlap.example.com/feed.xml',
+    });
+    testDb.db
+      .prepare('UPDATE feeds SET next_page_url = ? WHERE id = ?')
+      .run('https://overlap.example.com/feed.xml?page=2', feedId);
+
+    let resolveSlowFirstPage2!: (res: Response) => void;
+    const slowFirstPage2Promise = new Promise<Response>((resolve) => {
+      resolveSlowFirstPage2 = resolve;
+    });
+    let page2CallCount = 0;
+
+    const fetchMock = vi.fn().mockImplementation(async (input: unknown) => {
+      const url = typeof input === 'string' ? input : (input as URL).href;
+      if (url === 'https://overlap.example.com/feed.xml?page=2') {
+        page2CallCount += 1;
+        if (page2CallCount === 1) {
+          return slowFirstPage2Promise;
+        }
+        return buildAtomPage({
+          nextUrl: 'https://overlap.example.com/feed.xml?page=3',
+          entries: [
+            {
+              id: 'ov-p2',
+              url: 'https://overlap.example.com/posts/p2',
+              title: 'Overlap Page 2',
+            },
+          ],
+        });
+      }
+      if (url === 'https://overlap.example.com/feed.xml?page=3') {
+        return buildAtomPage({
+          nextUrl: 'https://overlap.example.com/feed.xml?page=4',
+          entries: [
+            {
+              id: 'ov-p3',
+              url: 'https://overlap.example.com/posts/p3',
+              title: 'Overlap Page 3',
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Start slow Request A (reads cursor page=2, stalls on network)
+    const reqA = callPost(feedId, { body: { maxPages: 1 } });
+    // Start fast Request B (also reads cursor page=2, advances through page=2 and page=3 to page=4)
+    const reqB = callPost(feedId, { body: { maxPages: 2 } });
+
+    const resB = await reqB;
+    expect(resB.status).toBe(200);
+    const bodyB = (await resB.json()) as {
+      pagesFetched: number;
+      articlesNew: number;
+      nextPageUrl: string | null;
+      stopReason: string;
+    };
+    expect(bodyB).toMatchObject({
+      pagesFetched: 2,
+      articlesNew: 2,
+      nextPageUrl: 'https://overlap.example.com/feed.xml?page=4',
+      stopReason: 'page_limit',
+    });
+
+    // Now Request A completes out of order with page 2 pointing to page 3
+    resolveSlowFirstPage2(
+      buildAtomPage({
+        nextUrl: 'https://overlap.example.com/feed.xml?page=3',
+        entries: [
+          {
+            id: 'ov-p2-late',
+            url: 'https://overlap.example.com/posts/p2-late',
+            title: 'Stale Late Item',
+          },
+        ],
+      }),
+    );
+
+    const resA = await reqA;
+    expect(resA.status).toBe(200);
+    const bodyA = (await resA.json()) as {
+      pagesFetched: number;
+      articlesNew: number;
+      nextPageUrl: string | null;
+      stopReason: string;
+    };
+    expect(bodyA).toMatchObject({
+      pagesFetched: 0,
+      articlesNew: 0,
+      nextPageUrl: 'https://overlap.example.com/feed.xml?page=4',
+      stopReason: 'canceled',
+    });
+
+    // Cursor must remain at page=4 and stale item must not have been inserted
+    const rowAfterCommitRace = testDb.db
+      .prepare('SELECT next_page_url, next_page_offset FROM feeds WHERE id = ?')
+      .get(feedId) as {
+      next_page_url: string | null;
+      next_page_offset: number;
+    };
+    expect(rowAfterCommitRace).toEqual({
+      next_page_url: 'https://overlap.example.com/feed.xml?page=4',
+      next_page_offset: 0,
+    });
+    const staleArticle = testDb.db
+      .prepare('SELECT id FROM articles WHERE feed_id = ? AND guid = ?')
+      .get(feedId, 'ov-p2-late');
+    expect(staleArticle).toBeUndefined();
+
+    // Also verify empty-page and safety-block error paths cannot clear a cursor advanced by a newer request
+    let resolveSlowEmpty!: (res: Response) => void;
+    const slowEmptyPromise = new Promise<Response>((resolve) => {
+      resolveSlowEmpty = resolve;
+    });
+    let resolveSlowUnsafe!: (res: Response) => void;
+    const slowUnsafePromise = new Promise<Response>((resolve) => {
+      resolveSlowUnsafe = resolve;
+    });
+    let page4CallCount = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: unknown) => {
+        const url = typeof input === 'string' ? input : (input as URL).href;
+        if (url === 'https://overlap.example.com/feed.xml?page=4') {
+          page4CallCount += 1;
+          if (page4CallCount === 1) return slowEmptyPromise;
+          if (page4CallCount === 2) return slowUnsafePromise;
+          return buildAtomPage({
+            nextUrl: 'https://overlap.example.com/feed.xml?page=5',
+            entries: [
+              {
+                id: 'ov-p4',
+                url: 'https://overlap.example.com/posts/p4',
+                title: 'Overlap Page 4',
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const staleEmptyReq = callPost(feedId, { body: { maxPages: 1 } });
+    const staleUnsafeReq = callPost(feedId, { body: { maxPages: 1 } });
+    const winnerReq = callPost(feedId, { body: { maxPages: 1 } });
+
+    const winnerRes = await winnerReq;
+    expect(winnerRes.status).toBe(200);
+    expect(
+      ((await winnerRes.json()) as { nextPageUrl: string | null }).nextPageUrl,
+    ).toBe('https://overlap.example.com/feed.xml?page=5');
+
+    // Stale empty page completes after winner advanced cursor to page=5
+    resolveSlowEmpty(buildAtomPage({ entries: [] }));
+    const staleEmptyRes = await staleEmptyReq;
+    expect(staleEmptyRes.status).toBe(200);
+    expect(await staleEmptyRes.json()).toMatchObject({
+      stopReason: 'canceled',
+      nextPageUrl: 'https://overlap.example.com/feed.xml?page=5',
+    });
+
+    // Stale unsafe redirect (triggers private_network/unsafe_redirect safety block) completes after winner
+    resolveSlowUnsafe(
+      new Response(null, {
+        status: 302,
+        headers: { location: 'http://127.0.0.1:8080/internal.xml' },
+      }),
+    );
+    const staleUnsafeRes = await staleUnsafeReq;
+    expect(staleUnsafeRes.status).toBe(422);
+    expect(
+      ((await staleUnsafeRes.json()) as { nextPageUrl?: string | null })
+        .nextPageUrl,
+    ).toBe('https://overlap.example.com/feed.xml?page=5');
+
+    const finalRow = testDb.db
+      .prepare('SELECT next_page_url, next_page_offset FROM feeds WHERE id = ?')
+      .get(feedId) as {
+      next_page_url: string | null;
+      next_page_offset: number;
+    };
+    expect(finalRow).toEqual({
+      next_page_url: 'https://overlap.example.com/feed.xml?page=5',
+      next_page_offset: 0,
+    });
+  });
 });

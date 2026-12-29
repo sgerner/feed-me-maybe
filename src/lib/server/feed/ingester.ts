@@ -1522,6 +1522,10 @@ export function commitFetchedFeedResult(options: {
   faviconRetryAt?: number | null;
   archiveMode?: boolean;
   nextPageUrl?: string | null;
+  nextPageOffset?: number;
+  expectedNextPageUrl?: string | null;
+  expectedNextPageOffset?: number;
+  clearCursorIfNoNewArticles?: boolean;
 }): IngestResult {
   const db = getDb();
   const { feedId, fetchResult } = options;
@@ -1538,6 +1542,7 @@ export function commitFetchedFeedResult(options: {
   );
   const supportsFeedBlogrollUrl = hasFeedColumn('blogroll_url');
   const supportsFeedNextPageUrl = hasFeedColumn('next_page_url');
+  const supportsFeedNextPageOffset = hasFeedColumn('next_page_offset');
   const sanitizedNextPageUrl = (() => {
     const raw =
       options.nextPageUrl !== undefined
@@ -1555,6 +1560,12 @@ export function commitFetchedFeedResult(options: {
       return null;
     }
   })();
+  const normalizedNextPageOffset =
+    typeof options.nextPageOffset === 'number' &&
+    Number.isInteger(options.nextPageOffset) &&
+    options.nextPageOffset > 0
+      ? options.nextPageOffset
+      : 0;
 
   const metadataUpdates: string[] = [];
   const metadataValues: (string | number | null)[] = [];
@@ -1633,11 +1644,19 @@ export function commitFetchedFeedResult(options: {
       if (options.migratedRedirect) {
         metadataUpdates.push('next_page_url = ?');
         metadataValues.push(sanitizedNextPageUrl);
+        if (supportsFeedNextPageOffset) {
+          metadataUpdates.push('next_page_offset = 0');
+        }
       } else if (sanitizedNextPageUrl) {
         metadataUpdates.push(
           "next_page_url = CASE WHEN next_page_url IS NULL OR TRIM(next_page_url) = '' THEN ? ELSE next_page_url END",
         );
         metadataValues.push(sanitizedNextPageUrl);
+        if (supportsFeedNextPageOffset) {
+          metadataUpdates.push(
+            "next_page_offset = CASE WHEN next_page_url IS NULL OR TRIM(next_page_url) = '' THEN 0 ELSE next_page_offset END",
+          );
+        }
       }
     }
 
@@ -1646,9 +1665,6 @@ export function commitFetchedFeedResult(options: {
       fetchResult.etag || null,
       fetchResult.lastModified || null,
     );
-  } else if (supportsFeedNextPageUrl && options.nextPageUrl !== undefined) {
-    metadataUpdates.push('next_page_url = ?');
-    metadataValues.push(sanitizedNextPageUrl);
   }
 
   const newArticleIds: string[] = [];
@@ -1757,7 +1773,9 @@ export function commitFetchedFeedResult(options: {
                   ${supportsUrlRewriteRules ? 'url_rewrite_rules' : "'' AS url_rewrite_rules"},
                   ${supportsUseProxy ? 'use_proxy' : '0 AS use_proxy'},
                   ${supportsSourceType ? 'source_type' : "'rss' AS source_type"},
-                  ${supportsDedupStrategy ? 'dedup_strategy' : "'default' AS dedup_strategy"}
+                  ${supportsDedupStrategy ? 'dedup_strategy' : "'default' AS dedup_strategy"},
+                  ${supportsFeedNextPageUrl ? 'next_page_url' : 'NULL AS next_page_url'},
+                  ${supportsFeedNextPageOffset ? 'next_page_offset' : '0 AS next_page_offset'}
            FROM feeds WHERE id = ?`,
           )
           .get(feedId) as
@@ -1771,13 +1789,31 @@ export function commitFetchedFeedResult(options: {
               use_proxy: number | null;
               source_type: string | null;
               dedup_strategy: string | null;
+              next_page_url: string | null;
+              next_page_offset: number | null;
             }
           | undefined;
+        const currentFeedCursorOffset = feedCrawlConfig
+          ? Math.max(
+              0,
+              Math.floor(Number(feedCrawlConfig.next_page_offset ?? 0)),
+            )
+          : 0;
+        const cursorMismatch =
+          feedCrawlConfig !== undefined &&
+          ((options.expectedNextPageUrl !== undefined &&
+            supportsFeedNextPageUrl &&
+            (feedCrawlConfig.next_page_url ?? null) !==
+              options.expectedNextPageUrl) ||
+            (options.expectedNextPageOffset !== undefined &&
+              supportsFeedNextPageOffset &&
+              currentFeedCursorOffset !== options.expectedNextPageOffset));
         if (
           !feedCrawlConfig ||
           !feedCrawlConfig.enabled ||
           (options.expectedUrl !== undefined &&
-            feedCrawlConfig.url !== options.expectedUrl)
+            feedCrawlConfig.url !== options.expectedUrl) ||
+          cursorMismatch
         ) {
           return {
             canceled: true as const,
@@ -4294,18 +4330,59 @@ export function commitFetchedFeedResult(options: {
             `UPDATE feeds SET ${feedUpdates.join(', ')} WHERE id = ?`,
           ).run(...feedValues);
         }
-      } else if (metadataUpdates.length > 0) {
-        const archiveFeedUpdates = [...metadataUpdates, 'updated_at = ?'];
-        const archiveFeedValues = [...metadataValues, completedAt, feedId];
-        if (options.expectedUrl !== undefined) {
-          archiveFeedValues.push(options.expectedUrl);
-          db.prepare(
-            `UPDATE feeds SET ${archiveFeedUpdates.join(', ')} WHERE id = ? AND url = ?`,
-          ).run(...archiveFeedValues);
-        } else {
-          db.prepare(
-            `UPDATE feeds SET ${archiveFeedUpdates.join(', ')} WHERE id = ?`,
-          ).run(...archiveFeedValues);
+      } else {
+        const shouldClearForNoNew = Boolean(
+          options.clearCursorIfNoNewArticles && articlesNew === 0,
+        );
+        if (
+          supportsFeedNextPageUrl &&
+          (options.nextPageUrl !== undefined || shouldClearForNoNew)
+        ) {
+          const finalNextPageUrl = shouldClearForNoNew
+            ? null
+            : sanitizedNextPageUrl;
+          const finalNextPageOffset =
+            finalNextPageUrl !== null ? normalizedNextPageOffset : 0;
+          const archiveFeedUpdates: string[] = ['next_page_url = ?'];
+          const archiveFeedValues: (string | number | null)[] = [
+            finalNextPageUrl,
+          ];
+          if (supportsFeedNextPageOffset) {
+            archiveFeedUpdates.push('next_page_offset = ?');
+            archiveFeedValues.push(finalNextPageOffset);
+          }
+          archiveFeedUpdates.push('updated_at = ?');
+          archiveFeedValues.push(completedAt);
+
+          const archiveWhereClauses: string[] = ['id = ?', 'enabled = 1'];
+          archiveFeedValues.push(feedId);
+          if (options.expectedUrl !== undefined) {
+            archiveWhereClauses.push('url = ?');
+            archiveFeedValues.push(options.expectedUrl);
+          }
+          if (options.expectedNextPageUrl !== undefined) {
+            archiveWhereClauses.push('next_page_url IS ?');
+            archiveFeedValues.push(options.expectedNextPageUrl);
+          }
+          if (
+            options.expectedNextPageOffset !== undefined &&
+            supportsFeedNextPageOffset
+          ) {
+            archiveWhereClauses.push('COALESCE(next_page_offset, 0) = ?');
+            archiveFeedValues.push(options.expectedNextPageOffset);
+          }
+          const archiveUpdate = db
+            .prepare(
+              `UPDATE feeds SET ${archiveFeedUpdates.join(', ')} WHERE ${archiveWhereClauses.join(' AND ')}`,
+            )
+            .run(...archiveFeedValues);
+          if (archiveUpdate.changes === 0) {
+            return {
+              canceled: true as const,
+              disabled: false,
+              articlesNew: 0,
+            };
+          }
         }
       }
 

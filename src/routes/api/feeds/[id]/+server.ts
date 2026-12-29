@@ -1319,6 +1319,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           'url = ?',
           'etag = ?',
           'last_modified_header = ?',
+          'next_page_url = NULL',
+          'next_page_offset = 0',
           'last_fetch_at = NULL',
           'last_error = NULL',
           "last_fetch_status = 'never'",
