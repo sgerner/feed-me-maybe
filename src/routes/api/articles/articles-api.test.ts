@@ -134,6 +134,32 @@ describe('GET /api/articles delta reconciliation and stateIds sync', () => {
     } as unknown as Parameters<typeof GET>[0]);
   }
 
+  it.each(['excludeIds=post-1', 'offset=1'])(
+    'keeps the ranked feed cutoff with %s',
+    async (paging) => {
+      const response = await callGet(
+        `?feedId=feed-1&sort=ranked&afterSnapshotAt=1000&${paging}`,
+      );
+      expect(await response.json()).toMatchObject({
+        articles: [],
+        totalArticles: 1,
+      });
+    },
+  );
+
+  it('omits stories cleared after the first ranked feed page', async () => {
+    const query = '?feedId=feed-1&sort=ranked&limit=1';
+    const first = await (await callGet(query)).json();
+    expect(first.nextCursor).toBeTruthy();
+    getDb()
+      .prepare('UPDATE articles SET cleared_at = ? WHERE id != ?')
+      .run(Date.now(), first.articles[0].id);
+    const next = await callGet(
+      `${query}&cursor=${encodeURIComponent(first.nextCursor)}`,
+    );
+    expect(await next.json()).toMatchObject({ articles: [], nextCursor: null });
+  });
+
   it('fetches post-watermark global articles with excludeIds and returns synced stateIds without reordering', async () => {
     const res = await callGet(
       '?afterSnapshotAt=1000&excludeIds=post-1&stateIds=pre-1,pre-2',

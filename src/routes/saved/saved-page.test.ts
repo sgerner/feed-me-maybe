@@ -847,6 +847,54 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
     expect(page2.savedArticleIds).toBeUndefined();
   });
 
+  it.each(['SSR', 'API'])(
+    'retains ranked saved order across score changes from %s',
+    async (start) => {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const db = getDb();
+      const now = Date.now() - 1000;
+      db.exec(`
+      INSERT INTO feeds (id,url,title,enabled,created_at,updated_at) VALUES ('f','https://example.com','Feed',1,1,1);
+      WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<28)
+      INSERT INTO articles (id,feed_id,url,title,saved,saved_at,combined_score,published_at,fetched_at,created_at,updated_at)
+      SELECT 's'||n,'f','https://example.com/'||n,'Story',1,${now},100-n,${now},${now},${now},${now} FROM seq;
+    `);
+      const locals = { sessionId: 'sess-1' };
+      const page = async (cursor?: string) => {
+        const url = new URL(
+          'http://localhost/api/articles?saved=1&sort=ranked',
+        );
+        url.searchParams.set('limit', cursor ? '1' : '25');
+        if (cursor) url.searchParams.set('cursor', cursor);
+        return (await GET({ locals, url } as never)).json();
+      };
+      const first =
+        start === 'SSR'
+          ? await load({
+              locals,
+              url: new URL('http://localhost/saved?sort=ranked'),
+            } as never)
+          : await page();
+      expect(first.articles).toHaveLength(25);
+      db.prepare(
+        `INSERT INTO article_score_history (article_id,before_score,after_score,base_watermark,reason,created_at)
+      SELECT id,combined_score,CASE id WHEN 's26' THEN 100 WHEN 's27' THEN 1 ELSE 50 END,0,'background',?
+      FROM articles WHERE id IN ('s26','s27','s1')`,
+      ).run(now + 1000);
+      db.exec(
+        "UPDATE articles SET combined_score=(SELECT after_score FROM article_score_history WHERE article_id=articles.id) WHERE id IN ('s26','s27','s1')",
+      );
+      let cursor = first.nextCursor;
+      for (const id of ['s26', 's27', 's28']) {
+        expect(cursor).toBeTruthy();
+        const next = await page(cursor);
+        expect(next.articles).toMatchObject([{ id }]);
+        cursor = next.nextCursor;
+      }
+      expect(cursor).toBeNull();
+    },
+  );
+
   it('supports unread=1 and ranked, newest, and oldest keyset cursors on /saved and GET /api/articles?saved=1 without HTTP 400 errors', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();

@@ -37,6 +37,7 @@ import {
 import { readingTimeSelectExpression } from '#lib/server/reading-time.ts';
 import {
   captureStateSnapshot,
+  getScoreHistoryWatermark,
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
 
@@ -429,7 +430,18 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       savedParams.push(savedSnapshotAt);
     }
 
-    const savedScoreExpr = rankingScoreExpression('a', cursorSnapshotAt);
+    const cursorShId = decodedCursor?.shId ?? initialSnapshot?.scoreWatermark;
+    const scoreWatermark =
+      sort === 'ranked' &&
+      decodedCursor?.shId !== undefined &&
+      getScoreHistoryWatermark(db) > decodedCursor.shId
+        ? decodedCursor.shId
+        : undefined;
+    const savedScoreExpr = rankingScoreExpression(
+      'a',
+      cursorSnapshotAt,
+      scoreWatermark,
+    );
     if (decodedCursor) {
       const cursorClause = buildArticleCursorWhereClause(decodedCursor, {
         idExpr: 'a.id',
@@ -468,7 +480,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         FROM articles a
         CROSS JOIN feeds f ON f.id = a.feed_id
         WHERE ${savedWhere}
-        ORDER BY ${savedOrderByClause('a', sort, cursorSnapshotAt)}
+        ORDER BY ${savedOrderByClause('a', sort, cursorSnapshotAt, scoreWatermark)}
         LIMIT ? OFFSET ?
       `,
       )
@@ -497,7 +509,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
             ...(typeof cursorAshId === 'number' ? { ashId: cursorAshId } : {}),
             ...(typeof cursorUiId === 'number' ? { uiId: cursorUiId } : {}),
             ...(sort === 'ranked'
-              ? { score: Number(lastRow._cursor_score ?? 0) }
+              ? { shId: cursorShId, score: Number(lastRow._cursor_score ?? 0) }
               : {}),
             timestamp: Number(lastRow._cursor_ts ?? 0),
             id: String(lastRow.id),

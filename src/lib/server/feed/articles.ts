@@ -608,10 +608,15 @@ export function getFeedArticles(
       }
       rankedPreWhere.push(
         'a.feed_id = ?',
+        'a.cleared_at IS NULL',
         '(a.snoozed_until IS NULL OR a.snoozed_until <= ?)',
         'a.fetched_at <= ?',
       );
       rankedPreParams.push(options.feedId, cursorSnapshotAt, cursorSnapshotAt);
+      if (explicitAfterSnapshotAt !== undefined) {
+        rankedPreWhere.push('a.fetched_at > ?');
+        rankedPreParams.push(explicitAfterSnapshotAt);
+      }
     } else {
       rankedPreWhere.push(...filterWhere);
       rankedPreParams.push(...filterParams);
