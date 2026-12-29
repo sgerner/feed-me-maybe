@@ -308,11 +308,14 @@ function interestCutoffs(targets: Iterable<DeletedInterest>, now: number) {
   const cutoffs = new Map<string, DeletedInterest>();
   for (const target of targets) {
     const { type, label, archived_at } = target;
-    if (archived_at < now - LOOKBACK || (type !== 'topic' && type !== 'phrase'))
+    if (
+      archived_at < now - LOOKBACK ||
+      (type !== 'topic' && type !== 'phrase' && type !== 'entity')
+    )
       continue;
     const prefix = type + ':';
     if (!label.startsWith(prefix)) continue;
-    // Match exact tokens only. A multi-word topic does not forget each word.
+    // Match exact tokens only. A compound entity does not forget each word.
     const word = label.slice(prefix.length);
     if (!word) continue;
     for (const term of [word, 'topic:' + word]) {
@@ -475,7 +478,7 @@ function readInterests(
       `
     SELECT original_id,label,type,archived_at FROM user_preference_memory_archive
      WHERE archive_reason = 'user_deleted' AND archived_at BETWEEN ? AND ?
-       AND type IN ('phrase','topic')`,
+       AND type IN ('phrase','topic','entity')`,
     )
     .iterate(now - LOOKBACK, now) as Iterable<DeletedInterest>;
   const cutoffs = interestCutoffs(archive, now);

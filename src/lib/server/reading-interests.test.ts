@@ -531,6 +531,54 @@ describe('reader-specific interest relative to subscription volume', () => {
     expect(score('Daily telescope mirror', 'galaxy optics')).toBeGreaterThan(0);
   });
 
+  it('applies legacy entity deletions to exact title, lead and normalized category tokens', () => {
+    for (const id of ['a', 'b', 'c']) log(id);
+    log(article('title-entity', 'Quantum observatory'));
+    log(article('lead-entity', 'Optics', 'Quantum field map'));
+    log(article('category-entity', 'Photons', '', [' Quantum  ']));
+    log(article('compound-entity', 'Quantumfield report'));
+    library.db
+      .prepare(
+        `INSERT INTO user_preference_memory_archive
+          (original_id,label,type,polarity,strength,evidence_count,last_reinforced,created_at,archive_reason,archived_at)
+          VALUES ('legacy-entity','entity:quantum','entity','positive',0.75,3,?,?,'user_deleted',?)`,
+      )
+      .run(now - 2000, now - 2000, now);
+
+    expect(buildReadingInterests(library.db, now)?.evidence).toEqual(
+      new Set([
+        'a',
+        'b',
+        'c',
+        'title-entity',
+        'lead-entity',
+        'category-entity',
+        'compound-entity',
+      ]),
+    );
+    expect(score('Quantum')).toBe(0);
+    expect(score('', '', ['Quantum'])).toBe(0);
+    expect(score('Quantumfield')).toBeGreaterThan(0);
+  });
+
+  it('does not split a deleted compound entity into component tokens', () => {
+    for (const id of ['a', 'b', 'c']) log(id);
+    log(article('component', 'Quantum observations'));
+    log(article('compound', 'Quantum field observations'));
+    library.db
+      .prepare(
+        `INSERT INTO user_preference_memory_archive
+          (original_id,label,type,polarity,strength,evidence_count,last_reinforced,created_at,archive_reason,archived_at)
+          VALUES ('legacy-compound','entity:quantum_field','entity','positive',0.75,3,?,?,'user_deleted',?)`,
+      )
+      .run(now - 2000, now - 2000, now);
+
+    expect(buildReadingInterests(library.db, now)?.evidence).toEqual(
+      new Set(['a', 'b', 'c', 'component', 'compound']),
+    );
+    expect(score('Quantum')).toBeGreaterThan(0);
+  });
+
   it('bounds history and background sampling to indexed queries and drops snapshots after rollback', () => {
     const db = library.db;
     for (const id of ['a', 'b', 'c']) log(id);
