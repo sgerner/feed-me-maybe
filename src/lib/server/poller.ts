@@ -1,4 +1,5 @@
 import { getDb } from '#lib/server/db/index.ts';
+import { refreshLocalRankingBatch } from '#lib/server/local-ranking-refresh.ts';
 import { building } from '$app/env';
 import {
   drainActiveWorker,
@@ -283,6 +284,13 @@ async function runPollCycle(
         details: { feedId: feed.id },
       });
     }
+  }
+
+  try {
+    const batch = refreshLocalRankingBatch(now);
+    if (batch.pending) wakeRequested = true;
+  } catch (error) {
+    recordAppError({ source: 'poller.local-ranking', error });
   }
 
   triggerBackgroundOpmlSync(now);

@@ -7,6 +7,7 @@ import {
 
 const DAY = 86_400_000;
 const LOOKBACK = 90 * DAY;
+export const DEEP_READ_RATIO = 0.75;
 const MAX_EVENTS = 320;
 const MAX_ARTICLES = 224;
 const SIGNAL = new Map([
@@ -269,7 +270,7 @@ function readInterests(
     if (choice?.value) {
       const completed =
         choice.value === 1 &&
-        (row.reading_progress_ratio ?? 0) >= 0.75 &&
+        (row.reading_progress_ratio ?? 0) >= DEEP_READ_RATIO &&
         (row.reading_checkpoint_updated_at ?? 0) >= choice.at &&
         (row.reading_checkpoint_updated_at ?? Infinity) <= now;
       value =

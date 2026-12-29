@@ -1,4 +1,7 @@
 import type Database from 'better-sqlite3';
+import { advanceReadingProgressRevision } from '#lib/server/local-ranking-refresh.ts';
+import { DEEP_READ_RATIO } from '#lib/server/reading-interests.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import {
   applyArticleState,
   ArticleStateError,
@@ -193,6 +196,7 @@ export function saveReadingCheckpoint(
   }
 
   const serialized = JSON.stringify(checkpoint);
+  let progressChanged = false;
   const persistTx = db.transaction((): ReadingCheckpoint => {
     const currentArticle = db
       .prepare(
@@ -315,9 +319,24 @@ export function saveReadingCheckpoint(
       checkpoint.updatedAt,
     );
 
+    // A checkpoint can strengthen a deliberate open. Crossing the threshold
+    // changes the local model once, not on every scroll or stale replay.
+    if (
+      (currentArticle?.reading_progress_ratio ?? 0) >= DEEP_READ_RATIO !==
+        checkpoint.ratio >= DEEP_READ_RATIO &&
+      db
+        .prepare(
+          "SELECT 1 FROM user_interactions WHERE article_id=? AND interaction_type='open' LIMIT 1",
+        )
+        .get(articleId)
+    ) {
+      advanceReadingProgressRevision(db, Date.now());
+      progressChanged = true;
+    }
     return checkpoint;
   });
   const persisted = persistTx();
+  if (progressChanged) wakePoller();
 
   return { status: 'saved', checkpoint: persisted };
 }

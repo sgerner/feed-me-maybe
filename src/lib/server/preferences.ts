@@ -3542,7 +3542,9 @@ function scoreLoadedArticlesBatch(
        SET heuristic_score = scores.heuristic_score,
            combined_score = scores.combined_score
        FROM scores
-       WHERE articles.id = scores.id`,
+       WHERE articles.id = scores.id
+         AND (articles.heuristic_score IS NOT scores.heuristic_score
+           OR articles.combined_score IS NOT scores.combined_score)`,
     ).run(...params);
   }
   recordScoreChangesFromBeforeMap(db, beforeScores, { now, afterScores });
