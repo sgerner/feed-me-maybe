@@ -1668,6 +1668,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       existing.poll_suspended_reason === 'auth_redirect');
 
   let queuedCrawls = 0;
+  let resumedJobsQueued = 0;
 
   try {
     const changed = db
@@ -1768,11 +1769,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
         if (urlChanged) {
           if (reEnabled && nextEnabled) {
-            reconcileResumedFeeds([params.id], {
+            const resumed = reconcileResumedFeeds([params.id], {
               now,
               db,
               enqueueFetch: false,
             });
+            resumedJobsQueued +=
+              resumed.crawlJobsQueued +
+              resumed.aiJobsQueued +
+              resumed.fetchJobsQueued;
           }
           if (
             nextEnabled &&
@@ -1786,7 +1791,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           }
         } else if (!unreadableAfterPatchError) {
           if (reEnabled && nextEnabled) {
-            reconcileResumedFeeds([params.id], { now, db });
+            const resumed = reconcileResumedFeeds([params.id], { now, db });
+            resumedJobsQueued +=
+              resumed.crawlJobsQueued +
+              resumed.aiJobsQueued +
+              resumed.fetchJobsQueued;
           } else if (
             canClearSuspensionWithoutUrlChange &&
             nextEnabled &&
@@ -1922,24 +1931,32 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     );
   }
 
-  if (
-    !isWebhookFeed &&
+  const shouldWakeWebhookFeed =
+    isWebhookFeed &&
     !unreadableAfterPatchError &&
-    (urlChanged ||
-      useProxyChanged ||
-      reEnabled ||
-      authOrHeadersChanged ||
-      recoveredUnreadableSuspension ||
-      resumedSuspended ||
-      canRecoverWebScrapeSelectors ||
-      fullTextEnabledNow ||
-      fullTextDisabledNow ||
-      ((nextFetchFullText || Boolean(nextCssSelector)) && cssSelectorChanged) ||
-      (nextFetchFullText &&
-        (removeSelectorChanged || urlRewriteRulesChanged)) ||
-      shouldForceOverwriteBackfill ||
-      queuedCrawls > 0) &&
-    nextEnabled
+    nextEnabled &&
+    (resumedJobsQueued > 0 || queuedCrawls > 0);
+
+  if (
+    shouldWakeWebhookFeed ||
+    (!isWebhookFeed &&
+      !unreadableAfterPatchError &&
+      (urlChanged ||
+        useProxyChanged ||
+        reEnabled ||
+        authOrHeadersChanged ||
+        recoveredUnreadableSuspension ||
+        resumedSuspended ||
+        canRecoverWebScrapeSelectors ||
+        fullTextEnabledNow ||
+        fullTextDisabledNow ||
+        ((nextFetchFullText || Boolean(nextCssSelector)) &&
+          cssSelectorChanged) ||
+        (nextFetchFullText &&
+          (removeSelectorChanged || urlRewriteRulesChanged)) ||
+        shouldForceOverwriteBackfill ||
+        queuedCrawls > 0) &&
+      nextEnabled)
   ) {
     wakePoller();
   } else if (!isWebhookFeed && pollIntervalChanged && nextEnabled) {

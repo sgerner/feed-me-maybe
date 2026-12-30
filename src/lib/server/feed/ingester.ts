@@ -194,6 +194,7 @@ interface IngestResult {
   success: boolean;
   articlesFound: number;
   articlesNew: number;
+  jobsQueued?: number;
   notModified?: boolean;
   aiEligibilityMutated?: boolean;
   skipped?: boolean;
@@ -1675,6 +1676,8 @@ export function commitFetchedFeedResult(options: {
   const deferredBodyPrefIds = new Set<string>();
   const aiQueuedArticleIds = new Set<string>();
   const healedToFullArticleIds = new Set<string>();
+  let aiJobsQueued = 0;
+  let healedJobsQueued = 0;
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
   const supportsBodyOrigin = hasArticleColumn('body_origin');
@@ -4197,7 +4200,7 @@ export function commitFetchedFeedResult(options: {
           !crawlPendingArticleIds.has(id) && !postDeferredHiddenIds.has(id),
       );
       if (eligibleAiIds.length > 0) {
-        enqueueAiProcessBatch(eligibleAiIds, {
+        aiJobsQueued += enqueueAiProcessBatch(eligibleAiIds, {
           feedId,
           now: batchFetchedAt,
           db,
@@ -4342,9 +4345,12 @@ export function commitFetchedFeedResult(options: {
           !aiQueuedArticleIds.has(healedId)
         ) {
           try {
-            queueFallbackScoringAfterTerminalCrawl(healedId, {
-              now: commitTimestamp,
-            });
+            healedJobsQueued += queueFallbackScoringAfterTerminalCrawl(
+              healedId,
+              {
+                now: commitTimestamp,
+              },
+            );
           } catch (err) {
             recordAppError({
               source: 'feed.ingester.healed_origin.enqueue',
@@ -4410,10 +4416,14 @@ export function commitFetchedFeedResult(options: {
     }
   }
 
+  const jobsQueued =
+    crawlQueuedArticleIds.size + aiJobsQueued + healedJobsQueued;
+
   return {
     success: true,
     articlesFound: fetchResult.items.length,
     articlesNew,
+    jobsQueued,
     aiEligibilityMutated: articlesNew > 0 || aiPromptMutated,
     status: 'completed',
     feedTitle: coercedTitle,
