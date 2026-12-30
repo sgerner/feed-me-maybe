@@ -113,9 +113,9 @@
       {:else if loadState === 'error'}
         Couldn’t load related articles.
       {:else if articles.length}
-        More on this topic from your subscriptions
+        Unread articles from your subscriptions
       {:else}
-        No related articles found in your subscriptions.
+        No related articles found among unread stories near this date.
       {/if}
     </p>
     {#if loadState === 'expired'}
