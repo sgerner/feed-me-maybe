@@ -471,6 +471,7 @@ function createSuiteReaderDom() {
   function prepareMount(options?: {
     withMain?: boolean;
     prefersReducedMotion?: boolean;
+    online?: boolean;
   }) {
     const withMain = options?.withMain !== false;
     reducedMotion = Boolean(options?.prefersReducedMotion);
@@ -548,7 +549,7 @@ function createSuiteReaderDom() {
       window,
       document,
       location: locationUrl,
-      navigator: { onLine: true, userAgent: 'node' },
+      navigator: { onLine: options?.online !== false, userAgent: 'node' },
       localStorage: localStorageMock,
       sessionStorage: sessionStorageMock,
       Element: window.Element,
@@ -661,6 +662,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     withMain?: boolean;
     prefersReducedMotion?: boolean;
     storedReaderQueue?: string;
+    online?: boolean;
     storedSpeechRate?: string;
     storedReadingProgress?: Record<
       string,
@@ -679,6 +681,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     const dom = suiteDom.prepareMount({
       withMain: options?.withMain,
       prefersReducedMotion: options?.prefersReducedMotion,
+      online: options?.online,
     });
     cleanupFns.push(() => dom.restore());
 
@@ -7770,6 +7773,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       '[data-sibling-article-link="art-sib-hn"]',
     ) as HTMLAnchorElement | null;
     expect(hnLink?.getAttribute('href')).toBe('/articles/art-sib-hn');
+    expect(hnLink?.getAttribute('data-sveltekit-preload-data')).toBe('off');
     expect(hnLink?.textContent).toContain('Hacker News');
     expect(hnLink?.textContent).toContain('HN: Cross-Feed Story');
 
@@ -7804,6 +7808,25 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       withoutSiblings.target.querySelector('[data-sibling-coverage]'),
     ).toBeNull();
     await withoutSiblings.unmountPage();
+
+    const offline = await mountReaderPage({
+      online: false,
+      pageDataOverrides: {
+        siblingCoverage: [
+          {
+            id: 'art-sib-offline',
+            feed_id: 'feed-hn',
+            feed_title: 'Hacker News',
+            title: 'Offline sibling',
+            read: false,
+            published_at: null,
+            comments_url: null,
+          },
+        ],
+      },
+    });
+    expect(offline.target.querySelector('[data-sibling-coverage]')).toBeNull();
+    await offline.unmountPage();
   });
 
   it('linkifies show-notes timestamps for audio articles only, skips links/code/invalid/out-of-range times, and seeks or starts playback on click', async () => {
