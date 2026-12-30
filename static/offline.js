@@ -28,6 +28,8 @@
   /** @typedef {import('../src/lib/offline/types.ts').OfflineReplayResult} OfflineReplayResult */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineSyncStatus} OfflineSyncStatus */
   /** @typedef {import('../src/lib/search-query.ts').SearchFilters} SearchFilters */
+  /** @typedef {import('../src/lib/search-query.ts').SearchHasFilter} SearchHasFilter */
+  /** @typedef {import('../src/lib/search-query.ts').SearchMinutesConstraint} SearchMinutesConstraint */
   /** @typedef {import('../src/lib/search-query.ts').SearchSort} SearchSort */
   /** @typedef {import('../src/lib/search-query.ts').ExplicitSearchStateFilter} ExplicitSearchStateFilter */
   /** @typedef {import('../src/lib/search-query.ts').FtsFieldTarget} FtsFieldTarget */
@@ -7995,6 +7997,8 @@
     'feed',
     'from',
     'category',
+    'has',
+    'minutes',
     'before',
     'after',
     'date',
@@ -8015,6 +8019,14 @@
     'read',
     'hidden',
     REJECTED,
+  ]);
+
+  const VALID_SEARCH_HAS_VALUES = new Set([
+    'audio',
+    'video',
+    'comments',
+    'highlights',
+    'notes',
   ]);
 
   /**
@@ -8213,6 +8225,78 @@
    */
   function isExplicitSearchStateFilter(value) {
     return VALID_SEARCH_STATES.has(value);
+  }
+
+  /**
+   * @param {string} value
+   * @returns {value is SearchHasFilter}
+   */
+  function isSearchHasFilter(value) {
+    return VALID_SEARCH_HAS_VALUES.has(value);
+  }
+
+  /**
+   * @param {string} raw
+   * @returns {number}
+   */
+  function parsePositiveMinutesInteger(raw) {
+    if (!/^\d+$/.test(raw)) {
+      throw new OfflineSearchQueryError(
+        'minutes must be a positive integer, comparison (<, <=, >, >=), or range (N..M)',
+      );
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      throw new OfflineSearchQueryError(
+        'minutes must be a positive integer greater than 0',
+      );
+    }
+    return parsed;
+  }
+
+  /**
+   * @param {string} rawValue
+   * @param {boolean} negated
+   * @returns {SearchMinutesConstraint}
+   */
+  function parseMinutesConstraint(rawValue, negated) {
+    if (negated) {
+      throw new OfflineSearchQueryError(
+        'minutes filter does not support negation',
+      );
+    }
+    const value = rawValue.trim();
+    if (!value) {
+      throw new OfflineSearchQueryError('minutes requires a value');
+    }
+
+    const rangeMatch = value.match(/^(\d+)\.\.(\d+)$/);
+    if (rangeMatch) {
+      const min = parsePositiveMinutesInteger(rangeMatch[1]);
+      const max = parsePositiveMinutesInteger(rangeMatch[2]);
+      if (min > max) {
+        throw new OfflineSearchQueryError(
+          `minutes range ${min}..${max} is inverted; minimum must be <= maximum`,
+        );
+      }
+      return { op: '..', min, max };
+    }
+
+    const cmpMatch = value.match(/^(<=|>=|<|>)(\d+)$/);
+    if (cmpMatch) {
+      const op = /** @type {'<' | '<=' | '>' | '>='} */ (cmpMatch[1]);
+      const num = parsePositiveMinutesInteger(cmpMatch[2]);
+      return { op, value: num };
+    }
+
+    if (/^\d+$/.test(value)) {
+      const num = parsePositiveMinutesInteger(value);
+      return { op: '=', value: num };
+    }
+
+    throw new OfflineSearchQueryError(
+      'minutes must be a positive integer, comparison (<, <=, >, >=), or range (N..M)',
+    );
   }
 
   /**
@@ -8813,6 +8897,36 @@
             pushSearchFilterValue(filters, 'excludeCategories', normalizedCat);
           } else {
             filters.category = normalizedCat;
+          }
+          break;
+        }
+        case 'has': {
+          const normalizedHas = value.trim().toLowerCase();
+          if (!normalizedHas) {
+            throw new OfflineSearchQueryError('has requires a value');
+          }
+          if (!isSearchHasFilter(normalizedHas)) {
+            throw new OfflineSearchQueryError(
+              `Unsupported ${negated ? '-has' : 'has'}:${normalizedHas} filter`,
+            );
+          }
+          const targetKey = negated ? 'excludeHas' : 'has';
+          const existing = filters[targetKey];
+          if (existing) {
+            if (!existing.includes(normalizedHas)) {
+              existing.push(normalizedHas);
+            }
+          } else {
+            filters[targetKey] = [normalizedHas];
+          }
+          break;
+        }
+        case 'minutes': {
+          const constraint = parseMinutesConstraint(value, negated);
+          if (filters.minutes) {
+            filters.minutes.push(constraint);
+          } else {
+            filters.minutes = [constraint];
           }
           break;
         }
@@ -9783,6 +9897,74 @@
       )
     ) {
       return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    if (filters.has?.length || filters.excludeHas?.length) {
+      /**
+       * @param {SearchHasFilter} value
+       * @returns {boolean | undefined}
+       */
+      const matchesCachedHas = (value) => {
+        switch (value) {
+          case 'audio':
+            return article.enclosure_kind === 'audio';
+          case 'video':
+            return article.enclosure_kind === 'video';
+          case 'comments':
+            return (
+              typeof article.comments_url === 'string' &&
+              article.comments_url.trim().length > 0
+            );
+          case 'notes':
+            return (
+              typeof article.note === 'string' && article.note.trim().length > 0
+            );
+          case 'highlights':
+            // Highlight records are not cached on OfflineArticle, so the result is unknown.
+            return undefined;
+        }
+      };
+
+      if (filters.has?.some((h) => matchesCachedHas(h) !== true)) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+      if (filters.excludeHas?.some((h) => matchesCachedHas(h) !== false)) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+    }
+
+    if (filters.minutes && filters.minutes.length > 0) {
+      const readingMinutes = article.reading_time_minutes;
+      if (
+        typeof readingMinutes !== 'number' ||
+        !Number.isInteger(readingMinutes) ||
+        readingMinutes <= 0
+      ) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+      for (const constraint of filters.minutes) {
+        if (constraint.op === '<' && !(readingMinutes < constraint.value)) {
+          return { matched: false, score: 0, sortTimestamp: 0 };
+        }
+        if (constraint.op === '<=' && !(readingMinutes <= constraint.value)) {
+          return { matched: false, score: 0, sortTimestamp: 0 };
+        }
+        if (constraint.op === '>' && !(readingMinutes > constraint.value)) {
+          return { matched: false, score: 0, sortTimestamp: 0 };
+        }
+        if (constraint.op === '>=' && !(readingMinutes >= constraint.value)) {
+          return { matched: false, score: 0, sortTimestamp: 0 };
+        }
+        if (constraint.op === '=' && readingMinutes !== constraint.value) {
+          return { matched: false, score: 0, sortTimestamp: 0 };
+        }
+        if (
+          constraint.op === '..' &&
+          (readingMinutes < constraint.min || readingMinutes > constraint.max)
+        ) {
+          return { matched: false, score: 0, sortTimestamp: 0 };
+        }
+      }
     }
 
     const pubTimestamp = effectivePublicationTimestamp(article);
