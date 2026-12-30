@@ -19,7 +19,10 @@ import {
 import { withFallbackIcon } from '#lib/server/feed/favicon.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
-import { excludeWebhookFeedSql } from '#lib/server/webhook-ingest.ts';
+import {
+  excludeWebhookFeedSql,
+  isWebhookFeedRow,
+} from '#lib/server/webhook-ingest.ts';
 import {
   fetchRedditSource,
   isRedditUrl,
@@ -124,6 +127,8 @@ export type FeedFetchLogSummary = {
 
 type FeedHealthRow = {
   id: string;
+  url: string | null;
+  source_type: string | null;
   enabled: number | null;
   fetch_full_text: number | null;
   auth_password?: string | null;
@@ -219,6 +224,8 @@ type GroupedFeedHealthRow = FeedHealthRow & {
 const GROUPED_FEED_HEALTH_SELECT = `
   SELECT
     f.id,
+    f.url,
+    f.source_type,
     f.enabled,
     f.fetch_full_text,
     f.auth_password,
@@ -358,6 +365,8 @@ const GROUPED_FEED_HEALTH_SELECT = `
 const SINGLE_FEED_HEALTH_SELECT = `
   SELECT
     f.id,
+    f.url,
+    f.source_type,
     f.enabled,
     f.fetch_full_text,
     f.auth_password,
@@ -544,15 +553,18 @@ function buildFeedHealthFromRow(
       : null);
   const ageMs = lastSuccessAt == null ? null : Math.max(0, now - lastSuccessAt);
   const ageMins = ageMs == null ? null : Math.floor(ageMs / 60_000);
+  const isWebhook = isWebhookFeedRow(feed);
   const pollSuspendedReason = feed.poll_suspended_reason?.trim() || null;
   const isSuspended = Boolean(feed.enabled) && Boolean(pollSuspendedReason);
   const quietBackoffMultiplier: 1 | 2 | 4 =
+    !isWebhook &&
     Boolean(feed.enabled) &&
     !isSuspended &&
     effectivePollIntervalMins > basePollIntervalMins
       ? rawQuietMultiplier
       : 1;
   const stale =
+    !isWebhook &&
     Boolean(feed.enabled) &&
     !isSuspended &&
     (lastSuccessAt == null || ageMs == null || ageMs > staleAfterMins * 60_000);
@@ -603,6 +615,7 @@ function buildFeedHealthFromRow(
     status = 'error';
   else if (lastSuccessAt != null && stale) status = 'stale';
   else if (activeJob?.status === 'queued') status = 'queued';
+  else if (isWebhook && isDormantByActivity) status = 'dormant';
   else if (lastSuccessAt == null) status = 'never';
   else if (isDormantByActivity) status = 'dormant';
   else status = 'healthy';
@@ -636,8 +649,9 @@ function buildFeedHealthFromRow(
     effectivePollIntervalMins,
     quietBackoffMultiplier,
     staleAfterMins,
-    nextDueAt:
-      activeJob?.status === 'queued' && activeJob.scheduledAt != null
+    nextDueAt: isWebhook
+      ? null
+      : activeJob?.status === 'queued' && activeJob.scheduledAt != null
         ? activeJob.scheduledAt
         : !feed.enabled || isSuspended
           ? null
