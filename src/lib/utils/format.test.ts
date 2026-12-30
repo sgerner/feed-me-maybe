@@ -2097,4 +2097,49 @@ describe('shared HTML scanner and entity helpers', () => {
     expect(rawHtml).not.toContain('javascript:alert');
     expect(rawHtml).not.toContain('onclick');
   });
+
+  it('defers img and source src/srcset attributes at render time only when hideImages is enabled', () => {
+    const raw =
+      '<figure>' +
+      '<picture>' +
+      '<source srcset="https://example.com/photo-2x.webp 2x" type="image/webp">' +
+      '<img src="https://example.com/photo.jpg" srcset="https://example.com/photo-1x.jpg 1x" alt="src=literal alt" title="Studio shot">' +
+      '</picture>' +
+      '<figcaption>Caption text</figcaption>' +
+      '</figure>';
+
+    const defaultHtml = renderContent(raw, 'https://example.com/post');
+    const explicitFalseHtml = renderContent(
+      raw,
+      'https://example.com/post',
+      undefined,
+      { hideImages: false },
+    );
+    expect(explicitFalseHtml).toBe(defaultHtml);
+    expect(defaultHtml).not.toContain('data-deferred-src');
+    expect(defaultHtml).not.toContain('data-deferred-srcset');
+    expect(defaultHtml).toContain('src="https://example.com/photo.jpg"');
+    expect(defaultHtml).toContain(
+      'srcset="https://example.com/photo-2x.webp 2x"',
+    );
+
+    const deferredHtml = renderContent(
+      raw,
+      'https://example.com/post',
+      undefined,
+      { hideImages: true },
+    );
+    expect(deferredHtml).toContain(
+      'data-deferred-src="https://example.com/photo.jpg"',
+    );
+    expect(deferredHtml).toContain(
+      'data-deferred-srcset="https://example.com/photo-1x.jpg 1x"',
+    );
+    expect(deferredHtml).toContain(
+      'data-deferred-srcset="https://example.com/photo-2x.webp 2x"',
+    );
+    expect(deferredHtml).toContain('alt="src=literal alt"');
+    expect(deferredHtml).not.toMatch(/<(?:img|source)\b[^>]*\ssrc=/i);
+    expect(deferredHtml).not.toMatch(/<(?:img|source)\b[^>]*\ssrcset=/i);
+  });
 });

@@ -6990,7 +6990,7 @@ describe('Feed Fetcher', () => {
       );
     });
 
-    it('extracts RSS channel <atom:link rel="next"> before the first item and ignores item-level links', async () => {
+    it('extracts RSS channel <atom:link rel="next"> before or after items and ignores item-level links', async () => {
       vi.stubGlobal(
         'fetch',
         vi
@@ -7017,12 +7017,61 @@ describe('Feed Fetcher', () => {
               `<?xml version="1.0" encoding="utf-8"?>
               <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
                 <channel>
-                  <title>Item-only RSS</title>
+                  <title>Trailing Link RSS</title>
                   <item>
                     <title>Post 1</title>
                     <link>https://example.com/post-1</link>
                   </item>
                   <atom:link rel="next" href="https://example.com/after-item.xml"/>
+                </channel>
+              </rss>`,
+              { headers: { 'content-type': 'application/rss+xml' } },
+            ),
+          )
+          .mockResolvedValueOnce(
+            new Response(
+              `<?xml version="1.0" encoding="utf-8"?>
+              <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+                <channel>
+                  <title>Item-only Next Link RSS</title>
+                  <item>
+                    <title>Post 1</title>
+                    <link>https://example.com/post-1</link>
+                    <atom:link rel="next" href="https://example.com/nested-item-next.xml"/>
+                  </item>
+                </channel>
+              </rss>`,
+              { headers: { 'content-type': 'application/rss+xml' } },
+            ),
+          )
+          .mockResolvedValueOnce(
+            new Response(
+              `<?xml version="1.0" encoding="utf-8"?>
+              <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+                <channel>
+                  <title>Trailing Prev-Archive RSS</title>
+                  <item>
+                    <title>Post 1</title>
+                    <link>https://example.com/post-1</link>
+                  </item>
+                  <atom:link rel="prev-archive" href="/archive/2024-12.xml"/>
+                </channel>
+              </rss>`,
+              { headers: { 'content-type': 'application/rss+xml' } },
+            ),
+          )
+          .mockResolvedValueOnce(
+            new Response(
+              `<?xml version="1.0" encoding="utf-8"?>
+              <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+                <channel>
+                  <title>Leading Prev-Archive With Trailing Next RSS</title>
+                  <atom:link rel="prev-archive" href="/archive/2024-12.xml"/>
+                  <item>
+                    <title>Post 1</title>
+                    <link>https://example.com/post-1</link>
+                  </item>
+                  <atom:link rel="next" href="/rss.xml?page=2"/>
                 </channel>
               </rss>`,
               { headers: { 'content-type': 'application/rss+xml' } },
@@ -7035,7 +7084,26 @@ describe('Feed Fetcher', () => {
       expect(channelRes.nextPageUrl).toBe('https://example.com/rss.xml?page=2');
 
       const afterItemRes = await fetchFeed('https://example.com/rss.xml');
-      expect(afterItemRes.nextPageUrl).toBeUndefined();
+      expect(afterItemRes.nextPageUrl).toBe(
+        'https://example.com/after-item.xml',
+      );
+
+      const nestedItemRes = await fetchFeed('https://example.com/rss.xml');
+      expect(nestedItemRes.nextPageUrl).toBeUndefined();
+
+      const trailingPrevArchiveRes = await fetchFeed(
+        'https://example.com/rss.xml',
+      );
+      expect(trailingPrevArchiveRes.nextPageUrl).toBe(
+        'https://example.com/archive/2024-12.xml',
+      );
+
+      const trailingNextOverPrevArchiveRes = await fetchFeed(
+        'https://example.com/rss.xml',
+      );
+      expect(trailingNextOverPrevArchiveRes.nextPageUrl).toBe(
+        'https://example.com/rss.xml?page=2',
+      );
     });
 
     it('extracts JSON Feed 1.1 next_url and resolves relative URLs', async () => {

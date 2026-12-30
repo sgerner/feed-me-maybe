@@ -9592,6 +9592,153 @@ describe('offline PWA contract', () => {
       ).toBe('');
       expect(bodyEl.style.getPropertyValue('--reader-font-scale')).toBe('1');
     });
+
+    it('honors hideImages at render time in static/offline.js and static/offline.html with non-destructive placeholders, reveal focus handoff, and storage sync', async () => {
+      const localMap = new Map<string, string>([
+        [
+          'feed-me-maybe:reader-typography',
+          JSON.stringify({
+            hideImages: true,
+          }),
+        ],
+      ]);
+      const makeStore = (map: Map<string, string>) => ({
+        getItem: (key: string) =>
+          map.has(key) ? (map.get(key) ?? null) : null,
+        setItem: (key: string, value: string) => {
+          map.set(key, String(value));
+        },
+        removeItem: (key: string) => {
+          map.delete(key);
+        },
+      });
+
+      const env = await bootOfflinePage({
+        pathname: '/articles/offline-hide-1',
+        onLine: false,
+        windowExtras: {
+          localStorage: makeStore(localMap),
+        },
+        articles: [
+          {
+            id: 'offline-hide-1',
+            title: 'Offline Hidden Images Story',
+            url: 'https://example.com/posts/offline-hide-1',
+            image_url: 'https://example.com/hero.jpg',
+            content:
+              '<p>Lead paragraph.</p>' +
+              '<figure><img src="https://example.com/chart.png" alt="Offline revenue chart" title="Revenue breakdown" /><figcaption>Offline revenue chart</figcaption></figure>' +
+              '<p><picture><source srcset="https://example.com/photo-2x.webp" type="image/webp" /><img src="https://example.com/photo.jpg" alt="Studio photo" /></picture></p>' +
+              '<p><a href="https://example.com/full.jpg"><img src="https://example.com/thumb.jpg" alt="Linked offline image" /></a></p>',
+          },
+        ],
+      });
+
+      // Verify static/offline.html CSS rules for hidden images and 2.75rem coarse-pointer touch target
+      expect(env.offlineHtml).toContain(
+        "[data-hide-images='true'] img:not([data-image-revealed='true'])",
+      );
+      expect(env.offlineHtml).toContain(
+        "[data-hide-images='true'] picture:not([data-image-revealed='true'])",
+      );
+      expect(env.offlineHtml).toMatch(
+        /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.article-image-placeholder[\s\S]*?min-width:\s*2\.75rem;[\s\S]*?min-height:\s*2\.75rem;/,
+      );
+
+      const bodyEl = env.results.querySelector(
+        '.article-body',
+      ) as HTMLElement | null;
+      const heroEl = env.results.querySelector(
+        '.article-hero',
+      ) as HTMLElement | null;
+      expect(bodyEl).not.toBeNull();
+      expect(heroEl).not.toBeNull();
+      expect(bodyEl!.getAttribute('data-hide-images')).toBe('true');
+      expect(heroEl!.getAttribute('data-hide-images')).toBe('true');
+
+      // Zero live src or srcset attributes on initial mount (hero and inline)
+      expect(env.results.querySelectorAll('img[src]').length).toBe(0);
+      expect(env.results.querySelectorAll('source[srcset]').length).toBe(0);
+
+      const heroImg = heroEl!.querySelector('img') as HTMLElement | null;
+      expect(heroImg?.getAttribute('data-deferred-src')).toBe(
+        'https://example.com/hero.jpg',
+      );
+      const heroPlaceholder = heroEl!.querySelector(
+        'button[data-reader-hero-placeholder="true"]',
+      ) as HTMLButtonElement | null;
+      expect(heroPlaceholder).not.toBeNull();
+      expect(heroPlaceholder!.getAttribute('data-tts-ignore')).toBe('true');
+      expect(heroPlaceholder!.textContent).toContain('Show image');
+
+      // Wrapper nodes stay connected in the DOM
+      const figureNode = bodyEl!.querySelector('figure');
+      const figcaptionNode = bodyEl!.querySelector('figcaption');
+      const anchorNode = bodyEl!.querySelector(
+        'a[href="https://example.com/full.jpg"]',
+      ) as HTMLElement | null;
+      expect(figureNode).not.toBeNull();
+      expect(figcaptionNode?.textContent).toBe('Offline revenue chart');
+      expect(anchorNode).not.toBeNull();
+
+      const inlinePlaceholders = Array.from(
+        bodyEl!.querySelectorAll<HTMLButtonElement>(
+          'button[data-reader-image-placeholder="true"]',
+        ),
+      );
+      expect(inlinePlaceholders).toHaveLength(3);
+      for (const btn of inlinePlaceholders) {
+        expect(btn.getAttribute('data-tts-ignore')).toBe('true');
+        expect(btn.closest('a[href]')).toBeNull();
+      }
+
+      // Reveal hero image -> restores src, marks revealed, removes placeholder
+      heroPlaceholder!.click();
+      expect(heroImg!.getAttribute('src')).toBe('https://example.com/hero.jpg');
+      expect(heroImg!.hasAttribute('data-deferred-src')).toBe(false);
+      expect(heroImg!.getAttribute('data-image-revealed')).toBe('true');
+      expect(
+        heroEl!.querySelector('button[data-reader-hero-placeholder="true"]'),
+      ).toBeNull();
+
+      // Reveal linked inline image -> restores src, marks revealed, moves focus to parent anchor
+      let anchorFocused = false;
+      anchorNode!.focus = () => {
+        anchorFocused = true;
+      };
+      const linkedPlaceholder = inlinePlaceholders.find((btn) =>
+        btn.textContent?.includes('Linked offline image'),
+      )!;
+      linkedPlaceholder.click();
+      expect(anchorNode!.querySelector('img')?.getAttribute('src')).toBe(
+        'https://example.com/thumb.jpg',
+      );
+      expect(
+        anchorNode!.querySelector('img')?.getAttribute('data-image-revealed'),
+      ).toBe('true');
+      expect(anchorFocused).toBe(true);
+
+      // Toggling hideImages off via storage event restores all remaining deferred sources cleanly
+      localMap.set(
+        'feed-me-maybe:reader-typography',
+        JSON.stringify({ hideImages: false }),
+      );
+      env.fakeWindow.dispatch('storage', {
+        type: 'storage',
+        key: 'feed-me-maybe:reader-typography',
+      });
+      expect(bodyEl!.hasAttribute('data-hide-images')).toBe(false);
+      expect(heroEl!.hasAttribute('data-hide-images')).toBe(false);
+      expect(bodyEl!.querySelectorAll('img[src]').length).toBe(3);
+      expect(bodyEl!.querySelectorAll('img[data-deferred-src]').length).toBe(0);
+      expect(
+        bodyEl!.querySelector('picture source')?.getAttribute('srcset'),
+      ).toBe('https://example.com/photo-2x.webp');
+      expect(
+        bodyEl!.querySelectorAll('[data-reader-image-placeholder="true"]')
+          .length,
+      ).toBe(0);
+    });
   });
 
   describe('post-login service worker registration and immutable chunk pruning', () => {
