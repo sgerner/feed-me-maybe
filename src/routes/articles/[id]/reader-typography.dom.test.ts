@@ -563,7 +563,7 @@ describe('Reader typography and width controls (DOM)', () => {
     );
   });
 
-  it('toggles Hide images, suppresses the hero banner, collapses inline images to data-tts-ignore placeholders, reveals one image at a time, and keeps lightbox working', async () => {
+  it('toggles Hide images non-destructively, renders hero and inline data-tts-ignore placeholders, keeps DOM wrappers connected, moves focus on reveal, and keeps lightbox working', async () => {
     const richArticle = makeArticleData({
       image_url: 'https://example.com/hero.jpg',
       content:
@@ -592,6 +592,7 @@ describe('Reader typography and width controls (DOM)', () => {
 
     expect(hideImagesToggle).not.toBeNull();
     expect(hideImagesToggle.getAttribute('aria-pressed')).toBe('false');
+    expect(panel.getAttribute('data-hide-images')).toBeNull();
     expect(
       domEnv.container.querySelector('button[aria-label="Open article image"]'),
     ).not.toBeNull();
@@ -600,22 +601,56 @@ describe('Reader typography and width controls (DOM)', () => {
       panel.querySelectorAll('[data-reader-image-placeholder="true"]').length,
     ).toBe(0);
 
+    const figureNode = panel.querySelector('figure')!;
+    const figcaptionNode = panel.querySelector('figcaption')!;
+    const linkedAnchorNode = panel.querySelector<HTMLAnchorElement>(
+      'a[href="https://example.com/linked-full.jpg"]',
+    )!;
+    expect(figureNode).not.toBeNull();
+    expect(figcaptionNode).not.toBeNull();
+    expect(linkedAnchorNode).not.toBeNull();
+
     // Enable Hide images
     hideImagesToggle.click();
     flushSync();
     await tick();
 
     expect(hideImagesToggle.getAttribute('aria-pressed')).toBe('true');
+    expect(panel.getAttribute('data-hide-images')).toBe('true');
     expect(
       JSON.parse(storage.getItem(READER_TYPOGRAPHY_STORAGE_KEY) ?? '{}')
         .hideImages,
     ).toBe(true);
-    // Hero banner is suppressed
+    // Hero banner renders a Show image placeholder without setting hero img src
     expect(
       domEnv.container.querySelector('button[aria-label="Open article image"]'),
     ).toBeNull();
-    // All inline images are collapsed into placeholders with data-tts-ignore and alt/title captions
-    expect(panel.querySelectorAll('img').length).toBe(0);
+    const heroPlaceholder = domEnv.container.querySelector<HTMLButtonElement>(
+      'button[data-reader-hero-placeholder="true"]',
+    );
+    expect(heroPlaceholder).not.toBeNull();
+    expect(heroPlaceholder?.hasAttribute('data-tts-ignore')).toBe(true);
+    expect(heroPlaceholder?.textContent).toContain('Show image');
+
+    // Wrapper nodes remain permanently connected in the DOM
+    expect(figureNode.isConnected).toBe(true);
+    expect(figcaptionNode.isConnected).toBe(true);
+    expect(linkedAnchorNode.isConnected).toBe(true);
+
+    // Inline <img> elements stay in DOM with deferred sources (no live src/srcset)
+    const deferredImages = Array.from(panel.querySelectorAll('img'));
+    expect(deferredImages).toHaveLength(3);
+    for (const img of deferredImages) {
+      expect(img.hasAttribute('src')).toBe(false);
+      expect(img.hasAttribute('data-deferred-src')).toBe(true);
+      expect(img.getAttribute('data-image-revealed')).toBeNull();
+    }
+    const deferredSource = panel.querySelector('picture source')!;
+    expect(deferredSource.hasAttribute('srcset')).toBe(false);
+    expect(deferredSource.getAttribute('data-deferred-srcset')).toBe(
+      'https://example.com/photo-2x.webp',
+    );
+
     const placeholders = Array.from(
       panel.querySelectorAll<HTMLButtonElement>(
         'button[data-reader-image-placeholder="true"]',
@@ -625,12 +660,15 @@ describe('Reader typography and width controls (DOM)', () => {
     for (const placeholder of placeholders) {
       expect(placeholder.hasAttribute('data-tts-ignore')).toBe(true);
       expect(placeholder.textContent).toContain('Show image');
+      // Never nested inside an anchor
+      expect(placeholder.closest('a[href]')).toBeNull();
     }
     expect(placeholders[0].textContent).toContain('Quarterly revenue chart');
     expect(placeholders[1].textContent).toContain('Editorial studio photo');
     expect(placeholders[2].textContent).toContain('Linked thumbnail');
 
-    // Click the first placeholder to reveal only that image without turning off hideImages
+    // Activate the first placeholder to reveal only that image and move focus to its lightbox button
+    placeholders[0].focus();
     placeholders[0].click();
     flushSync();
     await tick();
@@ -644,11 +682,14 @@ describe('Reader typography and width controls (DOM)', () => {
       panel.querySelectorAll('button[data-reader-image-placeholder="true"]')
         .length,
     ).toBe(2);
-    const revealedImages = panel.querySelectorAll('img');
+    const revealedImages = panel.querySelectorAll(
+      'img[data-image-revealed="true"]',
+    );
     expect(revealedImages).toHaveLength(1);
     expect(revealedImages[0].getAttribute('src')).toBe(
       'https://example.com/chart.png',
     );
+    expect(revealedImages[0].hasAttribute('data-deferred-src')).toBe(false);
     // Title caption stays active on the revealed image (and does not duplicate figcaption)
     const titleCaptions = panel.querySelectorAll(
       '[data-image-title-caption="true"]',
@@ -656,11 +697,14 @@ describe('Reader typography and width controls (DOM)', () => {
     expect(titleCaptions).toHaveLength(1);
     expect(titleCaptions[0].textContent).toBe('Revenue breakdown');
 
-    // Lightbox zoom wrapper works on the revealed image
+    // Focus moved cleanly from placeholder to the revealed lightbox button
     const enlargeBtn = panel.querySelector<HTMLButtonElement>(
       'button[aria-label="Enlarge image: Quarterly revenue chart"]',
     )!;
     expect(enlargeBtn).not.toBeNull();
+    expect(document.activeElement).toBe(enlargeBtn);
+
+    // Lightbox zoom wrapper works on the revealed image
     enlargeBtn.click();
     flushSync();
     await tick();
@@ -673,27 +717,123 @@ describe('Reader typography and width controls (DOM)', () => {
       lightboxDialog?.querySelector('img[src="https://example.com/chart.png"]'),
     ).not.toBeNull();
 
-    // Toggling Hide images off restores all images and hero banner; re-enabling resets revealed state
+    // Activate the linked-image placeholder and verify focus moves to parent <a href>
+    const remainingPlaceholders = Array.from(
+      panel.querySelectorAll<HTMLButtonElement>(
+        'button[data-reader-image-placeholder="true"]',
+      ),
+    );
+    const linkedPlaceholder = remainingPlaceholders.find((btn) =>
+      btn.textContent?.includes('Linked thumbnail'),
+    )!;
+    expect(linkedPlaceholder).not.toBeNull();
+    linkedPlaceholder.focus();
+    linkedPlaceholder.click();
+    flushSync();
+    await tick();
+
+    expect(document.activeElement).toBe(linkedAnchorNode);
+    expect(linkedAnchorNode.querySelector('img')?.getAttribute('src')).toBe(
+      'https://example.com/linked-thumb.jpg',
+    );
+
+    // Activate hero placeholder and verify focus moves to the revealed hero trigger
+    heroPlaceholder!.focus();
+    heroPlaceholder!.click();
+    flushSync();
+    await tick();
+
+    const revealedHeroBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open article image"]',
+    );
+    expect(revealedHeroBtn).not.toBeNull();
+    expect(revealedHeroBtn?.querySelector('img')?.getAttribute('src')).toBe(
+      'https://example.com/hero.jpg',
+    );
+    expect(document.activeElement).toBe(revealedHeroBtn);
+
+    // Toggling Hide images off restores all images and hero banner; wrappers stay connected
     hideImagesToggle.click();
     flushSync();
     await tick();
 
     expect(hideImagesToggle.getAttribute('aria-pressed')).toBe('false');
+    expect(panel.getAttribute('data-hide-images')).toBeNull();
+    expect(figureNode.isConnected).toBe(true);
+    expect(figcaptionNode.isConnected).toBe(true);
+    expect(linkedAnchorNode.isConnected).toBe(true);
     expect(
       domEnv.container.querySelector('button[aria-label="Open article image"]'),
     ).not.toBeNull();
-    expect(panel.querySelectorAll('img').length).toBe(3);
+    expect(panel.querySelectorAll('img[src]').length).toBe(3);
+    expect(panel.querySelectorAll('img[data-deferred-src]').length).toBe(0);
+    expect(panel.querySelector('picture source')?.getAttribute('srcset')).toBe(
+      'https://example.com/photo-2x.webp',
+    );
     expect(
       panel.querySelectorAll('[data-reader-image-placeholder="true"]').length,
     ).toBe(0);
 
+    // Re-enabling Hide images resets revealed state and re-defers all images without detaching wrappers
     hideImagesToggle.click();
     flushSync();
     await tick();
 
-    expect(panel.querySelectorAll('img').length).toBe(0);
+    expect(figureNode.isConnected).toBe(true);
+    expect(figcaptionNode.isConnected).toBe(true);
+    expect(linkedAnchorNode.isConnected).toBe(true);
+    expect(panel.querySelectorAll('img[src]').length).toBe(0);
+    expect(panel.querySelectorAll('img[data-deferred-src]').length).toBe(3);
     expect(
       panel.querySelectorAll('[data-reader-image-placeholder="true"]').length,
     ).toBe(3);
+    expect(
+      domEnv.container.querySelector(
+        'button[data-reader-hero-placeholder="true"]',
+      ),
+    ).not.toBeNull();
+  });
+
+  it('defers hero and inline image sources at initial mount when hideImages is pre-enabled in storage', async () => {
+    writeReaderTypography({ hideImages: true });
+
+    const richArticle = makeArticleData({
+      image_url: 'https://example.com/hero.jpg',
+      content:
+        '<p>Intro text.</p>' +
+        '<figure><picture><source srcset="https://example.com/pic-2x.webp" type="image/webp" /><img src="https://example.com/pic.jpg" alt="Deferred pic" /></picture><figcaption>Caption highlight target</figcaption></figure>' +
+        '<p><a href="https://example.com/ext-page"><img src="https://example.com/badge.png" alt="External badge" /></a></p>',
+    });
+
+    mounted = mount(ArticlePage, {
+      target: domEnv.container,
+      props: { data: richArticle } as never,
+    });
+    flushSync();
+    await tick();
+
+    const panel = domEnv.container.querySelector<HTMLElement>(
+      '#reader-article-panel',
+    )!;
+    expect(panel.getAttribute('data-hide-images')).toBe('true');
+    // Zero live src or srcset attributes on mount (inline or hero)
+    expect(domEnv.container.querySelectorAll('img[src]').length).toBe(0);
+    expect(domEnv.container.querySelectorAll('source[srcset]').length).toBe(0);
+    expect(panel.querySelectorAll('img[data-deferred-src]').length).toBe(2);
+    expect(panel.querySelectorAll('source[data-deferred-srcset]').length).toBe(
+      1,
+    );
+    expect(
+      domEnv.container.querySelector(
+        'button[data-reader-hero-placeholder="true"]',
+      ),
+    ).not.toBeNull();
+    // Wrapper nodes remain connected so captions and links stay available
+    expect(panel.querySelector('figcaption')?.textContent).toBe(
+      'Caption highlight target',
+    );
+    expect(
+      panel.querySelector('a[href="https://example.com/ext-page"]'),
+    ).not.toBeNull();
   });
 });

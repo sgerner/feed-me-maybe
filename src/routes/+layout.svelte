@@ -11,10 +11,12 @@
     type ReaderTypographyPreferences,
   } from '#lib/reader-typography.ts';
   import {
+    deferElementImageSources,
     extractArticleHeadings,
     parseSrcsetCandidates,
     renderContent,
     resolveReaderAnchorFocusTarget,
+    restoreElementImageSources,
     stripHtmlToText,
     type ReaderHeading,
   } from '#lib/utils/format.ts';
@@ -827,12 +829,30 @@
   let cachedSpeechEngine = $state<SpeechEngine>('device');
   let cachedSpeechBlocks = $state<ReaderSpeechBlock[]>([]);
   let cachedSpeechBlockIndex = $state(0);
-  let cachedReaderTypography = $state<ReaderTypographyPreferences>({
-    ...DEFAULT_READER_TYPOGRAPHY,
-  });
+  let cachedReaderTypography = $state<ReaderTypographyPreferences>(
+    typeof window !== 'undefined'
+      ? readReaderTypography()
+      : { ...DEFAULT_READER_TYPOGRAPHY },
+  );
+  let cachedRevealedImageKeys = $state<Record<string, boolean>>({});
+  let cachedHeroRevealed = $state(false);
+  let cachedHeroEl = $state<HTMLImageElement | null>(null);
+  let cachedPendingRevealFocusKey: string | null = null;
   const cachedReaderTypographyVars = $derived(
     resolveReaderTypographyCssVars(cachedReaderTypography),
   );
+  const cachedRenderedBody = $derived.by(() => {
+    const article = cachedArticle;
+    if (!article) return '';
+    const offlineBody =
+      article.content?.trim() || article.summary?.trim() || '';
+    if (!offlineBody) return '';
+    const sourceHref =
+      resolveArticlePrimaryExternalUrl(article) || article.url || undefined;
+    return renderContent(offlineBody, sourceHref, undefined, {
+      hideImages: untrack(() => cachedReaderTypography.hideImages),
+    });
+  });
   let cachedSpeechRate = $state(DEFAULT_SPEECH_RATE);
   let cachedSpeechVoices = $state<SpeechSynthesisVoice[]>([]);
   let cachedPreferredVoiceURI = $state('');
@@ -908,7 +928,10 @@
         lastCachedHeroKey.split('\u0000', 1)[0];
       lastCachedHeroKey = nextKey;
       cachedHeroBroken = false;
+      cachedHeroRevealed = false;
       if (articleChanged) {
+        cachedRevealedImageKeys = {};
+        cachedPendingRevealFocusKey = null;
         cachedPreviewImage = null;
         cachedPreviewUseFallback = false;
         cachedPreviewOpener = null;
@@ -1427,10 +1450,11 @@
   $effect(() => {
     const article = cachedArticle;
     const bodyEl = cachedArticleBodyEl;
-    const offlineBody =
-      article?.content?.trim() || article?.summary?.trim() || '';
-    void offlineBody;
-    if (!article || !bodyEl || !offlineBody) {
+    const renderedBody = cachedRenderedBody;
+    const hideImages = cachedReaderTypography.hideImages;
+    const revealedKeys = cachedRevealedImageKeys;
+    void renderedBody;
+    if (!article || !bodyEl || !renderedBody) {
       cachedOutlineHeadings = [];
       cachedHeadingElements = [];
       return;
@@ -1445,28 +1469,108 @@
     cachedHeadingElements = resolveHeadingElements(bodyEl, filtered);
 
     const titleCaptions: HTMLElement[] = [];
-    for (const image of bodyEl.querySelectorAll('img')) {
+    const placeholders: HTMLButtonElement[] = [];
+    const inlineImages = Array.from(bodyEl.querySelectorAll('img'));
+    for (let ordinal = 0; ordinal < inlineImages.length; ordinal += 1) {
+      const image = inlineImages[ordinal];
+      const anchor = image.closest<HTMLAnchorElement>('a[href]');
+      const picture = image.closest('picture');
+      const wrapperTarget = picture ?? image;
+      const effectiveSrc =
+        image.getAttribute('src') ??
+        image.getAttribute('data-deferred-src') ??
+        '';
+      const imageKey = `${ordinal}:${effectiveSrc}`;
+
+      if (hideImages && !revealedKeys[imageKey]) {
+        deferElementImageSources(image);
+        const figure = image.closest('figure');
+        const figureHasSingleImage =
+          figure !== null && figure.querySelectorAll('img').length === 1;
+        const insertAnchor: Element = anchor ?? wrapperTarget;
+        if (insertAnchor.parentNode) {
+          const captionText =
+            normalizeImageTitleText(image.getAttribute('alt')) ||
+            normalizeImageTitleText(image.getAttribute('title')) ||
+            (figureHasSingleImage
+              ? normalizeImageTitleText(
+                  figure.querySelector('figcaption')?.textContent,
+                )
+              : '');
+          const placeholder = document.createElement('button');
+          placeholder.type = 'button';
+          placeholder.className = 'article-image-placeholder';
+          placeholder.setAttribute('data-reader-image-placeholder', 'true');
+          placeholder.setAttribute('data-tts-ignore', '');
+
+          const labelEl = document.createElement('span');
+          labelEl.className = 'article-image-placeholder-label';
+          labelEl.textContent = 'Show image';
+          placeholder.append(labelEl);
+
+          if (captionText) {
+            const captionEl = document.createElement('span');
+            captionEl.className = 'article-image-placeholder-caption';
+            captionEl.textContent = captionText;
+            placeholder.append(captionEl);
+          }
+
+          placeholder.onclick = (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            cachedPendingRevealFocusKey = imageKey;
+            cachedRevealedImageKeys = {
+              ...cachedRevealedImageKeys,
+              [imageKey]: true,
+            };
+          };
+
+          insertAnchor.after(placeholder);
+          placeholders.push(placeholder);
+          continue;
+        }
+      }
+
+      restoreElementImageSources(image, hideImages);
+
       const titleText = normalizeImageTitleText(image.getAttribute('title'));
-      if (!titleText) continue;
-      const figCaptionText = normalizeImageTitleText(
-        image.closest('figure')?.querySelector('figcaption')?.textContent,
-      );
-      if (titleText.toLowerCase() === figCaptionText.toLowerCase()) continue;
-      const wrapperTarget = image.closest('picture') ?? image;
-      const captionAnchor =
-        wrapperTarget.closest('a[href], button') ?? wrapperTarget;
-      if (!captionAnchor.parentNode) continue;
-      const captionEl = document.createElement('span');
-      captionEl.className = 'article-image-title-caption';
-      captionEl.setAttribute('data-image-title-caption', 'true');
-      captionEl.setAttribute('data-tts-ignore', '');
-      captionEl.textContent = titleText;
-      captionAnchor.after(captionEl);
-      titleCaptions.push(captionEl);
+      if (titleText) {
+        const figCaptionText = normalizeImageTitleText(
+          image.closest('figure')?.querySelector('figcaption')?.textContent,
+        );
+        if (titleText.toLowerCase() !== figCaptionText.toLowerCase()) {
+          const captionAnchor =
+            wrapperTarget.closest('a[href], button') ?? wrapperTarget;
+          if (captionAnchor.parentNode) {
+            const captionEl = document.createElement('span');
+            captionEl.className = 'article-image-title-caption';
+            captionEl.setAttribute('data-image-title-caption', 'true');
+            captionEl.setAttribute('data-tts-ignore', '');
+            captionEl.textContent = titleText;
+            captionAnchor.after(captionEl);
+            titleCaptions.push(captionEl);
+          }
+        }
+      }
+
+      if (cachedPendingRevealFocusKey === imageKey) {
+        cachedPendingRevealFocusKey = null;
+        const focusTarget: HTMLElement | null =
+          anchor ??
+          wrapperTarget.closest<HTMLElement>('button, a[href]') ??
+          image;
+        if (focusTarget) {
+          if (focusTarget === image && !focusTarget.hasAttribute('tabindex')) {
+            focusTarget.setAttribute('tabindex', '-1');
+          }
+          focusTarget.focus({ preventScroll: true });
+        }
+      }
     }
 
     return () => {
       for (const captionEl of titleCaptions) captionEl.remove();
+      for (const placeholder of placeholders) placeholder.remove();
     };
   });
 
@@ -1558,7 +1662,13 @@
       if (!isReaderTypographyStorageEvent(event)) {
         return;
       }
+      const prevHideImages = cachedReaderTypography.hideImages;
       cachedReaderTypography = readReaderTypography();
+      if (!prevHideImages && cachedReaderTypography.hideImages) {
+        cachedRevealedImageKeys = {};
+        cachedHeroRevealed = false;
+        cachedPendingRevealFocusKey = null;
+      }
     };
     cachedSpeechRate = readStoredSpeechRate();
     cachedPreferredVoiceURI = readStoredSpeechVoice();
@@ -5724,17 +5834,40 @@
         )}
         <div inert={Boolean(cachedPreviewImage)}>
           {#if showCachedHero && cachedHeroSrc}
-            <div class="mb-4 overflow-hidden rounded-none">
-              <img
-                src={cachedHeroSrc}
-                alt={`Illustration for ${cachedArticle.title}`}
-                class="max-h-72 w-full object-cover"
-                decoding="async"
-                onerror={() => {
-                  cachedHeroBroken = true;
+            {#if !cachedReaderTypography.hideImages || cachedHeroRevealed}
+              <div class="mb-4 overflow-hidden rounded-none">
+                <img
+                  bind:this={cachedHeroEl}
+                  src={cachedHeroSrc}
+                  alt={`Illustration for ${cachedArticle.title}`}
+                  class="max-h-72 w-full object-cover"
+                  tabindex="-1"
+                  decoding="async"
+                  onerror={() => {
+                    cachedHeroBroken = true;
+                  }}
+                />
+              </div>
+            {:else}
+              <button
+                type="button"
+                class="article-image-placeholder mb-4"
+                data-reader-image-placeholder="true"
+                data-reader-hero-placeholder="true"
+                data-tts-ignore=""
+                onclick={() => {
+                  cachedHeroRevealed = true;
+                  void tick().then(() => {
+                    cachedHeroEl?.focus({ preventScroll: true });
+                  });
                 }}
-              />
-            </div>
+              >
+                <span class="article-image-placeholder-label">Show image</span>
+                <span class="article-image-placeholder-caption">
+                  {`Illustration for ${cachedArticle.title}`}
+                </span>
+              </button>
+            {/if}
           {/if}
           <h1
             id="offline-article-title"
@@ -6112,6 +6245,9 @@
               bind:this={cachedArticleBodyEl}
               class="prose-glass overflow-x-auto"
               data-reader-surface-theme={cachedReaderTypography.surfaceTheme}
+              data-hide-images={cachedReaderTypography.hideImages
+                ? 'true'
+                : undefined}
               style="--reader-font-scale: {cachedReaderTypographyVars[
                 '--reader-font-scale'
               ]}; --reader-font-family: {cachedReaderTypographyVars[
@@ -6121,10 +6257,7 @@
               ]};"
             >
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html renderContent(
-                offlineBody,
-                cachedArticleSourceHref || undefined,
-              )}
+              {@html cachedRenderedBody}
             </div>
           {:else if !cachedEnclosure}
             <p>This article’s text is unavailable offline.</p>
