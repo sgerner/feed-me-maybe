@@ -10116,6 +10116,7 @@ describe('offline PWA contract', () => {
           error_count: 0,
           enabled: true,
           saved_count: 0,
+          default_sort: null,
         },
         articles: [],
         page: 1,
@@ -10158,6 +10159,7 @@ describe('offline PWA contract', () => {
         pathname: string,
         search: string,
         metaEntries: Array<{ key: string; value: string }>,
+        articleOverrides: Record<string, unknown> = {},
       ) => {
         const {
           document,
@@ -10186,6 +10188,7 @@ describe('offline PWA contract', () => {
             offline_rank_score: 99,
             read: false,
             hidden: false,
+            ...articleOverrides,
           },
           {
             key: 'admin\u0000newer-unread',
@@ -10314,6 +10317,47 @@ describe('offline PWA contract', () => {
         'Newer Chronological Story',
         'Older High Ranked Story',
       ]);
+      // Per-feed default_sort from layout-feed-summary overrides global default sort on /feeds/<id>,
+      // while global / stream stays on global default and explicit ?sort= overrides per-feed default.
+      const perFeedMeta = [
+        ...savedMeta,
+        {
+          key: 'layout-feed-summary:admin',
+          value: JSON.stringify({
+            totalFeeds: 1,
+            pausedFeeds: 0,
+            feedCategories: [],
+            feeds: [
+              {
+                id: 'feed-1',
+                title: 'Alpha',
+                icon_url: null,
+                category: null,
+                unread_count: 2,
+                default_sort: 'oldest',
+              },
+            ],
+          }),
+        },
+      ];
+      expect(await runOfflineView('/feeds/feed-1', '', perFeedMeta)).toEqual([
+        'Older High Ranked Story',
+        'Newer Chronological Story',
+      ]);
+      expect(
+        await runOfflineView('/feeds/feed-1', '?sort=newest', perFeedMeta),
+      ).toEqual(['Newer Chronological Story', 'Older High Ranked Story']);
+      expect(await runOfflineView('/', '', perFeedMeta)).toEqual([
+        'Read Latest Story',
+        'Newer Chronological Story',
+        'Older High Ranked Story',
+      ]);
+      // When layout-feed-summary is absent, /feeds/<id> recovers feed_default_sort from cached articles.
+      expect(
+        await runOfflineView('/feeds/feed-1', '', savedMeta, {
+          feed_default_sort: 'oldest',
+        }),
+      ).toEqual(['Older High Ranked Story', 'Newer Chronological Story']);
       expect(
         await runOfflineView(
           '/feeds/feed-1',

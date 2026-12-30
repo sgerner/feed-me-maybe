@@ -519,4 +519,114 @@ describe('offline data-envelope synthesis', () => {
     expect('note' in legacyWithoutNote).toBe(false);
     expect('note_updated_at' in legacyWithoutNote).toBe(false);
   });
+
+  it('resolves per-feed default_sort on /feeds/[id] synthetic envelopes and honors explicit ?sort= overrides', () => {
+    const layoutSummary = {
+      totalFeeds: 3,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      feeds: [
+        {
+          id: 'feed-oldest',
+          title: 'Chronological Feed',
+          icon_url: null,
+          category: 'Tech',
+          unread_count: 2,
+          default_sort: 'oldest' as const,
+        },
+        {
+          id: 'feed-null',
+          title: 'Global Default Feed',
+          icon_url: null,
+          category: 'Tech',
+          unread_count: 1,
+          default_sort: null,
+        },
+        {
+          id: 'feed-invalid',
+          title: 'Invalid Sort Feed',
+          icon_url: null,
+          category: 'Tech',
+          unread_count: 0,
+          default_sort: 'unknown' as never,
+        },
+      ],
+    };
+
+    // Uses per-feed default_sort even when layoutNode is omitted (x-sveltekit-invalidated=01).
+    const feedOldestEnvelope = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/feeds/feed-oldest/__data.json?x-sveltekit-invalidated=01',
+      ),
+      {
+        defaultArticleSort: 'newest',
+        layoutSummary,
+      },
+    );
+    expect(feedOldestEnvelope!.nodes[0]).toBeNull();
+    expect(
+      devalue.unflatten(feedOldestEnvelope!.nodes[1]!.data as unknown[]),
+    ).toMatchObject({
+      sort: 'oldest',
+      feed: {
+        id: 'feed-oldest',
+        default_sort: 'oldest',
+      },
+    });
+
+    // Explicit ?sort= overrides per-feed default_sort while preserving feed.default_sort.
+    const explicitOverrideEnvelope = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/feeds/feed-oldest/__data.json?sort=ranked',
+      ),
+      {
+        defaultArticleSort: 'newest',
+        layoutSummary,
+      },
+    );
+    expect(
+      devalue.unflatten(explicitOverrideEnvelope!.nodes[1]!.data as unknown[]),
+    ).toMatchObject({
+      sort: 'ranked',
+      feed: {
+        id: 'feed-oldest',
+        default_sort: 'oldest',
+      },
+    });
+
+    // Null or invalid per-feed default_sort falls back to global defaultArticleSort.
+    const feedNullEnvelope = buildOfflineDataEnvelope(
+      new URL('https://reader.example.com/feeds/feed-null/__data.json'),
+      {
+        defaultArticleSort: 'newest',
+        layoutSummary,
+      },
+    );
+    expect(
+      devalue.unflatten(feedNullEnvelope!.nodes[1]!.data as unknown[]),
+    ).toMatchObject({
+      sort: 'newest',
+      feed: {
+        id: 'feed-null',
+        default_sort: null,
+      },
+    });
+
+    const feedInvalidEnvelope = buildOfflineDataEnvelope(
+      new URL('https://reader.example.com/feeds/feed-invalid/__data.json'),
+      {
+        defaultArticleSort: 'newest',
+        layoutSummary,
+      },
+    );
+    expect(
+      devalue.unflatten(feedInvalidEnvelope!.nodes[1]!.data as unknown[]),
+    ).toMatchObject({
+      sort: 'newest',
+      feed: {
+        id: 'feed-invalid',
+        default_sort: null,
+      },
+    });
+  });
 });

@@ -2164,6 +2164,12 @@
           typeof rec.enabled === 'boolean' || typeof rec.enabled === 'number'
             ? rec.enabled
             : null,
+        default_sort:
+          rec.default_sort === 'ranked' ||
+          rec.default_sort === 'newest' ||
+          rec.default_sort === 'oldest'
+            ? rec.default_sort
+            : null,
       });
     }
     return feeds;
@@ -11141,6 +11147,8 @@
 
         const initialSearchParams = new URLSearchParams(location.search);
         const isStreamPath = path === '/' || path.startsWith('/feeds/');
+        /** @type {'ranked' | 'newest' | 'oldest' | null} */
+        let feedDefaultSort = null;
         /**
          * @param {string | null} rawSort
          * @returns {string | null}
@@ -11159,9 +11167,11 @@
                 ? 'oldest'
                 : rawSort === 'recent' || rawSort === 'relevance'
                   ? rawSort
-                  : isStreamPath
-                    ? defaultSort
-                    : rawSort;
+                  : path.startsWith('/feeds/')
+                    ? feedDefaultSort || defaultSort
+                    : isStreamPath
+                      ? defaultSort
+                      : rawSort;
         };
         const activeOutbox = (outbox || [])
           .filter(
@@ -11197,6 +11207,32 @@
           }
         }
         const cachedIds = new Set(ownedArticles.map((item) => item.id));
+        if (path.startsWith('/feeds/')) {
+          const matchedFeed = feeds.find(
+            (item) => '/feeds/' + encodeURIComponent(item.id) === path,
+          );
+          if (
+            matchedFeed &&
+            (matchedFeed.default_sort === 'ranked' ||
+              matchedFeed.default_sort === 'newest' ||
+              matchedFeed.default_sort === 'oldest')
+          ) {
+            feedDefaultSort = matchedFeed.default_sort;
+          } else {
+            const articleWithSort = ownedArticles.find(
+              (item) =>
+                typeof item.feed_id === 'string' &&
+                item.feed_id.length > 0 &&
+                '/feeds/' + encodeURIComponent(item.feed_id) === path &&
+                (item.feed_default_sort === 'ranked' ||
+                  item.feed_default_sort === 'newest' ||
+                  item.feed_default_sort === 'oldest'),
+            );
+            if (articleWithSort && articleWithSort.feed_default_sort) {
+              feedDefaultSort = articleWithSort.feed_default_sort;
+            }
+          }
+        }
         const ownArticles = sortStreamArticles(
           ownedArticles,
           resolveEffectiveSort(initialSearchParams.get('sort')),

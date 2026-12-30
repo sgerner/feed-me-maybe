@@ -306,6 +306,15 @@ export function buildOfflineDataEnvelope(
   const hasStreamDefaults =
     rawDefaultSort !== undefined || rawDefaultFilter !== undefined;
   const isGlobalStreamRoute = routePath === '/' || Boolean(feedDetailMatch);
+  const matchedFeed = feedDetailMatch
+    ? layoutSummary?.feeds?.find((item) => item.id === decodedFeedId)
+    : undefined;
+  const feedDefaultSort =
+    matchedFeed?.default_sort === 'ranked' ||
+    matchedFeed?.default_sort === 'newest' ||
+    matchedFeed?.default_sort === 'oldest'
+      ? matchedFeed.default_sort
+      : null;
 
   const category = url.searchParams.get('category')?.trim() || '';
   const rawSort = url.searchParams.get('sort');
@@ -318,9 +327,11 @@ export function buildOfflineDataEnvelope(
           ? 'oldest'
           : routePath === '/saved'
             ? 'newest'
-            : isGlobalStreamRoute
-              ? defaultArticleSort
-              : 'ranked';
+            : feedDetailMatch
+              ? (feedDefaultSort ?? defaultArticleSort)
+              : isGlobalStreamRoute
+                ? defaultArticleSort
+                : 'ranked';
   const invalidated = url.searchParams.get('x-sveltekit-invalidated') || '';
   const skipPageNode = invalidated.length >= 2 && invalidated[1] === '0';
   if (
@@ -593,7 +604,13 @@ export function buildOfflineDataEnvelope(
           proxyAvailable: 11,
           offlineFallback: 4,
         },
-        { id: 2, error_count: 3, enabled: 4, saved_count: 3 },
+        {
+          id: 2,
+          error_count: 3,
+          enabled: 4,
+          saved_count: 3,
+          default_sort: 12,
+        },
         decodedFeedId,
         0,
         true,
@@ -604,6 +621,7 @@ export function buildOfflineDataEnvelope(
         unreadOnly,
         sort,
         false,
+        feedDefaultSort,
       ],
       uses: { params: ['id'], url: 1 },
     };

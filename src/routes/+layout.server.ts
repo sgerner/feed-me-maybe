@@ -35,6 +35,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       .prepare(
         `
       SELECT f.id, f.url, f.site_url, f.title, f.icon_url, f.category, f.enabled,
+             f.default_sort,
              f.poll_suspended_reason, f.last_http_status, f.redirected_from_url,
              f.error_count, f.last_fetch_status, f.last_fetch_at, f.last_error,
              COALESCE(v.unread_count, 0) - ${snoozedUnreadCountSql('f.id', { unclearedOnly: true })} AS unread_count,
@@ -67,6 +68,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       icon_url: string | null;
       category: string | null;
       enabled: number;
+      default_sort?: 'ranked' | 'newest' | 'oldest' | null;
       poll_suspended_reason: string | null;
       last_http_status: number | null;
       redirected_from_url: string | null;

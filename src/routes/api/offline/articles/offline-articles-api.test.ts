@@ -5136,4 +5136,106 @@ describe('/api/offline/articles', () => {
       postBody.articles.find((a) => a.id === 'art-note-unread')?.note,
     ).toBe('');
   });
+
+  it('projects feed_default_sort in GET and POST and invalidates ETag when feeds.default_sort changes', async () => {
+    const { GET, POST } = await import('./+server');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedOldest = insertTestFeed(db, {
+      id: 'feed-sort-oldest',
+      title: 'Oldest Feed',
+      defaultSort: 'oldest',
+    });
+    const feedDefault = insertTestFeed(db, {
+      id: 'feed-sort-default',
+      title: 'Default Sort Feed',
+    });
+
+    insertTestArticle(db, {
+      id: 'art-sort-oldest',
+      feedId: feedOldest,
+      title: 'Oldest Feed Article',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'art-sort-default',
+      feedId: feedDefault,
+      title: 'Default Feed Article',
+      now: now + 10,
+    });
+
+    const firstGet = await GET({
+      locals: { sessionId: 'sess-feed-sort' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(firstGet.status).toBe(200);
+    const firstEtag = firstGet.headers.get('ETag');
+    expect(firstEtag).toBeTruthy();
+    const firstBody = (await firstGet.json()) as {
+      articles: OfflineArticle[];
+    };
+    expect(
+      firstBody.articles.find((a) => a.id === 'art-sort-oldest')
+        ?.feed_default_sort,
+    ).toBe('oldest');
+    expect(
+      firstBody.articles.find((a) => a.id === 'art-sort-default')
+        ?.feed_default_sort,
+    ).toBeNull();
+
+    // Unchanged ETag returns 304.
+    const notModified = await GET({
+      locals: { sessionId: 'sess-feed-sort' },
+      request: new Request('http://localhost/api/offline/articles', {
+        headers: { 'If-None-Match': firstEtag! },
+      }),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(notModified.status).toBe(304);
+
+    // Updating feeds.default_sort invalidates the ETag and returns the updated value.
+    db.prepare('UPDATE feeds SET default_sort = ? WHERE id = ?').run(
+      'newest',
+      feedOldest,
+    );
+    const secondGet = await GET({
+      locals: { sessionId: 'sess-feed-sort' },
+      request: new Request('http://localhost/api/offline/articles', {
+        headers: { 'If-None-Match': firstEtag! },
+      }),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(secondGet.status).toBe(200);
+    const secondEtag = secondGet.headers.get('ETag');
+    expect(secondEtag).toBeTruthy();
+    expect(secondEtag).not.toBe(firstEtag);
+    const secondBody = (await secondGet.json()) as {
+      articles: OfflineArticle[];
+    };
+    expect(
+      secondBody.articles.find((a) => a.id === 'art-sort-oldest')
+        ?.feed_default_sort,
+    ).toBe('newest');
+
+    // POST /api/offline/articles also projects feed_default_sort.
+    const postRes = await POST({
+      locals: { sessionId: 'sess-feed-sort' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ['art-sort-oldest', 'art-sort-default'] }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    expect(
+      postBody.articles.find((a) => a.id === 'art-sort-oldest')
+        ?.feed_default_sort,
+    ).toBe('newest');
+    expect(
+      postBody.articles.find((a) => a.id === 'art-sort-default')
+        ?.feed_default_sort,
+    ).toBeNull();
+  });
 });

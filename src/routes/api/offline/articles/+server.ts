@@ -259,7 +259,8 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
                    f.title AS feed_title, f.url AS feed_url,
                    f.site_url AS feed_site_url, f.category AS feed_category,
                    f.language AS feed_language,
-                   f.open_mode AS feed_open_mode, f.enabled AS feed_enabled,
+                   f.open_mode AS feed_open_mode, f.default_sort AS feed_default_sort,
+                   f.enabled AS feed_enabled,
                    f.hide_globally AS feed_hide_globally,
                    f.snoozed_until AS feed_snoozed_until`;
   const aiSummaryJoin = `LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'`;
@@ -749,6 +750,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
               f.site_url AS feed_site_url, f.category AS feed_category,
               f.language AS feed_language,
               f.open_mode AS feed_open_mode,
+              f.default_sort AS feed_default_sort,
               f.enabled AS feed_enabled,
               f.hide_globally AS feed_hide_globally,
               f.snoozed_until AS feed_snoozed_until,

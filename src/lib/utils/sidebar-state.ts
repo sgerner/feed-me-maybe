@@ -996,6 +996,7 @@ export type ShellFeedStateContext = {
     category?: string | null;
     unread_count?: number;
     enabled?: boolean | number;
+    default_sort?: 'ranked' | 'newest' | 'oldest' | null;
     poll_suspended_reason?: string | null;
     last_http_status?: number | null;
     redirected_from_url?: string | null;

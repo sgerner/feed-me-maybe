@@ -10864,6 +10864,113 @@ describe('offline article cache', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('normalizes feed_default_sort on cached articles and layout summaries and updates both on reconcileCachedFeed', async () => {
+    const baseNow = 1_760_100_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+    try {
+      await cacheLayoutFeedSummary('reader', {
+        totalFeeds: 2,
+        pausedFeeds: 0,
+        feedCategories: ['Tech'],
+        feeds: [
+          {
+            id: 'feed-sort-1',
+            title: 'Chronological Blog',
+            icon_url: null,
+            category: 'Tech',
+            unread_count: 1,
+            default_sort: 'oldest',
+          },
+          {
+            id: 'feed-sort-2',
+            title: 'Invalid Sort Blog',
+            icon_url: null,
+            category: 'Tech',
+            unread_count: 0,
+            default_sort: 'bogus' as never,
+          },
+        ],
+      });
+
+      const initialSummary = await getCachedLayoutFeedSummary('reader');
+      expect(
+        initialSummary?.feeds?.find((f) => f.id === 'feed-sort-1')
+          ?.default_sort,
+      ).toBe('oldest');
+      expect(
+        initialSummary?.feeds?.find((f) => f.id === 'feed-sort-2')
+          ?.default_sort,
+      ).toBeNull();
+
+      await cacheArticles('reader', [
+        {
+          id: 'art-feed-sort-1',
+          feed_id: 'feed-sort-1',
+          url: 'https://example.com/sort-1',
+          title: 'Sort Article 1',
+          feed_default_sort: 'bogus' as never,
+        },
+      ]);
+      const normalizedInvalid = await getCachedArticleById(
+        'reader',
+        'art-feed-sort-1',
+      );
+      expect(normalizedInvalid?.feed_default_sort).toBeNull();
+      expect(normalizedInvalid?.updatedAt).toBe(baseNow);
+
+      // Updating feed_default_sort marks the cached article dirty.
+      nowSpy.mockReturnValue(baseNow + 2_000);
+      await cacheArticles('reader', [
+        {
+          id: 'art-feed-sort-1',
+          feed_id: 'feed-sort-1',
+          url: 'https://example.com/sort-1',
+          title: 'Sort Article 1',
+          feed_default_sort: 'oldest',
+        },
+      ]);
+      const updatedSort = await getCachedArticleById(
+        'reader',
+        'art-feed-sort-1',
+      );
+      expect(updatedSort?.feed_default_sort).toBe('oldest');
+      expect(updatedSort?.updatedAt).toBe(baseNow + 2_000);
+
+      // reconcileCachedFeed updates both cached articles and layout-feed-summary immediately.
+      nowSpy.mockReturnValue(baseNow + 5_000);
+      await reconcileCachedFeed('reader', 'feed-sort-1', {
+        type: 'update',
+        defaultSort: 'newest',
+      });
+      expect(
+        (await getCachedArticleById('reader', 'art-feed-sort-1'))
+          ?.feed_default_sort,
+      ).toBe('newest');
+      expect(
+        (await getCachedLayoutFeedSummary('reader'))?.feeds?.find(
+          (f) => f.id === 'feed-sort-1',
+        )?.default_sort,
+      ).toBe('newest');
+
+      // Clearing feed defaultSort back to null reconciles both stores to null.
+      await reconcileCachedFeed('reader', 'feed-sort-1', {
+        type: 'update',
+        defaultSort: null,
+      });
+      expect(
+        (await getCachedArticleById('reader', 'art-feed-sort-1'))
+          ?.feed_default_sort,
+      ).toBeNull();
+      expect(
+        (await getCachedLayoutFeedSummary('reader'))?.feeds?.find(
+          (f) => f.id === 'feed-sort-1',
+        )?.default_sort,
+      ).toBeNull();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });
 
 describe('reader web storage cleanup', () => {
