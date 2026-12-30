@@ -2541,6 +2541,164 @@ describe('offline PWA contract', () => {
       }
     });
 
+    it('matches has:, -has:, NOT has:, and minutes: filters and surfaces validation errors on /search in static/offline.js', async () => {
+      const now = 1_750_000_000_000;
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=has%3Aaudio+minutes%3A%3C10',
+        articles: [
+          {
+            id: 'pod-short',
+            url: 'https://example.com/pod-short',
+            title: 'Short podcast episode',
+            enclosure_kind: 'audio',
+            comments_url: 'https://news.ycombinator.com/item?id=1',
+            note: 'Great guest interview',
+            reading_time_minutes: 5,
+            published_at: now - 1_000,
+          },
+          {
+            id: 'vid-medium',
+            url: 'https://example.com/vid-medium',
+            title: 'Medium video talk',
+            enclosure_kind: 'video',
+            comments_url: '   ',
+            note: '',
+            reading_time_minutes: 10,
+            published_at: now - 2_000,
+          },
+          {
+            id: 'long-essay',
+            url: 'https://example.com/long-essay',
+            title: 'Deep dive essay',
+            enclosure_kind: null,
+            comments_url: null,
+            note: '   ',
+            reading_time_minutes: 35,
+            published_at: now - 3_000,
+          },
+          {
+            id: 'no-rt',
+            url: 'https://example.com/no-rt',
+            title: 'Link post without reading time',
+            enclosure_kind: null,
+            comments_url: 'https://example.com/discuss',
+            note: null,
+            reading_time_minutes: null,
+            published_at: now - 4_000,
+          },
+          {
+            id: 'zero-rt',
+            url: 'https://example.com/zero-rt',
+            title: 'Zero reading time post',
+            enclosure_kind: null,
+            comments_url: null,
+            note: null,
+            reading_time_minutes: 0,
+            published_at: now - 5_000,
+          },
+          {
+            id: 'frac-rt',
+            url: 'https://example.com/frac-rt',
+            title: 'Fractional reading time post',
+            enclosure_kind: null,
+            comments_url: null,
+            note: null,
+            reading_time_minutes: 4.5,
+            published_at: now - 6_000,
+          },
+        ],
+      });
+
+      const getMatchedIds = () =>
+        Array.from(env.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        );
+
+      expect(getMatchedIds()).toEqual(['pod-short']);
+      expect(env.status.textContent).toBe('1 cached match');
+
+      vi.useFakeTimers();
+      try {
+        const runQuery = (q: string) => {
+          env.query.value = q;
+          env.query.dispatchEvent(new env.LinkedomEvent('input'));
+          vi.advanceTimersByTime(150);
+        };
+
+        for (const [queryText, expectedIds] of [
+          ['has:audio', ['pod-short']],
+          ['has:AUDIO has:audio', ['pod-short']],
+          ['has:video', ['vid-medium']],
+          [
+            '-has:video',
+            ['pod-short', 'long-essay', 'no-rt', 'zero-rt', 'frac-rt'],
+          ],
+          [
+            'NOT has:audio',
+            ['vid-medium', 'long-essay', 'no-rt', 'zero-rt', 'frac-rt'],
+          ],
+          ['has:comments', ['pod-short', 'no-rt']],
+          ['-has:comments', ['vid-medium', 'long-essay', 'zero-rt', 'frac-rt']],
+          ['has:notes', ['pod-short']],
+          [
+            '-has:notes',
+            ['vid-medium', 'long-essay', 'no-rt', 'zero-rt', 'frac-rt'],
+          ],
+          // Highlights are not cached in IndexedDB: exclude conservatively for both positive and negative queries
+          ['has:highlights', []],
+          ['-has:highlights', []],
+          ['NOT has:highlights', []],
+          // minutes: comparators and ranges exclude null, 0, and non-integer reading_time_minutes
+          ['minutes:<10', ['pod-short']],
+          ['minutes:<=10', ['pod-short', 'vid-medium']],
+          ['minutes:10', ['vid-medium']],
+          ['minutes:5..15', ['pod-short', 'vid-medium']],
+          ['minutes:>10', ['long-essay']],
+          ['minutes:>=10', ['vid-medium', 'long-essay']],
+          ['minutes:>=5 minutes:<=10', ['pod-short', 'vid-medium']],
+        ] as const) {
+          runQuery(queryText);
+          expect(getMatchedIds(), queryText).toEqual([...expectedIds]);
+          expect(env.status.textContent, queryText).toBe(
+            `${expectedIds.length} cached ${expectedIds.length === 1 ? 'match' : 'matches'}`,
+          );
+        }
+
+        for (const [invalidQuery, expectedMessage] of [
+          ['has:', 'has requires a value'],
+          ['has:"   "', 'has requires a value'],
+          ['has:images', 'Unsupported has:images filter'],
+          ['-has:images', 'Unsupported -has:images filter'],
+          ['NOT has:images', 'Unsupported -has:images filter'],
+          ['minutes:', 'minutes requires a value'],
+          ['minutes:"   "', 'minutes requires a value'],
+          ['-minutes:5', 'minutes filter does not support negation'],
+          ['NOT minutes:5', 'minutes filter does not support negation'],
+          ['minutes:0', 'minutes must be a positive integer greater than 0'],
+          ['minutes:<0', 'minutes must be a positive integer greater than 0'],
+          ['minutes:0..5', 'minutes must be a positive integer greater than 0'],
+          [
+            'minutes:abc',
+            'minutes must be a positive integer, comparison (<, <=, >, >=), or range (N..M)',
+          ],
+          [
+            'minutes:10..5',
+            'minutes range 10..5 is inverted; minimum must be <= maximum',
+          ],
+        ] as const) {
+          runQuery(invalidQuery);
+          expect(
+            env.results.querySelectorAll('article').length,
+            invalidQuery,
+          ).toBe(0);
+          expect(env.status.textContent, invalidQuery).toBe(expectedMessage);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('handles standalone rejected articles and preserves/clears hide_reason in static/offline.js', async () => {
       // Standalone rejected=true, thumbs_down=false, hidden=false must be excluded from / and shown on /recovery with Restore
       const feedEnv = await bootOfflinePage({
