@@ -1210,6 +1210,41 @@ describe('reader-specific interest relative to subscription volume', () => {
     expect(score('Quantum')).toBe(0);
   });
 
+  it.each(['delete', 'reset'])(
+    'does not re-enable discarded reset-only opens after a later %s and restore',
+    (action) => {
+      const old = ['first', 'second', 'third'].map((id) =>
+        article(id, 'Orbital systems'),
+      );
+      applyArticleState({ articleIds: old, action: 'open' });
+      applyArticleState({
+        articleIds: [article('seed', 'Forestry')],
+        action: 'save',
+      });
+      expect(score('Orbital')).toBeGreaterThan(0);
+      mutate('reset_training');
+      mutate('clear_archived_training');
+      vi.setSystemTime(now + day);
+      applyArticleState({
+        articleIds: [article('later', 'Nutrition')],
+        action: 'save',
+      });
+      const id = preferenceId('phrase:nutrition');
+      if (action === 'delete') mutate('delete_pref_' + id);
+      else mutate('reset_training');
+      mutate('restore_archived_training');
+      expect(preferenceId('phrase:nutrition')).toBe(id);
+      expect(score('Orbital', '', [], Date.now())).toBe(0);
+      const previouslyReset = library.db
+        .prepare(
+          `SELECT count(*) FROM user_interactions WHERE article_id IN ('first','second','third') AND interaction_type='open' AND json_extract(metadata,'$.training_reset_at')>0`,
+        )
+        .pluck()
+        .get();
+      expect(previouslyReset).toBe(3);
+    },
+  );
+
   it('restores title-only opens with the rest of archived training', () => {
     for (let i = 0; i < 3; i++) {
       const id = article('unlabelled' + i, 'Orbital systems');

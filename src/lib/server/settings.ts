@@ -167,6 +167,45 @@ function excludeDeletedReadingInterests(
   batchUpdateInteractionMetadata(updates, db);
 }
 
+// Discard archived contributions in the same transaction as their rule.
+// A suppressed action can carry a reversed contribution for the opposite
+// polarity without a preference row of its own. Delete the whole feature
+// group so even those entries cannot follow a future, unrelated restore.
+function discardArchivedDeltas(
+  db: Database.Database,
+  removed: DeletedInterest[],
+): void {
+  if (!removed.length) return;
+  const ids = new Set(removed.map((row) => row.original_id));
+  const groups = new Set(removed.map((row) => row.type + '\0' + row.label));
+  const rows = db
+    .prepare(
+      `
+    SELECT id,metadata FROM user_interactions
+     WHERE instr(metadata, '"archived_preference_deltas"')>0
+  `,
+    )
+    .iterate() as Iterable<{ id: string; metadata: string }>;
+  const updates: Array<{ id: string; metadata: string }> = [];
+  for (const row of rows) {
+    const metadata = parseSafeInteractionMetadata(row.metadata);
+    const prior = metadata.archived_preference_deltas;
+    if (!Array.isArray(prior)) continue;
+    const retained = prior.filter((entry) => {
+      if (!entry || typeof entry !== 'object') return true;
+      return (
+        !ids.has(entry.preferenceId ?? entry.id) &&
+        !groups.has(entry.type + '\0' + entry.label)
+      );
+    });
+    if (retained.length === prior.length) continue;
+    if (retained.length) metadata.archived_preference_deltas = retained;
+    else delete metadata.archived_preference_deltas;
+    updates.push({ id: row.id, metadata: JSON.stringify(metadata) });
+  }
+  batchUpdateInteractionMetadata(updates, db);
+}
+
 function fencePreferenceDeltasForDeletedPreference(
   db: Database.Database,
   target: { prefId: string; type: string; label: string },
@@ -233,7 +272,18 @@ function fencePreferenceDeltasForDeletedPreference(
   batchUpdateInteractionMetadata(updates, db);
 }
 
-function clearTrainingResetMarkers(db: Database.Database): void {
+function clearTrainingResetMarkers(
+  db: Database.Database,
+  restored: ArchivedPreferenceRow[],
+): void {
+  // An open can carry a reset marker even when it never generated preference
+  // deltas. Only restore that evidence with the reset that archived it.
+  const resetTimes = new Set(
+    restored
+      .filter((row) => row.archive_reason === 'reset_training')
+      .map((row) => row.archived_at),
+  );
+  if (!resetTimes.size) return;
   const rows = db
     .prepare(
       `SELECT id, metadata
@@ -252,9 +302,12 @@ function clearTrainingResetMarkers(db: Database.Database): void {
   const updates: Array<{ id: string; metadata: string }> = [];
   for (const row of rows) {
     const metadata = parseSafeInteractionMetadata(row.metadata);
-    if (!Object.prototype.hasOwnProperty.call(metadata, 'training_reset_at')) {
+    if (
+      !resetTimes.has(Number(metadata.training_reset_at)) ||
+      (Array.isArray(metadata.archived_preference_deltas) &&
+        metadata.archived_preference_deltas.length)
+    )
       continue;
-    }
     delete metadata.training_reset_at;
     // A full reset removed even empty deltas. Restore that marker on
     // recorded decisions so a later deletion can exclude these opens too.
@@ -360,6 +413,9 @@ function restoreArchivedRows(
         const fallbackRow = entryPrefId
           ? validByOriginalId.get(entryPrefId)
           : undefined;
+        // A newer preference can have the same label as one permanently
+        // discarded. Its balance must never absorb that old reversal.
+        if (entryPrefId && !fallbackRow) continue;
         const entryType =
           typeof entry.type === 'string' && entry.type
             ? entry.type
@@ -498,11 +554,7 @@ function restoreArchivedRows(
       if (item.consumed || matchedDiscounts.length >= remainingEvidence)
         continue;
       if (matchedDiscounts.includes(item)) continue;
-      if (
-        item.preferenceId &&
-        validByOriginalId.has(item.preferenceId) &&
-        item.preferenceId !== row.original_id
-      ) {
+      if (item.preferenceId && item.preferenceId !== row.original_id) {
         continue;
       }
       if (
@@ -679,6 +731,13 @@ function restoreArchivedRows(
       const fallbackRow = entryPrefId
         ? validByOriginalId.get(entryPrefId)
         : undefined;
+      // A suppressed save can have a zero balance and no active preference
+      // row. Its already reversed delta must follow the archived rejection.
+      // For live balances, a different ID denotes a different preference.
+      if (entryPrefId && !fallbackRow && entry.reversed !== true) {
+        keptArchived.push(rawEntry);
+        continue;
+      }
       const entryType =
         typeof entry.type === 'string' && entry.type
           ? entry.type
@@ -1385,7 +1444,9 @@ export function applySettingsMutation(
       if (retainedInteractionRows.length > 0) {
         const retainedUpdates = retainedInteractionRows.map((row) => {
           const metadata = parseSafeInteractionMetadata(row.metadata);
-          metadata.training_reset_at = now;
+          // Keep an earlier reset tied to its own archived preferences. A
+          // later reset cannot make discarded history restorable again.
+          if (!metadata.training_reset_at) metadata.training_reset_at = now;
           if (
             Array.isArray(metadata.preference_deltas) &&
             metadata.preference_deltas.length > 0
@@ -1561,7 +1622,7 @@ export function applySettingsMutation(
           now,
         );
         if (restoredGroupCount > 0) {
-          clearTrainingResetMarkers(db);
+          clearTrainingResetMarkers(db, rows);
           if (hasNegativeNetMass) {
             applyRestoredNegativePreferences();
           }
@@ -1612,6 +1673,7 @@ export function applySettingsMutation(
           .all(target.type, target.label) as DeletedInterest[];
         // Legacy opens may still rely on the archive cutoff alone.
         excludeDeletedReadingInterests(db, removed, Date.now());
+        discardArchivedDeltas(db, removed);
         return removed.length;
       })
       .immediate();
@@ -1635,6 +1697,7 @@ export function applySettingsMutation(
           )
           .all() as DeletedInterest[];
         excludeDeletedReadingInterests(db, removed, Date.now());
+        discardArchivedDeltas(db, removed);
         return new Set(removed.map((row) => row.type + '|' + row.label)).size;
       })
       .immediate();
