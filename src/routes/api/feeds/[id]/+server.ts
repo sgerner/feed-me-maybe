@@ -30,6 +30,10 @@ import {
   resolveCandidateAuthContext,
   type CandidateAuthContext,
 } from '#lib/server/feed-preview.ts';
+import {
+  clearBackfillExhaustedMetadata,
+  isBackfillExhaustedInMetadata,
+} from '#lib/server/feed/backfill.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import {
   clearFaviconRetryMetadata,
@@ -1223,6 +1227,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
         if (extractFaviconRetryAtFromMetadata(nextMeta) !== null) {
           nextMeta = clearFaviconRetryMetadata(nextMeta);
+        }
+        if (isBackfillExhaustedInMetadata(nextMeta)) {
+          nextMeta = clearBackfillExhaustedMetadata(nextMeta);
         }
         return nextMeta;
       };
