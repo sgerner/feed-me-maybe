@@ -1,8 +1,35 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { createReadToken } from '#lib/server/auth/tokens.ts';
+import { encrypt } from '#lib/server/ai/crypto.ts';
 import { getPollableFeeds, stopPolling } from '#lib/server/poller.ts';
-import { dispatchAllFeedsRefresh } from '#lib/server/feed-management.ts';
+
+const pollerMocks = vi.hoisted(() => ({
+  wakePoller: vi.fn(),
+  scheduleNextPoll: vi.fn(),
+}));
+
+vi.mock('#lib/server/poller.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/server/poller.ts')>();
+  return {
+    ...actual,
+    wakePoller: pollerMocks.wakePoller,
+    scheduleNextPoll: pollerMocks.scheduleNextPoll,
+  };
+});
+import {
+  dispatchAllFeedsRefresh,
+  getAllFeedHealth,
+  getFeedHealth,
+} from '#lib/server/feed-management.ts';
 import { exportOpml } from '#lib/server/opml.ts';
 import {
   findWebhookFeedByToken,
@@ -21,6 +48,7 @@ import {
   PATCH as patchFeedById,
   POST as postFeedById,
 } from '../../routes/api/feeds/[id]/+server.ts';
+import { POST as batchFeeds } from '../../routes/api/feeds/batch/+server.ts';
 import { POST as refreshFeedById } from '../../routes/api/feeds/[id]/refresh/+server.ts';
 import { POST as postWebhookIngest } from '../../routes/api/ingest/webhook/[token]/+server.ts';
 import { handle } from '../../hooks.server.ts';
@@ -34,6 +62,8 @@ describe('Per-feed JSON webhook push ingestion', () => {
 
   beforeEach(() => {
     testDb = createTestDb('feed-me-maybe-webhook-ingest-');
+    pollerMocks.wakePoller.mockReset();
+    pollerMocks.scheduleNextPoll.mockReset();
   });
 
   afterEach(() => {
@@ -567,5 +597,390 @@ describe('Per-feed JSON webhook push ingestion', () => {
       resolve: async () => new Response('should not reach'),
     });
     expect(readTokenRes.status).toBe(403);
+  });
+
+  it('wakes the worker when webhook ingest queues ai_process or article_crawl jobs and skips wakeups on no-ops or blocked items', async () => {
+    const createReq = new Request('http://localhost:5173/api/feeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source_type: 'webhook',
+        title: 'Wakeup Test Feed',
+      }),
+    });
+    const createRes = await postFeeds({
+      request: createReq,
+      locals: makeAuthLocals(),
+      url: new URL(createReq.url),
+    } as Parameters<typeof postFeeds>[0]);
+    const { feed, webhookToken } = (await createRes.json()) as {
+      feed: { id: string };
+      webhookToken: string;
+    };
+
+    testDb.db
+      .prepare('UPDATE feeds SET block_rules = ? WHERE id = ?')
+      .run('title:blocked', feed.id);
+
+    // Without AI or full-text crawl configured, a pushed article queues zero jobs -> no wakePoller
+    pollerMocks.wakePoller.mockClear();
+    const noJobsRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'Plain item without background jobs',
+            url: 'https://status.example.com/events/plain-1',
+            content_text: 'No AI and no full-text crawl enabled.',
+            guid: 'plain-1',
+          }),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(noJobsRes.status).toBe(201);
+    expect(pollerMocks.wakePoller).not.toHaveBeenCalled();
+
+    // Configure an enabled AI provider so visible webhook pushes enqueue ai_process
+    const now = Date.now();
+    const encryptedKey = encrypt('test-ai-api-key');
+    testDb.db
+      .prepare(
+        `INSERT INTO provider_configs (
+           id, provider_id, model_id, api_key_encrypted, api_key_nonce,
+           enabled, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        'provider-webhook-test',
+        'openai',
+        'gpt-4o-mini',
+        encryptedKey.encrypted,
+        encryptedKey.nonce,
+        now,
+        now,
+      );
+
+    // 1. New visible item enqueues ai_process -> calls wakePoller
+    const aiPayload = {
+      title: 'Incident requiring AI triage',
+      url: 'https://status.example.com/events/ai-1',
+      content_text: 'High error rate observed on checkout service.',
+      guid: 'ai-1',
+    };
+    pollerMocks.wakePoller.mockClear();
+    const aiPushRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(aiPayload),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(aiPushRes.status).toBe(201);
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+    const aiJobCount = testDb.db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+      )
+      .get() as { c: number };
+    expect(aiJobCount.c).toBe(1);
+
+    // 2. Deduplicated repeat push queues zero new jobs -> skips wakePoller
+    pollerMocks.wakePoller.mockClear();
+    const dedupRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(aiPayload),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(dedupRes.status).toBe(200);
+    expect(pollerMocks.wakePoller).not.toHaveBeenCalled();
+
+    // 2b. Deduplicated push that updates an existing article and queues a re-score -> calls wakePoller
+    testDb.db
+      .prepare(
+        "UPDATE jobs SET status = 'completed', completed_at = ? WHERE type = 'ai_process'",
+      )
+      .run(now);
+    pollerMocks.wakePoller.mockClear();
+    const dedupUpdateRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...aiPayload,
+            content_text:
+              'High error rate observed on checkout service. Root cause identified as connection pool exhaustion.',
+          }),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(dedupUpdateRes.status).toBe(200);
+    const dedupUpdateJson = (await dedupUpdateRes.json()) as {
+      deduplicated: boolean;
+    };
+    expect(dedupUpdateJson.deduplicated).toBe(true);
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+    // 3. Rule-blocked item queues zero jobs -> skips wakePoller
+    pollerMocks.wakePoller.mockClear();
+    const blockedRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'This is blocked noise',
+            url: 'https://status.example.com/events/blocked-1',
+            content_text: 'Should be hidden by block_rules.',
+            guid: 'blocked-1',
+          }),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(blockedRes.status).toBe(201);
+    expect(pollerMocks.wakePoller).not.toHaveBeenCalled();
+
+    // 4. Webhook feed with fetch_full_text=1 enqueues article_crawl -> calls wakePoller
+    testDb.db.prepare('DELETE FROM provider_configs').run();
+    testDb.db
+      .prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id = ?')
+      .run(feed.id);
+
+    pollerMocks.wakePoller.mockClear();
+    const crawlPushRes = await postWebhookIngest({
+      params: { token: webhookToken },
+      request: new Request(
+        `http://localhost:5173/api/ingest/webhook/${webhookToken}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'Stub item needing full text crawl',
+            url: 'https://status.example.com/events/crawl-1',
+            summary: 'Short stub summary.',
+            guid: 'crawl-1',
+          }),
+        },
+      ),
+    } as Parameters<typeof postWebhookIngest>[0]);
+    expect(crawlPushRes.status).toBe(201);
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+    const crawlJobCount = testDb.db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .get() as { c: number };
+    expect(crawlJobCount.c).toBe(1);
+
+    // 5. No feed_fetch jobs were ever queued for the webhook feed
+    const fetchJobCount = testDb.db
+      .prepare("SELECT COUNT(*) AS c FROM jobs WHERE type = 'feed_fetch'")
+      .get() as { c: number };
+    expect(fetchJobCount.c).toBe(0);
+    expect(pollerMocks.scheduleNextPoll).not.toHaveBeenCalled();
+  });
+
+  it('keeps webhook feeds healthy past 30 minutes and selects dormant webhook feeds via batch statusFilter', async () => {
+    const createWebhookFeed = async (title: string) => {
+      const req = new Request('http://localhost:5173/api/feeds', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source_type: 'webhook', title }),
+      });
+      const res = await postFeeds({
+        request: req,
+        locals: makeAuthLocals(),
+        url: new URL(req.url),
+      } as Parameters<typeof postFeeds>[0]);
+      expect(res.status).toBe(201);
+      return (await res.json()) as {
+        feed: { id: string };
+        webhookToken: string;
+      };
+    };
+
+    const active = await createWebhookFeed('Active Webhook');
+    const emptyOld = await createWebhookFeed('Empty 31d Webhook');
+    const inactiveOld = await createWebhookFeed('Inactive 95d Webhook');
+
+    // Newly created webhook feed starts as 'never', never stale, no nextDueAt
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    expect(getFeedHealth(active.feed.id, now)).toMatchObject({
+      status: 'never',
+      stale: false,
+      dormant: false,
+      nextDueAt: null,
+    });
+    expect(
+      getAllFeedHealth(now).find((entry) => entry.feedId === active.feed.id),
+    ).toMatchObject({
+      status: 'never',
+      stale: false,
+      dormant: false,
+      nextDueAt: null,
+    });
+
+    // Push items to active and inactiveOld feeds
+    for (const target of [active, inactiveOld]) {
+      const pushRes = await postWebhookIngest({
+        params: { token: target.webhookToken },
+        request: new Request(
+          `http://localhost:5173/api/ingest/webhook/${target.webhookToken}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: `Event for ${target.feed.id}`,
+              content_text: 'Push payload',
+            }),
+          },
+        ),
+      } as Parameters<typeof postWebhookIngest>[0]);
+      expect(pushRes.status).toBe(201);
+    }
+
+    // 31 minutes after push -> still healthy, not stale
+    const thirtyOneMinsLater = now + 31 * 60_000;
+    expect(getFeedHealth(active.feed.id, thirtyOneMinsLater)).toMatchObject({
+      status: 'healthy',
+      stale: false,
+      dormant: false,
+      quietBackoffMultiplier: 1,
+      nextDueAt: null,
+    });
+    expect(
+      getAllFeedHealth(thirtyOneMinsLater).find(
+        (entry) => entry.feedId === active.feed.id,
+      ),
+    ).toMatchObject({
+      status: 'healthy',
+      stale: false,
+      dormant: false,
+      quietBackoffMultiplier: 1,
+      nextDueAt: null,
+    });
+
+    // Age emptyOld to 31 days (never pushed) and inactiveOld to 95 days since last item
+    testDb.db
+      .prepare('UPDATE feeds SET created_at = ? WHERE id = ?')
+      .run(now - 31 * dayMs, emptyOld.feed.id);
+    testDb.db
+      .prepare(
+        'UPDATE feeds SET created_at = ?, last_fetch_at = ? WHERE id = ?',
+      )
+      .run(now - 120 * dayMs, now - 95 * dayMs, inactiveOld.feed.id);
+    testDb.db
+      .prepare(
+        'UPDATE feed_fetch_logs SET started_at = ?, completed_at = ?, created_at = ? WHERE feed_id = ?',
+      )
+      .run(
+        now - 95 * dayMs,
+        now - 95 * dayMs,
+        now - 95 * dayMs,
+        inactiveOld.feed.id,
+      );
+    testDb.db
+      .prepare(
+        'UPDATE articles SET published_at = ?, fetched_at = ?, created_at = ?, updated_at = ? WHERE feed_id = ?',
+      )
+      .run(
+        now - 95 * dayMs,
+        now - 95 * dayMs,
+        now - 95 * dayMs,
+        now - 95 * dayMs,
+        inactiveOld.feed.id,
+      );
+
+    expect(getFeedHealth(emptyOld.feed.id, now)).toMatchObject({
+      status: 'dormant',
+      dormant: true,
+      stale: false,
+      nextDueAt: null,
+    });
+    expect(getFeedHealth(inactiveOld.feed.id, now)).toMatchObject({
+      status: 'dormant',
+      dormant: true,
+      stale: false,
+      nextDueAt: null,
+    });
+
+    // Manual refresh still returns 409 with non-stale dormant health
+    const refreshRes = await refreshFeedById({
+      params: { id: inactiveOld.feed.id },
+      request: new Request(
+        `http://localhost:5173/api/feeds/${inactiveOld.feed.id}/refresh`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        },
+      ),
+      locals: makeAuthLocals(),
+    } as Parameters<typeof refreshFeedById>[0]);
+    expect(refreshRes.status).toBe(409);
+    const refreshJson = (await refreshRes.json()) as {
+      health: {
+        status: string;
+        stale: boolean;
+        dormant: boolean;
+        nextDueAt: number | null;
+      };
+    };
+    expect(refreshJson.health).toMatchObject({
+      status: 'dormant',
+      dormant: true,
+      stale: false,
+      nextDueAt: null,
+    });
+
+    // POST /api/feeds/batch with statusFilter: 'dormant' selects dormant webhook feeds only
+    const batchRes = await batchFeeds({
+      request: new Request('http://localhost:5173/api/feeds/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'disable',
+          statusFilter: 'dormant',
+        }),
+      }),
+      locals: makeAuthLocals(),
+    } as Parameters<typeof batchFeeds>[0]);
+    expect(batchRes.status).toBe(200);
+    const batchJson = (await batchRes.json()) as {
+      success: boolean;
+      updated: number;
+    };
+    expect(batchJson.success).toBe(true);
+    expect(batchJson.updated).toBe(2);
+
+    const enabledById = new Map(
+      (
+        testDb.db.prepare('SELECT id, enabled FROM feeds').all() as Array<{
+          id: string;
+          enabled: number;
+        }>
+      ).map((row) => [row.id, row.enabled]),
+    );
+    expect(enabledById.get(active.feed.id)).toBe(1);
+    expect(enabledById.get(emptyOld.feed.id)).toBe(0);
+    expect(enabledById.get(inactiveOld.feed.id)).toBe(0);
   });
 });

@@ -7603,4 +7603,124 @@ describe('feed settings, refresh, and batch APIs', () => {
       useProxy: false,
     });
   });
+
+  it('wakes the worker on webhook feed PATCH only when resume or fetch_full_text queues background jobs, and never queues feed_fetch', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, source_type, enabled, fetch_full_text, created_at, updated_at
+       ) VALUES (?, ?, ?, 'webhook', 1, 0, ?, ?)`,
+    ).run(
+      'feed-wh-wake',
+      'webhook://feed-wh-wake',
+      'Webhook Feed',
+      now - 10_000,
+      now - 10_000,
+    );
+
+    // 1. Metadata-only edit on an enabled webhook feed -> no wakePoller, no scheduleNextPoll
+    pollerMocks.wakePoller.mockClear();
+    pollerMocks.scheduleNextPoll.mockClear();
+    const metaRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { title: 'Webhook Feed Renamed', category: 'Alerts' },
+        { id: 'feed-wh-wake' },
+      ),
+    );
+    expect(metaRes.status).toBe(200);
+    expect(pollerMocks.wakePoller).not.toHaveBeenCalled();
+    expect(pollerMocks.scheduleNextPoll).not.toHaveBeenCalled();
+
+    // 2. Enabling fetch_full_text with zero unread stubs -> queuedCrawls === 0 -> no wakePoller
+    pollerMocks.wakePoller.mockClear();
+    const emptyFtRes = await PATCH(
+      requestEvent('PATCH', { fetch_full_text: true }, { id: 'feed-wh-wake' }),
+    );
+    expect(emptyFtRes.status).toBe(200);
+    const emptyFtBody = (await emptyFtRes.json()) as { queuedCrawls?: number };
+    expect(emptyFtBody.queuedCrawls).toBe(0);
+    expect(pollerMocks.wakePoller).not.toHaveBeenCalled();
+    expect(pollerMocks.scheduleNextPoll).not.toHaveBeenCalled();
+
+    // Disable fetch_full_text again, pause and resume with no articles -> empty resume -> no wakePoller
+    await PATCH(
+      requestEvent(
+        'PATCH',
+        { fetch_full_text: false, enabled: false },
+        { id: 'feed-wh-wake' },
+      ),
+    );
+    pollerMocks.wakePoller.mockClear();
+    pollerMocks.scheduleNextPoll.mockClear();
+    const emptyResumeRes = await PATCH(
+      requestEvent('PATCH', { enabled: true }, { id: 'feed-wh-wake' }),
+    );
+    expect(emptyResumeRes.status).toBe(200);
+    expect(pollerMocks.wakePoller).not.toHaveBeenCalled();
+    expect(pollerMocks.scheduleNextPoll).not.toHaveBeenCalled();
+
+    // 3. Insert an unread stub article and enable fetch_full_text -> queuedCrawls > 0 -> calls wakePoller
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin, read, hidden,
+         fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'summary', 0, 0, ?, ?, ?)`,
+    ).run(
+      'art-wh-stub',
+      'feed-wh-wake',
+      'https://example.com/wh-stub',
+      'Webhook Stub',
+      'Short summary',
+      'Short summary',
+      now - 5_000,
+      now - 5_000,
+      now - 5_000,
+    );
+
+    pollerMocks.wakePoller.mockClear();
+    pollerMocks.scheduleNextPoll.mockClear();
+    const ftCrawlRes = await PATCH(
+      requestEvent('PATCH', { fetch_full_text: true }, { id: 'feed-wh-wake' }),
+    );
+    expect(ftCrawlRes.status).toBe(200);
+    const ftCrawlBody = (await ftCrawlRes.json()) as { queuedCrawls?: number };
+    expect(ftCrawlBody.queuedCrawls).toBe(1);
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+    expect(pollerMocks.scheduleNextPoll).not.toHaveBeenCalled();
+
+    // 4. Pause (cancels queued crawl) then resume -> reconcileResumedFeeds queues article_crawl -> calls wakePoller
+    await PATCH(
+      requestEvent('PATCH', { enabled: false }, { id: 'feed-wh-wake' }),
+    );
+    const queuedWhilePaused = db
+      .prepare("SELECT COUNT(*) AS c FROM jobs WHERE status = 'queued'")
+      .get() as { c: number };
+    expect(queuedWhilePaused.c).toBe(0);
+
+    pollerMocks.wakePoller.mockClear();
+    pollerMocks.scheduleNextPoll.mockClear();
+    const resumeRes = await PATCH(
+      requestEvent('PATCH', { enabled: true }, { id: 'feed-wh-wake' }),
+    );
+    expect(resumeRes.status).toBe(200);
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+    expect(pollerMocks.scheduleNextPoll).not.toHaveBeenCalled();
+
+    const crawlJobsAfterResume = db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .get() as { c: number };
+    expect(crawlJobsAfterResume.c).toBe(1);
+
+    const fetchJobs = db
+      .prepare("SELECT COUNT(*) AS c FROM jobs WHERE type = 'feed_fetch'")
+      .get() as { c: number };
+    expect(fetchJobs.c).toBe(0);
+  });
 });

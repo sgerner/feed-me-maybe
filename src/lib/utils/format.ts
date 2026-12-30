@@ -2456,6 +2456,240 @@ export function formatContent(
   return sanitizeHtml(html, baseUrl, alternateSameDocUrl);
 }
 
+export type RenderContentOptions = {
+  hideImages?: boolean;
+};
+
+function rewriteDeferredMediaAttributes(rawAttrs: string): string {
+  const len = rawAttrs.length;
+  let i = 0;
+  let cursor = 0;
+  let parts: string[] | null = null;
+
+  while (i < len) {
+    while (i < len && (isHtmlWhitespace(rawAttrs[i]) || rawAttrs[i] === '/')) {
+      i++;
+    }
+    if (i >= len) break;
+
+    const nameStart = i;
+    while (
+      i < len &&
+      !isHtmlWhitespace(rawAttrs[i]) &&
+      rawAttrs[i] !== '=' &&
+      rawAttrs[i] !== '/' &&
+      rawAttrs[i] !== '>'
+    ) {
+      i++;
+    }
+    const nameEnd = i;
+    const rawName = rawAttrs.slice(nameStart, nameEnd);
+    const lowerName = toAsciiLowerCase(rawName);
+
+    let afterSpaces = i;
+    while (afterSpaces < len && isHtmlWhitespace(rawAttrs[afterSpaces])) {
+      afterSpaces++;
+    }
+
+    if (afterSpaces < len && rawAttrs[afterSpaces] === '=') {
+      let valStart = afterSpaces + 1;
+      while (valStart < len && isHtmlWhitespace(rawAttrs[valStart])) {
+        valStart++;
+      }
+      if (valStart < len) {
+        const quote = rawAttrs[valStart];
+        if (quote === '"' || quote === "'") {
+          const closeQuote = rawAttrs.indexOf(quote, valStart + 1);
+          i = closeQuote === -1 ? len : closeQuote + 1;
+        } else {
+          i = valStart;
+          while (
+            i < len &&
+            !isHtmlWhitespace(rawAttrs[i]) &&
+            rawAttrs[i] !== '>'
+          ) {
+            i++;
+          }
+        }
+      } else {
+        i = valStart;
+      }
+    } else {
+      i = afterSpaces;
+    }
+
+    if (lowerName === 'src' || lowerName === 'srcset') {
+      if (!parts) parts = [];
+      parts.push(
+        rawAttrs.slice(cursor, nameStart),
+        lowerName === 'src' ? 'data-deferred-src' : 'data-deferred-srcset',
+      );
+      cursor = nameEnd;
+    }
+  }
+
+  if (!parts) return rawAttrs;
+  parts.push(rawAttrs.slice(cursor));
+  return parts.join('');
+}
+
+/**
+ * Moves `src` and `srcset` attributes on `<img>` and `<source>` tags to
+ * `data-deferred-src` and `data-deferred-srcset` so browsers do not start
+ * fetching hidden images before reader controls mount.
+ */
+export function deferImagesInSanitizedHtml(html: string): string {
+  if (!html) return html;
+  const lower = toAsciiLowerCase(html);
+  if (lower.indexOf('<img') === -1 && lower.indexOf('<source') === -1) {
+    return html;
+  }
+
+  let cursor = 0;
+  let searchFrom = 0;
+  let parts: string[] | null = null;
+
+  while (searchFrom < lower.length) {
+    const lt = lower.indexOf('<', searchFrom);
+    if (lt === -1) break;
+
+    let tagLen: number;
+    if (lower.startsWith('<img', lt)) {
+      tagLen = 4;
+    } else if (lower.startsWith('<source', lt)) {
+      tagLen = 7;
+    } else {
+      searchFrom = lt + 1;
+      continue;
+    }
+
+    const boundary = html[lt + tagLen];
+    if (
+      boundary !== undefined &&
+      !isHtmlWhitespace(boundary) &&
+      boundary !== '/' &&
+      boundary !== '>'
+    ) {
+      searchFrom = lt + tagLen;
+      continue;
+    }
+
+    const attrStart = lt + tagLen;
+    const { tagEnd, nextIndex } = scanOpeningTagEnd(html, attrStart);
+    if (tagEnd === -1) {
+      searchFrom = nextIndex;
+      continue;
+    }
+
+    const rawAttrs = html.slice(attrStart, tagEnd);
+    const rewrittenAttrs = rewriteDeferredMediaAttributes(rawAttrs);
+    if (rewrittenAttrs !== rawAttrs) {
+      if (!parts) parts = [];
+      parts.push(html.slice(cursor, attrStart), rewrittenAttrs);
+      cursor = tagEnd;
+    }
+    searchFrom = tagEnd + 1;
+  }
+
+  if (!parts) return html;
+  parts.push(html.slice(cursor));
+  return parts.join('');
+}
+
+/**
+ * Moves live `src` / `srcset` attributes on an `<img>` (and any `<source>`
+ * siblings inside an enclosing `<picture>`) to `data-deferred-*` attributes
+ * and clears `data-image-revealed`.
+ */
+export function deferElementImageSources(image: HTMLImageElement): void {
+  const src = image.getAttribute('src');
+  if (src !== null) {
+    image.setAttribute('data-deferred-src', src);
+    image.removeAttribute('src');
+  }
+  const srcset = image.getAttribute('srcset');
+  if (srcset !== null) {
+    image.setAttribute('data-deferred-srcset', srcset);
+    image.removeAttribute('srcset');
+  }
+  image.removeAttribute('data-image-revealed');
+
+  const picture = image.closest('picture');
+  if (picture) {
+    picture.removeAttribute('data-image-revealed');
+    for (const sourceEl of picture.querySelectorAll('source')) {
+      const sourceSrcset = sourceEl.getAttribute('srcset');
+      if (sourceSrcset !== null) {
+        sourceEl.setAttribute('data-deferred-srcset', sourceSrcset);
+        sourceEl.removeAttribute('srcset');
+      }
+      const sourceSrc = sourceEl.getAttribute('src');
+      if (sourceSrc !== null) {
+        sourceEl.setAttribute('data-deferred-src', sourceSrc);
+        sourceEl.removeAttribute('src');
+      }
+    }
+  }
+}
+
+/**
+ * Restores deferred `data-deferred-src` / `data-deferred-srcset` attributes
+ * back onto an `<img>` (and any `<source>` siblings inside an enclosing
+ * `<picture>`). Sets `data-image-revealed="true"` when `markRevealed` is true,
+ * or removes it when images are no longer hidden globally.
+ */
+export function restoreElementImageSources(
+  image: HTMLImageElement,
+  markRevealed: boolean,
+): void {
+  const deferredSrc = image.getAttribute('data-deferred-src');
+  if (deferredSrc !== null) {
+    if (!image.hasAttribute('src')) {
+      image.setAttribute('src', deferredSrc);
+    }
+    image.removeAttribute('data-deferred-src');
+  }
+  const deferredSrcset = image.getAttribute('data-deferred-srcset');
+  if (deferredSrcset !== null) {
+    if (!image.hasAttribute('srcset')) {
+      image.setAttribute('srcset', deferredSrcset);
+    }
+    image.removeAttribute('data-deferred-srcset');
+  }
+  if (markRevealed) {
+    image.setAttribute('data-image-revealed', 'true');
+  } else {
+    image.removeAttribute('data-image-revealed');
+  }
+
+  const picture = image.closest('picture');
+  if (picture) {
+    for (const sourceEl of picture.querySelectorAll('source')) {
+      const sourceDeferredSrcset = sourceEl.getAttribute(
+        'data-deferred-srcset',
+      );
+      if (sourceDeferredSrcset !== null) {
+        if (!sourceEl.hasAttribute('srcset')) {
+          sourceEl.setAttribute('srcset', sourceDeferredSrcset);
+        }
+        sourceEl.removeAttribute('data-deferred-srcset');
+      }
+      const sourceDeferredSrc = sourceEl.getAttribute('data-deferred-src');
+      if (sourceDeferredSrc !== null) {
+        if (!sourceEl.hasAttribute('src')) {
+          sourceEl.setAttribute('src', sourceDeferredSrc);
+        }
+        sourceEl.removeAttribute('data-deferred-src');
+      }
+    }
+    if (markRevealed) {
+      picture.setAttribute('data-image-revealed', 'true');
+    } else {
+      picture.removeAttribute('data-image-revealed');
+    }
+  }
+}
+
 /**
  * Renders content that may already be HTML or may be markdown/plain text.
  * HTML is preserved only within the strict allowlist above, without decoding
@@ -2466,22 +2700,26 @@ export function renderContent(
   text: string | null | undefined,
   baseUrl?: string,
   alternateSameDocUrl?: string,
+  options?: RenderContentOptions,
 ): string {
   if (!text) return '';
 
+  let sanitized: string;
   if (looksLikeRawHtml(text)) {
-    return sanitizeHtml(text, baseUrl, alternateSameDocUrl);
-  }
-
-  // Support feeds whose entire payload was entity-encoded HTML with zero raw tags
-  if (/^\s*&lt;[a-zA-Z]/.test(text)) {
+    sanitized = sanitizeHtml(text, baseUrl, alternateSameDocUrl);
+  } else if (/^\s*&lt;[a-zA-Z]/.test(text)) {
+    // Support feeds whose entire payload was entity-encoded HTML with zero raw tags
     const decoded = decodeHtmlEntities(text);
-    if (looksLikeRawHtml(decoded)) {
-      return sanitizeHtml(decoded, baseUrl, alternateSameDocUrl);
-    }
+    sanitized = looksLikeRawHtml(decoded)
+      ? sanitizeHtml(decoded, baseUrl, alternateSameDocUrl)
+      : formatContent(text, baseUrl, alternateSameDocUrl);
+  } else {
+    sanitized = formatContent(text, baseUrl, alternateSameDocUrl);
   }
 
-  return formatContent(text, baseUrl, alternateSameDocUrl);
+  return options?.hideImages
+    ? deferImagesInSanitizedHtml(sanitized)
+    : sanitized;
 }
 
 export type ReaderHeading = {

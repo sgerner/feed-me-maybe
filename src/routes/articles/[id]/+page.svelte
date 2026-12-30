@@ -156,6 +156,7 @@
     type ReaderTypographyPreferences,
   } from '#lib/reader-typography.ts';
   import {
+    deferElementImageSources,
     extractArticleHeadings,
     extractSameDocumentFragment,
     formatContent,
@@ -163,6 +164,7 @@
     parseSrcsetCandidates,
     renderContent,
     resolveReaderAnchorFocusTarget,
+    restoreElementImageSources,
     shouldToggleReaderOutline,
     stripHtmlToText,
     type ReaderHeading,
@@ -1243,10 +1245,15 @@
       Boolean(article.ai_summary),
   );
 
-  let typography = $state<ReaderTypographyPreferences>({
-    ...DEFAULT_READER_TYPOGRAPHY,
-  });
+  let typography = $state<ReaderTypographyPreferences>(
+    typeof window !== 'undefined'
+      ? readReaderTypography()
+      : { ...DEFAULT_READER_TYPOGRAPHY },
+  );
   let revealedHiddenImageKeys = $state<Record<string, boolean>>({});
+  let heroImageRevealed = $state(false);
+  let heroTriggerEl = $state<HTMLButtonElement | null>(null);
+  let pendingRevealFocusKey: string | null = null;
   const fontScale = $derived(typography.fontScale);
   const readerTypographyVars = $derived(
     resolveReaderTypographyCssVars(typography),
@@ -3084,6 +3091,8 @@
       inlineImageFallbacks = {};
       failedLightboxPrimary = {};
       revealedHiddenImageKeys = {};
+      heroImageRevealed = false;
+      pendingRevealFocusKey = null;
       resetLightboxSwipeState(true);
       lightboxSuppressClickUntil = 0;
       speechCompletedNaturally = false;
@@ -3298,12 +3307,18 @@
   );
   const renderedArticleContent = $derived(
     isShowingTranslation && activeTranslation
-      ? renderContent(activeTranslation.translated_html, primaryExternalHref)
+      ? renderContent(
+          activeTranslation.translated_html,
+          primaryExternalHref,
+          undefined,
+          { hideImages: untrack(() => typography.hideImages) },
+        )
       : activeBodyContent
         ? renderContent(
             activeBodyContent,
             primaryExternalHref,
             activeContentSource === 'archive' ? effectiveArchiveUrl : undefined,
+            { hideImages: untrack(() => typography.hideImages) },
           )
         : '',
   );
@@ -3318,7 +3333,7 @@
   );
   const exportableArticleHtml = $derived(
     activeBodyContent || isShowingTranslation
-      ? renderedArticleContent
+      ? renderedArticleContent.replace(/\bdata-deferred-(srcset|src)=/gi, '$1=')
       : renderedSummaryFallback,
   );
   const activeExportContentSource = $derived<ArticleMarkdownContentSource>(
@@ -3881,6 +3896,8 @@
       typography = readReaderTypography();
       if (!prevHideImages && typography.hideImages) {
         revealedHiddenImageKeys = {};
+        heroImageRevealed = false;
+        pendingRevealFocusKey = null;
       }
     };
 
@@ -4371,6 +4388,8 @@
   function setHideImages(hideImages: boolean) {
     if (hideImages && !typography.hideImages) {
       revealedHiddenImageKeys = {};
+      heroImageRevealed = false;
+      pendingRevealFocusKey = null;
     }
     typography = writeReaderTypography({
       ...typography,
@@ -4380,6 +4399,8 @@
 
   function resetTypography() {
     revealedHiddenImageKeys = {};
+    heroImageRevealed = false;
+    pendingRevealFocusKey = null;
     typography = resetReaderTypography();
   }
 
@@ -5088,6 +5109,7 @@
     if (image) {
       pushCandidate(image.currentSrc);
       pushCandidate(image.getAttribute('src'));
+      pushCandidate(image.getAttribute('data-deferred-src'));
       pushCandidate(image.getAttribute('data-src'));
       pushCandidate(image.getAttribute('data-lazy-src'));
       pushCandidate(image.getAttribute('data-original'));
@@ -5117,8 +5139,10 @@
     fromLoadEvent = false,
   ): void {
     if (index < 0 || !image) return;
+    const deferredSrc = image.getAttribute('data-deferred-src');
     if (
       !fromLoadEvent &&
+      !deferredSrc &&
       image.complete === true &&
       typeof image.naturalWidth === 'number' &&
       image.naturalWidth === 0
@@ -5127,7 +5151,8 @@
     }
     const rawCurrent =
       image.currentSrc ||
-      (fromLoadEvent ? (image.getAttribute('src') ?? '') : '');
+      (fromLoadEvent ? (image.getAttribute('src') ?? '') : '') ||
+      (deferredSrc ?? '');
     if (!rawCurrent) return;
     const normalized = normalizeArticleImageUrl(
       rawCurrent,
@@ -5158,12 +5183,16 @@
       if (href && slide && slide.src === href && !slide.linkHref) {
         const pictureUrls = [
           image.currentSrc,
-          image.getAttribute('src') ?? '',
+          image.getAttribute('src') ??
+            image.getAttribute('data-deferred-src') ??
+            '',
           ...Array.from(picture.querySelectorAll('source')).flatMap(
             (sourceEl) =>
-              parseSrcsetCandidates(sourceEl.getAttribute('srcset') ?? '').map(
-                (entry) => entry.url,
-              ),
+              parseSrcsetCandidates(
+                sourceEl.getAttribute('srcset') ??
+                  sourceEl.getAttribute('data-deferred-srcset') ??
+                  '',
+              ).map((entry) => entry.url),
           ),
         ]
           .map((raw) =>
@@ -5177,7 +5206,7 @@
     }
 
     const current = normalizeArticleImageUrl(
-      image.currentSrc,
+      image.currentSrc || image.getAttribute('data-deferred-src') || '',
       primaryExternalHref,
     );
     const prev = untrack(() => mediaPictureSources);
@@ -5205,10 +5234,7 @@
     const cleanups: (() => void)[] = [];
     const buttons: HTMLButtonElement[] = [];
     const titleCaptions: HTMLElement[] = [];
-    const hiddenPlaceholders: Array<{
-      placeholder: HTMLButtonElement;
-      original: Element;
-    }> = [];
+    const placeholders: HTMLButtonElement[] = [];
 
     const inlineImages = Array.from(content.querySelectorAll('img'));
     for (let ordinal = 0; ordinal < inlineImages.length; ordinal += 1) {
@@ -5221,68 +5247,63 @@
       );
       const picture = image.closest('picture');
       const wrapperTarget = picture ?? image;
+      const effectiveSrc =
+        image.getAttribute('src') ??
+        image.getAttribute('data-deferred-src') ??
+        '';
+      const imageKey = `${ordinal}:${index >= 0 ? index : effectiveSrc}`;
 
-      if (hideImages) {
-        const imageKey = `${ordinal}:${index >= 0 ? index : (image.getAttribute('src') ?? '')}`;
-        if (!revealedKeys[imageKey]) {
-          const figure = image.closest('figure');
-          const figureHasSingleImage =
-            figure !== null && figure.querySelectorAll('img').length === 1;
-          const anchorWrapsOnlyImage =
-            anchor !== null &&
-            anchor.querySelectorAll('img').length === 1 &&
-            (anchor.textContent ?? '').trim() === '';
-          const collapseTarget: Element = figureHasSingleImage
-            ? figure
-            : anchorWrapsOnlyImage
-              ? anchor
-              : wrapperTarget;
+      if (hideImages && !revealedKeys[imageKey]) {
+        deferElementImageSources(image);
+        const figure = image.closest('figure');
+        const figureHasSingleImage =
+          figure !== null && figure.querySelectorAll('img').length === 1;
+        const insertAnchor: Element = anchor ?? wrapperTarget;
 
-          if (collapseTarget.parentNode) {
-            const captionText =
-              normalizeImageTitleText(image.getAttribute('alt')) ||
-              normalizeImageTitleText(image.getAttribute('title')) ||
-              (figureHasSingleImage
-                ? normalizeImageTitleText(
-                    figure.querySelector('figcaption')?.textContent,
-                  )
-                : '');
-            const placeholder = document.createElement('button');
-            placeholder.type = 'button';
-            placeholder.className = 'article-image-placeholder';
-            placeholder.setAttribute('data-reader-image-placeholder', 'true');
-            placeholder.setAttribute('data-tts-ignore', '');
+        if (insertAnchor.parentNode) {
+          const captionText =
+            normalizeImageTitleText(image.getAttribute('alt')) ||
+            normalizeImageTitleText(image.getAttribute('title')) ||
+            (figureHasSingleImage
+              ? normalizeImageTitleText(
+                  figure.querySelector('figcaption')?.textContent,
+                )
+              : '');
+          const placeholder = document.createElement('button');
+          placeholder.type = 'button';
+          placeholder.className = 'article-image-placeholder';
+          placeholder.setAttribute('data-reader-image-placeholder', 'true');
+          placeholder.setAttribute('data-tts-ignore', '');
 
-            const labelEl = document.createElement('span');
-            labelEl.className = 'article-image-placeholder-label';
-            labelEl.textContent = 'Show image';
-            placeholder.append(labelEl);
+          const labelEl = document.createElement('span');
+          labelEl.className = 'article-image-placeholder-label';
+          labelEl.textContent = 'Show image';
+          placeholder.append(labelEl);
 
-            if (captionText) {
-              const captionEl = document.createElement('span');
-              captionEl.className = 'article-image-placeholder-caption';
-              captionEl.textContent = captionText;
-              placeholder.append(captionEl);
-            }
-
-            placeholder.onclick = (event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              revealedHiddenImageKeys = {
-                ...revealedHiddenImageKeys,
-                [imageKey]: true,
-              };
-            };
-
-            collapseTarget.replaceWith(placeholder);
-            hiddenPlaceholders.push({
-              placeholder,
-              original: collapseTarget,
-            });
-            continue;
+          if (captionText) {
+            const captionEl = document.createElement('span');
+            captionEl.className = 'article-image-placeholder-caption';
+            captionEl.textContent = captionText;
+            placeholder.append(captionEl);
           }
+
+          placeholder.onclick = (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            pendingRevealFocusKey = imageKey;
+            revealedHiddenImageKeys = {
+              ...revealedHiddenImageKeys,
+              [imageKey]: true,
+            };
+          };
+
+          insertAnchor.after(placeholder);
+          placeholders.push(placeholder);
+          continue;
         }
       }
+
+      restoreElementImageSources(image, hideImages);
 
       if (index >= 0) {
         syncInlineImageFallback(index, image, false);
@@ -5342,6 +5363,21 @@
           }
         }
       }
+
+      if (pendingRevealFocusKey === imageKey) {
+        pendingRevealFocusKey = null;
+        const focusTarget: HTMLElement | null =
+          wrappedButton ??
+          anchor ??
+          wrapperTarget.closest<HTMLElement>('button, a[href]') ??
+          image;
+        if (focusTarget) {
+          if (focusTarget === image && !focusTarget.hasAttribute('tabindex')) {
+            focusTarget.setAttribute('tabindex', '-1');
+          }
+          focusTarget.focus({ preventScroll: true });
+        }
+      }
     }
 
     const onResize = () => {
@@ -5366,12 +5402,7 @@
       for (const cleanup of cleanups) cleanup();
       for (const captionEl of titleCaptions) captionEl.remove();
       for (const button of buttons) button.replaceWith(...button.childNodes);
-      for (let i = hiddenPlaceholders.length - 1; i >= 0; i -= 1) {
-        const entry = hiddenPlaceholders[i];
-        if (entry.placeholder.parentNode) {
-          entry.placeholder.replaceWith(entry.original);
-        }
-      }
+      for (const placeholder of placeholders) placeholder.remove();
     };
   });
 
@@ -7772,7 +7803,14 @@
   });
 
   function shouldShowHero(): boolean {
-    return showHero && !typography.hideImages;
+    return showHero && (!typography.hideImages || heroImageRevealed);
+  }
+
+  function revealHeroImage(): void {
+    heroImageRevealed = true;
+    void tick().then(() => {
+      heroTriggerEl?.focus({ preventScroll: true });
+    });
   }
 
   function openLightbox(index: number, trigger: HTMLElement) {
@@ -10271,6 +10309,7 @@
 
       {#if shouldShowHero()}
         <button
+          bind:this={heroTriggerEl}
           type="button"
           class="group relative mt-3 block w-full overflow-hidden text-left"
           onclick={(event) => openLightbox(0, event.currentTarget)}
@@ -10287,6 +10326,20 @@
           <div
             class="pointer-events-none absolute inset-0 bg-gradient-to-t from-[var(--color-surface-950)] via-transparent to-transparent opacity-80"
           ></div>
+        </button>
+      {:else if showHero && typography.hideImages}
+        <button
+          type="button"
+          class="article-image-placeholder mt-3"
+          data-reader-image-placeholder="true"
+          data-reader-hero-placeholder="true"
+          data-tts-ignore=""
+          onclick={revealHeroImage}
+        >
+          <span class="article-image-placeholder-label">Show image</span>
+          <span class="article-image-placeholder-caption">
+            {articleImages[0]?.alt || `Illustration for ${article.title}`}
+          </span>
         </button>
       {/if}
 
@@ -11918,6 +11971,7 @@
             ? `reader-source-tab-${activeContentSource}`
             : undefined}
           class="prose prose-glass max-w-none min-w-0 overflow-x-auto break-words"
+          data-hide-images={typography.hideImages ? 'true' : undefined}
           bind:this={articleContentEl}
           lang={effectiveArticleLang}
           dir={effectiveArticleDir}
