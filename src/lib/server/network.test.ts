@@ -866,7 +866,6 @@ describe('safe server-side networking', () => {
     const { createTestDb } = await import('#lib/server/db/test-db.ts');
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
     const { getConfiguredAiClient } = await import('#lib/server/ai/runtime.ts');
-    const { processJevArticle } = await import('#lib/server/ai/jev.ts');
     const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
     const { fetchArchivedArticle, fetchPublisherArticle } =
       await import('#lib/server/archive.ts');
@@ -876,8 +875,6 @@ describe('safe server-side networking', () => {
       await import('../../routes/api/feeds/preview/+server');
 
     const prevAppSecret = process.env.APP_SECRET;
-    const prevTypesafeUrl = process.env.TYPESAFE_API_URL;
-    const prevTypesafeKey = process.env.TYPESAFE_API_KEY;
     process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
 
     const hitPaths: string[] = [];
@@ -957,42 +954,12 @@ describe('safe server-side networking', () => {
         validatePublicUrlWithDns(`http://[::1]:${server.port}/webhook`),
       ).rejects.toMatchObject({ code: 'private_network' });
 
-      // Ranking provider (Jev/SystemOne) must also reject loopback endpoint
-      process.env.TYPESAFE_API_URL = `${loopbackBase}/v1/systemone`;
-      process.env.TYPESAFE_API_KEY = 'ts-test-key';
-      testDb.db
-        .prepare(
-          'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
-        )
-        .run('f-rank', 'https://example.com/rss', now, now);
-      testDb.db
-        .prepare(
-          'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        )
-        .run(
-          'a-rank',
-          'f-rank',
-          'https://example.com/1',
-          'Ranking Story',
-          'Body text for ranking.',
-          now,
-          now,
-          now,
-        );
-      await expect(processJevArticle('a-rank')).rejects.toMatchObject({
-        cause: { code: 'private_network' },
-      });
-
       // Only the initial AI request ever hit the loopback server
       expect(hitPaths).toEqual(['/v1/chat/completions']);
     } finally {
       testDb.cleanup();
       if (prevAppSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = prevAppSecret;
-      if (prevTypesafeUrl === undefined) delete process.env.TYPESAFE_API_URL;
-      else process.env.TYPESAFE_API_URL = prevTypesafeUrl;
-      if (prevTypesafeKey === undefined) delete process.env.TYPESAFE_API_KEY;
-      else process.env.TYPESAFE_API_KEY = prevTypesafeKey;
     }
   });
 

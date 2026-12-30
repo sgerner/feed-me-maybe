@@ -1146,10 +1146,6 @@ describe('preference learning model', () => {
     expect(isArticleExemptFromAutoHide('saved-exempt')).toBe(true);
     expect(isArticleExemptFromAutoHide('cleared-exempt')).toBe(true);
 
-    db.prepare(
-      'INSERT OR REPLACE INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at) VALUES (?, 1, 1, ?, ?)',
-    ).run('unread-target', now, now);
-
     applyPreferenceModelToArticle('unread-target');
     applyPreferenceModelToArticle('read-exempt');
     applyPreferenceModelToArticle('saved-exempt');
@@ -1160,13 +1156,6 @@ describe('preference learning model', () => {
         .prepare('SELECT hidden FROM articles WHERE id = ?')
         .get('unread-target'),
     ).toEqual({ hidden: 1 });
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('unread-target'),
-    ).toBeUndefined();
     expect(
       db.prepare('SELECT hidden FROM articles WHERE id = ?').get('read-exempt'),
     ).toEqual({ hidden: 0 });
@@ -1972,7 +1961,7 @@ describe('preference learning model', () => {
     const feedId = insertTestFeed(db, {});
     const science = '["Science"]';
     const add = (title: string, categories = '[]') =>
-      insertTestArticle(db, { feedId, title, categories, jevScore: 0.5 });
+      insertTestArticle(db, { feedId, title, categories });
     const target = add('The death of Moore’s Law', science);
     const targetState = db.prepare(
       'SELECT hidden, heuristic_score, combined_score FROM articles WHERE id = ?',
@@ -1992,7 +1981,7 @@ describe('preference learning model', () => {
     const state = getPreferenceStateForArticle(target);
     expect(state.totalNegativeEvidence).toBeCloseTo(3);
     expect(state.adjustment).toBe(-24);
-    const visible = { hidden: 0, heuristic_score: 26, combined_score: 45 };
+    const visible = { hidden: 0, heuristic_score: 26, combined_score: null };
     applyPreferenceModelToArticle(target);
     expect(targetState.get(target)).toEqual(visible);
     expect(applyPreferenceModelToArticles([target])).toEqual(new Set());
@@ -2016,7 +2005,7 @@ describe('preference learning model', () => {
     expect(targetState.get(target)).toEqual({
       hidden: 0,
       heuristic_score: 25,
-      combined_score: 45,
+      combined_score: null,
     });
   });
 

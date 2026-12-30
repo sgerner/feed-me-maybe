@@ -49,7 +49,7 @@ describe('weekly digest', () => {
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled', 'ai_config_revision', 'ranking_provider', 'ranking_provider_revision', 'ranking_feedback_revision')",
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled', 'ai_config_revision', 'ranking_feedback_revision')",
       )
       .run();
   });
@@ -4721,10 +4721,9 @@ describe('weekly digest', () => {
     }
   });
 
-  it('refreshes topSignal in GET /api/digest after positive votes (thumbs_up, boost, unthumbs_up) and background Jev score commits', async () => {
+  it('refreshes topSignal in GET /api/digest after positive votes (thumbs_up, boost, unthumbs_up)', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState } = await import('#lib/server/article-state.ts');
-    const { scoreArticleWithJev } = await import('#lib/server/ai/jev.ts');
     const { GET } = await import('../../routes/api/digest/+server');
     const db = getDb();
     const now = Date.now();
@@ -4832,12 +4831,12 @@ describe('weekly digest', () => {
       action: 'unthumbs_up',
       idempotencyKey: 'idem-digest-unthumbs-up',
     });
-    // Reset scores back to cold-start baseline before simulating background Jev scoring
+    // Reset scores back to cold-start baseline
     db.prepare(
-      'UPDATE articles SET heuristic_score = 58, combined_score = 58, jev_score = NULL WHERE id = ?',
+      'UPDATE articles SET heuristic_score = 58, combined_score = 58 WHERE id = ?',
     ).run('cold-placeholder');
     db.prepare(
-      'UPDATE articles SET heuristic_score = 48, combined_score = 48, jev_score = NULL WHERE id = ?',
+      'UPDATE articles SET heuristic_score = 48, combined_score = 48 WHERE id = ?',
     ).run('breakthrough-story');
 
     const coldAgain = await fetchDigest();
@@ -4846,57 +4845,9 @@ describe('weekly digest', () => {
     expect(coldAgain.briefing.topSignal[0]?.article.id).toBe(
       'cold-placeholder',
     );
-
-    // Simulate background Jev score commit without any direct digest write hook in jev.ts
-    const networkMod = await import('#lib/server/network.ts');
-    const prevJevKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'test-jev-fixture';
-    const fetchSafeSpy = vi
-      .spyOn(networkMod, 'fetchSafe')
-      .mockImplementation(async (input: string, init?: RequestInit) => {
-        const isBreakthrough = String(init?.body ?? '').includes(
-          'Major Fusion Confinement Milestone',
-        );
-        return {
-          finalUrl: input,
-          permanentRedirect: false,
-          response: new Response(
-            JSON.stringify({
-              model: 'jev-test',
-              answers: {
-                would_open: { noul: isBreakthrough ? 0.96 : 0.12 },
-              },
-            }),
-            { status: 200, headers: { 'content-type': 'application/json' } },
-          ),
-        };
-      });
-
-    try {
-      expect(await scoreArticleWithJev('cold-placeholder')).toBeCloseTo(0.12);
-      expect(await scoreArticleWithJev('breakthrough-story')).toBeCloseTo(0.96);
-
-      const afterJevCommit = await fetchDigest();
-      expect(afterJevCommit.cacheHit).toBe(false);
-      expect(afterJevCommit.signature).not.toBe(coldAgain.signature);
-      expect(afterJevCommit.briefing.topSignal[0]?.article.id).toBe(
-        'breakthrough-story',
-      );
-      expect(
-        afterJevCommit.briefing.topSignal[0]?.article.rank_score,
-      ).toBeGreaterThan(80);
-      expect(afterJevCommit.briefing.topSignal[0]?.reason).toBeTruthy();
-    } finally {
-      fetchSafeSpy.mockRestore();
-      if (prevJevKey === undefined) {
-        delete process.env.JEV_API_KEY;
-      } else {
-        process.env.JEV_API_KEY = prevJevKey;
-      }
-    }
   });
 
-  it('incorporates ranking provider revisions into digest signatures without decrypting credentials on empty or offline checks and invalidates preference mutations via content hashing', async () => {
+  it('checks digest signatures without decrypting credentials on empty or offline checks and invalidates preference mutations via content hashing', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const cryptoMod = await import('#lib/server/ai/crypto.ts');
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
@@ -4926,20 +4877,12 @@ describe('weekly digest', () => {
       now,
     );
 
-    // 1. Empty-window signature rotates on ranking provider switches WITHOUT decrypting credentials,
+    // 1. Empty-window signature remains stable WITHOUT decrypting credentials,
     // while preference/global profile mutations do not rotate an empty window because no articles change.
     const decryptSpy = vi.spyOn(cryptoMod, 'decrypt');
     try {
-      const emptyJev = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      const emptyDigest = await getWeeklyDigestArticles({ now, windowDays: 7 });
       expect(decryptSpy).not.toHaveBeenCalled();
-
-      applySettingsMutation('ranking_provider', 'subq');
-      const emptySubq = await getWeeklyDigestArticles({
-        now: now + 100,
-        windowDays: 7,
-      });
-      expect(decryptSpy).not.toHaveBeenCalled();
-      expect(emptySubq.signature).not.toBe(emptyJev.signature);
 
       db.prepare(
         `INSERT INTO user_preference_memory (
@@ -4953,7 +4896,7 @@ describe('weekly digest', () => {
         windowDays: 7,
       });
       expect(decryptSpy).not.toHaveBeenCalled();
-      expect(emptyAfterPrefDelete.signature).toBe(emptySubq.signature);
+      expect(emptyAfterPrefDelete.signature).toBe(emptyDigest.signature);
 
       refreshRankingAfterGlobalProfileMutation();
       const emptyAfterGlobalMutation = await getWeeklyDigestArticles({
@@ -4961,7 +4904,7 @@ describe('weekly digest', () => {
         windowDays: 7,
       });
       expect(decryptSpy).not.toHaveBeenCalled();
-      expect(emptyAfterGlobalMutation.signature).toBe(emptySubq.signature);
+      expect(emptyAfterGlobalMutation.signature).toBe(emptyDigest.signature);
 
       // 2. Seed non-empty window, generate an issue (populating both weekly_digest_cache and calm_daily_briefing_history),
       // verify active offline slot is hydrated when fresh, and invalidated when provider or content scores change.
@@ -5008,23 +4951,18 @@ describe('weekly digest', () => {
         )?.isHistorical,
       ).toBe(false);
 
-      // Switching ranking provider changes the digest signature.
-      applySettingsMutation('ranking_provider', 'jev');
       decryptSpy.mockClear();
 
       getCachedOfflineDigests(10, { now: now + 700 });
       expect(decryptSpy).not.toHaveBeenCalled();
 
-      // Regenerate under Jev provider
       db.prepare(
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
       ).run(now + 800);
-      const regeneratedJev = await getWeeklyDigestArticles({
+      const regenerated = await getWeeklyDigestArticles({
         now: now + 800,
         windowDays: 7,
       });
-      expect(regeneratedJev.cacheHit).toBe(false);
-      expect(regeneratedJev.signature).not.toBe(generated.signature);
 
       // Deleting a preference that affects active window article scores invalidates via content hashing
       db.prepare(
@@ -5038,17 +4976,17 @@ describe('weekly digest', () => {
         windowDays: 7,
       });
       expect(afterPrefDelete.cacheHit).toBe(false);
-      expect(afterPrefDelete.signature).not.toBe(regeneratedJev.signature);
+      expect(afterPrefDelete.signature).not.toBe(regenerated.signature);
 
-      // Direct refreshRankingAfterGlobalProfileMutation invalidates when active window scores change (e.g. clearing jev_score)
+      // Direct refreshRankingAfterGlobalProfileMutation invalidates when active window scores change
       db.prepare(
-        'UPDATE articles SET jev_score = 92, combined_score = 92 WHERE id = ?',
+        'UPDATE articles SET heuristic_score = 92, combined_score = 92 WHERE id = ?',
       ).run('off-story-1');
-      const withJevScore = await getWeeklyDigestArticles({
+      const withUpdatedScore = await getWeeklyDigestArticles({
         now: now + 870,
         windowDays: 7,
       });
-      expect(withJevScore.cacheHit).toBe(false);
+      expect(withUpdatedScore.cacheHit).toBe(false);
 
       refreshRankingAfterGlobalProfileMutation();
       const afterGlobalMutation = await getWeeklyDigestArticles({
@@ -5056,7 +4994,9 @@ describe('weekly digest', () => {
         windowDays: 7,
       });
       expect(afterGlobalMutation.cacheHit).toBe(false);
-      expect(afterGlobalMutation.signature).not.toBe(withJevScore.signature);
+      expect(afterGlobalMutation.signature).not.toBe(
+        withUpdatedScore.signature,
+      );
 
       // Resetting training preferences invalidates when active window article scores/flags change
       db.prepare(

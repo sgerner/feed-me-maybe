@@ -375,7 +375,7 @@ describe('pruned route server loads', () => {
     expect(result.feed.saved_count).toBe(2);
   });
 
-  it('loads /settings/status against real SQLite with joined feed fetch logs, article ranking links, and redacted error context', async () => {
+  it('loads /settings/status against real SQLite with joined feed fetch logs, article links, and redacted error context', async () => {
     const { recordAppError } = await import('#lib/server/logging.ts');
     const { load } = await import('./settings/status/+page.server');
     const { render } = await import('svelte/server');
@@ -395,10 +395,6 @@ describe('pruned route server loads', () => {
       title: 'Real SQLite Article',
       now,
     });
-    db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, error_message, completed_at, created_at)
-       VALUES ('real-jev-fail', 'jev_process', 'failed', ?, 3, 3, 'HTTP 502', ?, ?)`,
-    ).run(JSON.stringify({ articleId: 'real-status-art', feedId }), now, now);
     db.prepare(
       `INSERT INTO feed_fetch_logs (id, feed_id, status, articles_found, articles_new, error_message, created_at)
        VALUES ('real-fetch-log', ?, 'error', 0, 0, 'Socket hang up', ?)`,
@@ -429,12 +425,6 @@ describe('pruned route server loads', () => {
     } as never)) as Exclude<Awaited<ReturnType<typeof load>>, void> &
       import('svelte').ComponentProps<typeof StatusPage>['data'];
 
-    expect(result.jev?.retryableFailedCount).toBe(1);
-    expect(result.jev?.recentJobs[0]).toMatchObject({
-      id: 'real-jev-fail',
-      article_id: 'real-status-art',
-      article_title: 'Real SQLite Article',
-    });
     expect(result.recentJobs?.[0]).toMatchObject({
       id: 'real-fetch-log',
       feed_id: feedId,

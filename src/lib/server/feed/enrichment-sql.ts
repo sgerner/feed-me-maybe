@@ -1,6 +1,6 @@
 /**
  * Shared SQLite readiness and permanent-truncation predicates for full-text
- * extraction, AI enrichment waves, resume reconciliation, and SystemOne ranking.
+ * extraction, AI enrichment waves, resume reconciliation and local ranking.
  *
  * Kept pure with zero runtime imports so worker, ranking, and resume modules
  * share a single SQL contract without circular dependencies or load side effects.

@@ -8,7 +8,6 @@ import {
 } from '#lib/server/ai/eligibility.ts';
 import {
   areArticlePromptInputsEquivalent,
-  areRankingExcerptsEquivalent,
   hasArticleAnalysisText,
 } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
@@ -33,7 +32,6 @@ import {
 import {
   ARTICLE_CRAWL_JOB_TYPE,
   enqueueAiProcess,
-  enqueueJevProcess,
   queueFallbackScoringAfterTerminalCrawl,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
@@ -46,7 +44,6 @@ import {
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
-import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
 import {
   estimateReadingTimeMinutes,
   hasArticleReadingTimeColumn,
@@ -165,7 +162,6 @@ export type ArticleCrawlRow = {
   thumbs_down: number | null;
   thumbs_up: number | null;
   cleared_at: number | null;
-  jev_score: number | null;
   feed_enabled: number | null;
   feed_url: string;
   feed_use_proxy: number | null;
@@ -463,7 +459,7 @@ export function getArticleCrawlRow(
                ${bodyOriginExpr},
                ${readingTimeExpr},
                a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
-               a.thumbs_up, a.cleared_at, a.jev_score,
+               a.thumbs_up, a.cleared_at,
                f.url AS feed_url,
                f.enabled AS feed_enabled,
                f.use_proxy AS feed_use_proxy,
@@ -1027,8 +1023,6 @@ export function updateArticleExtractedContent(
     content: string;
     imageUrl?: string | null;
     now?: number;
-    clearJev?: boolean;
-    deleteQueuedJevJobs?: boolean;
     clearAiJobs?: boolean;
     expectedContent?: string | null;
     markReadyAiStale?: boolean;
@@ -1074,18 +1068,7 @@ export function updateArticleExtractedContent(
 
   const update = db
     .prepare(
-      options.clearJev
-        ? `
-            UPDATE articles
-            SET ${titleSetClause}${feedContentPreserveClause}content = ?,
-                ${bodyOriginSetClause}${readingTimeSetClause}image_url = COALESCE(NULLIF(image_url, ''), ?),
-                jev_score = NULL,
-                jev_processed_at = NULL,
-                jev_error = '',
-                updated_at = ?
-            ${whereClause}
-          `
-        : `
+      `
             UPDATE articles
             SET ${titleSetClause}${feedContentPreserveClause}content = ?,
                 ${bodyOriginSetClause}${readingTimeSetClause}image_url = COALESCE(NULLIF(image_url, ''), ?),
@@ -1096,28 +1079,6 @@ export function updateArticleExtractedContent(
     .run(...baseParams);
 
   if (!update.changes) return false;
-
-  if (options.deleteQueuedJevJobs) {
-    db.prepare(
-      `
-        DELETE FROM jobs
-        WHERE type = 'jev_process'
-          AND status != 'processing'
-          AND CASE WHEN json_valid(payload) = 1
-                   THEN json_extract(payload, '$.articleId') END = ?
-      `,
-    ).run(articleId);
-  } else if (options.clearJev) {
-    db.prepare(
-      `
-        DELETE FROM jobs
-        WHERE type = 'jev_process'
-          AND status != 'processing'
-          AND CASE WHEN json_valid(payload) = 1
-                   THEN json_extract(payload, '$.articleId') END = ?
-      `,
-    ).run(articleId);
-  }
 
   if (options.clearAiJobs) {
     db.prepare(
@@ -1242,8 +1203,6 @@ export function applyArticleContentUpgrade(
             queuedWork: false,
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
-          shouldQueueJev: false,
-          hasRankingRefreshMarker: false,
           feedId: '',
         };
       }
@@ -1260,8 +1219,6 @@ export function applyArticleContentUpgrade(
             feedId: fresh.feed_id,
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
-          shouldQueueJev: false,
-          hasRankingRefreshMarker: false,
           feedId: fresh.feed_id,
         };
       }
@@ -1280,8 +1237,6 @@ export function applyArticleContentUpgrade(
             feedId: fresh.feed_id,
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
-          shouldQueueJev: false,
-          hasRankingRefreshMarker: false,
           feedId: fresh.feed_id,
         };
       }
@@ -1375,8 +1330,6 @@ export function applyArticleContentUpgrade(
             ...(selectorMatched ? { selectorMatched: true } : {}),
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
-          shouldQueueJev: false,
-          hasRankingRefreshMarker: false,
           feedId: fresh.feed_id,
         };
       }
@@ -1408,8 +1361,6 @@ export function applyArticleContentUpgrade(
               feedId: fresh.feed_id,
             } satisfies ContentUpgradeOutcome,
             shouldQueueAi: false,
-            shouldQueueJev: false,
-            hasRankingRefreshMarker: false,
             feedId: fresh.feed_id,
           };
         }
@@ -1468,8 +1419,6 @@ export function applyArticleContentUpgrade(
             ...(repairPromptUnchanged ? { promptUnchanged: true } : {}),
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
-          shouldQueueJev: false,
-          hasRankingRefreshMarker: false,
           feedId: fresh.feed_id,
         };
       }
@@ -1496,10 +1445,6 @@ export function applyArticleContentUpgrade(
           content: sanitizedContent,
         },
       );
-      const rankingExcerptChanged = !areRankingExcerptsEquivalent(
-        fresh.content,
-        sanitizedContent,
-      );
       const keepReadyAi =
         fresh.ai_analysis_status === 'ready' && !promptChanged;
       const hasAnalysisText = hasArticleAnalysisText(
@@ -1515,8 +1460,6 @@ export function applyArticleContentUpgrade(
       const skipOrdinaryReadArchive = !interactive && isRead && !isSaved;
       const candidateQueueAi =
         !skipOrdinaryReadArchive && queueAi && hasAnalysisText && !keepReadyAi;
-      const shouldClearJev =
-        !isRead && isVisible && (rankingExcerptChanged || candidateQueueAi);
 
       const applied = updateArticleExtractedContent(
         articleId,
@@ -1525,8 +1468,6 @@ export function applyArticleContentUpgrade(
           content: sanitizedContent,
           imageUrl: options.imageUrl,
           now: commitNow,
-          clearJev: shouldClearJev,
-          deleteQueuedJevJobs: Boolean(fresh.hidden),
           markReadyAiStale:
             promptChanged &&
             hasAnalysisText &&
@@ -1553,8 +1494,6 @@ export function applyArticleContentUpgrade(
             feedId: fresh.feed_id,
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
-          shouldQueueJev: false,
-          hasRankingRefreshMarker: false,
           feedId: fresh.feed_id,
         };
       }
@@ -1596,15 +1535,6 @@ export function applyArticleContentUpgrade(
           !refreshed?.hidden &&
           !refreshed?.rejected &&
           !refreshed?.thumbs_down;
-        if (!isVisible) {
-          db.prepare(
-            `DELETE FROM jobs
-             WHERE type = 'jev_process'
-               AND status != 'processing'
-               AND json_valid(payload) = 1
-               AND json_extract(payload, '$.articleId') = ?`,
-          ).run(articleId);
-        }
       }
 
       updateHeuristicScore(articleId);
@@ -1626,12 +1556,6 @@ export function applyArticleContentUpgrade(
         ).run(articleId);
       }
 
-      const shouldRefreshRanking =
-        !isRead &&
-        isVisible &&
-        (rankingExcerptChanged || shouldQueueAi) &&
-        markArticleForRankingRefresh(articleId, undefined, commitNow);
-
       return {
         outcome: {
           status: 'upgraded',
@@ -1647,32 +1571,21 @@ export function applyArticleContentUpgrade(
           ...(!promptChanged ? { promptUnchanged: true } : {}),
         } satisfies ContentUpgradeOutcome,
         shouldQueueAi,
-        shouldQueueJev: shouldRefreshRanking && !interactive && !shouldQueueAi,
-        hasRankingRefreshMarker: shouldRefreshRanking,
         feedId: fresh.feed_id,
       };
     })
     .immediate();
 
   if (txResult.outcome.upgraded) {
-    let queuedWork = txResult.hasRankingRefreshMarker;
+    let queuedWork = false;
     if (txResult.shouldQueueAi) {
-      queuedWork =
-        Boolean(
-          enqueueAiProcess(articleId, {
-            feedId: txResult.feedId,
-            now: commitNow,
-            ...(interactive ? { interactive: true } : {}),
-          }),
-        ) || queuedWork;
-    } else if (txResult.shouldQueueJev) {
-      queuedWork =
-        Boolean(
-          enqueueJevProcess(articleId, {
-            feedId: txResult.feedId,
-            now: commitNow,
-          }),
-        ) || queuedWork;
+      queuedWork = Boolean(
+        enqueueAiProcess(articleId, {
+          feedId: txResult.feedId,
+          now: commitNow,
+          ...(interactive ? { interactive: true } : {}),
+        }),
+      );
     }
     return {
       ...txResult.outcome,

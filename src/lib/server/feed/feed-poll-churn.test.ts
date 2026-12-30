@@ -29,12 +29,8 @@ vi.mock('#lib/server/poller.ts', () => ({
 
 describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails', () => {
   let testDb: TestDbHandle;
-  const origJevKey = process.env.JEV_API_KEY;
-  const origTypesafeKey = process.env.TYPESAFE_API_KEY;
-  const origSubqKey = process.env.SUBQ_API_KEY;
 
   let llmCalls: Array<{ prompt: string }>;
-  let systemOneCalls: Array<{ title: string; excerptLength: number }>;
   let feedResponses: Map<
     string,
     () => { body: string; contentType: string; status?: number }
@@ -47,16 +43,9 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
   beforeEach(async () => {
     testDb.reset();
     llmCalls = [];
-    systemOneCalls = [];
     feedResponses = new Map();
 
-    process.env.JEV_API_KEY = 'test-systemone-key';
-    process.env.TYPESAFE_API_KEY = '';
-    process.env.SUBQ_API_KEY = '';
-
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
-    const { clearReaderProfileCache } = await import('#lib/server/ai/jev.ts');
-    clearReaderProfileCache();
 
     const db = testDb.db;
     const now = Date.now();
@@ -119,29 +108,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
           );
         }
 
-        if (url === 'https://api.typesafe.ai/v1/systemone') {
-          const parsed = JSON.parse(String(init?.body || '{}')) as {
-            state?: {
-              candidate?: { title?: string; content_excerpt?: string };
-            };
-          };
-          systemOneCalls.push({
-            title: parsed.state?.candidate?.title || '',
-            excerptLength: (parsed.state?.candidate?.content_excerpt || '')
-              .length,
-          });
-          return new Response(
-            JSON.stringify({
-              model: 'jev-latest',
-              answers: { would_open: { noul: 0.84 } },
-            }),
-            {
-              status: 200,
-              headers: { 'content-type': 'application/json' },
-            },
-          );
-        }
-
         const handler = feedResponses.get(url);
         if (handler) {
           const out = handler();
@@ -162,15 +128,9 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
 
   afterAll(() => {
     testDb.cleanup();
-    if (origJevKey === undefined) delete process.env.JEV_API_KEY;
-    else process.env.JEV_API_KEY = origJevKey;
-    if (origTypesafeKey === undefined) delete process.env.TYPESAFE_API_KEY;
-    else process.env.TYPESAFE_API_KEY = origTypesafeKey;
-    if (origSubqKey === undefined) delete process.env.SUBQ_API_KEY;
-    else process.env.SUBQ_API_KEY = origSubqKey;
   });
 
-  it('makes 1.0x LLM and 1.0x SystemOne calls across aggregator polls after full-text crawl and after reading', async () => {
+  it('makes one LLM call across aggregator polls after full-text crawl and after reading', async () => {
     const { ingestFeed } = await import('./ingester');
     const { runDueJobs } = await import('./job-queue');
     const db = testDb.db;
@@ -207,11 +167,10 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     }));
 
     let cursorNow = now;
-    // Poll 1: initial ingest + full-text crawl + AI + SystemOne
+    // Poll 1: initial ingest + full-text crawl + AI
     await ingestFeed({ feedId: 'hn-feed' });
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 10 });
     expect(llmCalls).toHaveLength(1);
-    expect(systemOneCalls).toHaveLength(1);
 
     // Polls 2..4: live score and comment churn on unread crawled item -> still 1.0x calls
     for (const [nextPts, nextCom] of [
@@ -226,15 +185,13 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     }
 
     expect(llmCalls).toHaveLength(1);
-    expect(systemOneCalls).toHaveLength(1);
     expect(
       db
-        .prepare('SELECT summary, jev_score FROM articles WHERE feed_id = ?')
+        .prepare('SELECT summary FROM articles WHERE feed_id = ?')
         .get('hn-feed'),
     ).toEqual({
       summary:
         '<p>Article URL: https://publisher.example/sqlite-zero-copy</p><p>Points: 610 | # Comments: 294</p>',
-      jev_score: 0.84,
     });
 
     // Mark read and poll again with further churn -> still 1.0x calls
@@ -245,10 +202,9 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     await runDueJobs({ now: cursorNow + 20_000, maxJobs: 10 });
 
     expect(llmCalls).toHaveLength(1);
-    expect(systemOneCalls).toHaveLength(1);
   });
 
-  it('makes 1.0x LLM and 1.0x SystemOne calls across Reddit comments polls and read-article polls', async () => {
+  it('makes one LLM call across Reddit comments polls and read-article polls', async () => {
     const { ingestFeed } = await import('./ingester');
     const { runDueJobs } = await import('./job-queue');
     const db = testDb.db;
@@ -319,7 +275,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     await ingestFeed({ feedId: 'reddit-comments-feed' });
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 10 });
     expect(llmCalls).toHaveLength(1);
-    expect(systemOneCalls).toHaveLength(1);
 
     // Subsequent polls with changing top comments over selftext body -> still 1.0x
     for (const nextComment of [
@@ -331,7 +286,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
       await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 10 });
     }
     expect(llmCalls).toHaveLength(1);
-    expect(systemOneCalls).toHaveLength(1);
     expect(
       db
         .prepare('SELECT summary FROM articles WHERE feed_id = ?')
@@ -347,7 +301,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     await ingestFeed({ feedId: 'reddit-comments-feed' });
     await runDueJobs({ now: cursorNow + 20_000, maxJobs: 10 });
     expect(llmCalls).toHaveLength(1);
-    expect(systemOneCalls).toHaveLength(1);
   });
 
   it('triggers zero extra LLM calls on automatic and manual crawls with unchanged 1,600-char prefixes, zero extra jobs on case/HTML/tail edits, and refreshes unread substantive updates', async () => {
@@ -409,14 +362,13 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     await ingestFeed({ feedId: 'blog-feed' });
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 10 });
     expect(llmCalls).toHaveLength(2);
-    expect(systemOneCalls).toHaveLength(2);
 
     const longLeadId = db
       .prepare("SELECT id FROM articles WHERE guid = 'post-long-lead'")
       .pluck()
       .get() as string;
 
-    // Manual extraction on >=2,200-char lead excerpt with unchanged 1,600 & 2,200 prefixes -> 0 extra LLM or SystemOne calls
+    // Manual extraction on >=2,200-char lead excerpt with unchanged 1,600 & 2,200 prefixes -> 0 extra LLM calls
     const manualRes = await manualContentPost({
       locals: { sessionId: 'sess-e2e' },
       params: { id: longLeadId },
@@ -424,7 +376,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     expect(manualRes.status).toBe(200);
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 10 });
     expect(llmCalls).toHaveLength(2);
-    expect(systemOneCalls).toHaveLength(2);
 
     // Enable fetch_full_text and run automatic crawl with even longer publisher page sharing the same 2,300-char lead -> 0 extra calls
     db.prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id = ?').run(
@@ -444,24 +395,21 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     expect(autoOutcome.upgraded).toBe(true);
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 10 });
     expect(llmCalls).toHaveLength(2);
-    expect(systemOneCalls).toHaveLength(2);
 
     // Poll with title-case edit + HTML wrapper edit + tail edit past caps on post-long-lead -> 0 extra calls
     itemTitle = 'deterministic simulation testing in storage engines';
-    itemBody = `<div class="entry-wrap"><section>${sharedLead2300}</section><footer>Updated RSS footer past prompt and ranking caps.</footer></div>`;
+    itemBody = `<div class="entry-wrap"><section>${sharedLead2300}</section><footer>Updated RSS footer past the prompt limit.</footer></div>`;
     await ingestFeed({ feedId: 'blog-feed' });
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 10 });
     expect(llmCalls).toHaveLength(2);
-    expect(systemOneCalls).toHaveLength(2);
 
-    // Substantive headline + body update on unread post-unread-stub -> triggers 1 fresh LLM + 1 fresh SystemOne call
+    // Substantive headline + body update on unread post-unread-stub -> triggers 1 fresh LLM call
     stubTitle = 'Compiler 5.0 Released With Incremental Cranelift Backend';
     stubBody =
       '<p>Full release announcement detailing 40% faster debug builds, new SIMD intrinsics, and migration steps for workspace builds.</p>';
     await ingestFeed({ feedId: 'blog-feed' });
     await runDueJobs({ now: cursorNow + 20_000, maxJobs: 10 });
     expect(llmCalls).toHaveLength(3);
-    expect(systemOneCalls).toHaveLength(3);
   });
 
   it('skips ordinary read archives, refreshes saved bookmarks, and enriches interactive hide_on_open opens while preserving last-good metadata until replacement succeeds', async () => {
@@ -540,7 +488,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     await ingestFeed({ feedId: 'mixed-feed' });
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
     expect(llmCalls).toHaveLength(3);
-    expect(systemOneCalls).toHaveLength(3);
 
     const archiveId = db
       .prepare("SELECT id FROM articles WHERE guid = 'item-read-archive'")
@@ -584,8 +531,8 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
 
     // Non-interactive crawl, backfill (even with stranded pending metadata on an ordinary read archive), and resume reconciliation skip ordinary read archives
     db.prepare(
-      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, fetched_at, created_at, updated_at)
-       VALUES ('art-ordinary-pending', 'mixed-feed', 'item-ordinary-pending', 'https://mixed.example/ordinary-pending', 'Ordinary Pending Read Archive', 'Summary text.', '<p>Ordinary read archive body text.</p>', 1, 0, 0, 0.75, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-ordinary-pending', 'mixed-feed', 'item-ordinary-pending', 'https://mixed.example/ordinary-pending', 'Ordinary Pending Read Archive', 'Summary text.', '<p>Ordinary read archive body text.</p>', 1, 0, 0, ?, ?, ?)`,
     ).run(cursorNow, cursorNow, cursorNow);
     db.prepare(
       `INSERT INTO article_ai_metadata (id, article_id, analysis_status, created_at)
@@ -599,9 +546,8 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     reconcileResumedFeeds(['mixed-feed'], { now: (cursorNow += 5_000) });
 
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
-    // Only savedId ran 1 fresh LLM call; 0 SystemOne calls since savedId is read = 1
+    // Only savedId ran 1 fresh LLM call
     expect(llmCalls).toHaveLength(4);
-    expect(systemOneCalls).toHaveLength(3);
 
     // Unanalyzed full-RSS-body item opened in reader while fetch_full_text = 0 and hide_on_open = 'true' still queues initial interactive AI enrichment
     db.prepare(
@@ -618,7 +564,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     expect(fullRssHideOpenPage.article).toMatchObject({ read: 1, hidden: 1 });
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
     expect(llmCalls).toHaveLength(5);
-    expect(systemOneCalls).toHaveLength(3);
     expect(
       db
         .prepare(
@@ -656,7 +601,7 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
       };
     };
 
-    // 1. Already-ready hide_on_open teaser upgraded on open preserves last-good summary and combined_score until 1 interactive LLM refresh completes with 0 SystemOne calls
+    // 1. Already-ready hide_on_open teaser upgraded on open preserves last-good summary and combined_score until 1 interactive LLM refresh completes
     expect(readyHideOpenPage.article.read).toBe(1);
     expect(readyHideOpenPage.article.hidden).toBe(1);
     expect(readyHideOpenPage.article.ai_summary).toBe(
@@ -690,9 +635,8 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     expect(llmCalls[5]?.prompt).toContain(
       'Complete full-text publisher investigation loaded interactively on reader open',
     );
-    expect(systemOneCalls).toHaveLength(3);
 
-    // 2. Unanalyzed hide_on_open teaser opened in reader runs initial full-text AI enrichment with 0 SystemOne calls
+    // 2. Unanalyzed hide_on_open teaser opened in reader runs initial full-text AI enrichment
     db.prepare(
       `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
        VALUES ('art-hoo-unanalyzed', 'mixed-feed', 'item-hoo-unanalyzed', 'https://mixed.example/hide-on-open', 'Unanalyzed Hide On Open Item', 'Short teaser.', '<p>Short teaser.</p>', ?, ?, ?)`,
@@ -711,7 +655,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
 
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
     expect(llmCalls).toHaveLength(7);
-    expect(systemOneCalls).toHaveLength(3);
     expect(llmCalls[6]?.prompt).toContain(
       'Complete full-text publisher investigation loaded interactively on reader open',
     );
@@ -726,13 +669,13 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
       hasProcessedAt: 1,
     });
 
-    // 3. Visible reader open (hide_on_open = 'false') on an already-read, already-ready teaser preserves last-good summary and jev_score with 0 SystemOne calls until replacement succeeds
+    // 3. Visible reader open (hide_on_open = 'false') on an already-read, already-ready teaser preserves last-good summary until replacement succeeds
     db.prepare(
       "UPDATE app_settings SET value = 'false', updated_at = ? WHERE key = 'hide_on_open'",
     ).run(cursorNow);
     db.prepare(
-      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, read_at, jev_score, fetched_at, created_at, updated_at)
-       VALUES ('art-visible-reader', 'mixed-feed', 'item-visible-reader', 'https://mixed.example/hide-on-open', 'Visible Reader Upgrade Item', 'Short teaser.', '<p>Short teaser.</p>', 1, ?, 0.85, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, read_at, fetched_at, created_at, updated_at)
+       VALUES ('art-visible-reader', 'mixed-feed', 'item-visible-reader', 'https://mixed.example/hide-on-open', 'Visible Reader Upgrade Item', 'Short teaser.', '<p>Short teaser.</p>', 1, ?, ?, ?, ?)`,
     ).run(cursorNow, cursorNow, cursorNow, cursorNow);
     db.prepare(
       `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp)
@@ -756,10 +699,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     };
     expect(visibleReaderPage.article.read).toBe(1);
     expect(visibleReaderPage.article.hidden).toBe(0);
-    const visibleReaderScore = db
-      .prepare('SELECT jev_score FROM articles WHERE id = ?')
-      .get('art-visible-reader') as { jev_score: number | null };
-    expect(visibleReaderScore.jev_score).toBe(0.85);
     expect(visibleReaderPage.article.ai_summary).toBe(
       'Last-good teaser summary',
     );
@@ -776,12 +715,6 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
 
     await runDueJobs({ now: cursorNow + 20_000, maxJobs: 20 });
     expect(llmCalls).toHaveLength(8);
-    expect(systemOneCalls).toHaveLength(3);
-    expect(
-      db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get('art-visible-reader'),
-    ).toEqual({ jev_score: 0.85 });
     expect(
       db
         .prepare(

@@ -13,18 +13,10 @@ const ALL_PRIVATE_KEYS: PrivateEnvKey[] = [
   'APP_SECRET',
   'COOKIE_SECURE',
   'DATABASE_URL',
-  'JEV_API_KEY',
-  'JEV_API_KEY_FILE',
-  'JEV_API_URL',
   'PROXY_BASE_URL',
   'REDDIT_BASE_URL',
   'REDDIT_USER_AGENT',
-  'SUBQ_API_KEY',
-  'SUBQ_API_KEY_FILE',
   'TTS_BASE_URL',
-  'TYPESAFE_API_KEY',
-  'TYPESAFE_API_KEY_FILE',
-  'TYPESAFE_API_URL',
 ];
 
 describe('private environment configuration and guarded loader', () => {
@@ -95,25 +87,25 @@ describe('private environment configuration and guarded loader', () => {
   });
 
   it('falls back to $app/env/private and preserves runtime and empty-string overrides', async () => {
-    touchEnv('JEV_API_KEY', undefined);
+    touchEnv('TTS_BASE_URL', undefined);
     touchEnv('REDDIT_USER_AGENT', undefined);
 
     vi.resetModules();
     vi.doMock('$app/env/private', () => ({
-      JEV_API_KEY: 'dotenv-jev-key',
+      TTS_BASE_URL: 'dotenv-tts-url',
       REDDIT_USER_AGENT: 'dotenv-reddit-agent/1.0',
     }));
 
     const { readPrivateEnv } = await import('./env.ts');
-    expect(readPrivateEnv('JEV_API_KEY')).toBe('dotenv-jev-key');
+    expect(readPrivateEnv('TTS_BASE_URL')).toBe('dotenv-tts-url');
     expect(readPrivateEnv('REDDIT_USER_AGENT')).toBe('dotenv-reddit-agent/1.0');
 
-    touchEnv('JEV_API_KEY', 'runtime-jev-key');
-    expect(readPrivateEnv('JEV_API_KEY')).toBe('runtime-jev-key');
+    touchEnv('TTS_BASE_URL', 'runtime-tts-url');
+    expect(readPrivateEnv('TTS_BASE_URL')).toBe('runtime-tts-url');
 
     // Empty-string overrides in Vitest must not fall back to $app/env/private.
-    touchEnv('JEV_API_KEY', '');
-    expect(readPrivateEnv('JEV_API_KEY')).toBe('');
+    touchEnv('TTS_BASE_URL', '');
+    expect(readPrivateEnv('TTS_BASE_URL')).toBe('');
   });
 
   it('applies runtime mutations immediately in password, session, proxy, and Reddit modules', async () => {

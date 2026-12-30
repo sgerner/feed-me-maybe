@@ -1,28 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const {
-  mockGetDb,
-  mockIsJevConfigured,
-  mockIsRankingProviderConfigured,
-  mockIsSubqConfigured,
-  mockGetRankingProvider,
-} = vi.hoisted(() => ({
+const { mockGetDb } = vi.hoisted(() => ({
   mockGetDb: vi.fn(),
-  mockIsJevConfigured: vi.fn(),
-  mockIsRankingProviderConfigured: vi.fn(),
-  mockIsSubqConfigured: vi.fn(),
-  mockGetRankingProvider: vi.fn(),
 }));
 
 vi.mock('#lib/server/db/index.ts', () => ({ getDb: mockGetDb }));
-vi.mock('#lib/server/ai/jev.ts', () => ({
-  isJevConfigured: mockIsJevConfigured,
-  isRankingProviderConfigured: mockIsRankingProviderConfigured,
-  isSubqConfigured: mockIsSubqConfigured,
-}));
-vi.mock('#lib/server/ranking-provider.ts', () => ({
-  getRankingProvider: mockGetRankingProvider,
-}));
 
 import { load } from './+page.server';
 
@@ -30,61 +12,9 @@ function eventWithSession(sessionId: string | null) {
   return { locals: { sessionId } } as Parameters<typeof load>[0];
 }
 
-function createStatusDb() {
-  const db = {
-    prepare: vi.fn((sql: string) => ({
-      get: vi.fn(() => {
-        if (sql.includes('FROM feeds')) return { c: 2 };
-        if (sql.includes('FROM articles')) {
-          return sql.includes('total - missing AS scored')
-            ? { total: 3, scored: 1, missing: 2 }
-            : { c: 3 };
-        }
-        if (sql.includes("status = 'queued'")) return { c: 2 };
-        return undefined;
-      }),
-      all: vi.fn(() => {
-        if (sql.includes('GROUP BY status')) {
-          return [
-            { status: 'queued', count: 2 },
-            { status: 'failed', count: 1 },
-          ];
-        }
-        if (sql.includes('ORDER BY created_at DESC, id DESC')) {
-          return [
-            {
-              id: 'jev-retried',
-              status: 'queued',
-              attempts: 2,
-              max_attempts: 4,
-              scheduled_at: 5000,
-              error_message: 'Temporary provider error',
-            },
-            {
-              id: 'jev-failed',
-              status: 'failed',
-              attempts: 4,
-              max_attempts: 4,
-              scheduled_at: null,
-              error_message: 'Retry budget exhausted',
-            },
-          ];
-        }
-        return [];
-      }),
-    })),
-  };
-
-  return db;
-}
-
 describe('settings status page load', () => {
   beforeEach(() => {
     mockGetDb.mockReset();
-    mockIsJevConfigured.mockReset();
-    mockIsRankingProviderConfigured.mockReset();
-    mockIsSubqConfigured.mockReset();
-    mockGetRankingProvider.mockReset();
   });
 
   it('does not load status data without an authenticated session', async () => {
@@ -92,114 +22,6 @@ describe('settings status page load', () => {
 
     expect(result).toEqual({});
     expect(mockGetDb).not.toHaveBeenCalled();
-    expect(mockIsJevConfigured).not.toHaveBeenCalled();
-  });
-
-  it('exposes Jev score totals and queued retry and failed job details', async () => {
-    const db = createStatusDb();
-    mockGetDb.mockReturnValue(db);
-    mockIsJevConfigured.mockReturnValue(true);
-    mockIsRankingProviderConfigured.mockReturnValue(true);
-    mockIsSubqConfigured.mockReturnValue(false);
-    mockGetRankingProvider.mockReturnValue('jev');
-
-    const result = await load(eventWithSession('user-session'));
-
-    expect(result).toMatchObject({
-      feedCount: 2,
-      articleCount: 3,
-      jobCount: 2,
-      jev: {
-        configured: true,
-        total: 3,
-        scored: 1,
-        missing: 2,
-        jobs: [
-          { status: 'queued', count: 2 },
-          { status: 'failed', count: 1 },
-        ],
-        recentJobs: [
-          {
-            id: 'jev-retried',
-            status: 'queued',
-            attempts: 2,
-            max_attempts: 4,
-            scheduled_at: 5000,
-            error_message: 'Temporary provider error',
-          },
-          {
-            id: 'jev-failed',
-            status: 'failed',
-            attempts: 4,
-            max_attempts: 4,
-            scheduled_at: null,
-            error_message: 'Retry budget exhausted',
-          },
-        ],
-      },
-      recentJobs: [],
-      recentErrors: [],
-    });
-    expect(mockGetDb).toHaveBeenCalledOnce();
-    expect(mockIsJevConfigured).toHaveBeenCalledOnce();
-  });
-
-  it('surfaces active cooldowns and article jev_error rows', async () => {
-    const futureCooldown = Date.now() + 120_000;
-    mockGetDb.mockReturnValue({
-      prepare: vi.fn((sql: string) => ({
-        get: vi.fn((param?: string) => {
-          if (
-            sql.includes('app_settings') &&
-            param === 'provider_cooldown_jev_process'
-          ) {
-            return { due: futureCooldown };
-          }
-          if (sql.includes('FROM feeds')) return { c: 1 };
-          if (sql.includes('total - missing AS scored')) {
-            return { total: 1, scored: 0, missing: 1 };
-          }
-          if (sql.includes('FROM articles')) return { c: 1 };
-          if (sql.includes('MIN(created_at)')) return { oldest: 42_000 };
-          if (sql.includes("status = 'queued'")) return { c: 1 };
-          return undefined;
-        }),
-        all: vi.fn(() => {
-          if (sql.includes('jev_error')) {
-            return [
-              {
-                id: 'err-art',
-                title: 'Errored Story',
-                jev_error: 'HTTP 429 rate limited',
-                jev_processed_at: 50_000,
-              },
-            ];
-          }
-          return [];
-        }),
-      })),
-    });
-    mockIsJevConfigured.mockReturnValue(true);
-    mockIsRankingProviderConfigured.mockReturnValue(true);
-    mockIsSubqConfigured.mockReturnValue(false);
-    mockGetRankingProvider.mockReturnValue('jev');
-
-    const result = await load(eventWithSession('user-session'));
-    expect(result).toMatchObject({
-      aiCooldownUntil: null,
-      jev: {
-        cooldownUntil: futureCooldown,
-        oldestQueuedJobAt: 42_000,
-        errors: [
-          {
-            id: 'err-art',
-            title: 'Errored Story',
-            jev_error: 'HTTP 429 rate limited',
-          },
-        ],
-      },
-      oldestQueuedJobAt: 42_000,
-    });
   });
 
   it('returns aiCooldownUntil null when only provider_cooldown_ai_digest is active', async () => {
@@ -214,9 +36,6 @@ describe('settings status page load', () => {
             return { due: futureCooldown };
           }
           if (sql.includes('FROM feeds')) return { c: 1 };
-          if (sql.includes('total - missing AS scored')) {
-            return { total: 1, scored: 1, missing: 0 };
-          }
           if (sql.includes('FROM articles')) return { c: 1 };
           if (sql.includes('MIN(created_at)')) return { oldest: null };
           if (sql.includes("status = 'queued'")) return { c: 0 };
@@ -225,30 +44,17 @@ describe('settings status page load', () => {
         all: vi.fn(() => []),
       })),
     });
-    mockIsJevConfigured.mockReturnValue(false);
-    mockIsRankingProviderConfigured.mockReturnValue(false);
-    mockIsSubqConfigured.mockReturnValue(false);
-    mockGetRankingProvider.mockReturnValue('heuristic');
 
     const result = await load(eventWithSession('user-session'));
     expect(result).toMatchObject({ aiCooldownUntil: null });
   });
 
-  it('isolates jev.oldestQueuedJobAt from queued webhook jobs and exposes webhook delivery counts and active failures', async () => {
+  it('exposes webhook delivery counts and active failures', async () => {
     mockGetDb.mockReturnValue({
       prepare: vi.fn((sql: string) => ({
         get: vi.fn((param?: string) => {
           if (sql.includes('FROM feeds')) return { c: 3 };
-          if (sql.includes('total - missing AS scored')) {
-            return { total: 6, scored: 6, missing: 0 };
-          }
           if (sql.includes('FROM articles')) return { c: 6 };
-          if (
-            sql.includes('MIN(created_at)') &&
-            sql.includes("type = 'jev_process'")
-          ) {
-            return { oldest: null };
-          }
           if (
             sql.includes('MIN(created_at)') &&
             sql.includes('type = ?') &&
@@ -380,18 +186,11 @@ describe('settings status page load', () => {
         }),
       })),
     });
-    mockIsJevConfigured.mockReturnValue(true);
-    mockIsRankingProviderConfigured.mockReturnValue(true);
-    mockIsSubqConfigured.mockReturnValue(false);
-    mockGetRankingProvider.mockReturnValue('jev');
 
     const result = await load(eventWithSession('user-session'));
     expect(result).toMatchObject({
       jobCount: 2,
       oldestQueuedJobAt: 88_000,
-      jev: {
-        oldestQueuedJobAt: null,
-      },
       webhooks: {
         counts: {
           queued: 1,
@@ -428,9 +227,6 @@ describe('settings status page load', () => {
         return {
           get: vi.fn(() => {
             if (sql.includes('FROM feeds')) return { c: 1 };
-            if (sql.includes('total - missing AS scored')) {
-              return { total: 0, scored: 0, missing: 0 };
-            }
             if (sql.includes('FROM articles')) return { c: 0 };
             if (sql.includes("status = 'queued'")) return { c: 0 };
             return undefined;
@@ -451,10 +247,6 @@ describe('settings status page load', () => {
         };
       }),
     });
-    mockIsJevConfigured.mockReturnValue(false);
-    mockIsRankingProviderConfigured.mockReturnValue(false);
-    mockIsSubqConfigured.mockReturnValue(false);
-    mockGetRankingProvider.mockReturnValue('jev');
 
     const result = await load(eventWithSession('user-session'));
     expect(
@@ -491,9 +283,6 @@ describe('settings status page load', () => {
             return { count: 1 };
           }
           if (sql.includes('FROM feeds')) return { c: 4 };
-          if (sql.includes('total - missing AS scored')) {
-            return { total: 10, scored: 10, missing: 0 };
-          }
           if (sql.includes('FROM articles')) return { c: 10 };
           if (sql.includes("status = 'queued'")) return { c: 4 };
           return undefined;
@@ -530,10 +319,6 @@ describe('settings status page load', () => {
         }),
       })),
     });
-    mockIsJevConfigured.mockReturnValue(false);
-    mockIsRankingProviderConfigured.mockReturnValue(false);
-    mockIsSubqConfigured.mockReturnValue(false);
-    mockGetRankingProvider.mockReturnValue('jev');
 
     const result = await load(eventWithSession('user-session'));
     expect(result).toMatchObject({
@@ -564,9 +349,6 @@ describe('settings status page load', () => {
         return {
           get: vi.fn(() => {
             if (sql.includes('FROM feeds')) return { c: 3 };
-            if (sql.includes('total - missing AS scored')) {
-              return { total: 0, scored: 0, missing: 0 };
-            }
             if (sql.includes('FROM articles')) return { c: 0 };
             if (sql.includes("status = 'queued'")) return { c: 0 };
             return undefined;
@@ -608,10 +390,6 @@ describe('settings status page load', () => {
         };
       }),
     });
-    mockIsJevConfigured.mockReturnValue(false);
-    mockIsRankingProviderConfigured.mockReturnValue(false);
-    mockIsSubqConfigured.mockReturnValue(false);
-    mockGetRankingProvider.mockReturnValue('none');
 
     const result = await load(eventWithSession('user-session'));
     expect(result).toMatchObject({
@@ -652,9 +430,6 @@ describe('settings status page load', () => {
         prepare: vi.fn((sql: string) => ({
           get: vi.fn(() => {
             if (sql.includes('FROM feeds')) return { c: 1 };
-            if (sql.includes('total - missing AS scored')) {
-              return { total: 0, scored: 0, missing: 0 };
-            }
             if (sql.includes('FROM articles')) return { c: 0 };
             if (sql.includes("status = 'queued'")) return { c: 0 };
             return undefined;
@@ -698,10 +473,6 @@ describe('settings status page load', () => {
           }),
         })),
       });
-      mockIsJevConfigured.mockReturnValue(false);
-      mockIsRankingProviderConfigured.mockReturnValue(false);
-      mockIsSubqConfigured.mockReturnValue(false);
-      mockGetRankingProvider.mockReturnValue('none');
 
       const result = (await load(eventWithSession('user-session'))) as Exclude<
         Awaited<ReturnType<typeof load>>,
@@ -738,7 +509,7 @@ describe('settings status page load', () => {
     }
   });
 
-  it('joins feeds onto Recent Fetches, links Article Ranking jobs with manual retry, and renders Recent Errors with entity links, badges, redacted secrets, and collapsed diagnostics', async () => {
+  it('joins feeds onto Recent Fetches, and renders Recent Errors with entity links, badges, redacted secrets, and collapsed diagnostics', async () => {
     const { sanitizeErrorDetails } = await import('#lib/server/logging.ts');
     const { render } = await import('svelte/server');
     const { default: StatusPage } = await import('./+page.svelte');
@@ -780,9 +551,6 @@ describe('settings status page load', () => {
             return { retryable_count: 2 };
           }
           if (sql.includes('FROM feeds')) return { c: 3 };
-          if (sql.includes('total - missing AS scored')) {
-            return { total: 10, scored: 8, missing: 2 };
-          }
           if (sql.includes('FROM articles')) return { c: 10 };
           if (sql.includes("status = 'queued'")) return { c: 1 };
           return undefined;
@@ -800,29 +568,6 @@ describe('settings status page load', () => {
                 articles_new: 0,
                 error_message: 'Upstream TLS handshake timed out',
                 created_at: 95_000,
-              },
-            ];
-          }
-          if (
-            sql.includes("WHERE type = 'jev_process'") &&
-            sql.includes('GROUP BY status')
-          ) {
-            return [{ status: 'failed', count: 2 }];
-          }
-          if (
-            sql.includes("WHERE type = 'jev_process'") &&
-            sql.includes('LEFT JOIN articles')
-          ) {
-            return [
-              {
-                id: 'jev-job-99',
-                status: 'failed',
-                attempts: 3,
-                max_attempts: 3,
-                scheduled_at: null,
-                error_message: 'Ranking gateway HTTP 502',
-                article_id: 'art-77',
-                article_title: 'Understanding SQLite WAL Checkpoints',
               },
             ];
           }
@@ -865,10 +610,6 @@ describe('settings status page load', () => {
         }),
       })),
     });
-    mockIsJevConfigured.mockReturnValue(true);
-    mockIsRankingProviderConfigured.mockReturnValue(true);
-    mockIsSubqConfigured.mockReturnValue(false);
-    mockGetRankingProvider.mockReturnValue('jev');
 
     const result = (await load(eventWithSession('user-session'))) as Exclude<
       Awaited<ReturnType<typeof load>>,
@@ -876,12 +617,6 @@ describe('settings status page load', () => {
     > &
       import('svelte').ComponentProps<typeof StatusPage>['data'];
 
-    expect(result.jev?.retryableFailedCount).toBe(2);
-    expect(result.jev?.recentJobs[0]).toMatchObject({
-      id: 'jev-job-99',
-      article_id: 'art-77',
-      article_title: 'Understanding SQLite WAL Checkpoints',
-    });
     expect(result.recentJobs?.[0]).toMatchObject({
       feed_id: 'feed-42',
       feed_title: 'Systems Weekly',
@@ -906,8 +641,6 @@ describe('settings status page load', () => {
     expect(rendered.body).toContain('Systems Weekly');
     expect(rendered.body).toContain('Upstream TLS handshake timed out');
 
-    // Article Ranking manual retry button + article link
-    expect(rendered.body).toContain('id="retry-failed-jev-jobs"');
     expect(rendered.body).toContain('href="/articles/art-77"');
     expect(rendered.body).toContain('Understanding SQLite WAL Checkpoints');
 
@@ -966,10 +699,7 @@ describe('settings status page load', () => {
           hidden INTEGER DEFAULT 0,
           rejected INTEGER DEFAULT 0,
           thumbs_down INTEGER DEFAULT 0,
-          cleared_at INTEGER,
-          jev_score REAL,
-          jev_error TEXT,
-          jev_processed_at INTEGER
+          cleared_at INTEGER
         );
         CREATE INDEX idx_articles_visible_order ON articles (id) WHERE hidden = 0;
         CREATE TABLE jobs (
@@ -1071,10 +801,6 @@ describe('settings status page load', () => {
         .run(now, now - 1000, now, now - 1000, now, now - 1000);
 
       mockGetDb.mockReturnValue(memDb);
-      mockIsJevConfigured.mockReturnValue(false);
-      mockIsRankingProviderConfigured.mockReturnValue(false);
-      mockIsSubqConfigured.mockReturnValue(false);
-      mockGetRankingProvider.mockReturnValue('none');
 
       const result = (await load(eventWithSession('user-session'))) as Exclude<
         Awaited<ReturnType<typeof load>>,
@@ -1104,9 +830,6 @@ describe('settings status page load', () => {
       prepare: vi.fn((sql: string) => ({
         get: vi.fn(() => {
           if (sql.includes('FROM feeds')) return { c: 5 };
-          if (sql.includes('total - missing AS scored')) {
-            return { total: 0, scored: 0, missing: 0 };
-          }
           if (sql.includes('FROM articles')) return { c: 0 };
           if (sql.includes("status = 'queued'")) return { c: 0 };
           return undefined;
@@ -1164,10 +887,6 @@ describe('settings status page load', () => {
         }),
       })),
     });
-    mockIsJevConfigured.mockReturnValue(false);
-    mockIsRankingProviderConfigured.mockReturnValue(false);
-    mockIsSubqConfigured.mockReturnValue(false);
-    mockGetRankingProvider.mockReturnValue('none');
 
     const result = (await load(eventWithSession('user-session'))) as Exclude<
       Awaited<ReturnType<typeof load>>,
@@ -1212,13 +931,11 @@ describe('settings status page load', () => {
     );
   });
 
-  it('redacts pre-existing plain-text secrets in jev.errors, jev.recentJobs, recentJobs, and recentErrors on load and SSR render', async () => {
+  it('redacts pre-existing plain-text secrets in recentJobs, and recentErrors on load and SSR render', async () => {
     const { render } = await import('svelte/server');
     const { default: StatusPage } = await import('./+page.svelte');
 
     const urlCreds = ['legacyuser', 'legacypass88'].join(':');
-    const groqKey = ['gsk', 'legacyGroqSecret12345'].join('_');
-    const hfKey = ['hf', 'legacyHfSecret67890'].join('_');
     const pplxKey = ['pplx', 'legacyPplxSecret112233'].join('-');
     const xaiKey = ['xai', 'legacyXaiSecret445566'].join('-');
 
@@ -1227,9 +944,6 @@ describe('settings status page load', () => {
         get: vi.fn(() => {
           if (sql.includes('AS retryable_count')) return { retryable_count: 1 };
           if (sql.includes('FROM feeds')) return { c: 2 };
-          if (sql.includes('total - missing AS scored')) {
-            return { total: 4, scored: 3, missing: 1 };
-          }
           if (sql.includes('FROM articles')) return { c: 4 };
           if (sql.includes("status = 'queued'")) return { c: 0 };
           return undefined;
@@ -1252,33 +966,6 @@ describe('settings status page load', () => {
                 article_title: 'Legacy Crawl Item',
                 feed_id: 'feed-legacy-1',
                 feed_title: 'Legacy Feed',
-              },
-            ];
-          }
-          if (sql.includes('SELECT id, title, jev_error')) {
-            return [
-              {
-                id: 'art-legacy-1',
-                title: 'Legacy Ranking Error Story',
-                jev_error: `TypeSafe HTTP 401 with ${groqKey} and https://gw.example/v1?auth=jev_err_auth&access_token=jev_err_at`,
-                jev_processed_at: 91_000,
-              },
-            ];
-          }
-          if (
-            sql.includes("WHERE type = 'jev_process'") &&
-            sql.includes('LEFT JOIN articles')
-          ) {
-            return [
-              {
-                id: 'jev-job-legacy-1',
-                status: 'failed',
-                attempts: 3,
-                max_attempts: 3,
-                scheduled_at: null,
-                error_message: `SubQ HTTP 502 with ${hfKey} and {"client_secret":"jev_job_cs"}`,
-                article_id: 'art-legacy-1',
-                article_title: 'Legacy Ranking Error Story',
               },
             ];
           }
@@ -1316,10 +1003,6 @@ describe('settings status page load', () => {
         }),
       })),
     });
-    mockIsJevConfigured.mockReturnValue(true);
-    mockIsRankingProviderConfigured.mockReturnValue(true);
-    mockIsSubqConfigured.mockReturnValue(true);
-    mockGetRankingProvider.mockReturnValue('jev');
 
     const result = (await load(eventWithSession('user-session'))) as Exclude<
       Awaited<ReturnType<typeof load>>,
@@ -1327,12 +1010,6 @@ describe('settings status page load', () => {
     > &
       import('svelte').ComponentProps<typeof StatusPage>['data'];
 
-    expect(result.jev?.errors?.[0]?.jev_error).toContain('TypeSafe HTTP 401');
-    expect(result.jev?.errors?.[0]?.jev_error).toContain('[REDACTED]');
-    expect(result.jev?.recentJobs?.[0]?.error_message).toContain(
-      'SubQ HTTP 502',
-    );
-    expect(result.jev?.recentJobs?.[0]?.error_message).toContain('[REDACTED]');
     expect(result.recentJobs?.[0]?.error_message).toContain('[REDACTED]');
     expect(result.recentErrors?.[0]?.message).toContain('[REDACTED]');
     expect(result.crawl?.recentFailures?.[0]?.errorMessage).toContain(
@@ -1341,19 +1018,12 @@ describe('settings status page load', () => {
 
     const rendered = render(StatusPage, { props: { data: result } });
     const fullOutput = `${JSON.stringify(result)} || ${rendered.body}`;
-    expect(rendered.body).toContain('TypeSafe HTTP 401');
-    expect(rendered.body).toContain('SubQ HTTP 502');
     expect(rendered.body).toContain('[REDACTED]');
 
     for (const secret of [
       'legacyuser',
       'legacypass88',
       'crawl_auth_99',
-      groqKey,
-      'jev_err_auth',
-      'jev_err_at',
-      hfKey,
-      'jev_job_cs',
       'fetch_sig_77',
       pplxKey,
       xaiKey,
@@ -1375,9 +1045,6 @@ describe('settings status page load', () => {
       prepare: vi.fn((sql: string) => ({
         get: vi.fn(() => {
           if (sql.includes('FROM feeds')) return { c: 4 };
-          if (sql.includes('total - missing AS scored')) {
-            return { total: 0, scored: 0, missing: 0 };
-          }
           if (sql.includes('FROM articles')) return { c: 0 };
           if (sql.includes("status = 'queued'")) return { c: 0 };
           return undefined;
@@ -1444,10 +1111,6 @@ describe('settings status page load', () => {
         }),
       })),
     });
-    mockIsJevConfigured.mockReturnValue(false);
-    mockIsRankingProviderConfigured.mockReturnValue(false);
-    mockIsSubqConfigured.mockReturnValue(false);
-    mockGetRankingProvider.mockReturnValue('none');
 
     const result = (await load(eventWithSession('user-session'))) as Exclude<
       Awaited<ReturnType<typeof load>>,
@@ -1514,9 +1177,6 @@ describe('settings status page load', () => {
         prepare: vi.fn((sql: string) => ({
           get: vi.fn(() => {
             if (sql.includes('FROM feeds')) return { c: 0 };
-            if (sql.includes('total - missing AS scored')) {
-              return { total: 0, scored: 0, missing: 0 };
-            }
             if (sql.includes('FROM articles')) return { c: 0 };
             if (sql.includes('FROM webhook_deliveries')) {
               if (
@@ -1589,10 +1249,6 @@ describe('settings status page load', () => {
           }),
         })),
       });
-      mockIsJevConfigured.mockReturnValue(false);
-      mockIsRankingProviderConfigured.mockReturnValue(false);
-      mockIsSubqConfigured.mockReturnValue(false);
-      mockGetRankingProvider.mockReturnValue('none');
 
       // Under mismatched APP_SECRET, status page surfaces the active webhook failure
       process.env.APP_SECRET = 'd'.repeat(32);

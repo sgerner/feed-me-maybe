@@ -193,15 +193,8 @@
         <div
           class="space-y-1 border-t border-[var(--fmm-rule)] pt-3 text-xs leading-relaxed text-[var(--fmm-ink-secondary)]"
         >
-          {#if reasons.hasArticleAnalysis || reasons.hasProviderScore}
-            <p>
-              Cached inputs · {[
-                reasons.hasArticleAnalysis && 'Article analysis',
-                reasons.hasProviderScore && 'Provider score',
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            </p>
+          {#if reasons.hasArticleAnalysis}
+            <p>Cached input · Article analysis</p>
           {/if}
           <p>
             These are current signals for ranked feeds.

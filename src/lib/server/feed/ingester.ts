@@ -11,7 +11,6 @@ import {
 } from '#lib/server/ai/prompt-snapshots.ts';
 import {
   areArticlePromptInputsEquivalent,
-  areArticleRankingInputsEquivalent,
   hasArticleAnalysisText,
 } from '#lib/server/ai/prompts.ts';
 import {
@@ -88,7 +87,6 @@ import {
   cancelQueuedCrawlWorkForFeeds,
   enqueueAiProcessBatch,
   enqueueArticleCrawlBatch,
-  enqueueJevProcessBatch,
   FEED_FETCH_JOB_TYPE,
   normalizeCrawlSettings,
   queueFallbackScoringAfterTerminalCrawl,
@@ -1676,7 +1674,6 @@ export function commitFetchedFeedResult(options: {
   const crawlPendingArticleIds = new Set<string>();
   const deferredBodyPrefIds = new Set<string>();
   const aiQueuedArticleIds = new Set<string>();
-  const rankingArticleIds = new Set<string>();
   const healedToFullArticleIds = new Set<string>();
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
@@ -2004,7 +2001,7 @@ export function commitFetchedFeedResult(options: {
       const cancelQueuedArticleWork = db.prepare(
         `DELETE FROM jobs
        WHERE status = 'queued'
-         AND type IN ('article_crawl', 'ai_process', 'jev_process')
+         AND type IN ('article_crawl', 'ai_process')
          AND json_valid(payload) = 1
          AND json_extract(payload, '$.articleId') = ?`,
       );
@@ -2347,7 +2344,7 @@ export function commitFetchedFeedResult(options: {
       };
 
       const readExistingAiMeta = db.prepare(
-        'SELECT id, created_at, analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        'SELECT id, created_at, analysis_status FROM article_ai_metadata WHERE article_id = ?',
       );
 
       const findGuidMatch = (guid: string): ExistingArticle | undefined => {
@@ -3613,59 +3610,15 @@ export function commitFetchedFeedResult(options: {
               id: string;
               created_at: number;
               analysis_status: string | null;
-              summary: string | null;
             }
           | undefined;
         const willQueueAi = queueAi && aiPromptChanged;
-        const readyAiSummary =
-          !aiPromptChanged && existingAiMeta?.analysis_status === 'ready'
-            ? existingAiMeta.summary
-            : null;
-
-        let rankingChanged = true;
-        if (!existing.read) {
-          rankingChanged = !areArticleRankingInputsEquivalent(
-            {
-              title: prevTitle,
-              author: prevAuthor,
-              categories: prevCategories,
-              summary: prevSummary,
-              aiSummary: readyAiSummary,
-              content: prevContent,
-            },
-            {
-              title: existing.title,
-              author: existing.author,
-              categories: existing.categories,
-              summary: effectiveAfterSummary,
-              aiSummary: readyAiSummary,
-              content: nextContent,
-            },
-          );
-
-          if (rankingChanged || (willQueueAi && existingVisible)) {
-            db.prepare(
-              `UPDATE articles
-             SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
-             WHERE id = ?`,
-            ).run(existing.id);
-            db.prepare(
-              `DELETE FROM jobs
-             WHERE type = 'jev_process' AND status != 'processing'
-               AND CASE WHEN json_valid(payload) = 1
-                        THEN json_extract(payload, '$.articleId') END = ?`,
-            ).run(existing.id);
-            refreshCombinedScore(existing.id);
-            if (existingVisible) rankingArticleIds.add(existing.id);
-          }
-        }
-
         if (
           ignoreSummaryChurn &&
           existingAiMeta?.analysis_status === 'ready' &&
           existingAiMeta.id &&
           existingAiMeta.created_at != null &&
-          (!aiPromptChanged || !rankingChanged)
+          !aiPromptChanged
         ) {
           refreshTrackedPromptSnapshotForEquivalentChurn(
             db,
@@ -3673,29 +3626,13 @@ export function commitFetchedFeedResult(options: {
             {
               metadataId: existingAiMeta.id,
               createdAt: existingAiMeta.created_at,
-              ...(!aiPromptChanged
-                ? {
-                    promptInput: {
-                      title: existing.title,
-                      author: existing.author,
-                      categories: existing.categories,
-                      summary: existing.summary,
-                      content: nextContent,
-                    },
-                  }
-                : {}),
-              ...(!rankingChanged
-                ? {
-                    rankingInput: {
-                      title: existing.title,
-                      author: existing.author,
-                      categories: existing.categories,
-                      summary: existing.summary,
-                      aiSummary: readyAiSummary,
-                      content: nextContent,
-                    },
-                  }
-                : {}),
+              promptInput: {
+                title: existing.title,
+                author: existing.author,
+                categories: existing.categories,
+                summary: existing.summary,
+                content: nextContent,
+              },
               ...(needsUpdate ? { articleUpdatedAt: batchFetchedAt } : {}),
             },
             batchFetchedAt,
@@ -4165,12 +4102,7 @@ export function commitFetchedFeedResult(options: {
               if (queueAi && hasAnalysisText) {
                 aiCandidateIds.push(articleId);
               }
-              rankingArticleIds.add(articleId);
-            } else {
-              rankingArticleIds.delete(articleId);
             }
-          } else {
-            rankingArticleIds.delete(articleId);
           }
         }
 
@@ -4246,7 +4178,6 @@ export function commitFetchedFeedResult(options: {
         }
         for (const hiddenId of postDeferredHiddenIds) {
           cancelQueuedArticleWork.run(hiddenId);
-          rankingArticleIds.delete(hiddenId);
           const existingEntry = existingById.get(hiddenId);
           if (existingEntry) {
             existingEntry.hidden = 1;
@@ -4396,19 +4327,9 @@ export function commitFetchedFeedResult(options: {
   }
   const { articlesNew } = txOutcome;
 
-  const jevArticleIds: string[] = [];
-  for (const articleId of rankingArticleIds) {
-    if (
-      !aiQueuedArticleIds.has(articleId) &&
-      !crawlPendingArticleIds.has(articleId)
-    ) {
-      jevArticleIds.push(articleId);
-    }
-  }
   if (
     webhookDispatches.length > 0 ||
     articlesNew > 0 ||
-    jevArticleIds.length > 0 ||
     healedToFullArticleIds.size > 0
   ) {
     const postCommitFeed = db
@@ -4485,22 +4406,6 @@ export function commitFetchedFeedResult(options: {
           count: articlesNew,
           articles: newArticleIds,
         });
-      }
-
-      if (jevArticleIds.length > 0) {
-        try {
-          enqueueJevProcessBatch(jevArticleIds, {
-            feedId,
-            now: commitTimestamp,
-            db,
-          });
-        } catch (err) {
-          recordAppError({
-            source: 'feed.ingester.jev.enqueue',
-            error: err,
-            details: { articleIds: jevArticleIds, feedId },
-          });
-        }
       }
     }
   }

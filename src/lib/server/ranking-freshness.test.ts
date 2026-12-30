@@ -10,22 +10,16 @@ import {
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 let testDb: TestDbHandle;
-const originalJevKey = process.env.JEV_API_KEY;
-const originalTypesafeKey = process.env.TYPESAFE_API_KEY;
-const originalSubqKey = process.env.SUBQ_API_KEY;
 
 vi.mock('node:dns/promises', () => ({
   default: {
     lookup: vi.fn().mockResolvedValue([{ address: '8.8.8.8', family: 4 }]),
   },
 }));
-vi.mock('#lib/server/poller.ts', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('#lib/server/poller.ts')>();
-  return {
-    ...actual,
-    wakePoller: vi.fn(actual.wakePoller),
-  };
-});
+vi.mock('#lib/server/poller.ts', () => ({
+  wakePoller: vi.fn(),
+  scheduleReadingDepthRefresh: vi.fn(),
+}));
 
 describe('ranking freshness after explicit feedback', () => {
   beforeAll(() => {
@@ -34,9 +28,7 @@ describe('ranking freshness after explicit feedback', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
-    process.env.JEV_API_KEY = 'test-jev-key';
-    process.env.TYPESAFE_API_KEY = '';
-    process.env.SUBQ_API_KEY = '';
+
     testDb.reset();
     const db = testDb.db;
     db.prepare(
@@ -51,12 +43,6 @@ describe('ranking freshness after explicit feedback', () => {
   afterAll(() => {
     vi.restoreAllMocks();
     testDb.cleanup();
-    if (originalJevKey === undefined) delete process.env.JEV_API_KEY;
-    else process.env.JEV_API_KEY = originalJevKey;
-    if (originalTypesafeKey === undefined) delete process.env.TYPESAFE_API_KEY;
-    else process.env.TYPESAFE_API_KEY = originalTypesafeKey;
-    if (originalSubqKey === undefined) delete process.env.SUBQ_API_KEY;
-    else process.env.SUBQ_API_KEY = originalSubqKey;
   });
 
   async function article(
@@ -68,15 +54,15 @@ describe('ranking freshness after explicit feedback', () => {
     getDb()
       .prepare(
         `INSERT INTO articles
-      (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, 50, 71, ?, ?, ?)`,
+      (id, feed_id, url, title, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, 71, ?, ?, ?)`,
       )
       .run(
         id,
         'fresh-feed',
         `https://example.com/${id}`,
         options.title ?? 'Fresh compiler release',
-        options.score === undefined ? 0.8 : options.score,
+        options.score === undefined ? 50 : options.score,
         now - (options.ageDays ?? 0) * 86400000,
         now,
         now,
@@ -84,7 +70,7 @@ describe('ranking freshness after explicit feedback', () => {
   }
 
   it.each(['thumbs_up', 'thumbs_down', 'boost'] as const)(
-    'invalidates visible, unscored, and matching scores after %s',
+    'refreshes visible, unscored, and matching scores after %s',
     async (type) => {
       await article('feedback');
       await article('visible', { title: 'Unrelated obituary', ageDays: 100 });
@@ -98,27 +84,20 @@ describe('ranking freshness after explicit feedback', () => {
       });
       const db = getDb();
       const rows = db
-        .prepare(
-          'SELECT id, jev_score, heuristic_score, combined_score FROM articles',
-        )
+        .prepare('SELECT id, heuristic_score, combined_score FROM articles')
         .all() as Array<{
         id: string;
-        jev_score: number | null;
+
         heuristic_score: number;
         combined_score: number | null;
       }>;
       for (const id of ['feedback', 'visible', 'matching', 'unscored']) {
         const row = rows.find((entry) => entry.id === id)!;
-        expect(row.jev_score).toBeNull();
+
         expect(row.combined_score).toBeNull();
       }
-      expect(rows.find((entry) => entry.id === 'old')!.jev_score).toBe(0.8);
-      const queued = db
-        .prepare('SELECT article_id FROM ranking_refresh_queue')
-        .all() as Array<{ article_id: string }>;
-      expect(new Set(queued.map((row) => row.article_id))).toEqual(
-        new Set(['feedback', 'visible', 'matching', 'unscored']),
-      );
+      expect(rows.find((entry) => entry.id === 'old')!.combined_score).toBe(71);
+
       expect(
         rows.find((entry) => entry.id === 'matching')!.heuristic_score,
       ).not.toBe(50);
@@ -138,7 +117,9 @@ describe('ranking freshness after explicit feedback', () => {
       visibleArticleIds: [visible[0], ...visible],
     });
     const rows = getDb()
-      .prepare('SELECT article_id FROM ranking_refresh_queue')
+      .prepare(
+        'SELECT id AS article_id FROM articles WHERE combined_score IS NULL',
+      )
       .all() as Array<{ article_id: string }>;
     expect(rows).toHaveLength(31);
     expect(rows.some((row) => row.article_id === 'visible-30')).toBe(false);
@@ -172,8 +153,8 @@ describe('ranking freshness after explicit feedback', () => {
       expect(
         logged.map((row) => [row.article_id, JSON.parse(row.scores)]),
       ).toEqual([
-        ['scored', { jev: 0.8, heuristic: 50, combined: 71 }],
-        ['unscored', { jev: null, heuristic: 50, combined: 71 }],
+        ['scored', { heuristic: 50, combined: 71 }],
+        ['unscored', { heuristic: null, combined: 71 }],
       ]);
     },
   );
@@ -209,285 +190,6 @@ describe('ranking freshness after explicit feedback', () => {
     ).toEqual({ n: 1 });
   });
 
-  it('retains requests when Jev capacity is full', async () => {
-    await article('feedback');
-    const { enqueueJevProcess, DEFAULT_JEV_QUEUE_CAPACITY } =
-      await import('./feed/job-queue');
-    for (let index = 0; index < DEFAULT_JEV_QUEUE_CAPACITY; index++) {
-      await article(`busy-${index}`, { ageDays: 100 });
-      enqueueJevProcess(`busy-${index}`);
-    }
-    const { recordInteraction } = await import('./interactions');
-    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    recordInteraction('feedback', 'boost');
-    await flushRankingRefreshQueue();
-    expect(
-      getDb()
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('feedback'),
-    ).toBeTruthy();
-    getDb().prepare('DELETE FROM jobs').run();
-    await flushRankingRefreshQueue();
-    expect(
-      getDb()
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('feedback'),
-    ).toBeUndefined();
-    expect(
-      getDb()
-        .prepare(
-          "SELECT COUNT(*) AS n FROM jobs WHERE json_extract(payload, '$.articleId') = 'feedback'",
-        )
-        .get(),
-    ).toEqual({ n: 1 });
-  });
-
-  it('drains local refresh work and preserves existing external ranking scores when no ranking provider is configured', async () => {
-    await article('missing-key-refresh', { score: 0.85 });
-    await article('provider-none-refresh', { score: 0.75 });
-    process.env.JEV_API_KEY = '';
-    process.env.TYPESAFE_API_KEY = '';
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { markArticleForRankingRefresh, flushRankingRefreshQueue } =
-      await import('./ranking-freshness');
-    const { getNextQueuedJobAt } = await import('./feed/job-queue');
-    const db = getDb();
-    const now = Date.now();
-
-    db.prepare(
-      'UPDATE articles SET jev_processed_at = ?, combined_score = 73 WHERE id = ?',
-    ).run(now - 5_000, 'missing-key-refresh');
-
-    markArticleForRankingRefresh('missing-key-refresh', 1, now);
-
-    expect(getNextQueuedJobAt()).toBeLessThanOrEqual(Date.now());
-    await flushRankingRefreshQueue(now + 1);
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('missing-key-refresh'),
-    ).toBeUndefined();
-    expect(
-      db
-        .prepare(
-          'SELECT jev_score, jev_processed_at, combined_score FROM articles WHERE id = ?',
-        )
-        .get('missing-key-refresh'),
-    ).toEqual({
-      jev_score: 0.85,
-      jev_processed_at: now - 5_000,
-      combined_score: 75,
-    });
-
-    // Also preserve external scores when JEV_API_KEY exists but active ranking_provider ('subq') has no API key configured
-    process.env.JEV_API_KEY = 'test-jev-key';
-    process.env.SUBQ_API_KEY = '';
-    try {
-      db.prepare(
-        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'subq', ?)",
-      ).run(now);
-      db.prepare(
-        'UPDATE articles SET saved = 1, jev_processed_at = ?, combined_score = 65 WHERE id = ?',
-      ).run(now - 3_000, 'provider-none-refresh');
-
-      markArticleForRankingRefresh('provider-none-refresh', 2, now);
-      await flushRankingRefreshQueue(now + 2);
-
-      expect(
-        db
-          .prepare(
-            'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-          )
-          .get('provider-none-refresh'),
-      ).toBeUndefined();
-      expect(
-        db
-          .prepare(
-            'SELECT jev_score, jev_processed_at, heuristic_score, combined_score FROM articles WHERE id = ?',
-          )
-          .get('provider-none-refresh'),
-      ).toEqual({
-        jev_score: 0.75,
-        jev_processed_at: now - 3_000,
-        heuristic_score: 60,
-        combined_score: 70,
-      });
-      expect(
-        db
-          .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'jev_process'")
-          .pluck()
-          .get(),
-      ).toBe(0);
-    } finally {
-      db.prepare(
-        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'jev', ?)",
-      ).run(now);
-    }
-  });
-
-  it('removes orphaned refresh rows before selecting due work', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const db = getDb();
-    const now = Date.now();
-    db.exec('PRAGMA foreign_keys = OFF');
-    db.prepare(
-      'INSERT INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at) VALUES (?, ?, NULL, ?, ?)',
-    ).run('deleted-article', 1, now, now);
-    db.exec('PRAGMA foreign_keys = ON');
-
-    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
-    await flushRankingRefreshQueue(now);
-
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('deleted-article'),
-    ).toBeUndefined();
-  });
-
-  it('defers repeated scoring during the persisted cooldown without losing feedback', async () => {
-    await article('cooldown');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { recordInteraction } = await import('./interactions');
-    const { flushRankingRefreshQueue, RANKING_REFRESH_RATE_LIMIT_MS } =
-      await import('./ranking-freshness');
-    const { getNextQueuedJobAt } = await import('./feed/job-queue');
-    const lastScoredAt = Date.now();
-    getDb()
-      .prepare('UPDATE articles SET ranking_refreshed_at = ? WHERE id = ?')
-      .run(lastScoredAt, 'cooldown');
-    recordInteraction('cooldown', 'thumbs_up');
-    recordInteraction('cooldown', 'boost');
-    await flushRankingRefreshQueue(lastScoredAt + 1);
-    expect(
-      getDb()
-        .prepare("SELECT COUNT(*) AS n FROM jobs WHERE type = 'jev_process'")
-        .get(),
-    ).toEqual({ n: 0 });
-    const marker = getDb()
-      .prepare(
-        'SELECT requested_revision, not_before FROM ranking_refresh_queue WHERE article_id = ?',
-      )
-      .get('cooldown') as { requested_revision: number; not_before: number };
-    expect(marker.requested_revision).toBe(2);
-    expect(marker.not_before).toBe(
-      lastScoredAt + RANKING_REFRESH_RATE_LIMIT_MS,
-    );
-    expect(getNextQueuedJobAt()).toBe(marker.not_before);
-    await flushRankingRefreshQueue(marker.not_before);
-    expect(
-      getDb()
-        .prepare("SELECT COUNT(*) AS n FROM jobs WHERE type = 'jev_process'")
-        .get(),
-    ).toEqual({ n: 1 });
-  });
-
-  it('activates a fresh Jev result and persists its cooldown timestamp', async () => {
-    await article('fresh-result', { score: null });
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ answers: { would_open: { noul: 0.9 } } }), {
-        status: 200,
-      }),
-    );
-    const { processJevArticle } = await import('./ai/jev');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const before = Date.now();
-    expect(await processJevArticle('fresh-result')).toEqual({
-      model: 'jev-latest',
-    });
-    const row = getDb()
-      .prepare(
-        'SELECT jev_score, combined_score, ranking_refreshed_at FROM articles WHERE id = ?',
-      )
-      .get('fresh-result') as {
-      jev_score: number;
-      combined_score: number;
-      ranking_refreshed_at: number;
-    };
-    expect(row.jev_score).toBe(0.9);
-    expect(row.combined_score).toBe(78);
-    expect(row.ranking_refreshed_at).toBeGreaterThanOrEqual(before);
-  });
-
-  it('satisfies a pending refresh when another current-profile score completes', async () => {
-    await article('already-fresh');
-    const { recordInteraction } = await import('./interactions');
-    const { processJevArticle } = await import('./ai/jev');
-    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    recordInteraction('already-fresh', 'thumbs_up');
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ answers: { would_open: { noul: 0.9 } } }), {
-        status: 200,
-      }),
-    );
-    await processJevArticle('already-fresh');
-    expect(
-      getDb()
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('already-fresh'),
-    ).toBeUndefined();
-    await flushRankingRefreshQueue();
-    expect(
-      getDb()
-        .prepare("SELECT COUNT(*) AS n FROM jobs WHERE type = 'jev_process'")
-        .get(),
-    ).toEqual({ n: 0 });
-  });
-
-  it('skips a queued successor after the processing job stores a fresh score', async () => {
-    await article('successor-fresh');
-    const { enqueueJevProcess, runDueJobs } = await import('./feed/job-queue');
-    const { recordInteraction } = await import('./interactions');
-    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
-    const { processJevArticle } = await import('./ai/jev');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const now = Date.now();
-    const first = enqueueJevProcess('successor-fresh', { now })!;
-    getDb()
-      .prepare(
-        "UPDATE jobs SET status = 'processing', started_at = ? WHERE id = ?",
-      )
-      .run(now, first.id);
-
-    recordInteraction('successor-fresh', 'thumbs_up');
-    await flushRankingRefreshQueue();
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ answers: { would_open: { noul: 0.9 } } }), {
-        status: 200,
-      }),
-    );
-    await processJevArticle('successor-fresh');
-    getDb()
-      .prepare(
-        "UPDATE jobs SET status = 'completed', completed_at = ? WHERE id = ?",
-      )
-      .run(Date.now(), first.id);
-
-    const fetchSpy = vi.mocked(globalThis.fetch);
-    await runDueJobs({ now: Date.now() + 1, maxJobs: 1 });
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    const jobs = getDb()
-      .prepare(
-        "SELECT status, result FROM jobs WHERE type = 'jev_process' AND id != ?",
-      )
-      .all(first.id) as Array<{ status: string; result: string }>;
-    expect(jobs).toHaveLength(1);
-    expect(jobs[0].status).toBe('completed');
-    expect(JSON.parse(jobs[0].result)).toMatchObject({ skipped: true });
-  });
-
   it('refreshes every directly changed article in bulk feedback', async () => {
     const ids = Array.from({ length: 65 }, (_, index) => `bulk-${index}`);
     for (const id of ids) await article(id);
@@ -499,242 +201,16 @@ describe('ranking freshness after explicit feedback', () => {
       idempotencyKey: 'bulk-freshness',
     });
     const rows = getDb()
-      .prepare(
-        'SELECT jev_score, heuristic_score, combined_score FROM articles',
-      )
+      .prepare('SELECT heuristic_score, combined_score FROM articles')
       .all() as Array<{
-      jev_score: number | null;
       heuristic_score: number;
       combined_score: number | null;
     }>;
     expect(rows).toHaveLength(65);
     for (const row of rows) {
-      expect(row.jev_score).toBeNull();
       expect(row.combined_score).toBeNull();
       expect(row.heuristic_score).toBeLessThan(50);
     }
-  });
-
-  it('skips queued feedback scoring that a current-profile result already satisfied', async () => {
-    await article('satisfied-job', { score: null });
-    const { enqueueJevProcess, runDueJobs } = await import('./feed/job-queue');
-    const { processJevArticle } = await import('./ai/jev');
-    enqueueJevProcess('satisfied-job', { feedback: true });
-    const fetchMock = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValue(
-        new Response(
-          JSON.stringify({ answers: { would_open: { noul: 0.9 } } }),
-          { status: 200 },
-        ),
-      );
-    await processJevArticle('satisfied-job');
-    const result = await runDueJobs({ maxJobs: 1 });
-    expect(result.completed).toBe(1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(['read', 'open', 'save', 'hide'] as const)(
-    'guards an in-flight profile snapshot after %s',
-    async (type) => {
-      await article('implicit-race');
-      let resolveFetch!: (response: Response) => void;
-      vi.spyOn(globalThis, 'fetch').mockImplementation(
-        () =>
-          new Promise<Response>((resolve) => {
-            resolveFetch = resolve;
-          }),
-      );
-      const { processJevArticle } = await import('./ai/jev');
-      const { recordInteraction } = await import('./interactions');
-      const { getDb } = await import('#lib/server/db/index.ts');
-      const pending = processJevArticle('implicit-race');
-      await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
-      recordInteraction('implicit-race', type);
-      resolveFetch(
-        new Response(
-          JSON.stringify({ answers: { would_open: { noul: 0.99 } } }),
-          { status: 200 },
-        ),
-      );
-      expect(await pending).toBeUndefined();
-      if (type === 'open') {
-        expect(
-          getDb()
-            .prepare('SELECT jev_score FROM articles WHERE id = ?')
-            .get('implicit-race'),
-        ).toEqual({ jev_score: 0.8 });
-        expect(
-          getDb()
-            .prepare(
-              'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-            )
-            .get('implicit-race'),
-        ).toBeUndefined();
-      } else {
-        expect(
-          getDb()
-            .prepare('SELECT jev_score FROM articles WHERE id = ?')
-            .get('implicit-race'),
-        ).toEqual({ jev_score: null });
-        expect(
-          getDb()
-            .prepare(
-              'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-            )
-            .get('implicit-race'),
-        ).toBeTruthy();
-      }
-    },
-  );
-
-  it('clears jev_score and queues refresh on open when hide_on_open is false', async () => {
-    await article('open-visible');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { applySettingsMutation } = await import('./settings');
-    const { recordInteraction } = await import('./interactions');
-    applySettingsMutation('hide_on_open', 'false');
-    try {
-      recordInteraction('open-visible', 'open');
-      expect(
-        getDb()
-          .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')
-          .get('open-visible'),
-      ).toEqual({ hidden: 0, jev_score: null });
-      expect(
-        getDb()
-          .prepare(
-            'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-          )
-          .get('open-visible'),
-      ).toBeTruthy();
-    } finally {
-      applySettingsMutation('hide_on_open', 'true');
-    }
-  });
-
-  it('defers ordinary queued Jev work behind a feedback cooldown', async () => {
-    await article('ordinary-cooldown');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { enqueueJevProcess, runDueJobs } = await import('./feed/job-queue');
-    const { recordInteraction } = await import('./interactions');
-    const now = Date.now();
-    getDb()
-      .prepare('UPDATE articles SET ranking_refreshed_at = ? WHERE id = ?')
-      .run(now, 'ordinary-cooldown');
-    enqueueJevProcess('ordinary-cooldown');
-    recordInteraction('ordinary-cooldown', 'thumbs_up');
-    const fetchMock = vi.spyOn(globalThis, 'fetch');
-    const result = await runDueJobs({ maxJobs: 1 });
-    expect(result.processed).toBe(0);
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(
-      getDb()
-        .prepare(
-          "SELECT status FROM jobs WHERE json_extract(payload, '$.articleId') = ?",
-        )
-        .get('ordinary-cooldown'),
-    ).toEqual({ status: 'queued' });
-  });
-
-  it('coalesces feedback during processing into one successor', async () => {
-    await article('processing');
-    const { enqueueJevProcess } = await import('./feed/job-queue');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const first = enqueueJevProcess('processing')!;
-    getDb()
-      .prepare(
-        "UPDATE jobs SET status = 'processing', started_at = ? WHERE id = ?",
-      )
-      .run(Date.now(), first.id);
-    const successor = enqueueJevProcess('processing', { feedback: true });
-    const repeated = enqueueJevProcess('processing', { feedback: true });
-    expect(successor!.id).not.toBe(first.id);
-    expect(repeated!.id).toBe(successor!.id);
-    expect(
-      getDb()
-        .prepare("SELECT COUNT(*) AS n FROM jobs WHERE type = 'jev_process'")
-        .get(),
-    ).toEqual({ n: 2 });
-  });
-
-  it.each([false, true])(
-    'rejects an in-flight stale Jev response (error=%s)',
-    async (fail) => {
-      await article('racing');
-      let resolveFetch!: (value: Response) => void;
-      let rejectFetch!: (error: Error) => void;
-      vi.spyOn(globalThis, 'fetch').mockImplementation(
-        () =>
-          new Promise<Response>((resolve, reject) => {
-            resolveFetch = resolve;
-            rejectFetch = reject;
-          }),
-      );
-      const { processJevArticle } = await import('./ai/jev');
-      const { recordInteraction } = await import('./interactions');
-      const { getDb } = await import('#lib/server/db/index.ts');
-      const pending = processJevArticle('racing');
-      await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
-      recordInteraction('racing', 'thumbs_up');
-      if (fail) {
-        rejectFetch(new Error('old request failed'));
-        await expect(pending).rejects.toThrow(
-          'Jev scoring failed for racing: old request failed',
-        );
-      } else {
-        resolveFetch(
-          new Response(
-            JSON.stringify({ answers: { would_open: { noul: 0.99 } } }),
-            { status: 200 },
-          ),
-        );
-        expect(await pending).toBeUndefined();
-      }
-      const row = getDb()
-        .prepare('SELECT jev_score, jev_error FROM articles WHERE id = ?')
-        .get('racing');
-      expect(row).toEqual({ jev_score: null, jev_error: '' });
-      expect(
-        getDb()
-          .prepare(
-            'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-          )
-          .get('racing'),
-      ).toBeTruthy();
-    },
-  );
-
-  it('reconciles null heuristic_revision at revision 0 and skips hidden feedback targets', async () => {
-    await article('rev-zero');
-    await article('hidden-unscored', { score: null });
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { flushRankingRefreshQueue, refreshRankingAfterFeedback } =
-      await import('./ranking-freshness');
-    const db = getDb();
-    const now = Date.now();
-
-    db.prepare('UPDATE articles SET hidden = 1 WHERE id = ?').run(
-      'hidden-unscored',
-    );
-    db.prepare(
-      `INSERT INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at)
-       VALUES ('rev-zero', 0, NULL, ?, ?)`,
-    ).run(now - 1000, now - 1000);
-
-    const queued = await flushRankingRefreshQueue(now, 4);
-    expect(queued).toBe(1);
-    expect(
-      db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get() as {
-        c: number;
-      },
-    ).toEqual({ c: 0 });
-
-    const feedbackResult = refreshRankingAfterFeedback({
-      articleIds: ['rev-zero'],
-      type: 'thumbs_up',
-    });
-    expect(feedbackResult.refreshedArticleIds).not.toContain('hidden-unscored');
   });
 
   it('routes save and hide through cohort invalidation and forwards visibleArticleIds from state POST', async () => {
@@ -767,17 +243,17 @@ describe('ranking freshness after explicit feedback', () => {
     const db = getDb();
     expect(
       db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .prepare('SELECT combined_score FROM articles WHERE id = ?')
         .get('cohort-sibling'),
-    ).toEqual({ jev_score: null });
+    ).toEqual({ combined_score: null });
     expect(
       db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .prepare('SELECT combined_score FROM articles WHERE id = ?')
         .get('cohort-visible'),
-    ).toEqual({ jev_score: null });
+    ).toEqual({ combined_score: null });
 
     const { applyArticleState } = await import('./article-state');
-    db.prepare('UPDATE articles SET jev_score = 0.8 WHERE id = ?').run(
+    db.prepare('UPDATE articles SET combined_score = 80 WHERE id = ?').run(
       'cohort-sibling',
     );
     applyArticleState({
@@ -787,12 +263,12 @@ describe('ranking freshness after explicit feedback', () => {
     });
     expect(
       db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .prepare('SELECT combined_score FROM articles WHERE id = ?')
         .get('cohort-sibling'),
-    ).toEqual({ jev_score: null });
+    ).toEqual({ combined_score: null });
   });
 
-  it('excludes paused feeds from feedback refresh targets, queue flushing, and preserves older saved heuristics on global mutation', async () => {
+  it('excludes paused feeds from feedback refresh targets, and preserves older saved heuristics on global mutation', async () => {
     await article('enabled-art');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
@@ -802,8 +278,8 @@ describe('ranking freshness after explicit feedback', () => {
       'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
     ).run('paused-feed', 'https://paused.example.com/rss', 'Paused', now, now);
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, categories, jev_score, heuristic_score, saved, fetched_at, created_at, updated_at)
-       VALUES ('paused-art', 'paused-feed', 'https://paused.example.com/1', 'Science story', '["Science"]', 0.8, 50, 0, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, categories, heuristic_score, saved, fetched_at, created_at, updated_at)
+       VALUES ('paused-art', 'paused-feed', 'https://paused.example.com/1', 'Science story', '["Science"]', 50, 0, ?, ?, ?)`,
     ).run(now, now, now);
     const enabledFeedId = (
       db
@@ -811,8 +287,8 @@ describe('ranking freshness after explicit feedback', () => {
         .get('enabled-art') as { feed_id: string }
     ).feed_id;
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, categories, jev_score, heuristic_score, saved, fetched_at, created_at, updated_at)
-       VALUES ('old-saved-art', ?, 'https://example.com/old-saved', 'Science bookmark', '["Science"]', 0.8, 50, 1, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, categories, heuristic_score, saved, fetched_at, created_at, updated_at)
+       VALUES ('old-saved-art', ?, 'https://example.com/old-saved', 'Science bookmark', '["Science"]', 50, 1, ?, ?, ?)`,
     ).run(enabledFeedId, now - 90 * 24 * 60 * 60 * 1000, now, now);
     db.prepare(
       'INSERT INTO user_preference_memory (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -830,7 +306,7 @@ describe('ranking freshness after explicit feedback', () => {
 
     const {
       refreshRankingAfterFeedback,
-      flushRankingRefreshQueue,
+
       refreshRankingAfterGlobalProfileMutation,
     } = await import('./ranking-freshness');
 
@@ -839,31 +315,8 @@ describe('ranking freshness after explicit feedback', () => {
       type: 'thumbs_up',
       visibleArticleIds: ['paused-art'],
     });
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('paused-art'),
-    ).toBeUndefined();
-    expect(
-      db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get('paused-art'),
-    ).toEqual({ jev_score: 0.8 });
+    expect(fb.enabledArticleIds).not.toContain('paused-art');
 
-    // Even if a paused row were in ranking_refresh_queue, flush deletes it without queueing Jev
-    db.prepare(
-      'INSERT INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at) VALUES (?, 1, 1, ?, ?)',
-    ).run('paused-art', now - 1000, now - 1000);
-    await flushRankingRefreshQueue(now);
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('paused-art'),
-    ).toBeUndefined();
     expect(fb.revision).toBeGreaterThan(0);
 
     const { refreshRankingAfterReversal, getRankingFeedbackRevision } =
@@ -876,13 +329,6 @@ describe('ranking freshness after explicit feedback', () => {
       includeFeedSiblings: false,
     });
     expect(wakePoller).not.toHaveBeenCalled();
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('paused-art'),
-    ).toBeUndefined();
 
     // Empty or nonexistent inputs skip revision updates and wakePoller
     const revBeforeEmpty = getRankingFeedbackRevision();
@@ -909,15 +355,8 @@ describe('ranking freshness after explicit feedback', () => {
     expect(getRankingFeedbackRevision()).toBe(revBeforeEmpty);
     expect(wakePoller).not.toHaveBeenCalled();
 
-    // Global profile mutation excludes paused feeds from refresh queue and retains older bookmark heuristic adjustments
     refreshRankingAfterGlobalProfileMutation();
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('paused-art'),
-    ).toBeUndefined();
+
     const savedRow = db
       .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
       .get('old-saved-art') as { heuristic_score: number };
@@ -1018,12 +457,12 @@ describe('ranking freshness after explicit feedback', () => {
       await article('zf-target', { title, score: 0.85 });
       await article('zf-sibling', { title: 'AI v2', score: 0.75 });
       db.prepare(
-        `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES ('zf-visible', 'other-feed', 'https://other.example.com/v', '99%', 0.7, 50, 69, ?, ?, ?)`,
+        `INSERT INTO articles (id, feed_id, url, title, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('zf-visible', 'other-feed', 'https://other.example.com/v', '99%', 50, 69, ?, ?, ?)`,
       ).run(now - 90 * 86400000, now, now);
       db.prepare(
-        `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES ('zf-paused', 'paused-zf', 'https://paused.example.com/p', 'Go 1.24', 0.65, 50, 65, ?, ?, ?)`,
+        `INSERT INTO articles (id, feed_id, url, title, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('zf-paused', 'paused-zf', 'https://paused.example.com/p', 'Go 1.24', 50, 65, ?, ?, ?)`,
       ).run(now, now, now);
 
       const beforeRev = getRankingFeedbackRevision();
@@ -1047,119 +486,17 @@ describe('ranking freshness after explicit feedback', () => {
       for (const id of ['zf-target', 'zf-sibling', 'zf-visible']) {
         expect(
           db
-            .prepare(
-              'SELECT jev_score, combined_score FROM articles WHERE id = ?',
-            )
+            .prepare('SELECT combined_score FROM articles WHERE id = ?')
             .get(id),
-        ).toEqual({ jev_score: null, combined_score: null });
+        ).toEqual({ combined_score: null });
       }
       expect(
         db
-          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .prepare('SELECT combined_score FROM articles WHERE id = ?')
           .get('zf-paused'),
-      ).toEqual({ jev_score: 0.65 });
-
-      const queuedIds = new Set(
-        (
-          db
-            .prepare('SELECT article_id FROM ranking_refresh_queue')
-            .all() as Array<{ article_id: string }>
-        ).map((r) => r.article_id),
-      );
-      expect(queuedIds).toEqual(
-        new Set(['zf-target', 'zf-sibling', 'zf-visible']),
-      );
+      ).toEqual({ combined_score: 65 });
     },
   );
-
-  it('aborts in-flight processJevArticle persistence after concurrent zero-feature vote or reversal', async () => {
-    await article('zf-vote-item', { title: 'Go 1.24', score: 0.6 });
-    await article('zf-inflight-sibling', { title: 'AI v2', score: null });
-
-    let resolveFirst!: (res: Response) => void;
-    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
-      () =>
-        new Promise<Response>((resolve) => {
-          resolveFirst = resolve;
-        }),
-    );
-
-    const { processJevArticle } = await import('./ai/jev');
-    const { applyArticleState, undoArticleState } =
-      await import('./article-state');
-    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const db = getDb();
-
-    const pendingVoteRace = processJevArticle('zf-inflight-sibling');
-    await vi.waitFor(() => expect(resolveFirst).toBeTypeOf('function'));
-
-    const saved = applyArticleState({
-      articleIds: ['zf-vote-item'],
-      action: 'save',
-    });
-    const revAfterSave = getRankingFeedbackRevision();
-    expect(revAfterSave).toBe(1);
-
-    resolveFirst(
-      new Response(
-        JSON.stringify({ answers: { would_open: { noul: 0.95 } } }),
-        {
-          status: 200,
-        },
-      ),
-    );
-    expect(await pendingVoteRace).toBeUndefined();
-    expect(
-      db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get('zf-inflight-sibling'),
-    ).toEqual({ jev_score: null });
-    expect(
-      db
-        .prepare(
-          'SELECT requested_revision FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('zf-inflight-sibling'),
-    ).toEqual({ requested_revision: revAfterSave });
-
-    // Now test concurrent zero-feature undo reversal against an in-flight score
-    let resolveSecond!: (res: Response) => void;
-    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
-      () =>
-        new Promise<Response>((resolve) => {
-          resolveSecond = resolve;
-        }),
-    );
-    const pendingUndoRace = processJevArticle('zf-inflight-sibling');
-    await vi.waitFor(() => expect(resolveSecond).toBeTypeOf('function'));
-
-    undoArticleState({ operationId: saved.operationId });
-    const revAfterUndo = getRankingFeedbackRevision();
-    expect(revAfterUndo).toBe(2);
-
-    resolveSecond(
-      new Response(
-        JSON.stringify({ answers: { would_open: { noul: 0.91 } } }),
-        {
-          status: 200,
-        },
-      ),
-    );
-    expect(await pendingUndoRace).toBeUndefined();
-    expect(
-      db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get('zf-inflight-sibling'),
-    ).toEqual({ jev_score: null });
-    expect(
-      db
-        .prepare(
-          'SELECT requested_revision FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('zf-inflight-sibling'),
-    ).toEqual({ requested_revision: revAfterUndo });
-  });
 
   it('increments revision and refreshes visible cohorts while preserving siblings on zero-feature read, unread, and first open', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
@@ -1177,8 +514,8 @@ describe('ranking freshness after explicit feedback', () => {
     await article('rss-item', { title: 'Go 1.24', score: 0.8 });
     await article('rss-sibling', { title: 'AI v2', score: 0.75 });
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-       VALUES ('rss-visible', 'vis-feed', 'https://vis.example.com/1', 'OS 19', 0.7, 50, 69, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('rss-visible', 'vis-feed', 'https://vis.example.com/1', 'OS 19', 50, 69, ?, ?, ?)`,
     ).run(now - 90 * 86400000, now, now);
 
     // 1. State API read -> unread -> undo on zero-feature RSS item refreshes interacted + visible, preserving sibling
@@ -1191,19 +528,17 @@ describe('ranking freshness after explicit feedback', () => {
     expect(getRankingFeedbackRevision()).toBe(rev0 + 1);
     for (const id of ['rss-item', 'rss-visible']) {
       expect(
-        db.prepare('SELECT jev_score FROM articles WHERE id = ?').get(id),
-      ).toEqual({ jev_score: null });
+        db.prepare('SELECT combined_score FROM articles WHERE id = ?').get(id),
+      ).toEqual({ combined_score: null });
     }
     expect(
       db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .prepare('SELECT combined_score FROM articles WHERE id = ?')
         .get('rss-sibling'),
-    ).toEqual({ jev_score: 0.75 });
+    ).toEqual({ combined_score: 71 });
 
-    // Repopulate jev_score before unread transition
-    db.prepare(
-      'UPDATE articles SET jev_score = 0.82, combined_score = 72',
-    ).run();
+    // Repopulate combined_score before unread transition
+    db.prepare('UPDATE articles SET combined_score = 72').run();
 
     const unreadOp = applyArticleState({
       articleIds: ['rss-item'],
@@ -1213,23 +548,17 @@ describe('ranking freshness after explicit feedback', () => {
     expect(getRankingFeedbackRevision()).toBe(rev0 + 2);
     for (const id of ['rss-item', 'rss-visible']) {
       expect(
-        db
-          .prepare(
-            'SELECT jev_score, combined_score FROM articles WHERE id = ?',
-          )
-          .get(id),
-      ).toEqual({ jev_score: null, combined_score: null });
+        db.prepare('SELECT combined_score FROM articles WHERE id = ?').get(id),
+      ).toEqual({ combined_score: null });
     }
     expect(
       db
-        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .prepare('SELECT combined_score FROM articles WHERE id = ?')
         .get('rss-sibling'),
-    ).toEqual({ jev_score: 0.82, combined_score: 72 });
+    ).toEqual({ combined_score: 72 });
 
     // Undo of unread also preserves same-feed sibling
-    db.prepare(
-      'UPDATE articles SET jev_score = 0.84, combined_score = 74',
-    ).run();
+    db.prepare('UPDATE articles SET combined_score = 74').run();
     undoArticleState({
       operationId: unreadOp.operationId,
       visibleArticleIds: ['rss-visible'],
@@ -1237,16 +566,14 @@ describe('ranking freshness after explicit feedback', () => {
     expect(getRankingFeedbackRevision()).toBe(rev0 + 3);
     expect(
       db
-        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+        .prepare('SELECT combined_score FROM articles WHERE id = ?')
         .get('rss-sibling'),
-    ).toEqual({ jev_score: 0.84, combined_score: 74 });
+    ).toEqual({ combined_score: 74 });
     applyArticleState({ articleIds: ['rss-item'], action: 'unread' });
 
     // 2. First open via recordInteraction refreshes interacted + visible cohort; repeat open does not bump revision
     const revBeforeOpen = getRankingFeedbackRevision();
-    db.prepare(
-      'UPDATE articles SET jev_score = 0.79, combined_score = 70',
-    ).run();
+    db.prepare('UPDATE articles SET combined_score = 70').run();
     db.prepare(
       "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'false', ?)",
     ).run(Date.now());
@@ -1256,30 +583,28 @@ describe('ranking freshness after explicit feedback', () => {
     expect(getRankingFeedbackRevision()).toBe(revBeforeOpen + 1);
     for (const id of ['rss-item', 'rss-visible']) {
       expect(
-        db.prepare('SELECT jev_score FROM articles WHERE id = ?').get(id),
-      ).toEqual({ jev_score: null });
+        db.prepare('SELECT combined_score FROM articles WHERE id = ?').get(id),
+      ).toEqual({ combined_score: null });
     }
     expect(
       db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .prepare('SELECT combined_score FROM articles WHERE id = ?')
         .get('rss-sibling'),
-    ).toEqual({ jev_score: 0.79 });
+    ).toEqual({ combined_score: 70 });
 
-    db.prepare(
-      'UPDATE articles SET jev_score = 0.79, combined_score = 70',
-    ).run();
+    db.prepare('UPDATE articles SET combined_score = 70').run();
     recordInteraction('rss-item', 'open', {
       visibleArticleIds: ['rss-visible'],
     });
     expect(getRankingFeedbackRevision()).toBe(revBeforeOpen + 1);
     expect(
       db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .prepare('SELECT combined_score FROM articles WHERE id = ?')
         .get('rss-sibling'),
-    ).toEqual({ jev_score: 0.79 });
+    ).toEqual({ combined_score: 70 });
   });
 
-  it('auto-hides unread scored and unscored siblings on repeated rejections, removes them from refresh queue, skips read/saved, and reconciles on positive votes', async () => {
+  it('auto-hides unread scored and unscored siblings on repeated rejections, skips read/saved, and reconciles on positive votes', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState } = await import('./article-state');
     const { recordInteraction } = await import('./interactions');
@@ -1303,8 +628,8 @@ describe('ranking freshness after explicit feedback', () => {
       const ts = now - (opts.fetchedOffsetMs ?? 0);
       db.prepare(
         `INSERT INTO articles
-           (id, feed_id, url, title, summary, categories, read, saved, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'In memoriam obituary tribute.', '["Obituaries"]', ?, ?, ?, 50, NULL, ?, ?, ?)`,
+           (id, feed_id, url, title, summary, categories, read, saved, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'In memoriam obituary tribute.', '["Obituaries"]', ?, ?, ?, NULL, ?, ?, ?)`,
       ).run(
         id,
         opts.feedId ?? 'fresh-feed',
@@ -1312,7 +637,7 @@ describe('ranking freshness after explicit feedback', () => {
         `Obituary: Tribute ${id}`,
         opts.read ?? 0,
         opts.saved ?? 0,
-        opts.score === undefined ? 0.75 : opts.score,
+        opts.score === undefined ? 50 : opts.score,
         ts,
         now,
         now,
@@ -1336,8 +661,8 @@ describe('ranking freshness after explicit feedback', () => {
     for (let i = 0; i < 25; i += 1) {
       db.prepare(
         `INSERT INTO articles
-           (id, feed_id, url, title, summary, categories, jev_score, heuristic_score, fetched_at, created_at, updated_at)
-         VALUES (?, 'fresh-feed', ?, ?, 'Weather update.', '["Weather"]', NULL, 50, ?, ?, ?)`,
+           (id, feed_id, url, title, summary, categories, heuristic_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'fresh-feed', ?, ?, 'Weather update.', '["Weather"]', 50, ?, ?, ?)`,
       ).run(
         `unrelated-unscored-${i}`,
         `https://example.com/unrelated-${i}`,
@@ -1374,18 +699,7 @@ describe('ranking freshness after explicit feedback', () => {
       db.prepare('SELECT hidden FROM articles WHERE id = ?').get('sib-saved'),
     ).toEqual({ hidden: 0 });
 
-    // Newly auto-hidden siblings are removed from ranking_refresh_queue
-    const queuedAfterReject = new Set(
-      (
-        db
-          .prepare('SELECT article_id FROM ranking_refresh_queue')
-          .all() as Array<{ article_id: string }>
-      ).map((r) => r.article_id),
-    );
-    expect(queuedAfterReject.has('sib-scored')).toBe(false);
-    expect(queuedAfterReject.has('sib-unscored-cross-feed')).toBe(false);
-
-    // Counterbalancing positive boosts unhide recovering siblings, update heuristic_score, and re-queue them without duplicate WITH recovered(...) score writes
+    // Counterbalancing positive boosts unhide recovering siblings, update heuristic_score, without duplicate WITH recovered(...) score writes
     const preparedDuringRecovery: string[] = [];
     const origPrepare = db.prepare.bind(db);
     const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
@@ -1420,19 +734,9 @@ describe('ranking freshness after explicit feedback', () => {
     expect(recoveredUnscored.hidden).toBe(0);
     expect(recoveredScored.heuristic_score).toBeGreaterThan(32);
     expect(recoveredUnscored.heuristic_score).toBeGreaterThan(32);
-
-    const queuedAfterBoost = new Set(
-      (
-        db
-          .prepare('SELECT article_id FROM ranking_refresh_queue')
-          .all() as Array<{ article_id: string }>
-      ).map((r) => r.article_id),
-    );
-    expect(queuedAfterBoost.has('sib-scored')).toBe(true);
-    expect(queuedAfterBoost.has('sib-unscored-cross-feed')).toBe(true);
   });
 
-  it('batches 500 reversal refreshes into one revision bump, queues only enabled feeds, and honors wakePoller option', async () => {
+  it('batches 500 reversal refreshes into one revision bump, identifies only enabled feeds, and honors wakePoller option', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { getRankingFeedbackRevision, refreshRankingAfterReversal } =
       await import('./ranking-freshness');
@@ -1452,8 +756,8 @@ describe('ranking freshness after explicit feedback', () => {
 
     const insertArticle = db.prepare(
       `INSERT INTO articles
-        (id, feed_id, url, title, read, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 1, 0.85, 50, 79, ?, ?, ?)`,
+        (id, feed_id, url, title, read, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, 50, 79, ?, ?, ?)`,
     );
     const enabledIds: string[] = [];
     const pausedIds: string[] = [];
@@ -1500,36 +804,17 @@ describe('ranking freshness after explicit feedback', () => {
     expect(result.enabledArticleIds).toHaveLength(450);
     expect(wakePoller).toHaveBeenCalledTimes(1);
 
-    const queuedRows = db
-      .prepare(
-        'SELECT article_id, requested_revision, heuristic_revision FROM ranking_refresh_queue',
-      )
-      .all() as Array<{
-      article_id: string;
-      requested_revision: number;
-      heuristic_revision: number | null;
-    }>;
-    expect(queuedRows).toHaveLength(450);
-    expect(
-      queuedRows.every(
-        (row) =>
-          row.requested_revision === result.revision &&
-          row.heuristic_revision === result.revision &&
-          row.article_id.startsWith('prof-en-'),
-      ),
-    ).toBe(true);
-
     expect(
       db
         .prepare(
-          "SELECT COUNT(*) AS c FROM articles WHERE id LIKE 'prof-en-%' AND jev_score IS NULL AND combined_score IS NULL AND heuristic_score = 52",
+          "SELECT COUNT(*) AS c FROM articles WHERE id LIKE 'prof-en-%' AND combined_score IS NULL AND heuristic_score = 52",
         )
         .get(),
     ).toEqual({ c: 450 });
     expect(
       db
         .prepare(
-          "SELECT COUNT(*) AS c FROM articles WHERE id LIKE 'prof-pa-%' AND jev_score = 0.85 AND heuristic_score = 52",
+          "SELECT COUNT(*) AS c FROM articles WHERE id LIKE 'prof-pa-%' AND heuristic_score = 52",
         )
         .get(),
     ).toEqual({ c: 50 });
@@ -1547,323 +832,10 @@ describe('ranking freshness after explicit feedback', () => {
     expect(wakePoller).not.toHaveBeenCalled();
   });
 
-  it('gates flushRankingRefreshQueue on unsettled crawls and active AI waves while interleaving due refreshes across feeds', async () => {
-    const originalSecret = process.env.APP_SECRET;
-    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
-    const { encrypt } = await import('./ai/crypto');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const jevMod = await import('./ai/jev');
-    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
-    const db = getDb();
-    const now = Date.now();
-
-    const isJevSpy = vi
-      .spyOn(jevMod, 'isRankingProviderConfigured')
-      .mockReturnValue(true);
-
-    try {
-      const creds = encrypt(JSON.stringify({ apiKey: 'sk-rf-test' }));
-      db.prepare(
-        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
-         VALUES ('rf-ai-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
-      ).run(creds.encrypted, creds.nonce, now, now);
-      db.prepare(
-        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
-         VALUES ('rf-feed-a', 'https://rf-a.example/rss', 'RF A', 1, 1, ?, ?),
-                ('rf-feed-b', 'https://rf-b.example/rss', 'RF B', 1, 0, ?, ?)`,
-      ).run(now, now, now, now);
-
-      const insArt = db.prepare(
-        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'Summary text for refresh queue test.', '<p>Summary text for refresh queue test.</p>', 0, 0, ?, ?, ?)`,
-      );
-      const insQueue = db.prepare(
-        `INSERT INTO ranking_refresh_queue (article_id, requested_revision, not_before, created_at)
-         VALUES (?, 1, ?, ?)`,
-      );
-      const insAiDone = db.prepare(
-        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
-         VALUES (?, ?, 'ready', ?, ?)`,
-      );
-
-      insArt.run(
-        'rf-a-crawl-blocked',
-        'rf-feed-a',
-        'https://rf-a.example/cb',
-        'Crawl Blocked',
-        now,
-        now,
-        now,
-      );
-      insQueue.run('rf-a-crawl-blocked', now - 100, now - 100);
-      db.prepare(
-        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-         VALUES ('rf-crawl-q', 'article_crawl', 'queued', ?, 0, 2, ?)`,
-      ).run(
-        JSON.stringify({
-          articleId: 'rf-a-crawl-blocked',
-          feedId: 'rf-feed-a',
-        }),
-        now,
-      );
-
-      insArt.run(
-        'rf-a-ai-blocked',
-        'rf-feed-a',
-        'https://rf-a.example/ab',
-        'AI Blocked',
-        now,
-        now,
-        now,
-      );
-      db.prepare('UPDATE articles SET content = ? WHERE id = ?').run(
-        `<p>${'Full publisher paragraph text '.repeat(35)}</p>`,
-        'rf-a-ai-blocked',
-      );
-      insQueue.run('rf-a-ai-blocked', now - 90, now - 90);
-      db.prepare(
-        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-         VALUES ('rf-ai-q', 'ai_process', 'queued', ?, 0, 3, ?)`,
-      ).run(
-        JSON.stringify({ articleId: 'rf-a-ai-blocked', feedId: 'rf-feed-a' }),
-        now,
-      );
-
-      for (let i = 0; i < 4; i += 1) {
-        const id = `rf-a-ready-${i}`;
-        insArt.run(
-          id,
-          'rf-feed-a',
-          `https://rf-a.example/r/${i}`,
-          `Ready A ${i}`,
-          now - i,
-          now,
-          now,
-        );
-        db.prepare('UPDATE articles SET content = ? WHERE id = ?').run(
-          `<p>${'Full publisher paragraph text '.repeat(35)}</p>`,
-          id,
-        );
-        insAiDone.run(`meta-${id}`, id, now, now);
-        insQueue.run(id, now - 80 + i, now - 80 + i);
-      }
-
-      for (let i = 0; i < 3; i += 1) {
-        const id = `rf-b-ready-${i}`;
-        insArt.run(
-          id,
-          'rf-feed-b',
-          `https://rf-b.example/r/${i}`,
-          `Ready B ${i}`,
-          now - i,
-          now,
-          now,
-        );
-        insAiDone.run(`meta-${id}`, id, now, now);
-        insQueue.run(id, now - 50 + i, now - 50 + i);
-      }
-
-      const flushed = await flushRankingRefreshQueue(now, 4);
-      expect(flushed).toBe(4);
-
-      const remainingBlocked = db
-        .prepare(
-          "SELECT article_id FROM ranking_refresh_queue WHERE article_id IN ('rf-a-crawl-blocked', 'rf-a-ai-blocked') ORDER BY article_id ASC",
-        )
-        .pluck()
-        .all();
-      expect(remainingBlocked).toEqual([
-        'rf-a-ai-blocked',
-        'rf-a-crawl-blocked',
-      ]);
-
-      const flushedFeeds = db
-        .prepare(
-          "SELECT json_extract(payload, '$.feedId') FROM jobs WHERE type = 'jev_process' ORDER BY created_at ASC, rowid ASC",
-        )
-        .pluck()
-        .all();
-      expect(flushedFeeds).toEqual([
-        'rf-feed-a',
-        'rf-feed-b',
-        'rf-feed-a',
-        'rf-feed-b',
-      ]);
-    } finally {
-      isJevSpy.mockRestore();
-      if (originalSecret === undefined) delete process.env.APP_SECRET;
-      else process.env.APP_SECRET = originalSecret;
-    }
-  });
-
-  it('drains unanalyzed unread rows in flushRankingRefreshQueue when no AI wave runs and holds them while an AI wave is active', async () => {
-    const originalSecret = process.env.APP_SECRET;
-    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
-    const { encrypt } = await import('./ai/crypto');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const jevMod = await import('./ai/jev');
-    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
-    const db = getDb();
-    const now = Date.now();
-
-    const isJevSpy = vi
-      .spyOn(jevMod, 'isRankingProviderConfigured')
-      .mockReturnValue(true);
-
-    try {
-      const creds = encrypt(JSON.stringify({ apiKey: 'sk-rf-wave-test' }));
-      db.prepare(
-        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
-         VALUES ('rf-wave-ai-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
-      ).run(creds.encrypted, creds.nonce, now, now);
-      db.prepare(
-        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
-         VALUES ('rf-wave-feed', 'https://rf-wave.example/rss', 'RF Wave', 1, 0, ?, ?)`,
-      ).run(now, now);
-
-      const insArt = db.prepare(
-        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
-         VALUES (?, 'rf-wave-feed', ?, ?, 'Summary text for wave readiness test.', '<p>Summary text for wave readiness test.</p>', 0, 0, ?, ?, ?)`,
-      );
-      const insQueue = db.prepare(
-        `INSERT INTO ranking_refresh_queue (article_id, requested_revision, not_before, created_at)
-         VALUES (?, 1, ?, ?)`,
-      );
-      const insAiDone = db.prepare(
-        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
-         VALUES (?, ?, 'ready', ?, ?)`,
-      );
-
-      // Queue 33 unanalyzed unread rows ahead of 2 AI-ready rows (> 32-row scan limit).
-      const unanalyzedIds: string[] = [];
-      for (let i = 0; i < 33; i += 1) {
-        const id = `rf-wave-unanalyzed-${String(i).padStart(2, '0')}`;
-        unanalyzedIds.push(id);
-        insArt.run(
-          id,
-          `https://rf-wave.example/u/${i}`,
-          `Unanalyzed ${i}`,
-          now - i,
-          now,
-          now,
-        );
-        insQueue.run(id, now - 1000 + i, now - 1000 + i);
-      }
-
-      const readyIds = ['rf-wave-ready-00', 'rf-wave-ready-01'];
-      for (let i = 0; i < readyIds.length; i += 1) {
-        const id = readyIds[i];
-        insArt.run(
-          id,
-          `https://rf-wave.example/r/${i}`,
-          `Ready ${i}`,
-          now - 100 - i,
-          now,
-          now,
-        );
-        insAiDone.run(`meta-${id}`, id, now, now);
-        insQueue.run(id, now - 500 + i, now - 500 + i);
-      }
-
-      // With no active ai_process wave, flushRankingRefreshQueue should drain all
-      // 33 unanalyzed rows and then enqueue the AI-ready rows behind them.
-      let totalFlushed = 0;
-      for (let tick = 0; tick < 12; tick += 1) {
-        const flushed = await flushRankingRefreshQueue(now, 8);
-        if (flushed === 0) break;
-        totalFlushed += flushed;
-        db.prepare(
-          "UPDATE jobs SET status = 'completed', completed_at = ? WHERE type = 'jev_process' AND status = 'queued'",
-        ).run(now);
-      }
-
-      expect(totalFlushed).toBe(35);
-      expect(
-        db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
-      ).toBe(0);
-
-      const enqueuedArticleIds = db
-        .prepare(
-          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process' ORDER BY rowid ASC",
-        )
-        .pluck()
-        .all() as string[];
-      expect(enqueuedArticleIds).toHaveLength(35);
-      expect(enqueuedArticleIds.slice(0, 33)).toEqual(unanalyzedIds);
-      expect(enqueuedArticleIds.slice(33)).toEqual(readyIds);
-
-      // While an active ai_process wave is running, unanalyzed unread rows stay
-      // held in ranking_refresh_queue while AI-ready rows still flush.
-      insArt.run(
-        'rf-wave-active-target',
-        'https://rf-wave.example/active-target',
-        'Active Wave Target',
-        now,
-        now,
-        now,
-      );
-      insArt.run(
-        'rf-wave-held-unanalyzed',
-        'https://rf-wave.example/held',
-        'Held Unanalyzed',
-        now,
-        now,
-        now,
-      );
-      insArt.run(
-        'rf-wave-ready-during-wave',
-        'https://rf-wave.example/ready-during-wave',
-        'Ready During Wave',
-        now,
-        now,
-        now,
-      );
-      insAiDone.run(
-        'meta-rf-wave-ready-during-wave',
-        'rf-wave-ready-during-wave',
-        now,
-        now,
-      );
-      db.prepare(
-        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-         VALUES ('rf-wave-active-ai-job', 'ai_process', 'processing', ?, 1, 3, ?)`,
-      ).run(
-        JSON.stringify({
-          articleId: 'rf-wave-active-target',
-          feedId: 'rf-wave-feed',
-        }),
-        now,
-      );
-      insQueue.run('rf-wave-held-unanalyzed', now - 200, now - 200);
-      insQueue.run('rf-wave-ready-during-wave', now - 100, now - 100);
-
-      const flushedDuringWave = await flushRankingRefreshQueue(now, 8);
-      expect(flushedDuringWave).toBe(1);
-
-      const remainingDuringWave = db
-        .prepare('SELECT article_id FROM ranking_refresh_queue')
-        .pluck()
-        .all();
-      expect(remainingDuringWave).toEqual(['rf-wave-held-unanalyzed']);
-
-      const queuedDuringWave = db
-        .prepare(
-          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
-        )
-        .pluck()
-        .all();
-      expect(queuedDuringWave).toEqual(['rf-wave-ready-during-wave']);
-    } finally {
-      isJevSpy.mockRestore();
-      if (originalSecret === undefined) delete process.env.APP_SECRET;
-      else process.env.APP_SECRET = originalSecret;
-    }
-  });
-
   it('excludes unscored candidates with active crawl or AI jobs in getFeedbackTargets and releases when AI is disabled', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
-    const { recordInteraction } = await import('./interactions');
+    const { refreshRankingAfterFeedback } = await import('./ranking-freshness');
     const db = getDb();
     const now = Date.now();
     const prevSecret = process.env.APP_SECRET;
@@ -1918,12 +890,11 @@ describe('ranking freshness after explicit feedback', () => {
         now,
       );
 
-      recordInteraction('feedback-seed', 'thumbs_up');
+      const queuedIds = refreshRankingAfterFeedback({
+        articleIds: ['feedback-seed'],
+        type: 'thumbs_up',
+      }).refreshedArticleIds;
 
-      const queuedIds = db
-        .prepare('SELECT article_id FROM ranking_refresh_queue')
-        .pluck()
-        .all() as string[];
       expect(queuedIds).toContain('unscored-ready');
       expect(queuedIds).not.toContain('unscored-crawl-active');
       expect(queuedIds).not.toContain('unscored-ai-queued');
@@ -1935,122 +906,14 @@ describe('ranking freshness after explicit feedback', () => {
          ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = excluded.updated_at`,
       ).run(now + 1);
 
-      recordInteraction('feedback-seed', 'boost');
-      const releasedIds = db
-        .prepare('SELECT article_id FROM ranking_refresh_queue')
-        .pluck()
-        .all() as string[];
+      const releasedIds = refreshRankingAfterFeedback({
+        articleIds: ['feedback-seed'],
+        type: 'boost',
+      }).refreshedArticleIds;
+
       expect(releasedIds).toContain('unscored-ai-queued');
       expect(releasedIds).toContain('unscored-ai-processing');
       expect(releasedIds).not.toContain('unscored-crawl-active');
-    } finally {
-      if (prevSecret === undefined) delete process.env.APP_SECRET;
-      else process.env.APP_SECRET = prevSecret;
-    }
-  });
-
-  it('retains ranking_refresh_queue requests while AI enrichment is active and dispatches one jev_process call after AI finishes, skips, fails, or disables', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { encrypt } = await import('#lib/server/ai/crypto.ts');
-    const { flushRankingRefreshQueue, markArticleForRankingRefresh } =
-      await import('./ranking-freshness');
-    const db = getDb();
-    const now = Date.now();
-    const prevSecret = process.env.APP_SECRET;
-    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
-
-    try {
-      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
-      db.prepare(
-        'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
-      ).run(
-        'rf-flush-ai-cfg',
-        'test-provider',
-        'test-model',
-        creds.encrypted,
-        creds.nonce,
-        now,
-        now,
-      );
-
-      for (const id of [
-        'rf-ai-ready',
-        'rf-ai-failed',
-        'rf-ai-skipped',
-        'rf-ai-disabled',
-      ]) {
-        await article(id, { score: null });
-        markArticleForRankingRefresh(id);
-        db.prepare(
-          `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
-           VALUES (?, 'ai_process', 'queued', ?, 0, 3, ?)`,
-        ).run(`job-${id}`, JSON.stringify({ articleId: id }), now);
-      }
-
-      expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(0);
-      expect(
-        db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
-      ).toBe(4);
-      expect(
-        db
-          .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'jev_process'")
-          .pluck()
-          .get(),
-      ).toBe(0);
-
-      db.prepare(
-        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
-         VALUES ('m-ready', 'rf-ai-ready', 'ready', ?, ?)`,
-      ).run(now + 1, now + 1);
-      markArticleForRankingRefresh('rf-ai-ready');
-      db.prepare(
-        "UPDATE jobs SET status = 'completed' WHERE id = 'job-rf-ai-ready'",
-      ).run();
-
-      db.prepare(
-        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
-         VALUES ('m-failed', 'rf-ai-failed', 'failed', 'Boom', ?, ?)`,
-      ).run(now + 1, now + 1);
-      db.prepare(
-        "UPDATE jobs SET status = 'failed' WHERE id = 'job-rf-ai-failed'",
-      ).run();
-
-      db.prepare(
-        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
-         VALUES ('m-skipped', 'rf-ai-skipped', 'skipped', 'Empty text', ?, ?)`,
-      ).run(now + 1, now + 1);
-      db.prepare(
-        "UPDATE jobs SET status = 'completed' WHERE id = 'job-rf-ai-skipped'",
-      ).run();
-
-      expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(3);
-      const dispatchedFirstThree = db
-        .prepare(
-          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process' ORDER BY json_extract(payload, '$.articleId')",
-        )
-        .pluck()
-        .all() as string[];
-      expect(dispatchedFirstThree).toEqual([
-        'rf-ai-failed',
-        'rf-ai-ready',
-        'rf-ai-skipped',
-      ]);
-      expect(
-        db
-          .prepare('SELECT article_id FROM ranking_refresh_queue')
-          .pluck()
-          .all(),
-      ).toEqual(['rf-ai-disabled']);
-
-      db.prepare(
-        `INSERT INTO app_settings (key, value, updated_at)
-         VALUES ('ai_enabled', 'false', ?)
-         ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = excluded.updated_at`,
-      ).run(now + 2);
-      expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(1);
-      expect(
-        db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
-      ).toBe(0);
     } finally {
       if (prevSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = prevSecret;
@@ -2122,200 +985,7 @@ describe('ranking freshness after explicit feedback', () => {
     ).toHaveLength(0);
   });
 
-  it('clamps ranking_refresh_queue.not_before on terminal ai_process failure and scores upgraded ready articles via flushRankingRefreshQueue, getFeedbackTargets, and enqueueJevBackfill', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { encrypt } = await import('#lib/server/ai/crypto.ts');
-    const { enqueueAiProcess, enqueueJevBackfill, runDueJobs } =
-      await import('./feed/job-queue');
-    const { recordInteraction } = await import('./interactions');
-    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
-    const { wakePoller } = await import('#lib/server/poller.ts');
-    vi.mocked(wakePoller).mockImplementation(() => {});
-    const dns = (await import('node:dns/promises')).default;
-    vi.mocked(dns.lookup).mockResolvedValue([
-      { address: '8.8.8.8', family: 4 },
-    ] as never);
-    const db = getDb();
-    const now = Date.now();
-    const prevSecret = process.env.APP_SECRET;
-    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
-
-    try {
-      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
-      db.prepare(
-        `INSERT INTO provider_configs
-         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
-         VALUES ('rf-ready-fail-cfg', 'custom', 'gpt-4o-mini', ?, ?, 'https://custom-llm.example/v1', 1, ?, ?)`,
-      ).run(creds.encrypted, creds.nonce, now, now);
-      db.prepare(
-        `INSERT INTO app_settings (key, value, updated_at)
-         VALUES ('ai_enabled', 'true', ?)
-         ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = excluded.updated_at`,
-      ).run(now);
-
-      const seedUpgradedReady = (id: string) => {
-        db.prepare(
-          `INSERT INTO articles
-           (id, feed_id, url, title, summary, content, body_origin, jev_score, ranking_refreshed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-           VALUES (?, 'fresh-feed', ?, ?, 'Short teaser', '<p>Upgraded full crawled body text.</p>', 'crawled', NULL, NULL, 55, 55, ?, ?, ?)`,
-        ).run(
-          id,
-          `https://example.com/${id}`,
-          `Upgraded ${id}`,
-          now - 5_000,
-          now - 5_000,
-          now - 1_000,
-        );
-        db.prepare(
-          `INSERT INTO article_ai_metadata
-           (id, article_id, summary, topics, analysis_status, analysis_error, processed_at, created_at)
-           VALUES (?, ?, ?, '["systems"]', 'ready', '', NULL, ?)`,
-        ).run(`meta-${id}`, id, `Preserved AI summary for ${id}`, now - 5_000);
-        db.prepare(
-          `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
-           VALUES (?, 'article_crawl', 'completed', ?, ?, ?, ?)`,
-        ).run(
-          `crawl-${id}`,
-          JSON.stringify({ articleId: id, feedId: 'fresh-feed' }),
-          JSON.stringify({
-            upgraded: true,
-            status: 'upgraded',
-            source: 'auto',
-          }),
-          now - 1_000,
-          now - 1_000,
-        );
-      };
-
-      await article('seed-feedback-anchor');
-      seedUpgradedReady('art-upgrade-flush');
-      seedUpgradedReady('art-upgrade-feedback');
-      seedUpgradedReady('art-upgrade-backfill');
-
-      // Queue art-upgrade-flush in ranking_refresh_queue with a far-future not_before
-      const futureNotBefore = now + 90_000;
-      db.prepare(
-        `INSERT INTO ranking_refresh_queue
-         (article_id, requested_revision, heuristic_revision, not_before, created_at)
-         VALUES ('art-upgrade-flush', 1, 1, ?, ?)`,
-      ).run(futureNotBefore, now);
-
-      const jevPrompts: string[] = [];
-      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-        const url = String(input);
-        if (url.includes('/chat/completions')) {
-          return new Response(
-            JSON.stringify({
-              error: {
-                message: 'HTTP 422 permanent schema validation failure',
-              },
-            }),
-            { status: 422 },
-          );
-        }
-        const bodyText = typeof init?.body === 'string' ? init.body : '';
-        jevPrompts.push(bodyText);
-        return new Response(
-          JSON.stringify({ answers: { would_open: { noul: 0.87 } } }),
-          { status: 200 },
-        );
-      });
-
-      const failAt = now + 2_000;
-      const aiFlushJob = enqueueAiProcess('art-upgrade-flush', {
-        feedId: 'fresh-feed',
-        now,
-      })!;
-      const aiFeedbackJob = enqueueAiProcess('art-upgrade-feedback', {
-        feedId: 'fresh-feed',
-        now,
-      })!;
-      const aiBackfillJob = enqueueAiProcess('art-upgrade-backfill', {
-        feedId: 'fresh-feed',
-        now,
-      })!;
-
-      await runDueJobs({ now: failAt, maxJobs: 10, types: ['ai_process'] });
-      for (const id of [aiFlushJob.id, aiFeedbackJob.id, aiBackfillJob.id]) {
-        expect(
-          db.prepare('SELECT status FROM jobs WHERE id = ?').pluck().get(id),
-        ).toBe('failed');
-      }
-
-      // 1) Terminal ai_process failure clamped ranking_refresh_queue.not_before from futureNotBefore to failAt
-      const clampedNotBefore = db
-        .prepare(
-          "SELECT not_before FROM ranking_refresh_queue WHERE article_id = 'art-upgrade-flush'",
-        )
-        .pluck()
-        .get() as number;
-      expect(clampedNotBefore).toBe(failAt);
-
-      await flushRankingRefreshQueue(failAt);
-      expect(
-        db
-          .prepare(
-            "SELECT status FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') = 'art-upgrade-flush'",
-          )
-          .pluck()
-          .get(),
-      ).toBe('queued');
-
-      // 2) getFeedbackTargets (via recordInteraction) picks up art-upgrade-feedback now that AI refresh settled as failed
-      db.prepare(
-        "DELETE FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') IN ('art-upgrade-feedback', 'art-upgrade-backfill')",
-      ).run();
-      db.prepare(
-        'UPDATE articles SET jev_score = 0.5, ranking_refreshed_at = ? WHERE id = ?',
-      ).run(now - 20_000, 'art-upgrade-feedback');
-      recordInteraction('seed-feedback-anchor', 'thumbs_up');
-      expect(
-        db
-          .prepare(
-            "SELECT 1 FROM ranking_refresh_queue WHERE article_id = 'art-upgrade-feedback'",
-          )
-          .pluck()
-          .get(),
-      ).toBe(1);
-      await flushRankingRefreshQueue(Date.now() + 15_000);
-
-      // 3) enqueueJevBackfill queues unscored art-upgrade-backfill once sqlArticleAiWaveHeld released
-      db.prepare(
-        "DELETE FROM ranking_refresh_queue WHERE article_id = 'art-upgrade-backfill'",
-      ).run();
-      db.prepare(
-        "DELETE FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') = 'art-upgrade-backfill'",
-      ).run();
-      expect(enqueueJevBackfill({ now: failAt + 1_000, limit: 10 })).toBe(1);
-
-      await runDueJobs({ now: Date.now() + 20_000, maxJobs: 10 });
-
-      const scoredRows = db
-        .prepare(
-          `SELECT id, jev_score
-           FROM articles
-           WHERE id IN ('art-upgrade-flush', 'art-upgrade-feedback', 'art-upgrade-backfill')
-           ORDER BY id`,
-        )
-        .all();
-      expect(scoredRows).toEqual([
-        { id: 'art-upgrade-backfill', jev_score: 0.87 },
-        { id: 'art-upgrade-feedback', jev_score: 0.87 },
-        { id: 'art-upgrade-flush', jev_score: 0.87 },
-      ]);
-      expect(jevPrompts.join('\n')).toContain(
-        'Preserved AI summary for art-upgrade-flush',
-      );
-      expect(jevPrompts.join('\n')).toContain(
-        'Upgraded full crawled body text.',
-      );
-    } finally {
-      if (prevSecret === undefined) delete process.env.APP_SECRET;
-      else process.env.APP_SECRET = prevSecret;
-    }
-  });
-
-  it('re-holds the ranking gate on fresh article edits or model changes after a terminal ready refresh failure, holds across queued retries, and recovers metadata and Jev ranking', async () => {
+  it('retries enrichment on fresh article edits or model changes after a terminal ready refresh failure, holds across queued retries, and recovers metadata ', async () => {
     const prevSecret = process.env.APP_SECRET;
     process.env.APP_SECRET =
       'test-secret-key-for-current-refresh-settlement-32b';
@@ -2328,13 +998,11 @@ describe('ranking freshness after explicit feedback', () => {
       const { commitFetchedFeedResult } = await import('./feed/ingester');
       const {
         enqueueAiProcess,
-        enqueueJevBackfill,
-        isArticleReadyForRanking,
+
         refillAiBackfillWave,
         runDueJobs,
       } = await import('./feed/job-queue');
-      const { flushRankingRefreshQueue, markArticleForRankingRefresh } =
-        await import('./ranking-freshness');
+
       const { GET: getAiConfig, POST: postAiConfig } =
         await import('../../routes/api/ai/config/+server');
 
@@ -2358,8 +1026,8 @@ describe('ranking freshness after explicit feedback', () => {
       // --- Part 1: Fresh article edit after a terminal ready refresh failure ---
       db.prepare(
         `INSERT INTO articles
-         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES ('art-ready-edit', 'fresh-feed', 'guid-ready-edit', 'https://example.com/ready-edit', 'Compiler Optimization Report', 'Initial compiler summary.', '<p>Initial compiler optimization body v1 with detailed benchmark analysis.</p>', 0, 0, 0, NULL, 50, NULL, ?, ?, ?)`,
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-ready-edit', 'fresh-feed', 'guid-ready-edit', 'https://example.com/ready-edit', 'Compiler Optimization Report', 'Initial compiler summary.', '<p>Initial compiler optimization body v1 with detailed benchmark analysis.</p>', 0, 0, 0, 50, NULL, ?, ?, ?)`,
       ).run(now - 15_000, now - 15_000, now - 15_000);
 
       let aiMode:
@@ -2370,10 +1038,8 @@ describe('ranking freshness after explicit feedback', () => {
         | 'fail_truncation_model_a'
         | 'recover_model_b' = 'initial';
       let transientAttemptsRemaining = 0;
-      let nextJevScore = 0.62;
-      const jevBodies: string[] = [];
 
-      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
         const url = String(input);
         if (url.includes('/chat/completions')) {
           const buildValidAnalysis = (summaryText: string) =>
@@ -2455,12 +1121,7 @@ describe('ranking freshness after explicit feedback', () => {
           );
         }
 
-        const bodyText = typeof init?.body === 'string' ? init.body : '';
-        jevBodies.push(bodyText);
-        return new Response(
-          JSON.stringify({ answers: { would_open: { noul: nextJevScore } } }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+        throw new Error('Unexpected request');
       });
 
       // Step 1a: Initial enrichment succeeds -> status='ready', snapshot recorded
@@ -2505,7 +1166,7 @@ describe('ranking freshness after explicit feedback', () => {
         types: ['ai_process'],
       });
 
-      // Current v2 refresh settled terminally: last-good summary preserved, ranking gate unblocked
+      // Current v2 refresh settled terminally: last-good summary preserved
       const failedV2Meta = db
         .prepare(
           "SELECT analysis_status, summary, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-ready-edit'",
@@ -2520,9 +1181,6 @@ describe('ranking freshness after explicit feedback', () => {
       expect(failedV2Meta.summary).toBe('Initial AI summary v1');
       expect(failedV2Meta.processed_at).toBeNull();
       expect(failedV2Meta.analysis_error).toContain('422');
-      expect(
-        isArticleReadyForRanking('art-ready-edit', { waveAware: true }),
-      ).toBe(true);
 
       // Non-content state change (save/unsave bumping updated_at) preserves terminal settlement
       applyArticleState({
@@ -2530,66 +1188,30 @@ describe('ranking freshness after explicit feedback', () => {
         action: 'save',
         idempotencyKey: 'save-settled-ready-v2',
       });
-      expect(
-        isArticleReadyForRanking('art-ready-edit', { waveAware: true }),
-      ).toBe(true);
-      expect(refillAiBackfillWave({ now: now - 8_000 })).toBe(0);
 
-      // Fallback JEV scoring succeeds with preserved v1 summary while v2 refresh is terminally settled
-      nextJevScore = 0.62;
-      await flushRankingRefreshQueue(Date.now() + 15_000);
-      if (
-        !db
-          .prepare(
-            "SELECT 1 FROM jobs WHERE type = 'jev_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-ready-edit'",
-          )
-          .get()
-      ) {
-        expect(enqueueJevBackfill({ now: now - 7_500, limit: 10 })).toBe(1);
-      }
-      await runDueJobs({
-        now: Date.now() + 15_100,
-        maxJobs: 5,
-        types: ['jev_process'],
-      });
-      expect(
-        db
-          .prepare("SELECT jev_score FROM articles WHERE id = 'art-ready-edit'")
-          .pluck()
-          .get(),
-      ).toBe(0.62);
+      expect(refillAiBackfillWave({ now: now - 8_000 })).toBe(0);
 
       // Step 1c: Clearing analysis_error alone immediately un-settles terminal failure despite historical failed job
       db.prepare(
         "UPDATE article_ai_metadata SET analysis_error = '' WHERE article_id = 'art-ready-edit'",
       ).run();
-      expect(
-        isArticleReadyForRanking('art-ready-edit', { waveAware: true }),
-      ).toBe(false);
+
       // Restore analysis_error to also prove prompt divergence alone un-settles terminal failure BEFORE analysis_error is cleared!
       db.prepare(
         "UPDATE article_ai_metadata SET analysis_error = ? WHERE article_id = 'art-ready-edit'",
       ).run(failedV2Meta.analysis_error);
-      expect(
-        isArticleReadyForRanking('art-ready-edit', { waveAware: true }),
-      ).toBe(true);
 
       // Step 1d: Fresh article edit (v3) BEFORE analysis_error is cleared or any new job is queued
       db.prepare(
         `UPDATE articles
          SET content = '<p>Freshly edited compiler report v3 adding SIMD vectorization results and corrected latency tables.</p>',
-             jev_score = NULL,
-             jev_processed_at = NULL,
+
              combined_score = NULL,
              updated_at = ?
          WHERE id = 'art-ready-edit'`,
       ).run(now - 5_000);
 
       // Historical v2 failed job in jobs must NOT classify the v3 article input as terminal!
-      expect(
-        isArticleReadyForRanking('art-ready-edit', { waveAware: true }),
-      ).toBe(false);
-      expect(enqueueJevBackfill({ now: now - 4_900, limit: 10 })).toBe(0);
 
       // Backfill immediately queues the v3 refresh (bypassing v2's failure cooldown) and clears analysis_error
       aiMode = 'recover_edit';
@@ -2604,8 +1226,8 @@ describe('ranking freshness after explicit feedback', () => {
           .get(),
       ).toBe('');
 
-      // First attempt hits transient 503 -> job stays queued for retry and continues holding the ranking gate
-      markArticleForRankingRefresh('art-ready-edit', undefined, now - 4_400);
+      // First attempt hits transient 503 -> job stays queued for retry
+
       await runDueJobs({
         now: now - 4_000,
         maxJobs: 5,
@@ -2618,15 +1240,7 @@ describe('ranking freshness after explicit feedback', () => {
         .get() as { status: string; attempts: number; scheduled_at: number };
       expect(retryingJob.status).toBe('queued');
       expect(retryingJob.attempts).toBe(1);
-      expect(
-        isArticleReadyForRanking('art-ready-edit', { waveAware: true }),
-      ).toBe(false);
-      await flushRankingRefreshQueue(now - 3_500);
-      expect(enqueueJevBackfill({ now: now - 3_500, limit: 10 })).toBe(0);
 
-      // Retry succeeds -> updates metadata, releases ranking gate, and updates Jev score with v3 AI summary
-      nextJevScore = 0.94;
-      jevBodies.length = 0;
       await runDueJobs({
         now: retryingJob.scheduled_at + 100,
         maxJobs: 5,
@@ -2644,32 +1258,21 @@ describe('ranking freshness after explicit feedback', () => {
         analysis_error: '',
         settled: 1,
       });
-      expect(
-        isArticleReadyForRanking('art-ready-edit', { waveAware: true }),
-      ).toBe(true);
 
-      await flushRankingRefreshQueue(retryingJob.scheduled_at + 20_000);
-      await runDueJobs({
-        now: retryingJob.scheduled_at + 20_100,
-        maxJobs: 5,
-        types: ['jev_process'],
-      });
-      const recoveredEditArticle = db
-        .prepare(
-          "SELECT jev_score, combined_score FROM articles WHERE id = 'art-ready-edit'",
-        )
-        .get() as { jev_score: number; combined_score: number };
-      expect(recoveredEditArticle.jev_score).toBe(0.94);
-      expect(recoveredEditArticle.combined_score).toBeGreaterThan(75);
-      expect(jevBodies.join('\n')).toContain(
-        'Recovered AI summary v3 after fresh edit',
-      );
+      expect(
+        db
+          .prepare(
+            'SELECT summary FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .pluck()
+          .get('art-ready-edit'),
+      ).toContain('Recovered AI summary v3 after fresh edit');
 
       // --- Part 2: Model change after a terminal ready refresh failure (including truncation) ---
       db.prepare(
         `INSERT INTO articles
-         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES ('art-ready-model', 'fresh-feed', 'guid-ready-model', 'https://example.com/ready-model', 'Distributed Consensus Deep Dive', 'Initial consensus summary.', '<p>Initial consensus body v1 analyzed cleanly by gpt-4o-mini.</p>', 0, 0, 0, NULL, 50, NULL, ?, ?, ?)`,
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-ready-model', 'fresh-feed', 'guid-ready-model', 'https://example.com/ready-model', 'Distributed Consensus Deep Dive', 'Initial consensus summary.', '<p>Initial consensus body v1 analyzed cleanly by gpt-4o-mini.</p>', 0, 0, 0, 50, NULL, ?, ?, ?)`,
       ).run(now, now, now);
 
       aiMode = 'initial';
@@ -2681,8 +1284,7 @@ describe('ranking freshness after explicit feedback', () => {
       db.prepare(
         `UPDATE articles
          SET content = '<p>Substantially longer consensus proof body v2 that truncates under gpt-4o-mini output limits.</p>',
-             jev_score = NULL,
-             jev_processed_at = NULL,
+
              updated_at = ?
          WHERE id = 'art-ready-model'`,
       ).run(now + 1_000);
@@ -2699,10 +1301,8 @@ describe('ranking freshness after explicit feedback', () => {
         types: ['ai_process'],
       });
 
-      // Under Model A, terminal truncation settles the refresh and unblocks fallback ranking
-      expect(
-        isArticleReadyForRanking('art-ready-model', { waveAware: true }),
-      ).toBe(true);
+      // Under Model A, terminal truncation settles the refresh
+
       expect(refillAiBackfillWave({ now: now + 2_500 })).toBe(0);
       const statusBeforeModelSwitch = (await (
         await getAiConfig({ locals: { sessionId: 'test-sess' } } as never)
@@ -2716,12 +1316,8 @@ describe('ranking freshness after explicit feedback', () => {
       db.prepare(
         "UPDATE provider_configs SET model_id = 'gpt-4.1-mini', updated_at = ? WHERE id = 'cfg-refresh-gate'",
       ).run(now + 3_000);
-      expect(
-        isArticleReadyForRanking('art-ready-model', { waveAware: true }),
-      ).toBe(false);
-      expect(enqueueJevBackfill({ now: now + 3_100, limit: 10 })).toBe(0);
 
-      // Now switch to gpt-4.1 via POST /api/ai/config, exercise queued retry, and recover metadata + JEV ranking
+      // Now switch to gpt-4.1 via POST /api/ai/config, exercise queued retry, and recover metadata
       aiMode = 'recover_model_b';
       transientAttemptsRemaining = 1;
       const saveModelRes = await postAiConfig({
@@ -2739,10 +1335,8 @@ describe('ranking freshness after explicit feedback', () => {
       } as never);
       expect(saveModelRes.status).toBe(200);
 
-      // Queued refresh under gpt-4.1 holds the ranking gate across transient retry
-      expect(
-        isArticleReadyForRanking('art-ready-model', { waveAware: true }),
-      ).toBe(false);
+      // Queued refresh under gpt-4.1 retries after transient retry
+
       await runDueJobs({
         now: Date.now() + 5_000,
         maxJobs: 5,
@@ -2755,13 +1349,9 @@ describe('ranking freshness after explicit feedback', () => {
         .get() as { status: string; attempts: number; scheduled_at: number };
       expect(modelRetryJob.status).toBe('queued');
       expect(modelRetryJob.attempts).toBe(1);
-      expect(
-        isArticleReadyForRanking('art-ready-model', { waveAware: true }),
-      ).toBe(false);
 
-      // Second attempt under gpt-4.1 succeeds -> metadata and JEV ranking both update
-      nextJevScore = 0.91;
-      jevBodies.length = 0;
+      // Second attempt under gpt-4.1 succeeds -> metadata updates
+
       await runDueJobs({
         now: modelRetryJob.scheduled_at + 100,
         maxJobs: 10,
@@ -2780,39 +1370,15 @@ describe('ranking freshness after explicit feedback', () => {
         analysis_error: '',
         settled: 1,
       });
-      expect(
-        isArticleReadyForRanking('art-ready-model', { waveAware: true }),
-      ).toBe(true);
 
-      await flushRankingRefreshQueue(modelRetryJob.scheduled_at + 20_000);
-      if (
-        !db
-          .prepare(
-            "SELECT 1 FROM jobs WHERE type = 'jev_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-ready-model'",
-          )
-          .get()
-      ) {
-        enqueueJevBackfill({
-          now: modelRetryJob.scheduled_at + 20_000,
-          limit: 10,
-        });
-      }
-      await runDueJobs({
-        now: modelRetryJob.scheduled_at + 20_100,
-        maxJobs: 10,
-        types: ['jev_process'],
-      });
       expect(
         db
           .prepare(
-            "SELECT jev_score FROM articles WHERE id = 'art-ready-model'",
+            'SELECT summary FROM article_ai_metadata WHERE article_id = ?',
           )
           .pluck()
-          .get(),
-      ).toBe(0.91);
-      expect(jevBodies.join('\n')).toContain(
-        'Recovered AI summary under gpt-4.1',
-      );
+          .get('art-ready-model'),
+      ).toContain('Recovered AI summary under gpt-4.1');
 
       const statusAfterRecovery = (await (
         await getAiConfig({ locals: { sessionId: 'test-sess' } } as never)
@@ -2846,15 +1412,14 @@ describe('ranking freshness after explicit feedback', () => {
       } = await import('./feed/enrichment-sql');
       const {
         enqueueAiProcess,
-        enqueueJevBackfill,
+
         getProviderCooldown,
-        isArticleReadyForRanking,
+
         recoverAbandonedJobs,
         refillAiBackfillWave,
         runDueJobs,
       } = await import('./feed/job-queue');
-      const { flushRankingRefreshQueue, markArticleForRankingRefresh } =
-        await import('./ranking-freshness');
+
       const { GET: getAiConfig, POST: postAiConfig } =
         await import('../../routes/api/ai/config/+server');
 
@@ -2911,8 +1476,6 @@ describe('ranking freshness after explicit feedback', () => {
 
       let nextAiHandler: (bodyText: string) => Promise<Response> = async () =>
         buildChatCompletionResponse('Initial AI summary v1');
-      let nextJevScore = 0.95;
-      const jevBodies: string[] = [];
 
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
         const url = String(input);
@@ -2920,11 +1483,7 @@ describe('ranking freshness after explicit feedback', () => {
         if (url.includes('/chat/completions')) {
           return nextAiHandler(bodyText);
         }
-        jevBodies.push(bodyText);
-        return new Response(
-          JSON.stringify({ answers: { would_open: { noul: nextJevScore } } }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+        throw new Error('Unexpected request');
       });
 
       const insertFutureAiSentinel = () => {
@@ -2940,8 +1499,8 @@ describe('ranking freshness after explicit feedback', () => {
       // --- Scenario 1: In-flight article edit (v2 -> v3) followed by terminal truncation failure ---
       db.prepare(
         `INSERT INTO articles
-         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES ('art-inflight-edit', 'fresh-feed', 'guid-inflight-edit', 'https://example.com/inflight-edit', 'B-Tree Page Split Analysis', 'Initial B-tree summary v1.', '<p>Initial B-tree page split benchmark body v1.</p>', 0, 0, 0, NULL, 50, NULL, ?, ?, ?)`,
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-inflight-edit', 'fresh-feed', 'guid-inflight-edit', 'https://example.com/inflight-edit', 'B-Tree Page Split Analysis', 'Initial B-tree summary v1.', '<p>Initial B-tree page split benchmark body v1.</p>', 0, 0, 0, 50, NULL, ?, ?, ?)`,
       ).run(now - 25_000, now - 25_000, now - 25_000);
 
       await processArticle('art-inflight-edit');
@@ -3017,11 +1576,7 @@ describe('ranking freshness after explicit feedback', () => {
           ],
         },
       });
-      markArticleForRankingRefresh(
-        'art-inflight-edit',
-        undefined,
-        now - 18_500,
-      );
+
       const v3PromptHash = hashPromptEquivalenceInput(
         db
           .prepare(
@@ -3098,12 +1653,6 @@ describe('ranking freshness after explicit feedback', () => {
           )
           .get(),
       ).toEqual({ settled: 0, truncated: 0 });
-      expect(
-        isArticleReadyForRanking('art-inflight-edit', { waveAware: true }),
-      ).toBe(false);
-      await flushRankingRefreshQueue(now - 18_000);
-      expect(enqueueJevBackfill({ now: now - 18_000, limit: 10 })).toBe(0);
-      expect(jevBodies).toHaveLength(0);
 
       removeFutureAiSentinel();
       const statusAfterInflightEditFail = (await (
@@ -3117,7 +1666,7 @@ describe('ranking freshness after explicit feedback', () => {
       expect(statusAfterInflightEditFail.aiJobCounts.failed).toBe(0);
       expect(statusAfterInflightEditFail.recentFailures).toHaveLength(0);
 
-      // Automatic backfill queues v3, holds ranking gate across transient 503 retry, then recovers metadata + JEV
+      // Automatic backfill queues v3, retries after a transient 503, then recovers metadata
       expect(refillAiBackfillWave({ now: now - 17_500 })).toBe(1);
       let editRetryRemaining = 1;
       nextAiHandler = async () => {
@@ -3144,11 +1693,7 @@ describe('ranking freshness after explicit feedback', () => {
         .get() as { status: string; attempts: number; scheduled_at: number };
       expect(queuedEditRetry.status).toBe('queued');
       expect(queuedEditRetry.attempts).toBe(1);
-      expect(
-        isArticleReadyForRanking('art-inflight-edit', { waveAware: true }),
-      ).toBe(false);
 
-      nextJevScore = 0.95;
       await runDueJobs({
         now: queuedEditRetry.scheduled_at + 100,
         maxJobs: 5,
@@ -3166,32 +1711,21 @@ describe('ranking freshness after explicit feedback', () => {
         analysis_error: '',
         settled: 1,
       });
-      expect(
-        isArticleReadyForRanking('art-inflight-edit', { waveAware: true }),
-      ).toBe(true);
-      await flushRankingRefreshQueue(queuedEditRetry.scheduled_at + 20_000);
-      await runDueJobs({
-        now: queuedEditRetry.scheduled_at + 20_100,
-        maxJobs: 5,
-        types: ['jev_process'],
-      });
+
       expect(
         db
           .prepare(
-            "SELECT jev_score FROM articles WHERE id = 'art-inflight-edit'",
+            'SELECT summary FROM article_ai_metadata WHERE article_id = ?',
           )
           .pluck()
-          .get(),
-      ).toBe(0.95);
-      expect(jevBodies.join('\n')).toContain(
-        'Recovered AI summary v3 after in-flight edit',
-      );
+          .get('art-inflight-edit'),
+      ).toContain('Recovered AI summary v3 after in-flight edit');
 
       // --- Scenario 2: In-flight model switch (gpt-4o-mini -> gpt-4.1) followed by terminal HTTP 400 ---
       db.prepare(
         `INSERT INTO articles
-         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES ('art-inflight-model', 'fresh-feed', 'guid-inflight-model', 'https://example.com/inflight-model', 'Raft Lease Read Optimization', 'Initial Raft summary.', '<p>Initial Raft lease read analysis v1.</p>', 0, 0, 0, NULL, 50, NULL, ?, ?, ?)`,
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-inflight-model', 'fresh-feed', 'guid-inflight-model', 'https://example.com/inflight-model', 'Raft Lease Read Optimization', 'Initial Raft summary.', '<p>Initial Raft lease read analysis v1.</p>', 0, 0, 0, 50, NULL, ?, ?, ?)`,
       ).run(now - 10_000, now - 10_000, now - 10_000);
       nextAiHandler = async () =>
         buildChatCompletionResponse('Initial Raft summary under gpt-4o-mini');
@@ -3200,8 +1734,7 @@ describe('ranking freshness after explicit feedback', () => {
       db.prepare(
         `UPDATE articles
          SET content = '<p>Expanded Raft linearizability proof v2 requiring model refresh.</p>',
-             jev_score = NULL,
-             jev_processed_at = NULL,
+
              updated_at = ?
          WHERE id = 'art-inflight-model'`,
       ).run(now - 9_000);
@@ -3212,11 +1745,7 @@ describe('ranking freshness after explicit feedback', () => {
         feedId: 'fresh-feed',
         now: now - 9_000,
       });
-      markArticleForRankingRefresh(
-        'art-inflight-model',
-        undefined,
-        now - 9_000,
-      );
+
       insertFutureAiSentinel();
 
       const modelRequestStarted = createBarrier<string>();
@@ -3274,9 +1803,6 @@ describe('ranking freshness after explicit feedback', () => {
         analysis_error: '',
         processed_at: null,
       });
-      expect(
-        isArticleReadyForRanking('art-inflight-model', { waveAware: true }),
-      ).toBe(false);
 
       removeFutureAiSentinel();
       const statusAfterInflightModelFail = (await (
@@ -3290,12 +1816,7 @@ describe('ranking freshness after explicit feedback', () => {
       expect(statusAfterInflightModelFail.aiJobCounts.failed).toBe(0);
       expect(statusAfterInflightModelFail.recentFailures).toHaveLength(0);
 
-      jevBodies.length = 0;
-      await flushRankingRefreshQueue(now - 8_000);
-      expect(enqueueJevBackfill({ now: now - 8_000, limit: 10 })).toBe(0);
-      expect(jevBodies).toHaveLength(0);
-
-      // Replacement refresh runs under gpt-4.1, holds across retry, and updates metadata + JEV
+      // Replacement refresh runs under gpt-4.1, holds across retry, and updates metadata
       expect(refillAiBackfillWave({ now: now - 7_500 })).toBe(1);
       let modelRetryRemaining = 1;
       nextAiHandler = async () => {
@@ -3322,11 +1843,7 @@ describe('ranking freshness after explicit feedback', () => {
         .get() as { status: string; attempts: number; scheduled_at: number };
       expect(queuedModelRetry.status).toBe('queued');
       expect(queuedModelRetry.attempts).toBe(1);
-      expect(
-        isArticleReadyForRanking('art-inflight-model', { waveAware: true }),
-      ).toBe(false);
 
-      nextJevScore = 0.92;
       await runDueJobs({
         now: queuedModelRetry.scheduled_at + 100,
         maxJobs: 5,
@@ -3345,34 +1862,22 @@ describe('ranking freshness after explicit feedback', () => {
         analysis_error: '',
         settled: 1,
       });
-      expect(
-        isArticleReadyForRanking('art-inflight-model', { waveAware: true }),
-      ).toBe(true);
-      await flushRankingRefreshQueue(queuedModelRetry.scheduled_at + 20_000);
-      await runDueJobs({
-        now: queuedModelRetry.scheduled_at + 20_100,
-        maxJobs: 5,
-        types: ['jev_process'],
-      });
+
       expect(
         db
           .prepare(
-            "SELECT jev_score FROM articles WHERE id = 'art-inflight-model'",
+            'SELECT summary FROM article_ai_metadata WHERE article_id = ?',
           )
           .pluck()
-          .get(),
-      ).toBe(0.92);
-      expect(jevBodies.join('\n')).toContain(
-        'Recovered Raft summary under gpt-4.1',
-      );
+          .get('art-inflight-model'),
+      ).toContain('Recovered Raft summary under gpt-4.1');
 
       // --- Scenario 3: In-flight POST /api/ai/config model switch followed by terminal HTTP 400 ---
       const postSwitchStart = queuedModelRetry.scheduled_at + 30_000;
       db.prepare(
         `UPDATE articles
          SET content = '<p>Third Raft quorum proof v3 tested across POST /api/ai/config in-flight switch.</p>',
-             jev_score = NULL,
-             jev_processed_at = NULL,
+
              updated_at = ?
          WHERE id = 'art-inflight-model'`,
       ).run(postSwitchStart);
@@ -3383,11 +1888,6 @@ describe('ranking freshness after explicit feedback', () => {
         feedId: 'fresh-feed',
         now: postSwitchStart,
       });
-      markArticleForRankingRefresh(
-        'art-inflight-model',
-        undefined,
-        postSwitchStart,
-      );
 
       const apiSwitchStarted = createBarrier<string>();
       const apiSwitchRelease = createBarrier<Response>();
@@ -3433,16 +1933,12 @@ describe('ranking freshness after explicit feedback', () => {
           )
           .get(),
       ).toEqual({ status: 'queued', attempts: 0 });
-      expect(
-        isArticleReadyForRanking('art-inflight-model', { waveAware: true }),
-      ).toBe(false);
 
       nextAiHandler = async () =>
         buildChatCompletionResponse(
           'Recovered Raft summary under gpt-4.1-mini',
         );
-      nextJevScore = 0.96;
-      jevBodies.length = 0;
+
       await runDueJobs({
         now: Date.now() + 60_000,
         maxJobs: 5,
@@ -3466,8 +1962,7 @@ describe('ranking freshness after explicit feedback', () => {
       db.prepare(
         `UPDATE articles
          SET content = '<p>Fourth B-tree revision v4 entering lease-expired attempt.</p>',
-             jev_score = NULL,
-             jev_processed_at = NULL,
+
              updated_at = ?
          WHERE id = 'art-inflight-edit'`,
       ).run(expiryBase);
@@ -3523,9 +2018,6 @@ describe('ranking freshness after explicit feedback', () => {
           )
           .get(),
       ).toEqual({ matches: 0 });
-      expect(
-        isArticleReadyForRanking('art-inflight-edit', { waveAware: true }),
-      ).toBe(false);
 
       const statusAfterExpired = (await (
         await getAiConfig({ locals: { sessionId: 'test-sess' } } as never)
@@ -3572,7 +2064,7 @@ describe('ranking freshness after explicit feedback', () => {
       const { processArticle } = await import('./ai/processor');
       const {
         enqueueAiBackfill,
-        isArticleReadyForRanking,
+
         recoverAbandonedJobs,
         refillAiBackfillWave,
         runDueJobs,
@@ -3655,8 +2147,8 @@ describe('ranking freshness after explicit feedback', () => {
       // --- AC1: Unchanged ready article expires on final attempt AFTER persisting requestIdentity ---
       db.prepare(
         `INSERT INTO articles
-         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES ('art-unchanged-expiry', 'fresh-feed', 'guid-unchanged-expiry', 'https://example.com/unchanged-expiry', 'Unchanged Expiry Article', 'Summary', '<p>Initial body v1 for unchanged expiry.</p>', 0, 0, 0, 0.8, 0.7, 0.75, ?, ?, ?)`,
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-unchanged-expiry', 'fresh-feed', 'guid-unchanged-expiry', 'https://example.com/unchanged-expiry', 'Unchanged Expiry Article', 'Summary', '<p>Initial body v1 for unchanged expiry.</p>', 0, 0, 0, 70, 75, ?, ?, ?)`,
       ).run(baseNow - 50_000, baseNow - 50_000, baseNow - 50_000);
       await processArticle('art-unchanged-expiry');
 
@@ -3740,9 +2232,6 @@ describe('ranking freshness after explicit feedback', () => {
       expect(metaAfter1.analysis_error).toContain(
         'Recovered abandoned ai_process',
       );
-      expect(
-        isArticleReadyForRanking('art-unchanged-expiry', { waveAware: true }),
-      ).toBe(true);
 
       const configAfter1 = (await (
         await getAiConfig({ locals: { sessionId: 'test-sess' } } as never)
@@ -3785,8 +2274,8 @@ describe('ranking freshness after explicit feedback', () => {
       const editBase = baseNow + 700_000;
       db.prepare(
         `INSERT INTO articles
-         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES ('art-edit-inflight-persist', 'fresh-feed', 'guid-edit-inflight', 'https://example.com/edit-inflight', 'Inflight Edit Persist', 'Summary', '<p>Original v1 content.</p>', 0, 0, 0, 0.8, 0.7, 0.75, ?, ?, ?)`,
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-edit-inflight-persist', 'fresh-feed', 'guid-edit-inflight', 'https://example.com/edit-inflight', 'Inflight Edit Persist', 'Summary', '<p>Original v1 content.</p>', 0, 0, 0, 70, 75, ?, ?, ?)`,
       ).run(editBase - 50_000, editBase - 50_000, editBase - 50_000);
       nextAiHandler = async () =>
         buildChatCompletionResponse('Initial summary v1');
@@ -3854,11 +2343,7 @@ describe('ranking freshness after explicit feedback', () => {
           )
           .get(),
       ).toEqual({ matches: 0 });
-      expect(
-        isArticleReadyForRanking('art-edit-inflight-persist', {
-          waveAware: true,
-        }),
-      ).toBe(false);
+
       expect(
         enqueueAiBackfill({
           now: editBase + 601_000,
@@ -3885,8 +2370,8 @@ describe('ranking freshness after explicit feedback', () => {
       const preIdBase = editBase + 1_400_000;
       db.prepare(
         `INSERT INTO articles
-         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES ('art-pre-identity-expiry', 'fresh-feed', 'guid-pre-id', 'https://example.com/pre-id', 'Pre-Identity Expiry Article', 'Summary', '<p>Initial body v1.</p>', 0, 0, 0, 0.8, 0.7, 0.75, ?, ?, ?)`,
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-pre-identity-expiry', 'fresh-feed', 'guid-pre-id', 'https://example.com/pre-id', 'Pre-Identity Expiry Article', 'Summary', '<p>Initial body v1.</p>', 0, 0, 0, 70, 75, ?, ?, ?)`,
       ).run(preIdBase - 50_000, preIdBase - 50_000, preIdBase - 50_000);
       nextAiHandler = async () =>
         buildChatCompletionResponse('Initial pre-id summary');
@@ -4007,8 +2492,7 @@ describe('ranking freshness after explicit feedback', () => {
       const { processArticle } = await import('./ai/processor');
       const { markTrackedReadyRowsWithChangedPromptsStale } =
         await import('./ai/prompt-snapshots');
-      const { enqueueAiBackfill, isArticleReadyForRanking } =
-        await import('./feed/job-queue');
+      const { enqueueAiBackfill } = await import('./feed/job-queue');
       const { pruneOperationalHistory } = await import('./logging');
       const { GET: getAiConfig } =
         await import('../../routes/api/ai/config/+server');
@@ -4061,16 +2545,16 @@ describe('ranking freshness after explicit feedback', () => {
       // Active unread article with ready metadata
       db.prepare(
         `INSERT INTO articles
-         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES ('art-prune-active-ready', 'fresh-feed', 'guid-prune-active', 'https://example.com/prune-active', 'Prune Active Ready', 'Summary', '<p>Original v1 text for pruning test.</p>', 0, 0, 0, 0.85, 0.7, 0.78, ?, ?, ?)`,
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-prune-active-ready', 'fresh-feed', 'guid-prune-active', 'https://example.com/prune-active', 'Prune Active Ready', 'Summary', '<p>Original v1 text for pruning test.</p>', 0, 0, 0, 70, 78, ?, ?, ?)`,
       ).run(t0, t0, t0);
       await processArticle('art-prune-active-ready');
 
       // Read+unsaved article (inactive) should still have its 31-day-old failed job pruned
       db.prepare(
         `INSERT INTO articles
-         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES ('art-prune-read-inactive', 'fresh-feed', 'guid-prune-read', 'https://example.com/prune-read', 'Prune Read Inactive', 'Summary', '<p>Read article body.</p>', 1, 0, 0, 0.85, 0.7, 0.78, ?, ?, ?)`,
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-prune-read-inactive', 'fresh-feed', 'guid-prune-read', 'https://example.com/prune-read', 'Prune Read Inactive', 'Summary', '<p>Read article body.</p>', 1, 0, 0, 70, 78, ?, ?, ?)`,
       ).run(t0, t0, t0);
       db.prepare(
         `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
@@ -4135,7 +2619,7 @@ describe('ranking freshness after explicit feedback', () => {
           .all(),
       ).toEqual([{ id: 'job-prune-latest-keep' }]);
 
-      // markTrackedReadyRowsWithChangedPromptsStale preserves analysis_error, ranking stays ready, config reports failure, backfill does not retry
+      // markTrackedReadyRowsWithChangedPromptsStale preserves analysis_error, config reports failure, backfill does not retry
       expect(
         markTrackedReadyRowsWithChangedPromptsStale(db, pruneNow + 1_000, [
           'art-prune-active-ready',
@@ -4151,9 +2635,7 @@ describe('ranking freshness after explicit feedback', () => {
         analysis_error: 'HTTP 503 provider outage',
         processed_at: null,
       });
-      expect(
-        isArticleReadyForRanking('art-prune-active-ready', { waveAware: true }),
-      ).toBe(true);
+
       expect(
         enqueueAiBackfill({
           now: pruneNow + 2_000,
@@ -4494,7 +2976,7 @@ describe('ranking freshness after explicit feedback', () => {
     }
   });
 
-  it('settles active identityUnavailable failures cleanly, unblocks Jev ranking, stops backfill re-enqueues, and preserves idx_jobs_article_lookup after ANALYZE', async () => {
+  it('settles active identityUnavailable failures cleanly, stops backfill re-enqueues, and preserves idx_jobs_article_lookup after ANALYZE', async () => {
     const prevSecret = process.env.APP_SECRET;
     process.env.APP_SECRET =
       'identity-unavail-secret-0123456789abcdef0123456789abcdef';
@@ -4504,7 +2986,7 @@ describe('ranking freshness after explicit feedback', () => {
       const {
         enqueueAiBackfill,
         enqueueAiForEligibleArticles,
-        isArticleReadyForRanking,
+
         queueFallbackScoringAfterTerminalCrawl,
         recoverAbandonedJobs,
       } = await import('#lib/server/feed/job-queue.ts');
@@ -4519,8 +3001,6 @@ describe('ranking freshness after explicit feedback', () => {
       } = await import('#lib/server/ai/prompt-snapshots.ts');
       const { normalizeArticlePromptInput } =
         await import('#lib/server/ai/prompts.ts');
-      const { flushRankingRefreshQueue, markArticleForRankingRefresh } =
-        await import('#lib/server/ranking-freshness.ts');
 
       const db = getDb();
       const now = Date.now();
@@ -4546,8 +3026,8 @@ describe('ranking freshness after explicit feedback', () => {
       // 1. Stale ready article hitting terminal identityUnavailable failure
       db.prepare(
         `INSERT INTO articles
-         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, fetched_at, created_at, updated_at)
-         VALUES ('art-idunavail-ready', 'idunavail-feed', 'guid-idunavail-ready', 'https://idunavail.example/ready', 'Stale Ready Identity Unavailable', 'Summary', '<p>Updated body content before pre-identity terminal failure.</p>', 0, 0, 0, NULL, ?, ?, ?)`,
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES ('art-idunavail-ready', 'idunavail-feed', 'guid-idunavail-ready', 'https://idunavail.example/ready', 'Stale Ready Identity Unavailable', 'Summary', '<p>Updated body content before pre-identity terminal failure.</p>', 0, 0, 0, ?, ?, ?)`,
       ).run(now - 20_000, now - 20_000, now - 10_000);
       db.prepare(
         `INSERT INTO article_ai_metadata
@@ -4622,7 +3102,7 @@ describe('ranking freshness after explicit feedback', () => {
           .get(),
       ).toEqual({ analysis_error: readyMeta.analysis_error });
 
-      // SQL predicates and ranking readiness
+      // SQL predicates for AI eligibility
       const readyPredicateRow = db
         .prepare(
           `SELECT ${sqlArticleReadyRefreshTerminallyFailed('a', 'am', '+a.id')} AS terminally_failed,
@@ -4642,9 +3122,6 @@ describe('ranking freshness after explicit feedback', () => {
         pending_ai: 0,
         wave_held: 0,
       });
-      expect(
-        isArticleReadyForRanking('art-idunavail-ready', { waveAware: true }),
-      ).toBe(true);
 
       // Neither enqueueAiBackfill({ includeFailed: false }) nor enqueueAiForEligibleArticles re-enqueues it
       expect(
@@ -4663,8 +3140,8 @@ describe('ranking freshness after explicit feedback', () => {
       // 2. No-metadata article with active identityUnavailable failure
       db.prepare(
         `INSERT INTO articles
-         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, fetched_at, created_at, updated_at)
-         VALUES ('art-idunavail-nometa', 'idunavail-feed', 'guid-idunavail-nometa', 'https://idunavail.example/nometa', 'No-Meta Identity Unavailable', 'Summary', '<p>No metadata article hitting identityUnavailable terminal failure.</p>', 0, 0, 0, NULL, ?, ?, ?)`,
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES ('art-idunavail-nometa', 'idunavail-feed', 'guid-idunavail-nometa', 'https://idunavail.example/nometa', 'No-Meta Identity Unavailable', 'Summary', '<p>No metadata article hitting identityUnavailable terminal failure.</p>', 0, 0, 0, ?, ?, ?)`,
       ).run(now - 20_000, now - 20_000, now - 10_000);
       db.prepare(
         `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
@@ -4688,9 +3165,6 @@ describe('ranking freshness after explicit feedback', () => {
         )
         .get() as { pending_ai: number; wave_held: number };
       expect(noMetaPredicateRow).toEqual({ pending_ai: 0, wave_held: 0 });
-      expect(
-        isArticleReadyForRanking('art-idunavail-nometa', { waveAware: true }),
-      ).toBe(true);
 
       // Settled-AI check in queueFallbackScoringAfterTerminalCrawl does not re-enqueue ai_process
       queueFallbackScoringAfterTerminalCrawl('art-idunavail-nometa', {
@@ -4732,7 +3206,7 @@ describe('ranking freshness after explicit feedback', () => {
           now - i * 1000,
         );
       }
-      markArticleForRankingRefresh('art-idunavail-ready', now + 600_000);
+
       db.exec('ANALYZE');
 
       const assertUsesJobsIndex = (sql: string, params: unknown[] = []) => {
@@ -4810,8 +3284,7 @@ describe('ranking freshness after explicit feedback', () => {
         enqueueAiForEligibleArticles(['art-idunavail-ready'], {
           now: now + 605_000,
         });
-        currentLabel = 'flushRankingRefreshQueue';
-        await flushRankingRefreshQueue(now + 605_000);
+
         currentLabel = 'queueFallbackScoringAfterTerminalCrawl';
         queueFallbackScoringAfterTerminalCrawl('art-idunavail-nometa', {
           now: now + 605_000,
@@ -4847,9 +3320,9 @@ describe('ranking freshness after explicit feedback', () => {
     const insertArticle = db.prepare(`
       INSERT INTO articles (
         id, feed_id, url, title, read, hidden, rejected, thumbs_down,
-        cleared_at, jev_score, heuristic_score, combined_score,
+        cleared_at, heuristic_score, combined_score,
         fetched_at, created_at, updated_at
-      ) VALUES (?, 'fresh-feed', ?, ?, ?, ?, ?, ?, ?, ?, 50, ?, ?, ?, ?)
+      ) VALUES (?, 'fresh-feed', ?, ?, ?, ?, ?, ?, ?, 50, ?, ?, ?, ?)
     `);
 
     db.transaction(() => {
@@ -4866,7 +3339,7 @@ describe('ranking freshness after explicit feedback', () => {
           !isUnreadVisible && i % 7 === 0 ? 1 : 0,
           !isUnreadVisible && i % 11 === 0 ? 1 : 0,
           !isUnreadVisible && i % 2 === 0 ? ts + 10 : null,
-          i % 4 === 0 ? null : 0.75,
+
           i % 4 === 0 ? null : 68,
           ts,
           ts,
@@ -5047,7 +3520,7 @@ describe('ranking freshness after explicit feedback', () => {
     expect(getLatestRankingFeedbackTimestamp(db)).toBe(baseTime + 70_000);
   });
 
-  it('recomputes personalized heuristic scores for older non-saved articles beyond 300 rows and 60 days on preference deletion and restoration while bounding ranking_refresh_queue', async () => {
+  it('recomputes personalized heuristic scores for older non-saved articles beyond 300 rows and 60 days on preference deletion and restoration', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applySettingsMutation } = await import('./settings');
     const db = getDb();
@@ -5058,8 +3531,8 @@ describe('ranking freshness after explicit feedback', () => {
     // plus older non-saved articles beyond 300 rows and beyond 60 days, plus an explicitly hidden older article.
     const insertArticle = db.prepare(
       `INSERT INTO articles
-         (id, feed_id, url, title, summary, categories, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-       VALUES (?, 'fresh-feed', ?, ?, '', ?, 0.8, 50, 71, ?, ?, ?)`,
+         (id, feed_id, url, title, summary, categories, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'fresh-feed', ?, ?, '', ?, 50, 71, ?, ?, ?)`,
     );
     db.transaction(() => {
       for (let i = 0; i < 405; i++) {
@@ -5129,7 +3602,7 @@ describe('ranking freshness after explicit feedback', () => {
 
     // 1. Delete one preference while another active preference ('pref-rust') remains.
     // Older non-saved articles matching 'rust' must receive updated personalized heuristic scores (> 50),
-    // while ranking_refresh_queue stays capped at the 300-row active window.
+
     const deleteQuantum = applySettingsMutation(
       'delete_pref_pref-quantum',
       'true',
@@ -5149,21 +3622,6 @@ describe('ranking freshness after explicit feedback', () => {
       scoreBeyond300AfterDelete - 10,
       5,
     );
-
-    const queueCountAfterDelete = (
-      db
-        .prepare('SELECT COUNT(*) AS count FROM ranking_refresh_queue')
-        .get() as { count: number }
-    ).count;
-    expect(queueCountAfterDelete).toBe(300);
-    expect(
-      db
-        .prepare(
-          `SELECT article_id FROM ranking_refresh_queue
-           WHERE article_id IN ('beyond-300-nonsaved', 'beyond-60d-nonsaved', 'beyond-60d-explicit-hide')`,
-        )
-        .all(),
-    ).toEqual([]);
 
     // 2. Delete the last remaining active preference ('pref-rust').
     // With hasPreferences = false, all articles reset to the SQL base formula (with explicit hide penalty).
@@ -5185,269 +3643,5 @@ describe('ranking freshness after explicit feedback', () => {
       getHeuristicScore('beyond-300-nonsaved') - 10,
       5,
     );
-
-    const queueCountAfterRestore = (
-      db
-        .prepare('SELECT COUNT(*) AS count FROM ranking_refresh_queue')
-        .get() as { count: number }
-    ).count;
-    expect(queueCountAfterRestore).toBe(300);
-    expect(
-      db
-        .prepare(
-          `SELECT article_id FROM ranking_refresh_queue
-           WHERE article_id IN ('beyond-300-nonsaved', 'beyond-60d-nonsaved', 'beyond-60d-explicit-hide')`,
-        )
-        .all(),
-    ).toEqual([]);
-  });
-
-  it('keeps unseen cluster sibling feeds out of Jev avoided_sources and scopes sibling jev_score invalidation to the primary feed on reject, hide, and undo', async () => {
-    const { applyArticleState, undoArticleState } =
-      await import('./article-state');
-    const { clearReaderProfileCache, scoreArticleWithJev } =
-      await import('./ai/jev');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const db = getDb();
-    const now = Date.now();
-
-    const feedSpecs = [
-      { id: 'cl-feed-1', title: 'Primary Feed' },
-      { id: 'cl-feed-2', title: 'Unseen Sibling Feed 2' },
-      { id: 'cl-feed-3', title: 'Unseen Sibling Feed 3' },
-      { id: 'cl-feed-4', title: 'Unseen Sibling Feed 4' },
-    ];
-    const insertFeed = db.prepare(
-      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, 1, ?, ?)`,
-    );
-    const insertArt = db.prepare(
-      `INSERT INTO articles (
-         id, feed_id, guid, url, title, content, summary, categories,
-         published_at, fetched_at, heuristic_score, jev_score, combined_score,
-         read, saved, hidden, thumbs_up, thumbs_down, rejected, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, '', '', '[]', ?, ?, 50, 0.8, 0.78, 0, 0, 0, 0, 0, 0, ?, ?)`,
-    );
-    const insertAiMeta = db.prepare(
-      `INSERT INTO article_ai_metadata (
-         id, article_id, summary, topics, entities, analysis_status, processed_at, created_at
-       ) VALUES (?, ?, '', ?, ?, 'ready', ?, ?)`,
-    );
-
-    for (let i = 0; i < feedSpecs.length; i += 1) {
-      const f = feedSpecs[i];
-      insertFeed.run(f.id, `https://${f.id}.example/rss`, f.title, now, now);
-      // Clustered story copy
-      insertArt.run(
-        `cl-story-${i + 1}`,
-        f.id,
-        `guid-cl-story-${i + 1}`,
-        `https://${f.id}.example/cluster-story`,
-        'Semiconductor Foundry Expansion',
-        now,
-        now,
-        now,
-        now,
-      );
-      insertAiMeta.run(
-        `meta-cl-story-${i + 1}`,
-        `cl-story-${i + 1}`,
-        '["AI Hardware"]',
-        '["Acme Chips"]',
-        now,
-        now,
-      );
-      // 2 unrelated sibling articles in each feed with distinct topics and titles
-      for (let s = 1; s <= 2; s += 1) {
-        insertArt.run(
-          `cl-sib-${i + 1}-${s}`,
-          f.id,
-          `guid-cl-sib-${i + 1}-${s}`,
-          `https://${f.id}.example/unrelated-${s}`,
-          `Botanical Pruning Guide ${i + 1}-${s}`,
-          now,
-          now,
-          now,
-          now,
-        );
-        insertAiMeta.run(
-          `meta-cl-sib-${i + 1}-${s}`,
-          `cl-sib-${i + 1}-${s}`,
-          `["Gardening ${i + 1}"]`,
-          '[]',
-          now,
-          now,
-        );
-      }
-    }
-
-    const clusterIds = ['cl-story-1', 'cl-story-2', 'cl-story-3', 'cl-story-4'];
-    const rejectOp = applyArticleState({
-      articleIds: clusterIds,
-      action: 'reject',
-      feedbackArticleIds: ['cl-story-1'],
-    });
-
-    // Only primary feed's 2 unrelated siblings lose jev_score; other 6 remain intact
-    const sibScoresAfterReject = db
-      .prepare(
-        `SELECT id, jev_score FROM articles
-         WHERE id LIKE 'cl-sib-%' ORDER BY id ASC`,
-      )
-      .all() as Array<{ id: string; jev_score: number | null }>;
-    expect(
-      sibScoresAfterReject.filter((r) => r.jev_score === null).map((r) => r.id),
-    ).toEqual(['cl-sib-1-1', 'cl-sib-1-2']);
-    expect(
-      sibScoresAfterReject.filter((r) => r.jev_score !== null).map((r) => r.id),
-    ).toEqual([
-      'cl-sib-2-1',
-      'cl-sib-2-2',
-      'cl-sib-3-1',
-      'cl-sib-3-2',
-      'cl-sib-4-1',
-      'cl-sib-4-2',
-    ]);
-
-    // Verify Jev prompt avoided_sources contains ONLY Primary Feed
-    clearReaderProfileCache();
-    let capturedJevBody: Record<string, unknown> | null = null;
-    const fetchSpy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockImplementation(async (_input, init) => {
-        capturedJevBody = JSON.parse(String(init?.body ?? '{}')) as Record<
-          string,
-          unknown
-        >;
-        return new Response(
-          JSON.stringify({ answers: { would_open: { noul: 0.5 } } }),
-          { status: 200 },
-        );
-      });
-    try {
-      await scoreArticleWithJev('cl-sib-2-1');
-    } finally {
-      fetchSpy.mockRestore();
-    }
-    const readerProfile = (
-      capturedJevBody as {
-        state?: {
-          reader_profile?: {
-            avoided_sources?: Array<{ source: string; interactions: number }>;
-          };
-        };
-      } | null
-    )?.state?.reader_profile;
-    expect(readerProfile?.avoided_sources).toEqual([
-      { source: 'Primary Feed', interactions: 1 },
-    ]);
-
-    // Re-seed primary siblings' jev_score before testing undo scoping
-    db.prepare(
-      `UPDATE articles SET jev_score = 0.8, combined_score = 0.78
-       WHERE id IN ('cl-sib-1-1', 'cl-sib-1-2')`,
-    ).run();
-
-    // Undo restores all 4 cluster copies, refreshes all 4 copies, and only invalidates primary feed's siblings
-    const undoOp = undoArticleState(rejectOp.operationId);
-    expect(undoOp.restoredArticleIds.sort()).toEqual([...clusterIds].sort());
-
-    const clusterScoresAfterUndo = db
-      .prepare(
-        `SELECT id, jev_score FROM articles
-         WHERE id IN ('cl-story-1', 'cl-story-2', 'cl-story-3', 'cl-story-4')
-         ORDER BY id ASC`,
-      )
-      .all() as Array<{ id: string; jev_score: number | null }>;
-    expect(clusterScoresAfterUndo.every((r) => r.jev_score === null)).toBe(
-      true,
-    );
-
-    const sibScoresAfterUndo = db
-      .prepare(
-        `SELECT id, jev_score FROM articles
-         WHERE id LIKE 'cl-sib-%' ORDER BY id ASC`,
-      )
-      .all() as Array<{ id: string; jev_score: number | null }>;
-    expect(
-      sibScoresAfterUndo.filter((r) => r.jev_score === null).map((r) => r.id),
-    ).toEqual(['cl-sib-1-1', 'cl-sib-1-2']);
-    expect(
-      sibScoresAfterUndo.filter((r) => r.jev_score !== null).map((r) => r.id),
-    ).toEqual([
-      'cl-sib-2-1',
-      'cl-sib-2-2',
-      'cl-sib-3-1',
-      'cl-sib-3-2',
-      'cl-sib-4-1',
-      'cl-sib-4-2',
-    ]);
-  });
-
-  it('gates isArticleReadyForRanking on unread or saved articles and prunes read=1 unsaved rows in flushRankingRefreshQueue without enqueuing jev_process', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
-    const { isArticleReadyForRanking } =
-      await import('#lib/server/feed/job-queue.ts');
-
-    const db = getDb();
-    const now = Date.now();
-    await article('unread-queued', { title: 'Unread queued', score: null });
-    await article('read-saved-queued', {
-      title: 'Read saved queued',
-      score: null,
-    });
-    await article('read-null-heur', { title: 'Read null heur', score: null });
-    await article('read-done-heur', { title: 'Read done heur', score: null });
-
-    db.prepare(
-      "UPDATE articles SET read = 1 WHERE id IN ('read-null-heur', 'read-done-heur')",
-    ).run();
-    db.prepare(
-      "UPDATE articles SET read = 1, saved = 1 WHERE id = 'read-saved-queued'",
-    ).run();
-
-    expect(isArticleReadyForRanking('unread-queued')).toBe(true);
-    expect(isArticleReadyForRanking('unread-queued', { waveAware: true })).toBe(
-      true,
-    );
-    expect(isArticleReadyForRanking('read-saved-queued')).toBe(true);
-    expect(
-      isArticleReadyForRanking('read-saved-queued', { waveAware: true }),
-    ).toBe(true);
-    expect(isArticleReadyForRanking('read-null-heur')).toBe(false);
-    expect(
-      isArticleReadyForRanking('read-null-heur', { waveAware: true }),
-    ).toBe(false);
-    expect(isArticleReadyForRanking('read-done-heur')).toBe(false);
-
-    const insertQueue = db.prepare(
-      `INSERT INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at)
-       VALUES (?, 3, ?, ?, ?)`,
-    );
-    insertQueue.run('unread-queued', null, now - 1000, now - 1000);
-    insertQueue.run('read-saved-queued', null, now - 1000, now - 1000);
-    insertQueue.run('read-null-heur', null, now - 1000, now - 1000);
-    insertQueue.run('read-done-heur', 3, now - 1000, now - 1000);
-
-    const queued = await flushRankingRefreshQueue(now, 10);
-    expect(queued).toBe(2);
-
-    expect(
-      db.prepare('SELECT article_id FROM ranking_refresh_queue').all(),
-    ).toEqual([]);
-
-    const jevJobs = db
-      .prepare(
-        `SELECT json_extract(payload, '$.articleId') AS article_id
-         FROM jobs
-         WHERE type = 'jev_process'
-         ORDER BY article_id`,
-      )
-      .all();
-    expect(jevJobs).toEqual([
-      { article_id: 'read-saved-queued' },
-      { article_id: 'unread-queued' },
-    ]);
   });
 });

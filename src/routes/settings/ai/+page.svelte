@@ -1016,13 +1016,8 @@
             id="ai-processing-description"
             class="mt-1 max-w-2xl text-sm opacity-70"
           >
-            Pause new summaries and metadata without losing existing data. If
-            selected, Jev or SubQ can still receive articles and reading
-            preferences. Choose Local under
-            <a class="underline" href="/settings#ranking-provider-heading">
-              Article ranking provider
-            </a>
-            to stop external ranking requests.
+            Pause new summaries and metadata without losing existing data.
+            Article ranking continues locally.
           </p>
         </div>
         <label class="flex cursor-pointer items-center gap-3 text-sm">

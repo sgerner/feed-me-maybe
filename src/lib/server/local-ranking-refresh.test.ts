@@ -33,14 +33,10 @@ const day = 86400000;
 beforeAll(() => {
   handle = createTestDb('local-ranking-refresh-');
   vi.useFakeTimers({ toFake: ['Date'] });
-  vi.stubEnv('JEV_API_KEY', '');
-  vi.stubEnv('TYPESAFE_API_KEY', '');
-  vi.stubEnv('SUBQ_API_KEY', '');
 });
 afterAll(() => {
   handle.cleanup();
   vi.useRealTimers();
-  vi.unstubAllEnvs();
 });
 beforeEach(() => {
   handle.reset();
@@ -101,7 +97,7 @@ const progress = () =>
     .prepare("SELECT value FROM app_settings WHERE key='local_ranking_pass'")
     .pluck()
     .get();
-it('refreshes a completed pass once after a local scoring change without revising provider feedback', () => {
+it('refreshes a completed pass once after a local scoring change without revising feedback', () => {
   items('story', 1);
   revision(4);
   handle.db
@@ -116,12 +112,6 @@ it('refreshes a completed pass once after a local scoring change without revisin
   expect(stored('story0000')).toBe(50);
   expect(refreshLocalRankingBatch(now).scanned).toBe(0);
   expect(getRankingFeedbackRevision()).toBe(4);
-  expect(
-    handle.db
-      .prepare('SELECT COUNT(*) FROM ranking_refresh_queue')
-      .pluck()
-      .get(),
-  ).toBe(0);
 });
 
 it('seeks through tied timestamps and catches up after a burst without starving older articles', () => {
@@ -209,7 +199,7 @@ it('keeps the cursor and scores atomic on failure and resumes after a corrupt ch
   ).run();
   expect(refreshLocalRankingBatch().scanned).toBe(64);
 });
-it('preserves provider evidence, hidden and saved state and skips ineligible or unsettled rows', () => {
+it('resets stale scores, preserves hidden and saved state and skips ineligible or unsettled rows', () => {
   const { db } = handle;
   expect(refreshLocalRankingBatch().scanned).toBe(0);
   revision(1);
@@ -233,7 +223,7 @@ it('preserves provider evidence, hidden and saved state and skips ineligible or 
   );
   article('hidden', { hidden: true });
   article('saved', { hidden: true, saved: true });
-  article('scored', { jevScore: 0.8, combinedScore: 64 });
+  article('scored', { combinedScore: 64 });
   article('paused-save', { saved: true, feedId: disabled });
   expect(refreshLocalRankingBatch().scored).toBe(4);
   expect(stored('paused-save')).toBe(60);
@@ -256,15 +246,14 @@ it('preserves provider evidence, hidden and saved state and skips ineligible or 
   expect(
     db
       .prepare(
-        "SELECT jev_score,heuristic_score,combined_score FROM articles WHERE id='scored'",
+        "SELECT heuristic_score,combined_score FROM articles WHERE id='scored'",
       )
       .get(),
-  ).toEqual({ jev_score: 0.8, heuristic_score: 50, combined_score: 71 });
+  ).toEqual({ heuristic_score: 50, combined_score: null });
   for (const table of [
     'jobs',
     'user_interactions',
     'user_preference_memory',
-    'ranking_refresh_queue',
     'article_state_history',
   ])
     expect(
@@ -275,7 +264,7 @@ it('preserves provider evidence, hidden and saved state and skips ineligible or 
     ).toBe(0);
   expect(getRankingFeedbackRevision()).toBe(1);
 });
-it('rescores after qualifying reading progress and on expiry without incrementing the provider revision', () => {
+it('rescores after qualifying reading progress and on expiry without incrementing the feedback revision', () => {
   const { db } = handle;
   for (let i = 0; i < 12; i++)
     insertTestArticle(db, {
@@ -365,9 +354,6 @@ it('applies highlight timing only by choice and can disable recent interests wit
   expect(stored('target')).toBe(deep);
   expect(getRankingFeedbackRevision()).toBe(0);
   expect(
-    db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
-  ).toBe(0);
-  expect(
     db
       .prepare(
         "SELECT COUNT(*) FROM user_interactions WHERE interaction_type='open'",
@@ -437,9 +423,6 @@ it('refreshes local scores on the first and last qualifying highlights only', ()
   deleteArticleHighlight('one', add().id);
   expect(refreshLocalRankingBatch().scanned).toBe(0);
   expect(getRankingFeedbackRevision()).toBe(0);
-  expect(
-    db.prepare('SELECT count(*) FROM ranking_refresh_queue').pluck().get(),
-  ).toBe(0);
   expect(
     db.prepare('SELECT count(*) FROM user_interactions').pluck().get(),
   ).toBe(4);

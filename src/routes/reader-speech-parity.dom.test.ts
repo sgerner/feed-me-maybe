@@ -423,8 +423,6 @@ describe('Reader speech controls, Settings sync, MediaSession, paragraph tap, au
           pollInterval: 30,
           articleOpenMode: 'app',
           hideOnOpen: false,
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: false },
           feeds: [],
           totalFeeds: 0,
         } as never,

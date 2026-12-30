@@ -49,7 +49,6 @@ vi.mock('#lib/server/network.ts', async (importOriginal) => {
 describe('interactive reader content upgrades & AI enrichment lifecycle', () => {
   let testDb: TestDbHandle;
   const originalAppSecret = process.env.APP_SECRET;
-  const originalJevKey = process.env.TYPESAFE_API_KEY;
 
   beforeAll(() => {
     process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
@@ -58,10 +57,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
 
   beforeEach(async () => {
     testDb.reset();
-    process.env.TYPESAFE_API_KEY = 'test-jev-api-key';
-    const { refreshRankingAfterGlobalProfileMutation } =
-      await import('#lib/server/ranking-freshness.ts');
-    refreshRankingAfterGlobalProfileMutation();
 
     const { fetchPublisherArticle, fetchArchivedArticle } =
       await import('#lib/server/archive.ts');
@@ -77,8 +72,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     testDb.cleanup();
     if (originalAppSecret === undefined) delete process.env.APP_SECRET;
     else process.env.APP_SECRET = originalAppSecret;
-    if (originalJevKey === undefined) delete process.env.TYPESAFE_API_KEY;
-    else process.env.TYPESAFE_API_KEY = originalJevKey;
   });
 
   async function configureAiProvider(enabled = true) {
@@ -131,28 +124,12 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     };
   }
 
-  function makeJevScoreResponse(score: number) {
-    return {
-      response: new Response(
-        JSON.stringify({
-          model: 'jev-latest',
-          answers: { would_open: { noul: score } },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-      finalUrl: 'https://api.typesafe.ai/v1/systemone',
-      permanentRedirect: false,
-    };
-  }
-
-  it('preserves ready AI metadata and cached scores on hide_on_open upgrades while completing initial AI enrichment on unanalyzed hide_on_open teasers', async () => {
+  it('preserves ready AI metadata and recomputes local scores on hide_on_open upgrades while completing initial AI enrichment on unanalyzed hide_on_open teasers', async () => {
     await configureAiProvider(true);
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
     const { fetchSafe } = await import('#lib/server/network.ts');
     const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
-    const { flushRankingRefreshQueue } =
-      await import('#lib/server/ranking-freshness.ts');
     const { load } = await import('./+page.server');
     const { GET: getAiConfig } = await import('../../api/ai/config/+server');
     const db = getDb();
@@ -168,10 +145,10 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
        VALUES ('feed-app', 'https://example.com/rss', 'Tech Dispatch', 1, 1, 'app', ?, ?)`,
     ).run(now, now);
 
-    // 1) Already-analyzed hide_on_open article preserves ready AI metadata, jev_score, and combined_score
+    // 1) Already-analyzed hide_on_open article retains AI metadata for local scoring
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, heuristic_score, jev_score, combined_score, published_at, fetched_at, created_at, updated_at)
-       VALUES ('art-hoo-ready', 'feed-app', 'https://example.com/ready-story', 'Scored Kernel Story', 'Short summary.', '<p>Short summary.</p>', 70, 0.9, 87, ?, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, heuristic_score, combined_score, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-hoo-ready', 'feed-app', 'https://example.com/ready-story', 'Scored Kernel Story', 'Short summary.', '<p>Short summary.</p>', 70, 87, ?, ?, ?, ?)`,
     ).run(now - 1_000, now - 1_000, now, now);
     db.prepare(
       `INSERT INTO article_ai_metadata (id, article_id, summary, topics, entities, signals, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
@@ -201,13 +178,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     }));
 
     const llmPrompts: string[] = [];
-    let jevCalls = 0;
-    vi.mocked(fetchSafe).mockImplementation(async (rawUrl, init) => {
-      const urlStr = String(rawUrl);
-      if (urlStr.includes('systemone')) {
-        jevCalls += 1;
-        return makeJevScoreResponse(0.88);
-      }
+    vi.mocked(fetchSafe).mockImplementation(async (_rawUrl, init) => {
       const parsedBody = JSON.parse(String(init?.body || '{}')) as {
         messages?: Array<{ role: string; content: string }>;
       };
@@ -249,13 +220,11 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     expect(readyLoaded.article.hidden).toBe(1);
     expect(readyLoaded.article.ai_summary).toBe('Preserved ready AI summary.');
     const readyScores = db
-      .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+      .prepare('SELECT combined_score FROM articles WHERE id = ?')
       .get('art-hoo-ready') as {
-      jev_score: number | null;
       combined_score: number | null;
     };
-    expect(readyScores.jev_score).toBe(0.9);
-    expect(readyScores.combined_score).toBeGreaterThanOrEqual(80);
+    expect(readyScores.combined_score).toBe(67);
     expect(readyLoaded.article.content).not.toContain('<script');
     expect(readyLoaded.article.content).not.toContain('onerror');
 
@@ -285,16 +254,14 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     ).toEqual({ status: 'completed' });
 
     await runDueJobs();
-    await flushRankingRefreshQueue(10);
     await runDueJobs();
 
-    // Both upgraded hide_on_open articles refreshed AI summaries on full text; zero paid ranking calls ran
+    // Both upgraded hide_on_open articles refreshed AI summaries on full text
     expect(llmPrompts).toHaveLength(2);
     expect(llmPrompts[0]).toContain('reduces tail latency by 38 percent');
     expect(llmPrompts[0]).not.toContain('__pwned');
     expect(llmPrompts[1]).toContain('reduces tail latency by 38 percent');
     expect(llmPrompts[1]).not.toContain('__pwned');
-    expect(jevCalls).toBe(0);
 
     expect(
       db
@@ -338,12 +305,11 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     );
   });
 
-  it('invalidates stale teaser AI metadata on visible manual upgrades, preserves ready metadata when AI is off or hide_on_open is active, and discards zero of four concurrent SystemOne requests', async () => {
+  it('invalidates stale teaser AI metadata on visible manual upgrades and preserves ready metadata when AI is off or hide_on_open is active', async () => {
     await configureAiProvider(true);
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
     const { fetchSafe } = await import('#lib/server/network.ts');
-    const { processJevArticle } = await import('#lib/server/ai/jev.ts');
     const { getRankingFeedbackRevision } =
       await import('#lib/server/ranking-freshness.ts');
     const { recordInteraction } = await import('#lib/server/interactions.ts');
@@ -364,21 +330,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
        VALUES ('feed-m', 'https://example.com/manual-rss', 'Manual Feed', 1, 0, ?, ?)`,
     ).run(now, now);
 
-    const concurrentIds = ['conc-1', 'conc-2', 'conc-3', 'conc-4'];
-    for (const [idx, id] of concurrentIds.entries()) {
-      db.prepare(
-        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
-         VALUES (?, 'feed-m', ?, ?, 'Summary', '<p>Body</p>', ?, ?, ?)`,
-      ).run(
-        id,
-        `https://example.com/${id}`,
-        `Concurrent Story ${idx + 1}`,
-        now,
-        now,
-        now,
-      );
-    }
-
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
        VALUES ('art-manual-visible', 'feed-m', 'https://example.com/manual-target', 'Manual Target', 'Brief stub.', '<p>Brief stub.</p>', ?, ?, ?)`,
@@ -397,21 +348,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
 
     const revisionBeforeManualFetch = getRankingFeedbackRevision();
 
-    const releaseBarrier: Array<() => void> = [];
-    let holdSystemOne = true;
-    let systemOneInFlight = 0;
-
-    vi.mocked(fetchSafe).mockImplementation(async (rawUrl) => {
-      const urlStr = String(rawUrl);
-      if (urlStr.includes('systemone')) {
-        if (holdSystemOne) {
-          systemOneInFlight += 1;
-          await new Promise<void>((resolve) => {
-            releaseBarrier.push(resolve);
-          });
-        }
-        return makeJevScoreResponse(0.81);
-      }
+    vi.mocked(fetchSafe).mockImplementation(async () => {
       return makeLlmCompletionResponse({
         summary: 'Full manual extraction AI summary.',
         topics: ['distributed-systems'],
@@ -422,15 +359,9 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       });
     });
 
-    const inFlightPromises = concurrentIds.map((id) => processJevArticle(id));
-    await vi.waitFor(() => {
-      expect(systemOneInFlight).toBe(4);
-    });
-
     vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
       title: 'Manual Target',
-      content:
-        '<p>Complete publisher text fetched manually while four SystemOne ranking requests are in flight.</p>',
+      content: '<p>Complete publisher text fetched manually.</p>',
       imageUrl: 'https://example.com/manual.jpg',
     });
 
@@ -447,18 +378,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
 
     // Revision must remain unchanged while manual content fetch runs
     expect(getRankingFeedbackRevision()).toBe(revisionBeforeManualFetch);
-
-    // Release all 4 concurrent SystemOne calls and assert ZERO were discarded
-    holdSystemOne = false;
-    for (const release of releaseBarrier) release();
-    const jevOutcomes = await Promise.all(inFlightPromises);
-    expect(jevOutcomes).toEqual(Array(4).fill({ model: 'jev-latest' }));
-    for (const id of concurrentIds) {
-      const row = db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get(id) as { jev_score: number | null };
-      expect(row.jev_score).toBeCloseTo(0.81, 5);
-    }
 
     await runDueJobs();
 
@@ -549,12 +468,8 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
        VALUES ('feed-arch', 'https://example.com/archive-rss', 'Archive Feed', 1, 1, '.archive-body', ?, ?)`,
     ).run(now, now);
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, fetched_at, created_at, updated_at)
-       VALUES ('art-archive', 'feed-arch', 'https://example.com/paywalled-article', 'Paywalled Analysis', 'Subscribe to continue reading.', '<p>Subscribe to continue reading.</p>', 0.42, ?, ?, ?)`,
-    ).run(now, now, now);
-    db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, fetched_at, created_at, updated_at)
-       VALUES ('art-sibling', 'feed-arch', 'https://example.com/sibling', 'Sibling Story', 'Unrelated story.', '<p>Unrelated story.</p>', 0.77, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-archive', 'feed-arch', 'https://example.com/paywalled-article', 'Paywalled Analysis', 'Subscribe to continue reading.', '<p>Subscribe to continue reading.</p>', ?, ?, ?)`,
     ).run(now, now, now);
     db.prepare(
       `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
@@ -569,13 +484,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     );
 
     recordInteraction('art-archive', 'open');
-    db.prepare('DELETE FROM ranking_refresh_queue').run();
-    db.prepare(
-      "UPDATE articles SET jev_score = 0.42 WHERE id = 'art-archive'",
-    ).run();
-    db.prepare(
-      "UPDATE articles SET jev_score = 0.77 WHERE id = 'art-sibling'",
-    ).run();
     const revisionBefore = getRankingFeedbackRevision();
 
     vi.mocked(fetchArchivedArticle).mockResolvedValueOnce({
@@ -586,10 +494,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       imageUrl: 'https://archive.ph/abc123/cover.png',
     });
 
-    vi.mocked(fetchSafe).mockImplementation(async (rawUrl) => {
-      if (String(rawUrl).includes('systemone')) {
-        return makeJevScoreResponse(0.93);
-      }
+    vi.mocked(fetchSafe).mockImplementation(async () => {
       return makeLlmCompletionResponse({
         summary:
           'Archived report summary covering semiconductor supply chain capacity through 2027.',
@@ -637,26 +542,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     ).toEqual({ status: 'queued' });
 
     expect(getRankingFeedbackRevision()).toBe(revisionBefore);
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id',
-        )
-        .pluck()
-        .all(),
-    ).toEqual([]);
-    expect(
-      db
-        .prepare("SELECT jev_score FROM articles WHERE id = 'art-archive'")
-        .pluck()
-        .get(),
-    ).toBeCloseTo(0.42, 5);
-    expect(
-      db
-        .prepare("SELECT jev_score FROM articles WHERE id = 'art-sibling'")
-        .pluck()
-        .get(),
-    ).toBeCloseTo(0.77, 5);
 
     // Revisit in archive mode reuses stored archive_content with zero mirror calls
     vi.mocked(fetchArchivedArticle).mockClear();
@@ -696,10 +581,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     const db = getDb();
     const now = Date.now();
 
-    vi.mocked(fetchSafe).mockImplementation(async (rawUrl) => {
-      if (String(rawUrl).includes('systemone')) {
-        return makeJevScoreResponse(0.79);
-      }
+    vi.mocked(fetchSafe).mockImplementation(async () => {
       return makeLlmCompletionResponse({
         summary: 'Recovered AI summary.',
         topics: ['recovered'],
@@ -988,9 +870,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
           content TEXT,
           body_origin TEXT NOT NULL DEFAULT 'summary',
           image_url TEXT,
-          jev_score REAL,
-          jev_processed_at INTEGER,
-          jev_error TEXT,
           updated_at INTEGER
         );
         INSERT INTO articles (id, content, body_origin, updated_at)
@@ -1016,9 +895,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       memDb.close();
     }
 
-    // Also verify 1,600-char prompt equivalence vs 2,200-char ranking excerpt window on unread visible upgrades:
-    // keeping chars 1..1,600 identical while expanding chars 1,601..2,200 preserves ready AI metadata
-    // while refreshing ranking without bumping ranking_feedback_revision
     await configureAiProvider(true);
     const { getRankingFeedbackRevision } =
       await import('#lib/server/ranking-freshness.ts');
@@ -1028,8 +904,8 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     expect(prefix1700.length).toBeGreaterThan(1650);
     expect(prefix1700.length).toBeLessThan(1900);
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, combined_score, fetched_at, created_at, updated_at)
-       VALUES ('art-1600-window', 'feed-settings', 'https://example.com/1600-win', 'Allocator Study', 'Short summary.', ?, 0.75, 81, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('art-1600-window', 'feed-settings', 'https://example.com/1600-win', 'Allocator Study', 'Short summary.', ?, 81, ?, ?, ?)`,
     ).run(`<p>${prefix1700}</p>`, now, now, now);
     db.prepare(
       `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
@@ -1038,7 +914,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
 
     const revBefore1600 = getRankingFeedbackRevision();
     const winOutcome = applyArticleContentUpgrade('art-1600-window', {
-      content: `<p>${prefix1700} Newly extracted benchmark results in characters 1700 through 2150 that affect ranking excerpt.</p>`,
+      content: `<p>${prefix1700} Newly extracted benchmark results in characters 1700 through 2150.</p>`,
       source: 'manual',
       now,
     });
@@ -1057,18 +933,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     });
     expect(
       db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get('art-1600-window'),
-    ).toEqual({ jev_score: null });
-    expect(
-      db
-        .prepare(
-          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'art-1600-window'",
-        )
-        .get(),
-    ).toEqual({ article_id: 'art-1600-window' });
-    expect(
-      db
         .prepare(
           "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-1600-window'",
         )
@@ -1076,14 +940,13 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     ).toEqual({ count: 0 });
 
     // Contrast with an unanalyzed article whose >2,200-char lead is identical and only the tail expands:
-    // even when both the 1,600-char prompt window and 2,200-char ranking excerpt are unchanged,
     // an unanalyzed article still queues 1 initial ai_process enrichment run (#221 + #266 policy).
     const prefix2300 =
       'Distributed consensus latency trace measurement. '.repeat(48);
     expect(prefix2300.length).toBeGreaterThan(2250);
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, combined_score, fetched_at, created_at, updated_at)
-       VALUES ('art-2300-unanalyzed', 'feed-settings', 'https://example.com/2300-un', 'Consensus Trace', 'Short summary.', ?, 0.72, 79, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, combined_score, fetched_at, created_at, updated_at)
+       VALUES ('art-2300-unanalyzed', 'feed-settings', 'https://example.com/2300-un', 'Consensus Trace', 'Short summary.', ?, 79, ?, ?, ?)`,
     ).run(`<p>${prefix2300}</p>`, now, now, now);
     const unanalyzedTailOutcome = applyArticleContentUpgrade(
       'art-2300-unanalyzed',
@@ -1123,12 +986,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     const now = Date.now();
 
     let llmCalls = 0;
-    let jevCalls = 0;
-    vi.mocked(fetchSafe).mockImplementation(async (rawUrl) => {
-      if (String(rawUrl).includes('systemone')) {
-        jevCalls += 1;
-        return makeJevScoreResponse(0.88);
-      }
+    vi.mocked(fetchSafe).mockImplementation(async () => {
       llmCalls += 1;
       return makeLlmCompletionResponse({
         summary: `Initial hidden-open summary #${llmCalls}.`,
@@ -1156,8 +1014,8 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     const fullInlineBody =
       '<p>Complete inline RSS article body ingested while AI enrichment was previously disabled, with plenty of analytical detail.</p>';
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, jev_score, fetched_at, created_at, updated_at)
-       VALUES ('art-hidden-open-full', 'feed-full-rss', 'https://example.com/full-1', 'Full Inline Story', 'Short summary.', ?, 0.64, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-hidden-open-full', 'feed-full-rss', 'https://example.com/full-1', 'Full Inline Story', 'Short summary.', ?, ?, ?, ?)`,
     ).run(fullInlineBody, now, now, now);
 
     const firstOpen = (await load({
@@ -1188,7 +1046,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
 
     await runDueJobs();
     expect(llmCalls).toBe(1);
-    expect(jevCalls).toBe(0);
     expect(
       db
         .prepare(
@@ -1211,7 +1068,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     );
     await runDueJobs();
     expect(llmCalls).toBe(1);
-    expect(jevCalls).toBe(0);
 
     // 2. Previously hidden-on-open article with failed/incomplete AI metadata opened in iframe mode
     db.prepare(
@@ -1250,7 +1106,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
 
     await runDueJobs();
     expect(llmCalls).toBe(2);
-    expect(jevCalls).toBe(0);
     expect(
       db
         .prepare(
@@ -1313,7 +1168,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     await runDueJobs({ now: retryDeadline, maxJobs: 5 });
     expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
     expect(llmCalls).toBe(3);
-    expect(jevCalls).toBe(0);
     expect(
       db
         .prepare(
@@ -1380,10 +1234,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     ).run(fortyFiveDaysAgo, fortyFiveDaysAgo);
 
     let llmCalls = 0;
-    vi.mocked(fetchSafe).mockImplementation(async (rawUrl) => {
-      if (String(rawUrl).includes('systemone')) {
-        return makeJevScoreResponse(0.75);
-      }
+    vi.mocked(fetchSafe).mockImplementation(async () => {
       llmCalls += 1;
       return makeLlmCompletionResponse({
         summary: `On-demand interactive summary #${llmCalls}.`,

@@ -31,9 +31,6 @@ function snapshotReadOnlyTables(db: Database.Database) {
     userInteractions: db
       .prepare('SELECT * FROM user_interactions ORDER BY id')
       .all(),
-    rankingRefreshQueue: db
-      .prepare('SELECT * FROM ranking_refresh_queue ORDER BY article_id')
-      .all(),
   };
 }
 

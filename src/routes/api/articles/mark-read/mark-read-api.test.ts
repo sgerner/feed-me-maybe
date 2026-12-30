@@ -545,10 +545,9 @@ describe('POST /api/articles/mark-read and markArticlesReadByScope', () => {
     expect(getArticleState('news-2')?.read).toBe(true);
   });
 
-  it('preserves cached ranking scores and avoids ranking_refresh_queue when undoing markArticlesReadByScope', () => {
+  it('preserves cached ranking scores when undoing markArticlesReadByScope', () => {
     const db = getDb();
     const now = Date.now();
-    const processedAt = now - 60_000;
     const ids = Array.from({ length: 20 }, (_, i) => `scored-${i}`);
 
     for (const [index, id] of ids.entries()) {
@@ -558,17 +557,14 @@ describe('POST /api/articles/mark-read and markArticlesReadByScope', () => {
         publishedAt: now - (index + 1) * 60_000,
         fetchedAt: now - (index + 1) * 60_000,
       });
-      const jevScore = Number((0.6 + index * 0.01).toFixed(2));
       const heuristicScore = Number((0.4 + index * 0.01).toFixed(2));
       const combinedScore = Number((0.55 + index * 0.01).toFixed(2));
       db.prepare(
         `UPDATE articles
-         SET jev_score = ?,
-             jev_processed_at = ?,
-             heuristic_score = ?,
+         SET heuristic_score = ?,
              combined_score = ?
          WHERE id = ?`,
-      ).run(jevScore, processedAt, heuristicScore, combinedScore, id);
+      ).run(heuristicScore, combinedScore, id);
     }
 
     const revBefore = getRankingFeedbackRevision();
@@ -585,24 +581,15 @@ describe('POST /api/articles/mark-read and markArticlesReadByScope', () => {
     expect(undoResult.conflicts).toEqual([]);
     expect(getRankingFeedbackRevision()).toBe(revBefore);
 
-    const queueCount = (
-      db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get() as {
-        c: number;
-      }
-    ).c;
-    expect(queueCount).toBe(0);
-
     const rows = db
       .prepare(
-        `SELECT id, read, jev_score, jev_processed_at, heuristic_score, combined_score
+        `SELECT id, read, heuristic_score, combined_score
          FROM articles
          WHERE id IN (SELECT value FROM json_each(?))`,
       )
       .all(JSON.stringify(ids)) as Array<{
       id: string;
       read: number;
-      jev_score: number | null;
-      jev_processed_at: number | null;
       heuristic_score: number | null;
       combined_score: number | null;
     }>;
@@ -610,8 +597,6 @@ describe('POST /api/articles/mark-read and markArticlesReadByScope', () => {
     for (const row of rows) {
       const index = Number(row.id.replace('scored-', ''));
       expect(row.read).toBe(0);
-      expect(row.jev_score).toBe(Number((0.6 + index * 0.01).toFixed(2)));
-      expect(row.jev_processed_at).toBe(processedAt);
       expect(row.heuristic_score).toBe(Number((0.4 + index * 0.01).toFixed(2)));
       expect(row.combined_score).toBe(Number((0.55 + index * 0.01).toFixed(2)));
     }

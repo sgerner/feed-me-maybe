@@ -20,16 +20,6 @@ import {
 } from '#lib/server/interaction-training.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
-  advanceRankingProviderRevision,
-  getRankingProviderSnapshot,
-  isRankingProvider,
-} from '#lib/server/ranking-provider.ts';
-import {
-  cancelRankingRequests,
-  isRankingProviderConfigured,
-} from '#lib/server/ai/jev.ts';
-import { clearProviderScoresAndRefreshCombinedScores } from '#lib/server/scoring.ts';
-import {
   AUTO_HIDE_STRONG_DISLIKES,
   applyPreferenceModelToArticles,
   getDecayMultiplier,
@@ -39,13 +29,9 @@ import {
   resolveNetPreferences,
   type PreferenceMemoryInputRow,
 } from '#lib/server/preferences.ts';
-import { scheduleReadingDepthRefresh, wakePoller } from '#lib/server/poller.ts';
+import { scheduleReadingDepthRefresh } from '#lib/server/poller.ts';
 import { advanceReadingProgressRevision } from '#lib/server/local-ranking-refresh.ts';
-import {
-  getRankingFeedbackRevision,
-  queueActiveWindowRankingRefresh,
-  refreshRankingAfterGlobalProfileMutation,
-} from '#lib/server/ranking-freshness.ts';
+import { refreshRankingAfterGlobalProfileMutation } from '#lib/server/ranking-freshness.ts';
 import {
   GLOBAL_AUTO_SAVE_RULES_SETTING_KEY,
   GLOBAL_AUTO_TAG_RULES_SETTING_KEY,
@@ -827,84 +813,6 @@ function restoreArchivedRows(
   };
 }
 
-function updateRankingProvider(value: string): {
-  success: boolean;
-  message?: string;
-  provider?: string;
-  configured?: boolean;
-  changed?: boolean;
-} {
-  if (!isRankingProvider(value)) {
-    return { success: false, message: 'Invalid ranking provider' };
-  }
-
-  const db = getDb();
-  const now = Date.now();
-  const changed = db
-    .transaction(() => {
-      const currentProvider = getRankingProviderSnapshot().provider;
-      if (currentProvider === value) return false;
-
-      db.prepare(
-        `INSERT INTO app_settings (key, value, updated_at)
-         VALUES ('ranking_provider', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET
-           value = excluded.value, updated_at = excluded.updated_at`,
-      ).run(value, now);
-      advanceRankingProviderRevision(now);
-      // Retry-After is provider-specific; carrying Jev's cooldown into a new
-      // provider selection can leave the newly selected scorer blocked.
-      db.prepare(
-        "DELETE FROM app_settings WHERE key = 'provider_cooldown_jev_process'",
-      ).run();
-
-      // The legacy jev_score column stores whichever selected provider is
-      // active. Clear it and recompute fallback combined scores in one pass so
-      // old provider scores are never reused under the new selection.
-      clearProviderScoresAndRefreshCombinedScores();
-      if (value === 'local') {
-        // The queue also carries unfinished local repairs. Drop completed
-        // heuristic work and let the poller finish the rest without a provider.
-        db.prepare(
-          'DELETE FROM ranking_refresh_queue WHERE heuristic_revision = requested_revision',
-        ).run();
-        db.prepare("DELETE FROM jobs WHERE type = 'jev_process'").run();
-        return true;
-      }
-      db.prepare('DELETE FROM ranking_refresh_queue').run();
-      db.prepare(
-        "DELETE FROM jobs WHERE type = 'jev_process' AND status != 'processing'",
-      ).run();
-
-      const revision = getRankingFeedbackRevision();
-      queueActiveWindowRankingRefresh({
-        now,
-        revision,
-        respectRateLimit: false,
-      });
-
-      return true;
-    })
-    .immediate();
-
-  if (changed) {
-    if (value === 'local') cancelRankingRequests();
-    wakePoller();
-  }
-
-  return {
-    success: true,
-    provider: value,
-    configured: isRankingProviderConfigured(value),
-    changed,
-    message: !changed
-      ? 'Ranking provider is already selected'
-      : value === 'local'
-        ? 'Local ranking is active. External ranking scores have been cleared.'
-        : 'Ranking provider updated. Article scores are being recalculated.',
-  };
-}
-
 function applyRestoredNegativePreferences(): void {
   const db = getDb();
   const visibleCandidates = db
@@ -1035,8 +943,6 @@ export function applySettingsMutation(
   success: boolean;
   message?: string;
   field?: GlobalFilterRuleSettingKey;
-  provider?: string;
-  configured?: boolean;
   changed?: boolean;
   defaultArticleSort?: ArticleSort;
   defaultFeedFilter?: FeedFilter;
@@ -1049,7 +955,11 @@ export function applySettingsMutation(
 } {
   const db = getDb();
 
-  if (key === 'ranking_provider') return updateRankingProvider(value);
+  if (key === 'ranking_provider')
+    return {
+      success: false,
+      message: 'External ranking providers are no longer supported.',
+    };
 
   if (key === READING_INTEREST_MODE) {
     if (value !== 'off' && value !== 'reading' && value !== 'highlights') {

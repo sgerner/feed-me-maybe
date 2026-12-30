@@ -1189,7 +1189,7 @@ function serializeFilterRuleMetadata(
 /**
  * Evaluate a feed's and account's deterministic block/keep and action
  * (auto-save / mark-read) rules against newly ingested articles before
- * preference scoring, crawling, AI analysis, ranking, or webhook dispatch.
+ * preference scoring, crawling, AI analysis, or webhook dispatch.
  *
  * Precedence:
  * 1. Block and keep hide rules run first so blocked items stay hidden.
@@ -1272,7 +1272,6 @@ export function applyFeedFilterRulesToArticles(
   let autoSaveArticleStmt: Database.Statement | null = null;
   let markReadArticleStmt: Database.Statement | null = null;
   let insertInteractionStmt: Database.Statement | null = null;
-  let deleteRankingQueueStmt: Database.Statement | null = null;
 
   const getInsertInteractionStmt = (): Database.Statement => {
     if (!insertInteractionStmt) {
@@ -1314,12 +1313,6 @@ export function applyFeedFilterRulesToArticles(
               hideDecision.ruleScope,
             ),
           );
-          if (!deleteRankingQueueStmt) {
-            deleteRankingQueueStmt = db.prepare(
-              'DELETE FROM ranking_refresh_queue WHERE article_id = ?',
-            );
-          }
-          deleteRankingQueueStmt.run(article.id);
           hiddenIds.add(article.id);
         }
         continue;
@@ -1435,13 +1428,10 @@ export function applyFeedMuteRuleToArticles(
   const insertInteractionStmt = db.prepare(
     'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
   );
-  const deleteRankingQueueStmt = db.prepare(
-    'DELETE FROM ranking_refresh_queue WHERE article_id = ?',
-  );
   const cancelQueuedArticleWorkStmt = db.prepare(
     `DELETE FROM jobs
      WHERE status = 'queued'
-       AND type IN ('article_crawl', 'ai_process', 'jev_process')
+       AND type IN ('article_crawl', 'ai_process')
        AND json_valid(payload) = 1
        AND json_extract(payload, '$.articleId') = ?`,
   );
@@ -1463,7 +1453,6 @@ export function applyFeedMuteRuleToArticles(
         now,
         serializeFilterRuleMetadata('block', decision.matchedRule, 'feed'),
       );
-      deleteRankingQueueStmt.run(article.id);
       cancelQueuedArticleWorkStmt.run(article.id);
       hiddenIds.add(article.id);
     }

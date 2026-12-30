@@ -246,8 +246,6 @@ the same prerequisite.
 | `PORT`              | No                                         | `3000`                                                                    | Server port                                                                                                                                                                                                                                                             |
 | `REDDIT_USER_AGENT` | No                                         | `web:feed-me-maybe:v1.0 (by /u/sgerner)`                                  | Custom User-Agent for Reddit requests; use this to bypass 403 Forbidden blocks                                                                                                                                                                                          |
 | `PROXY_BASE_URL`    | No                                         | -                                                                         | Proxy worker used for per-feed proxying, Reddit comments, and other blocked fetches. `REDDIT_BASE_URL` is still accepted as a legacy alias.                                                                                                                             |
-| `TYPESAFE_API_KEY`  | No                                         | -                                                                         | Jev ranking key (`JEV_API_KEY` also works). See [Article ranking](#article-ranking).                                                                                                                                                                                    |
-| `SUBQ_API_KEY`      | No                                         | -                                                                         | SubQ Snap ranking key. See [Article ranking](#article-ranking).                                                                                                                                                                                                         |
 
 AI providers are configured in **Settings > AI** and stored in SQLite (`provider_configs`).
 
@@ -260,9 +258,8 @@ AI providers are configured in **Settings > AI** and stored in SQLite (`provider
 
 ## Article ranking
 
-Settings lets you choose Local, Jev (the default), or SubQ Snap. Local keeps
-ranking on the server without contacting either ranking provider. AI enrichment
-has a separate switch. Turning it off leaves the selected ranking provider active.
+Articles are ranked locally using your feedback, reading history and available
+article metadata. You can turn AI enrichment on or off separately.
 
 Open **Ranking signals** on an article to inspect the factors behind its score.
 In **Settings → Memory & Preferences**, search or remove learned preferences,
@@ -275,28 +272,9 @@ recommendations. Reading status, saved articles and reactions stay intact.
 
 In the online reader, expand **Related reading** to find up to three unread
 stories near the article’s date. Suggestions use your subscriptions and run
-locally with any ranking provider. The panel can be empty when matches are weak.
+locally. The panel can be empty when matches are weak.
 See the [ranking replays](docs/ranking-evaluation.md) and
 [related reading evaluation](docs/related-reading-evaluation.md).
-
-### External ranking providers
-
-Configure `TYPESAFE_API_KEY` (or `JEV_API_KEY`) for Jev, or `SUBQ_API_KEY` for
-SubQ. File-based secrets are supported through `JEV_API_KEY_FILE` and
-`SUBQ_API_KEY_FILE`, with `/run/secrets/typesafe_api_key` and
-`/run/secrets/subq_api_key` checked by default. Provider keys stay on the server.
-
-Each worker cycle discovers up to four articles without a ranking score, with
-at most four active ranking jobs before discovery adds more. Each cycle executes
-at most four ranking jobs and gives feed ingestion and AI processing priority.
-Backfill uses the persistent job queue, exponential retry delays, and lease
-recovery after restarts. Changing providers clears cached ranking scores and
-switches to local scores. A revision guard rejects responses that began under
-an earlier selection. External scoring requires the selected provider's key.
-
-Settings → System Status shows provider key availability, score coverage, queue
-states, recent attempts, retry schedules, and failures. Exhausted jobs remain
-visible for diagnosis.
 
 ## Generic Proxy Worker
 

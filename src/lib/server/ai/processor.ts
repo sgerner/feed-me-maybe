@@ -10,7 +10,6 @@ import {
 } from './eligibility.ts';
 import {
   hashNormalizedPromptInput,
-  hashNormalizedRankingInput,
   hashPromptEquivalenceInput,
   isSnapshotCompatibleWithScopeAndRevision,
   readPersistedPromptSnapshotForRow,
@@ -42,8 +41,6 @@ import {
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
 import { withScoreMutationContext } from '#lib/server/score-history.ts';
-import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
-import { isRankingProviderConfigured } from './jev.ts';
 import {
   attachAiAttemptRequestIdentity,
   type AiAttemptRequestIdentity,
@@ -376,7 +373,6 @@ type ReusableAnalysisMatch = {
   analysis: Partial<ArticleScore>;
   selfReused: boolean;
   prevSelfStatus?: string | null;
-  prevRankingHash?: string;
 };
 
 const REUSABLE_CANDIDATE_COLUMNS = `
@@ -694,7 +690,6 @@ function findReusableAnalysis(
           analysis: selfReusable,
           selfReused: true,
           prevSelfStatus: selfCached.analysis_status,
-          prevRankingHash: verifiedSnapshot.rankingHash,
         };
       }
     }
@@ -902,7 +897,6 @@ export async function processArticle(
   let cached = false;
   let selfReused = false;
   let prevSelfStatus: string | null | undefined;
-  let prevRankingHash: string | undefined;
   let requestIdentity: AiAttemptRequestIdentity | null = null;
 
   const reusableMatch = force
@@ -919,7 +913,6 @@ export async function processArticle(
     cached = true;
     selfReused = reusableMatch.selfReused;
     prevSelfStatus = reusableMatch.prevSelfStatus;
-    prevRankingHash = reusableMatch.prevRankingHash;
   } else {
     try {
       const client = await readClient();
@@ -1294,11 +1287,6 @@ export async function processArticle(
         }
       }
 
-      const rankingUnchangedOnSelfReuse = Boolean(
-        selfReused &&
-        prevRankingHash !== undefined &&
-        prevRankingHash === hashNormalizedRankingInput(nextRankingInput),
-      );
       recordPromptSnapshot(
         db,
         articleId,
@@ -1316,7 +1304,7 @@ export async function processArticle(
 
       const readerState = db
         .prepare(
-          'SELECT read, saved, hidden, rejected, thumbs_up, thumbs_down, jev_score FROM articles WHERE id = ?',
+          'SELECT read, saved, hidden, rejected, thumbs_up, thumbs_down FROM articles WHERE id = ?',
         )
         .get(articleId) as {
         read: number;
@@ -1325,24 +1313,11 @@ export async function processArticle(
         rejected: number;
         thumbs_up: number;
         thumbs_down: number;
-        jev_score: number | null;
       };
       const visible =
         !readerState.hidden &&
         !readerState.rejected &&
         !readerState.thumbs_down;
-      const keepExistingSelfJevScore =
-        rankingUnchangedOnSelfReuse && readerState.jev_score != null;
-      const refreshRanking =
-        visible &&
-        !readerState.read &&
-        !keepExistingSelfJevScore &&
-        isRankingProviderConfigured();
-      if (refreshRanking) {
-        db.prepare(
-          "UPDATE articles SET jev_score = NULL, jev_processed_at = NULL, jev_error = '' WHERE id = ?",
-        ).run(articleId);
-      }
 
       withScoreMutationContext({ db, reason: 'background' }, () => {
         if (
@@ -1357,16 +1332,6 @@ export async function processArticle(
         }
       });
 
-      if (
-        refreshRanking &&
-        db
-          .prepare('SELECT 1 FROM articles WHERE id = ? AND hidden = 0')
-          .get(articleId)
-      ) {
-        // Commit the refresh intent with enrichment even if the Jev job
-        // queue is full. The worker will submit it when capacity returns.
-        markArticleForRankingRefresh(articleId);
-      }
       return 'committed';
     })
     .immediate();

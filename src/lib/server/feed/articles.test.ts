@@ -660,17 +660,10 @@ describe('feed article queries', () => {
   it('preserves single-feed ranked continuation completeness across triage, cohort combined_score clearing, open, and background scoring while bypassing history when unchanged', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState } = await import('#lib/server/article-state.ts');
-    const networkModule = await import('#lib/server/network.ts');
-    const { scoreArticleWithJev } = await import('#lib/server/ai/jev.ts');
     const { getFeedArticles } = await import('./articles');
     const { GET } = await import('../../../routes/api/articles/+server');
     const db = getDb();
     const now = Date.now();
-
-    db.prepare(
-      `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
-       VALUES ('ranking_provider', 'jev', ?)`,
-    ).run(now);
 
     db.prepare(
       'INSERT OR REPLACE INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
@@ -691,15 +684,14 @@ describe('feed article queries', () => {
       db.prepare(
         `INSERT INTO articles (
            id, feed_id, url, title, author, summary, content,
-           heuristic_score, jev_score, combined_score,
+           heuristic_score, combined_score,
            read, saved, hidden, published_at, fetched_at, created_at, updated_at
-         ) VALUES (?, 'feed-ranked-wm', ?, ?, 'Feed Author', 'Summary', '<p>Body</p>', ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+         ) VALUES (?, 'feed-ranked-wm', ?, ?, 'Feed Author', 'Summary', '<p>Body</p>', ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
       ).run(
         id,
         `https://feed-wm.example/${id}`,
         `Feed Story ${i}`,
         heuristic,
-        combined != null ? 0.85 : null,
         combined,
         ts,
         ts,
@@ -769,34 +761,14 @@ describe('feed article queries', () => {
     expect(unmutatedSql).toHaveLength(1);
     expect(unmutatedSql[0]).not.toContain('article_score_history');
 
-    // Now mutate scores via open, boost, reject, cohort `combined_score` invalidation, and background Jev scoring.
-    const prevJevKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'jev-feed-test-key';
-    const fetchSpy = vi
-      .spyOn(networkModule, 'fetchSafe')
-      .mockImplementation(async () => ({
-        finalUrl: 'https://api.typesafe.ai/v1/ask',
-        permanentRedirect: false,
-        response: new Response(
-          JSON.stringify({
-            model: 'jev-v1',
-            answers: { would_open: { noul: 0.99 } },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        ),
-      }));
-    try {
-      applyArticleState({ articleIds: ['fwm-1'], action: 'open' });
-      applyArticleState({ articleIds: ['fwm-1'], action: 'boost' });
-      applyArticleState({ articleIds: ['fwm-2'], action: 'reject' });
-      await scoreArticleWithJev('fwm-7');
-    } finally {
-      fetchSpy.mockRestore();
-      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
-      else process.env.JEV_API_KEY = prevJevKey;
-    }
-
-    // Confirm cohort `combined_score` was cleared on `fwm-3` and background Jev promoted `fwm-7` above Page 1's cursor.
+    applyArticleState({ articleIds: ['fwm-1'], action: 'open' });
+    applyArticleState({ articleIds: ['fwm-1'], action: 'boost' });
+    applyArticleState({ articleIds: ['fwm-2'], action: 'reject' });
+    const { captureEffectiveScores, recordScoreChangesFromBeforeMap } =
+      await import('../score-history');
+    const before = captureEffectiveScores(db, ['fwm-7']);
+    db.prepare("UPDATE articles SET combined_score=95 WHERE id='fwm-7'").run();
+    recordScoreChangesFromBeforeMap(db, before, { now, reason: 'background' });
     expect(
       db
         .prepare("SELECT combined_score FROM articles WHERE id = 'fwm-3'")

@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import type { RankingProvider } from '#lib/server/ranking-provider.ts';
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
   import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
@@ -64,21 +63,6 @@
   } from '#lib/utils/reader-tts.ts';
 
   let { data, form } = $props();
-  const providerNames: Record<RankingProvider, string> = {
-    local: 'Local',
-    jev: 'Jev',
-    subq: 'SubQ Snap',
-  };
-  let savedRankingProvider = $derived<RankingProvider>(
-    data.rankingProvider ?? 'jev',
-  );
-  let rankingProvider = $derived<RankingProvider>(savedRankingProvider);
-  let rankingProviderAvailability = $derived(
-    data.rankingProviderConfigured ?? { jev: false, subq: false },
-  );
-  let savingRankingProvider = $state(false);
-  let confirmingProviderChange = $state(false);
-  let rankingProviderMessage = $state('');
   let globalBlockRules = $state('');
   let savedGlobalBlockRules = $state('');
   let globalKeepRules = $state('');
@@ -319,79 +303,6 @@
       globalFilterPreviewLoading = false;
       await tick();
       focusGuard.retain();
-    }
-  }
-
-  async function promptRankingProviderSwitch() {
-    if (savingRankingProvider || rankingProvider === savedRankingProvider)
-      return;
-    confirmingProviderChange = true;
-    await tick();
-    const confirm = document.getElementById('confirm-ranking-provider-switch');
-    // Focus alone can leave the action behind the fixed mobile navigation.
-    confirm?.focus({ preventScroll: true });
-    confirm?.closest('[role="group"]')?.scrollIntoView?.({ block: 'center' });
-  }
-
-  async function cancelRankingProviderSwitch() {
-    if (savingRankingProvider) return;
-    confirmingProviderChange = false;
-    await tick();
-    document.getElementById('save-ranking-provider-trigger')?.focus();
-  }
-
-  async function saveRankingProvider(triggerEl?: HTMLElement | null) {
-    if (savingRankingProvider) return;
-    const targetProvider = rankingProvider;
-    const focusGuard = createFocusGuard(
-      triggerEl ?? (() => findElementById('confirm-ranking-provider-switch')),
-    );
-    savingRankingProvider = true;
-    rankingProviderMessage = '';
-    try {
-      const response = await fetchWithCsrf('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          key: 'ranking_provider',
-          value: targetProvider,
-        }),
-      });
-      const result = (await response.json().catch(() => null)) as {
-        success?: boolean;
-        message?: string;
-        error?: string;
-        provider?: RankingProvider;
-        configured?: boolean;
-      } | null;
-      if (response.status === 401) {
-        markSessionExpired();
-        rankingProviderMessage =
-          'Session expired — sign in to save ranking provider.';
-        return;
-      }
-      if (!response.ok || !result?.success) {
-        rankingProviderMessage =
-          result?.message ||
-          result?.error ||
-          'Could not save ranking provider.';
-        return;
-      }
-      savedRankingProvider = result.provider || targetProvider;
-      rankingProvider = savedRankingProvider;
-      rankingProviderMessage =
-        savedRankingProvider === 'local' || result.configured
-          ? result.message || 'Ranking provider saved.'
-          : 'Provider saved. Ranking stays local until its API key is configured.';
-    } catch {
-      rankingProviderMessage = 'Could not save ranking provider.';
-    } finally {
-      savingRankingProvider = false;
-      confirmingProviderChange = false;
-      await tick();
-      focusGuard.restore(() =>
-        findElementById('save-ranking-provider-trigger'),
-      );
     }
   }
 
@@ -733,154 +644,6 @@
       below.
     </p>
   </div>
-
-  <section
-    class="glass-card p-5"
-    aria-labelledby="ranking-provider-heading"
-    in:fly={{ y: 12, duration: 300, delay: 30 }}
-  >
-    <div class="mb-4">
-      <h2
-        id="ranking-provider-heading"
-        class="text-sm font-semibold text-[var(--fmm-ink)]"
-      >
-        Article ranking provider
-      </h2>
-      <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
-        Local ranking uses your feedback, reading history and available article
-        metadata on this server. Jev and SubQ add external scores.
-        <a class="underline" href="/settings/ai">AI summaries and metadata</a>
-        have a separate setting.
-      </p>
-    </div>
-    <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
-      <label class="label flex-1">
-        <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
-          Provider
-        </span>
-        <select
-          class="select glass-input text-sm"
-          bind:value={rankingProvider}
-          aria-describedby="ranking-provider-status"
-          disabled={savingRankingProvider}
-          onchange={() => {
-            confirmingProviderChange = false;
-            rankingProviderMessage = '';
-          }}
-        >
-          <option value="local">Local · no external ranking requests</option>
-          <option value="jev">
-            Jev · {rankingProviderAvailability.jev
-              ? 'configured'
-              : 'API key missing'}
-          </option>
-          <option value="subq">
-            SubQ Snap · {rankingProviderAvailability.subq
-              ? 'configured'
-              : 'API key missing'}
-          </option>
-        </select>
-      </label>
-      <button
-        type="button"
-        id="save-ranking-provider-trigger"
-        class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center text-sm"
-        aria-disabled={savingRankingProvider ||
-          rankingProvider === savedRankingProvider}
-        aria-busy={savingRankingProvider}
-        onclick={(event) => {
-          if (
-            guardAriaDisabledClick(
-              event,
-              savingRankingProvider || rankingProvider === savedRankingProvider,
-            )
-          ) {
-            return;
-          }
-          void promptRankingProviderSwitch();
-        }}
-        onkeydown={(event) =>
-          guardAriaDisabledKeydown(
-            event,
-            savingRankingProvider || rankingProvider === savedRankingProvider,
-          )}
-      >
-        {savingRankingProvider ? 'Saving…' : 'Save provider'}
-      </button>
-    </div>
-    {#if confirmingProviderChange && (savingRankingProvider || rankingProvider !== savedRankingProvider)}
-      <div
-        class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] p-3 text-xs text-[var(--fmm-ink-secondary)]"
-        role="group"
-        aria-label="Confirm ranking provider switch"
-        use:escapeDismiss={{
-          enabled: !savingRankingProvider,
-          onEscape: () => void cancelRankingProviderSwitch(),
-        }}
-      >
-        <span id="ranking-switch-effects">
-          Switch to {providerNames[rankingProvider]}? This clears existing
-          provider scores.
-          {#if rankingProvider === 'local'}
-            New requests to Jev and SubQ will stop. AI processing stays
-            unchanged.
-          {:else}
-            Once configured, {providerNames[rankingProvider]} will receive article
-            excerpts, source details and your reading preferences to rescore articles,
-            even when AI processing is paused.
-          {/if}
-        </span>
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            id="confirm-ranking-provider-switch"
-            aria-describedby="ranking-switch-effects"
-            class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
-            aria-disabled={savingRankingProvider}
-            aria-busy={savingRankingProvider}
-            onclick={(event) => {
-              if (guardAriaDisabledClick(event, savingRankingProvider)) return;
-              void saveRankingProvider(event.currentTarget);
-            }}
-            onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, savingRankingProvider)}
-          >
-            Confirm switch
-          </button>
-          <button
-            type="button"
-            class="btn preset-tonal px-3 py-1.5 text-xs"
-            aria-disabled={savingRankingProvider}
-            onclick={(event) => {
-              if (guardAriaDisabledClick(event, savingRankingProvider)) return;
-              void cancelRankingProviderSwitch();
-            }}
-            onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, savingRankingProvider)}
-          >
-            Cancel
-          </button>
-        </div>
-      </div>
-    {/if}
-    <p
-      id="ranking-provider-status"
-      class="mt-3 text-xs leading-5 text-[var(--fmm-ink-muted)]"
-      aria-live="polite"
-    >
-      Saved provider is {providerNames[savedRankingProvider]}.
-      {#if rankingProviderMessage}
-        {rankingProviderMessage}
-      {:else if rankingProvider === 'local'}
-        Local ranking makes no requests to Jev or SubQ.
-      {:else if !rankingProviderAvailability[rankingProvider]}
-        The selected provider needs a server-side API key for external scoring.
-      {:else}
-        {providerNames[rankingProvider]} can score articles even when AI processing
-        is paused.
-      {/if}
-    </p>
-  </section>
 
   <section
     class="glass-card p-5"
@@ -2005,12 +1768,11 @@
         </h3>
         <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
           The app stores its data in SQLite on this server. RSS/Atom sources are
-          contacted to fetch feeds. If selected and configured, Jev or SubQ
-          receives article details and reader preferences for ranking.
-          Separately, your AI provider receives article text for enrichment when
-          enabled. Webhook destinations receive the event payloads you select.
-          The model catalog and provider logos load from models.dev. Review
-          these services and destinations before configuring them.
+          contacted to fetch feeds. Articles are ranked locally. Your AI
+          provider receives article text for enrichment when enabled. Webhook
+          destinations receive the event payloads you select. The model catalog
+          and provider logos load from models.dev. Review these services and
+          destinations before configuring them.
         </p>
       </section>
 
