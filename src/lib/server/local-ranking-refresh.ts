@@ -37,7 +37,7 @@ function parsePass(raw: unknown): Pass | null {
   }
 }
 
-/** A change in reading depth affects only local scores. Never invalidate a provider job. */
+/** Changes to recent reading signals affect only local scores. Never invalidate a provider job. */
 export function advanceReadingProgressRevision(
   db: Database.Database,
   now: number,

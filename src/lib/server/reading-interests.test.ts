@@ -785,6 +785,11 @@ describe('reader-specific interest relative to subscription volume', () => {
   });
 
   it('bounds history and background sampling to indexed queries and drops snapshots after rollback', () => {
+    library.db
+      .prepare(
+        "INSERT INTO app_settings(key,value,updated_at) VALUES ('reading_interest_mode','highlights',?)",
+      )
+      .run(now);
     const db = library.db;
     for (const id of ['a', 'b', 'c']) log(id);
     const prepare = db.prepare.bind(db);
@@ -822,6 +827,12 @@ describe('reader-specific interest relative to subscription volume', () => {
     expect(
       plans.filter((p) => p.includes('idx_articles_effective_publication')),
     ).toHaveLength(1);
+    expect(plans.join(' ')).toContain(
+      'USING COVERING INDEX idx_article_highlights_article_created',
+    );
+    expect(queries.join(' ')).not.toMatch(
+      /quote_text|prefix_text|suffix_text|note|body_origin/i,
+    );
     db.prepare('DELETE FROM user_interactions').run();
     expect(buildReadingInterests(db, now)).toBeNull();
   });
@@ -899,6 +910,38 @@ describe('reader-specific interest relative to subscription volume', () => {
     expect(negative.shouldAutoHide).toBe(false);
     db.prepare("DELETE FROM user_preference_memory WHERE id='one'").run();
     expect(getPreferenceStateForArticle(id).shouldAutoHide).toBe(true);
+  });
+
+  it('uses only a present highlight from the selected open through now, even when review is muted', () => {
+    library.db
+      .prepare(
+        "INSERT INTO app_settings(key,value,updated_at) VALUES ('reading_interest_mode','highlights',?)",
+      )
+      .run(now);
+    const { db } = library;
+    for (const id of ['a', 'b', 'c']) log(id);
+    const before = score('telescope');
+    const add = db.prepare(`INSERT INTO article_highlights
+      (id,article_id,quote_text,note,created_at,updated_at,review_muted)
+      VALUES (?,?,'confidential','private',?,?,1)`);
+    add.run('stale', 'a', now - 1001, now);
+    add.run('future', 'a', now + 1, now + 1);
+    add.run('unopened', 'background0', now, now);
+    expect(score('telescope')).toBe(before);
+    add.run('selected', 'a', now - 1000, now);
+    const deep = score('telescope');
+    expect(deep).toBeGreaterThan(before);
+    expect(score('confidential private')).toBe(0);
+    log('a', 'open', {}, now);
+    expect(score('telescope')).toBe(before);
+    add.run('new', 'a', now, now);
+    expect(score('telescope')).toBe(deep);
+    db.prepare(
+      "UPDATE articles SET reading_progress_ratio=.75, reading_checkpoint_updated_at=? WHERE id='a'",
+    ).run(now);
+    expect(score('telescope')).toBe(deep);
+    db.prepare('DELETE FROM article_highlights').run();
+    expect(score('telescope')).toBe(deep);
   });
 
   it('only counts progress following a qualifying open and uses a bounded boost', () => {

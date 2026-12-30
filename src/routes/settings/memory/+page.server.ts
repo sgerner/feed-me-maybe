@@ -1,5 +1,6 @@
 import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { getReadingInterestMode } from '#lib/server/reading-interests.ts';
 import { autoHideStrongDislikesEnabled } from '#lib/server/preferences.ts';
 import {
   loadArchivedPreferences,
@@ -49,6 +50,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   );
 
   return {
+    readingInterestMode: getReadingInterestMode(db),
     autoHideStrongDislikes: autoHideStrongDislikesEnabled(db),
     preferences: active.preferences,
     counts: active.counts,

@@ -96,6 +96,9 @@
   let autoHideStrongDislikes = $derived(
     pageData?.autoHideStrongDislikes ?? true,
   );
+  let readingInterestMode = $derived(
+    pageData?.readingInterestMode ?? 'reading',
+  );
   let preferences = $derived((pageData?.preferences ?? []) as PreferenceItem[]);
   let archivedPreferences = $derived(
     (pageData?.archivedPreferences ?? []) as ArchivedPreferenceItem[],
@@ -420,36 +423,71 @@
     }
   }
 
-  async function setAutoHideStrongDislikes(input: HTMLInputElement) {
-    if (pending) {
-      input.checked = autoHideStrongDislikes;
-      return;
-    }
-    const enabled = input.checked;
+  async function saveRankingSetting(
+    key: 'auto_hide_strong_dislikes' | 'reading_interest_mode',
+    value: string,
+  ) {
     pending = true;
-    pendingKey = 'auto_hide_strong_dislikes';
+    pendingKey = key;
     msg = '';
     failed = false;
     try {
       const response = await fetchWithCsrf('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key: pendingKey, value: String(enabled) }),
+        body: JSON.stringify({ key, value }),
       });
       if (!response.ok || !(await response.json()).success) {
-        throw new Error('Could not save automatic hiding.');
+        throw new Error('Could not save ranking setting.');
       }
-      autoHideStrongDislikes = enabled;
-      msg = enabled
-        ? 'Automatic hiding for strong dislikes is on.'
-        : 'Automatic hiding for strong dislikes is off.';
+      return true;
     } catch {
-      input.checked = autoHideStrongDislikes;
       failed = true;
-      msg = 'Could not save automatic hiding. Please try again.';
+      msg =
+        key === 'auto_hide_strong_dislikes'
+          ? 'Could not save automatic hiding. Please try again.'
+          : 'Could not save your recent reading setting. Please try again.';
+      return false;
     } finally {
       pending = false;
       pendingKey = null;
+    }
+  }
+
+  async function setAutoHideStrongDislikes(input: HTMLInputElement) {
+    const enabled = input.checked;
+    if (
+      pending ||
+      !(await saveRankingSetting('auto_hide_strong_dislikes', String(enabled)))
+    ) {
+      input.checked = autoHideStrongDislikes;
+      return;
+    }
+    autoHideStrongDislikes = enabled;
+    msg = enabled
+      ? 'Automatic hiding for strong dislikes is on.'
+      : 'Automatic hiding for strong dislikes is off.';
+  }
+
+  async function setReadingInterestMode(select: HTMLSelectElement) {
+    const previous = readingInterestMode;
+    const value = select.value;
+    if (
+      !pending &&
+      (value === 'reading' || value === 'highlights' || value === 'off')
+    ) {
+      readingInterestMode = value;
+      if (
+        await saveRankingSetting('reading_interest_mode', readingInterestMode)
+      ) {
+        msg =
+          'Recent reading setting saved. Scores will refresh in the background.';
+        return;
+      }
+      readingInterestMode = previous;
+    }
+    for (const option of select.options) {
+      if (option.value === previous) option.selected = true;
     }
   }
 
@@ -915,6 +953,60 @@
       Review and restore previously hidden articles
     </a>
   </p>
+  <div class="mt-3 border-t border-[var(--fmm-rule)] pt-3">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <label for="reading-interest-mode" class="text-sm font-medium">
+        Recent reading in local ranking
+      </label>
+      <select
+        id="reading-interest-mode"
+        class="select glass-input w-full text-sm sm:w-auto"
+        aria-describedby="reading-interest-mode-help"
+        aria-disabled={pending}
+        aria-busy={pendingKey === 'reading_interest_mode'}
+        onmousedown={(event) => guardAriaDisabledClick(event, pending)}
+        onclick={(event) => guardAriaDisabledClick(event, pending)}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(event, pending, {
+            keys: [
+              'Enter',
+              ' ',
+              'ArrowUp',
+              'ArrowDown',
+              'ArrowLeft',
+              'ArrowRight',
+              'Home',
+              'End',
+              'PageUp',
+              'PageDown',
+            ],
+          })}
+        onchange={(event) => void setReadingInterestMode(event.currentTarget)}
+      >
+        <option value="reading" selected={readingInterestMode === 'reading'}>
+          Reading activity
+        </option>
+        <option
+          value="highlights"
+          selected={readingInterestMode === 'highlights'}
+        >
+          Reading and highlights
+        </option>
+        <option value="off" selected={readingInterestMode === 'off'}>
+          Off
+        </option>
+      </select>
+    </div>
+    <p
+      id="reading-interest-mode-help"
+      class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]"
+    >
+      This bonus uses the last 90 days of activity. Turning it off keeps regular
+      preference learning on. If you include highlights, adding one after
+      opening an article counts as a deep read. Ranking ignores the selected
+      text and your notes.
+    </p>
+  </div>
 </div>
 
 {#if msg}
