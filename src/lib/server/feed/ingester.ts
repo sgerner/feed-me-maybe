@@ -1313,6 +1313,8 @@ export async function ingestFeed(
                      redirected_from_url = ?,
                      etag = ?,
                      last_modified_header = ?,
+                     ${hasFeedColumn('next_page_url') ? 'next_page_url = NULL,' : ''}
+                     ${hasFeedColumn('next_page_offset') ? 'next_page_offset = 0,' : ''}
                      poll_suspended_reason = NULL,
                      ${nextMetaOn304 !== null ? 'source_metadata = ?,' : ''}
                      ${iconUpdateOn304 !== null ? 'icon_url = ?,' : ''}

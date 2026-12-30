@@ -17,6 +17,7 @@ import {
   resolveEffectiveAutoMarkReadDays,
 } from '#lib/server/settings.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
+import { isWebhookFeedRow } from '#lib/server/webhook-ingest.ts';
 import { fetchFeed } from './fetcher.ts';
 import { commitFetchedFeedResult } from './ingester.ts';
 
@@ -145,6 +146,15 @@ export async function backfillFeedArchive(options: {
       status: 409,
       error: 'Feed is paused. Enable it before fetching older posts.',
       reason: 'feed_disabled',
+    };
+  }
+
+  if (feedRecord.source_type === 'web_scrape' || isWebhookFeedRow(feedRecord)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Archive backfill is not supported for this feed type.',
+      reason: 'unsupported_source_type',
     };
   }
 

@@ -2754,6 +2754,8 @@ export function importOpml(
                 'url = ?',
                 'etag = NULL',
                 'last_modified_header = NULL',
+                'next_page_url = NULL',
+                'next_page_offset = 0',
                 'fetch_count_since_change = 0',
               );
               values.push(nextUrl);
@@ -2762,7 +2764,12 @@ export function importOpml(
               updates.push('source_type = ?');
               values.push(nextSourceType);
               if (!urlChanged) {
-                updates.push('etag = NULL', 'last_modified_header = NULL');
+                updates.push(
+                  'etag = NULL',
+                  'last_modified_header = NULL',
+                  'next_page_url = NULL',
+                  'next_page_offset = 0',
+                );
               }
             }
             if (nextSourceMetadata !== existingSourceMetadata) {

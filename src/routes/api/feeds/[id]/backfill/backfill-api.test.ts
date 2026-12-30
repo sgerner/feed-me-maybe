@@ -124,6 +124,65 @@ describe('POST /api/feeds/[id]/backfill & archive ingestion', () => {
     expect(pausedBody.reason).toBe('feed_disabled');
   });
 
+  it('rejects web_scrape and webhook feeds with 400 unsupported_source_type even when stale cursors exist', async () => {
+    const webScrapeFeedId = insertTestFeed(testDb.db, {
+      id: 'feed-web-scrape-stale',
+      url: 'https://scrape.example.com/news',
+      title: 'Scraped News',
+      enabled: true,
+    });
+    const webhookFeedId = insertTestFeed(testDb.db, {
+      id: 'feed-webhook-stale',
+      url: 'webhook://feed-me-maybe/feed-webhook-stale',
+      title: 'Webhook Feed',
+      enabled: true,
+    });
+
+    testDb.db
+      .prepare(
+        `UPDATE feeds
+         SET source_type = ?, next_page_url = ?, next_page_offset = ?
+         WHERE id = ?`,
+      )
+      .run(
+        'web_scrape',
+        'https://old-rss.example.com/feed.xml?page=2',
+        10,
+        webScrapeFeedId,
+      );
+    testDb.db
+      .prepare(
+        `UPDATE feeds
+         SET source_type = ?, next_page_url = ?, next_page_offset = ?
+         WHERE id = ?`,
+      )
+      .run(
+        'webhook',
+        'https://old-rss.example.com/feed.xml?page=3',
+        15,
+        webhookFeedId,
+      );
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const scrapeRes = await callPost(webScrapeFeedId);
+    expect(scrapeRes.status).toBe(400);
+    expect(await scrapeRes.json()).toEqual({
+      error: 'Archive backfill is not supported for this feed type.',
+      reason: 'unsupported_source_type',
+    });
+
+    const webhookRes = await callPost(webhookFeedId);
+    expect(webhookRes.status).toBe(400);
+    expect(await webhookRes.json()).toEqual({
+      error: 'Archive backfill is not supported for this feed type.',
+      reason: 'unsupported_source_type',
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('fetches bounded pages (default 3, hard cap 5), preserves primary feed metadata, and advances next_page_url', async () => {
     const feedId = insertTestFeed(testDb.db, {
       id: 'feed-paged',
