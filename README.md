@@ -260,7 +260,27 @@ AI providers are configured in **Settings > AI** and stored in SQLite (`provider
 
 ## Article ranking
 
-The ranking provider is Jev by default; SubQ Snap can be selected in Settings.
+Settings lets you choose Local, Jev (the default), or SubQ Snap. Local keeps
+ranking on the server without contacting either ranking provider. AI enrichment
+has a separate switch. Turning it off leaves the selected ranking provider active.
+
+Open **Ranking signals** on an article to inspect the factors behind its score.
+In **Settings → Memory & Preferences**, search or remove learned preferences,
+stop future automatic hides, or turn off the recent reading bonus. By default
+that bonus uses reading activity from the past 90 days. You can opt in to
+counting a highlight after opening an article as deeper reading. Ranking ignores
+highlight text and notes. Clearing History keeps learned preferences. Reset All
+Training archives learned preferences and stops past activity from training
+recommendations. Reading status, saved articles and reactions stay intact.
+
+In the online reader, expand **Related reading** to find up to three unread
+stories near the article’s date. Suggestions use your subscriptions and run
+locally with any ranking provider. The panel can be empty when matches are weak.
+See the [ranking replays](docs/ranking-evaluation.md) and
+[related reading evaluation](docs/related-reading-evaluation.md).
+
+### External ranking providers
+
 Configure `TYPESAFE_API_KEY` (or `JEV_API_KEY`) for Jev, or `SUBQ_API_KEY` for
 SubQ. File-based secrets are supported through `JEV_API_KEY_FILE` and
 `SUBQ_API_KEY_FILE`, with `/run/secrets/typesafe_api_key` and
@@ -271,9 +291,8 @@ at most four active ranking jobs before discovery adds more. Each cycle executes
 at most four ranking jobs and gives feed ingestion and AI processing priority.
 Backfill uses the persistent job queue, exponential retry delays, and lease
 recovery after restarts. Changing providers clears cached ranking scores and
-queues articles for rescoring; a revision guard rejects responses that began
-under an earlier provider selection. Without the selected provider's key,
-ranking work remains queued.
+switches to local scores. A revision guard rejects responses that began under
+an earlier selection. External scoring requires the selected provider's key.
 
 Settings → System Status shows provider key availability, score coverage, queue
 states, recent attempts, retry schedules, and failures. Exhausted jobs remain
