@@ -520,6 +520,9 @@ describe('ranking recency boost for undated articles', () => {
     const { db } = testDb;
     const now = 1_830_000_000_000;
     const paper = insertTestFeed(db, { now });
+    // Keep statistics from before the other feeds arrived. A feed-first
+    // plan would now repeat the same article index scans for each feed.
+    db.exec('ANALYZE feeds');
     const other = insertTestFeed(db, { now });
 
     // Two high-base copies appear to lead different feeds. In the full
@@ -570,18 +573,29 @@ describe('ranking recency boost for undated articles', () => {
         id: string;
         clusterMembers?: { id: string }[];
       }>(db, options);
-      const rawQuery = prepare.mock.calls
-        .map(([sql]) => String(sql))
-        .find((sql) => sql.includes('ORDER BY rank_score DESC,'));
-      expect(rawQuery).toBeDefined();
+      const queries = prepare.mock.calls.map(([sql]) => String(sql));
+      const plan = (fragment: string, ...params: unknown[]) => {
+        const query = queries.find((sql) => sql.includes(fragment));
+        expect(query).toBeDefined();
+        const rows = db
+          .prepare('EXPLAIN QUERY PLAN ' + query)
+          .all(...params) as { detail: string }[];
+        return rows.map((row) => row.detail).join(' | ');
+      };
+      const { params } = buildGlobalStreamFilter(options);
+      const sample = plan('WITH sample AS', 96, ...params, 12, 2);
+      expect(sample).toContain('SCAN a USING INDEX idx_articles_visible_rank');
+      expect(sample).toMatch(
+        /SEARCH a USING INTEGER PRIMARY KEY .*SEARCH f USING INDEX/,
+      );
       // The third singleton scores 97 - 5. A maximum boost of 8 keeps base scores down to 84.
-      const plan = db
-        .prepare('EXPLAIN QUERY PLAN ' + rawQuery)
-        .all(84, 92, ...buildGlobalStreamFilter(options).params) as {
-        detail: string;
-      }[];
-      expect(plan.map((row) => row.detail).join('\n')).toContain(
-        'SEARCH a USING INDEX idx_articles_visible_rank',
+      expect(plan('ORDER BY rank_score DESC,', 84, 92, ...params)).toMatch(
+        /SEARCH a USING INDEX idx_articles_visible_rank .*SEARCH f USING INDEX/,
+      );
+      expect(
+        plan('WITH story_candidates AS', ...params, '["paper-b","late"]', 3, 0),
+      ).toMatch(
+        /SEARCH a USING INDEX idx_articles_canonical_url .*SEARCH f USING INDEX/,
       );
       expect(page.articles.map((a) => a.id)).toEqual(['paper-b', 'late']);
       expect(
@@ -599,6 +613,7 @@ describe('ranking recency boost for undated articles', () => {
       expect(next.articles.map((a) => a.id)).toEqual(['paper-a', 'archive-0']);
     } finally {
       prepare.mockRestore();
+      db.exec('ANALYZE feeds');
     }
   });
 

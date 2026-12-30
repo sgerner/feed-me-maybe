@@ -1037,6 +1037,7 @@ export function buildRankedStoryClustersCte(
     visibleWhere?: string;
     unlistedAnchor?: boolean;
     preferReadLeader?: boolean;
+    /** Bind the JSON array of leader IDs immediately after the filter parameters. */
     shortlisted?: boolean;
   } = {},
 ): string {
@@ -1062,18 +1063,19 @@ export function buildRankedStoryClustersCte(
       : '';
   // Without statistics, SQLite otherwise scans the entire unread index to
   // expand a shortlist of only a few stories.
-  const storyIndex = options.shortlisted
-    ? 'INDEXED BY idx_articles_canonical_url'
-    : '';
+  const candidates = options.shortlisted
+    ? `articles a INDEXED BY idx_articles_canonical_url
+       WHERE ${indexedEligibility(whereClause)} AND a.story_key IN (
+         SELECT story_key FROM articles WHERE id IN (SELECT value FROM json_each(?))
+       )`
+    : `articles a JOIN feeds f ON f.id = a.feed_id WHERE ${whereClause}`;
   return `story_candidates AS ${options.scoreWatermark !== undefined ? 'MATERIALIZED' : ''} (
         SELECT a.id, a.feed_id, a.saved, ${visibilityFields}
                ${options.partitionReadExpr ?? 'a.read'} AS rank_read,
                ${score} AS rank_score,
                ${effectiveTimestampExpression('a')} AS effective_ts,
                a.story_key AS cluster_key
-        FROM articles a ${storyIndex}
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE ${whereClause}
+        FROM ${candidates}
       ),
       clustered AS (
         SELECT a.*, (${options.visibleWhere ?? '1'}) AS visible,
@@ -1424,6 +1426,13 @@ function executeGlobalArticleQuery(
     ) as InternalScoredRow[];
 }
 
+// Keep a feed lookup inside each indexed candidate scan. With statistics
+// from a small feed list, SQLite can otherwise repeat a score range or
+// story-key search once per feed. LIMIT prevents flattening the subquery.
+function indexedEligibility(where: string): string {
+  return `EXISTS (SELECT 1 FROM feeds f WHERE f.id = a.feed_id AND (${where}) LIMIT 1)`;
+}
+
 /**
  * Establish a lower bound for the kth diversified score with a bounded walk
  * of the base-score index. Only use stories with no other copy, so adding
@@ -1455,8 +1464,7 @@ function sampledScoreFloor(
     ), eligible AS MATERIALIZED (
       SELECT a.feed_id, a.read, ${score} AS rank_score
       FROM sample CROSS JOIN articles a ON a.rowid = sample.article_row
-      JOIN feeds f ON f.id = a.feed_id
-      WHERE ${where}
+      WHERE ${indexedEligibility(where)}
         AND NOT EXISTS (
           SELECT 1 FROM articles peer WHERE peer.story_key = a.story_key AND peer.id != a.id
         )
@@ -1506,13 +1514,13 @@ function firstPageLeaders(
   // precede a retained leader in its story or partition. Keep ties and
   // account for floating point rounding in both comparisons.
   const cutoff = sampledScoreFloor(db, where, params, snapshotAt, limit);
-  let index = '';
-  let range = '';
+  let source = `articles a JOIN feeds f ON f.id = a.feed_id WHERE ${where}`;
   const bounds: number[] = [];
   if (cutoff !== undefined) {
     // Prevent the unread index from taking precedence over the score range.
-    index = 'INDEXED BY idx_articles_visible_rank';
-    range = `${effectiveScoreExpression('a')} >= ? AND rank_score >= ? AND `;
+    source = `articles a INDEXED BY idx_articles_visible_rank
+      WHERE a.hidden = 0 AND ${effectiveScoreExpression('a')} >= ? AND rank_score >= ?
+        AND ${indexedEligibility(where)}`;
     bounds.push(cutoff - MAX_RECENT_BOOST - 0.000001, cutoff - 0.000001);
   }
   const rows = db
@@ -1520,8 +1528,7 @@ function firstPageLeaders(
       `
       SELECT a.id, a.story_key, a.feed_id, a.read,
              ${rankingScoreExpression('a', snapshotAt)} AS rank_score
-      FROM articles a ${index} JOIN feeds f ON f.id = a.feed_id
-      WHERE ${range}${where}
+      FROM ${source}
       ORDER BY rank_score DESC, ${chronologicalOrderByClause('newest', 'a')}
     `,
     )
@@ -1738,11 +1745,7 @@ function readGlobalArticlePage<T extends Record<string, unknown>>(
       : null;
   const rows = executeGlobalArticleQuery(db, {
     shortlisted: Boolean(leaders),
-    preWindowWhere: leaders
-      ? `${preWindowWhere} AND a.story_key IN (
-          SELECT story_key FROM articles WHERE id IN (SELECT value FROM json_each(?))
-        )`
-      : preWindowWhere,
+    preWindowWhere,
     preWindowParams: leaders
       ? [...preWindowParams, JSON.stringify(leaders)]
       : preWindowParams,
