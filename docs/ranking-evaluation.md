@@ -298,6 +298,36 @@ NEWSREC_DATASET="$study/$split.json" \
   policies influenced exposure, and most activity occurred in short sessions. These
   data cannot establish long-term effects, factual quality or live engagement.
 
+## Calibration and transfer checks
+
+For the calibration at `b4f99ee7`, replay the same lists, clock and prior activity
+with `IDEA_HISTORY=all` and `IDEA_SPLIT=test`. The comparison below uses
+`3c0ac507` with and without its recent-interest bonus. The last column compares
+the calibrated model with the previous model **including** its bonus. The
+intervals use 2,000 paired reader resamples. These readers had already been
+used for the earlier evaluation. Treat this as a repeat check.
+
+| IDEA outcome       | Readers | Prior without bonus | Prior with bonus | Calibrated | Calibration change (95% interval) |
+| ------------------ | ------: | ------------------: | ---------------: | ---------: | --------------------------------: |
+| Open nDCG@5        |     438 |             0.27270 |          0.30996 |    0.32154 |     +0.01158 (0.00747 to 0.01587) |
+| Engaged nDCG@5     |     422 |             0.20494 |          0.23379 |    0.25008 |     +0.01629 (0.01130 to 0.02099) |
+| Interesting nDCG@5 |     323 |             0.20020 |          0.23013 |    0.24155 |     +0.01142 (0.00203 to 0.01996) |
+| Outlets@5          |     462 |             4.35239 |          4.18378 |    4.35564 |     +0.17186 (0.15542 to 0.18909) |
+
+With promoted items excluded, calibration improved open and engaged nDCG@5 by
+0.00772 and 0.01153. Outlet variety depended on the available history. With
+only opens, the calibrated ranker averaged 4.64 outlets versus 4.91 for the
+older model without the bonus. The replay omits external scores and cannot
+establish a live engagement gain.
+
+The DeskDrop test with earlier feedback covered 196 readers and 847 sessions.
+The calibration change in concordance was +0.00104 (−0.00443 to +0.00665) with
+the catalog and −0.00143 (−0.01828 to +0.01789) with viewed items only.
+On the separate NewsREC test using `038a17f6`, 102 of 138 readers had opposite
+votes to compare. Concordance was 0.55108 versus 0.56898 for preference memory
+alone, a difference of −0.01790 (−0.04605 to +0.01161). Neither study shows
+a clear improvement over its baseline.
+
 ## Initial results for the recent interest adjustment
 
 These comparisons used the scoring code in `12841cd2`. Each baseline disables only
