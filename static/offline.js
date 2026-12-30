@@ -18,6 +18,21 @@
   function isFiniteNum(value) {
     return Number.isFinite(value);
   }
+  const isArray = Array.isArray;
+  /**
+   * @param {unknown} value
+   * @returns {value is HTMLElement}
+   */
+  function isHtmlEl(value) {
+    return value instanceof HTMLElement;
+  }
+  /**
+   * @param {string} id
+   * @returns {HTMLElement | null}
+   */
+  function byId(id) {
+    return document.getElementById(id);
+  }
 
   /** @typedef {import('../src/lib/offline/types.ts').CachedArticle} CachedArticle */
   /** @typedef {import('../src/lib/offline/types.ts').CachedDigest} CachedDigest */
@@ -65,11 +80,11 @@
   const processingLeaseMs = 2 * 60 * 1000;
   const retryBaseMs = 1000;
   const retryMaxMs = 5 * 60 * 1000;
-  const heading = document.getElementById('heading');
-  const status = document.getElementById('status');
-  const reconnect = document.getElementById('reconnect');
+  const heading = byId('heading');
+  const status = byId('status');
+  const reconnect = byId('reconnect');
   /** @type {HTMLElement | null} */
-  let imagePreviewEl = document.getElementById('image-preview');
+  let imagePreviewEl = byId('image-preview');
   /** @type {HTMLElement | null} */
   let imagePreviewOpener = null;
   /** @type {Array<{ element: HTMLElement, hadInert: boolean }>} */
@@ -143,10 +158,7 @@
    */
   function guardOfflineAriaDisabledClick(event) {
     const target = event.currentTarget;
-    if (
-      !(target instanceof HTMLElement) ||
-      getAttr(target, 'aria-disabled') !== 'true'
-    ) {
+    if (!isHtmlEl(target) || getAttr(target, 'aria-disabled') !== 'true') {
       return false;
     }
     event.preventDefault();
@@ -163,10 +175,7 @@
    */
   function guardOfflineAriaDisabledKeydown(event) {
     const target = event.currentTarget;
-    if (
-      !(target instanceof HTMLElement) ||
-      getAttr(target, 'aria-disabled') !== 'true'
-    ) {
+    if (!isHtmlEl(target) || getAttr(target, 'aria-disabled') !== 'true') {
       return false;
     }
     if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) {
@@ -324,7 +333,7 @@
    * @returns {boolean}
    */
   function focusElement(target) {
-    if (!(target instanceof HTMLElement)) return false;
+    if (!isHtmlEl(target)) return false;
     if (target.isConnected === false || target.hidden) return false;
     if ('disabled' in target && Boolean(target.disabled)) return false;
     target.focus({ preventScroll: true });
@@ -341,10 +350,7 @@
   function findByAttribute(root, selector, attribute, expected) {
     if (!root || !expected) return null;
     for (const candidate of root.querySelectorAll(selector)) {
-      if (
-        candidate instanceof HTMLElement &&
-        getAttr(candidate, attribute) === expected
-      ) {
+      if (isHtmlEl(candidate) && getAttr(candidate, attribute) === expected) {
         return candidate;
       }
     }
@@ -359,7 +365,7 @@
   function findActionName(target, stopAt) {
     let current = target || null;
     while (current && current !== stopAt) {
-      if (current instanceof HTMLElement) {
+      if (isHtmlEl(current)) {
         const action = getAttr(current, DATA_ACTION);
         if (action) return action;
       }
@@ -748,11 +754,11 @@
             updatedAt: mutation.checkpoint.updatedAt,
           }
         : {}),
-      ...(Array.isArray(mutation.visibleArticleIds) &&
+      ...(isArray(mutation.visibleArticleIds) &&
       mutation.visibleArticleIds.length
         ? { visibleArticleIds: mutation.visibleArticleIds }
         : {}),
-      ...(Array.isArray(mutation.feedbackArticleIds)
+      ...(isArray(mutation.feedbackArticleIds)
         ? { feedbackArticleIds: mutation.feedbackArticleIds }
         : {}),
       ...(String(mutation.type) === 'open' &&
@@ -1053,18 +1059,14 @@
     } catch {
       return false;
     }
-    if (
-      !rawPayload ||
-      typeof rawPayload !== 'object' ||
-      Array.isArray(rawPayload)
-    ) {
+    if (!rawPayload || typeof rawPayload !== 'object' || isArray(rawPayload)) {
       return false;
     }
     const snapshot = /** @type {Record<string, unknown>} */ (rawPayload);
     if (
       snapshot.offlineFallback === true ||
       snapshot.sessionId === 'offline' ||
-      !Array.isArray(snapshot.savedArticles)
+      !isArray(snapshot.savedArticles)
     ) {
       return false;
     }
@@ -1077,7 +1079,7 @@
         if (typeof id === 'string' && id) serverSavedIds.add(id);
       }
     }
-    if (Array.isArray(snapshot.savedArticleIds)) {
+    if (isArray(snapshot.savedArticleIds)) {
       for (const id of snapshot.savedArticleIds) {
         if (typeof id === 'string' && id) serverSavedIds.add(id);
       }
@@ -2134,11 +2136,11 @@
         return [];
       }
     }
-    const rawItems = Array.isArray(parsed)
+    const rawItems = isArray(parsed)
       ? parsed
       : parsed &&
           typeof parsed === 'object' &&
-          Array.isArray(/** @type {{ feeds?: unknown }} */ (parsed).feeds)
+          isArray(/** @type {{ feeds?: unknown }} */ (parsed).feeds)
         ? /** @type {unknown[]} */ (
             /** @type {{ feeds: unknown[] }} */ (parsed).feeds
           )
@@ -2147,7 +2149,7 @@
     /** @type {SearchFeedMetadata[]} */
     const feeds = [];
     for (const item of rawItems) {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      if (!item || typeof item !== 'object' || isArray(item)) continue;
       const rec = /** @type {Record<string, unknown>} */ (item);
       const id = typeof rec.id === 'string' ? rec.id.trim() : '';
       if (!id) continue;
@@ -2247,7 +2249,7 @@
           if (
             trimmedScope &&
             allMetaRequest &&
-            Array.isArray(allMetaRequest.result)
+            isArray(allMetaRequest.result)
           ) {
             const metaMap = new Map(
               allMetaRequest.result
@@ -3339,7 +3341,7 @@
     const container = SAFE_TAGS.has(tag)
       ? document.createElement(tag.toLowerCase())
       : document.createDocumentFragment();
-    if (container instanceof HTMLElement) {
+    if (isHtmlEl(container)) {
       const rawId =
         getAttr(node, 'id') || (tag === 'A' ? getAttr(node, 'name') : null);
       const safeId = normalizeUserContentId(rawId);
@@ -3374,7 +3376,7 @@
         }
       }
     }
-    if (tag === 'A' && container instanceof HTMLElement) {
+    if (tag === 'A' && isHtmlEl(container)) {
       const rawHref = getAttr(node, 'href');
       if (extractSameDocumentFragment(rawHref, baseUrl) !== null) {
         const safeFragment = normalizeFragmentHref(rawHref, baseUrl);
@@ -3390,7 +3392,7 @@
           setAttr(container, 'referrerpolicy', 'no-referrer');
         }
       }
-    } else if (tag === 'IMG' && container instanceof HTMLElement) {
+    } else if (tag === 'IMG' && isHtmlEl(container)) {
       const primarySrc = getAttr(node, 'src');
       const candidateSrc = !isPlaceholderImageSrc(primarySrc)
         ? primarySrc
@@ -3420,7 +3422,7 @@
         setAttr(container, 'loading', 'lazy');
       }
       setAttr(container, 'referrerpolicy', 'no-referrer');
-    } else if (tag === 'SOURCE' && container instanceof HTMLElement) {
+    } else if (tag === 'SOURCE' && isHtmlEl(container)) {
       const safeSrcset = resolveSafeSrcset(
         getAttr(node, 'srcset') || getAttr(node, 'data-srcset'),
         baseUrl,
@@ -3428,7 +3430,7 @@
       if (safeSrcset) {
         setAttr(container, 'srcset', safeSrcset);
       }
-    } else if (tag === 'PRE' && container instanceof HTMLElement) {
+    } else if (tag === 'PRE' && isHtmlEl(container)) {
       if (!(getAttr(container, 'tabindex') || '').trim()) {
         setAttr(container, 'tabindex', '0');
       }
@@ -3437,7 +3439,7 @@
       const cleanChild = sanitizeDomNode(child, baseUrl);
       if (cleanChild) container.append(cleanChild);
     }
-    if (tag === 'A' && container instanceof HTMLElement) {
+    if (tag === 'A' && isHtmlEl(container)) {
       const hrefVal = (getAttr(container, 'href') || '').trim();
       const childImg = container.querySelector('img');
       if (childImg && hrefVal && !(container.textContent || '').trim()) {
@@ -4418,20 +4420,20 @@
 
   let path = window.location.pathname;
   const isLoginPath = path === '/login' || path.startsWith('/login/');
-  const results = document.getElementById('results');
-  const searchLabel = document.getElementById('search-label');
-  const queryElement = document.getElementById('query');
+  const results = byId('results');
+  const searchLabel = byId('search-label');
+  const queryElement = byId('query');
   const query = queryElement instanceof HTMLInputElement ? queryElement : null;
-  const recoveryControls = document.getElementById('recovery-controls');
-  const recoveryQueryEl = document.getElementById('recovery-query');
+  const recoveryControls = byId('recovery-controls');
+  const recoveryQueryEl = byId('recovery-query');
   const recoveryQuery =
     recoveryQueryEl instanceof HTMLInputElement ? recoveryQueryEl : null;
-  const recoveryFeedEl = document.getElementById('recovery-feed');
+  const recoveryFeedEl = byId('recovery-feed');
   const recoveryFeed =
     recoveryFeedEl && recoveryFeedEl.tagName === 'SELECT'
       ? /** @type {HTMLSelectElement} */ (recoveryFeedEl)
       : null;
-  const recoveryReasons = document.getElementById('recovery-reasons');
+  const recoveryReasons = byId('recovery-reasons');
   /** @type {Record<string, string | undefined>} */
   const titles = {
     '/saved': 'Saved articles',
@@ -4760,17 +4762,17 @@
         'h1, h2, h3, h4, h5, h6, summary',
       );
       if (
-        headingOrSummary instanceof HTMLElement &&
+        isHtmlEl(headingOrSummary) &&
         isNodeWithin(container, headingOrSummary)
       ) {
         focusEl = headingOrSummary;
       } else if (
-        target.nextElementSibling instanceof HTMLElement &&
+        isHtmlEl(target.nextElementSibling) &&
         isNodeWithin(container, target.nextElementSibling)
       ) {
         focusEl = target.nextElementSibling;
       } else if (
-        target.parentElement instanceof HTMLElement &&
+        isHtmlEl(target.parentElement) &&
         isNodeWithin(container, target.parentElement)
       ) {
         focusEl = target.parentElement;
@@ -4822,7 +4824,7 @@
       target = container.querySelector('#' + escaped);
       if (target) break;
     }
-    if (!(target instanceof HTMLElement)) return false;
+    if (!isHtmlEl(target)) return false;
     let ancestor = target.parentElement;
     while (ancestor && ancestor !== container) {
       if (ancestor.tagName === 'DETAILS' && !ancestor.hasAttribute('open')) {
@@ -4877,14 +4879,14 @@
     if (!raw) return {};
     try {
       const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      if (!parsed || typeof parsed !== 'object' || isArray(parsed)) {
         return {};
       }
       /** @type {Record<string, OfflineSavedReadingProgress>} */
       const clean = {};
       for (const [key, value] of Object.entries(parsed)) {
         if (isOfflinePrototypeKey(key)) continue;
-        if (value && typeof value === 'object' && !Array.isArray(value)) {
+        if (value && typeof value === 'object' && !isArray(value)) {
           clean[key] = /** @type {OfflineSavedReadingProgress} */ (value);
         }
       }
@@ -5189,7 +5191,7 @@
         if (raw && raw.trim()) {
           /** @type {unknown} */
           const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          if (parsed && typeof parsed === 'object' && !isArray(parsed)) {
             rec = /** @type {Record<string, unknown>} */ (parsed);
             scale = parseOfflineScale(rec.fontScale);
           }
@@ -5485,7 +5487,7 @@
       const raw = store.getItem(OFFLINE_READER_QUEUE_KEY);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.ids)) {
+      if (!parsed || typeof parsed !== 'object' || !isArray(parsed.ids)) {
         return [];
       }
       return parsed.ids.filter(
@@ -5542,7 +5544,7 @@
     if (!synth || typeof synth.getVoices !== 'function') return [];
     try {
       const rawVoices = synth.getVoices();
-      if (!Array.isArray(rawVoices)) return [];
+      if (!isArray(rawVoices)) return [];
       /** @type {Set<string>} */
       const seen = new Set();
       /** @type {SpeechSynthesisVoice[]} */
@@ -5929,7 +5931,7 @@
         if (!targetEl || targetEl === contentRoot) {
           const firstEl = run.find(
             /** @param {ChildNode} n @returns {n is HTMLElement} */ (n) =>
-              n instanceof HTMLElement,
+              isHtmlEl(n),
           );
           if (firstEl) targetEl = firstEl;
         }
@@ -5953,7 +5955,7 @@
           const tag = child.tagName.toLowerCase();
           if (OFFLINE_SPEECH_BLOCK_TAGS.has(tag)) {
             flush();
-            if (child instanceof HTMLElement) {
+            if (isHtmlEl(child)) {
               walk(child, child);
             }
             continue;
@@ -6159,7 +6161,7 @@
     for (const el of Array.from(
       container.querySelectorAll('h1[id], h2[id], h3[id], h4[id]'),
     )) {
-      if (!(el instanceof HTMLElement)) continue;
+      if (!isHtmlEl(el)) continue;
       let insideBlockquote = false;
       /** @type {HTMLElement | null} */
       let parent = el.parentElement;
@@ -6481,7 +6483,7 @@
     const parent = modal.parentElement;
     if (!parent) return;
     for (const child of Array.from(parent.children)) {
-      if (child === modal || !(child instanceof HTMLElement)) continue;
+      if (child === modal || !isHtmlEl(child)) continue;
       imagePreviewInertSiblings.push({
         element: child,
         hadInert:
@@ -6502,11 +6504,7 @@
     /** @type {HTMLElement[]} */
     const focusable = [];
     for (const el of container.querySelectorAll(OFFLINE_PREVIEW_FOCUSABLE)) {
-      if (
-        !(el instanceof HTMLElement) ||
-        el.hidden ||
-        el.hasAttribute('inert')
-      ) {
+      if (!isHtmlEl(el) || el.hidden || el.hasAttribute('inert')) {
         continue;
       }
       const rawTab = getAttr(el, 'tabindex');
@@ -6550,8 +6548,8 @@
     if (imagePreviewEl && imagePreviewEl.isConnected !== false) {
       return imagePreviewEl;
     }
-    const existing = document.getElementById('image-preview');
-    if (existing instanceof HTMLElement) {
+    const existing = byId('image-preview');
+    if (isHtmlEl(existing)) {
       imagePreviewEl = existing;
       return existing;
     }
@@ -7421,7 +7419,7 @@
         (activeEl.tagName === 'INPUT' ||
           activeEl.tagName === 'SELECT' ||
           activeEl.tagName === 'TEXTAREA' ||
-          (activeEl instanceof HTMLElement && activeEl.isContentEditable))
+          (isHtmlEl(activeEl) && activeEl.isContentEditable))
       ) {
         return;
       }
@@ -7525,7 +7523,7 @@
             ? CSS.escape(item.id)
             : item.id.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
         const el = body.querySelector('#' + escaped);
-        if (!(el instanceof HTMLElement)) continue;
+        if (!isHtmlEl(el)) continue;
         const rect = el.getBoundingClientRect();
         const rectBottom =
           typeof rect.bottom === 'number' ? rect.bottom : rect.top;
@@ -7788,10 +7786,7 @@
           : null;
       const anchor = target ? target.closest('a[href]') : null;
       if (anchor) {
-        if (
-          getAttr(anchor, 'data-image-link') === 'true' &&
-          anchor instanceof HTMLElement
-        ) {
+        if (getAttr(anchor, 'data-image-link') === 'true' && isHtmlEl(anchor)) {
           const preview = resolveOfflineImageLinkPreview(
             anchor,
             readerBaseUrl,
@@ -7952,7 +7947,7 @@
     return (
       payload !== null &&
       typeof payload === 'object' &&
-      !Array.isArray(payload) &&
+      !isArray(payload) &&
       (payload.aiGenerated === true || payload.synthesisStatus === 'ai')
     );
   }
@@ -7967,7 +7962,7 @@
     return (
       payload !== null &&
       typeof payload === 'object' &&
-      !Array.isArray(payload) &&
+      !isArray(payload) &&
       (payload.synthesisStatus === 'heuristic' ||
         (payload.aiEnabled === false && payload.synthesisStatus !== 'fallback'))
     );
@@ -7982,7 +7977,7 @@
     return (
       payload !== null &&
       typeof payload === 'object' &&
-      !Array.isArray(payload) &&
+      !isArray(payload) &&
       payload.isHistorical === true
     );
   }
@@ -8081,6 +8076,14 @@
       super(message);
       this.name = 'SearchQueryError';
     }
+  }
+
+  /**
+   * @param {string} message
+   * @returns {never}
+   */
+  function throwSearchError(message) {
+    throw new OfflineSearchQueryError(message);
   }
 
   const HISTORY_DAY_MS = 86_400_000;
@@ -8235,21 +8238,20 @@
     return VALID_SEARCH_HAS_VALUES.has(value);
   }
 
+  const MINUTES_SYNTAX_ERROR =
+    'minutes must be a positive integer, comparison (<, <=, >, >=), or range (N..M)';
+
   /**
    * @param {string} raw
    * @returns {number}
    */
   function parsePositiveMinutesInteger(raw) {
     if (!/^\d+$/.test(raw)) {
-      throw new OfflineSearchQueryError(
-        'minutes must be a positive integer, comparison (<, <=, >, >=), or range (N..M)',
-      );
+      throwSearchError(MINUTES_SYNTAX_ERROR);
     }
     const parsed = Number(raw);
     if (!Number.isSafeInteger(parsed) || parsed < 1) {
-      throw new OfflineSearchQueryError(
-        'minutes must be a positive integer greater than 0',
-      );
+      throwSearchError('minutes must be a positive integer greater than 0');
     }
     return parsed;
   }
@@ -8261,13 +8263,11 @@
    */
   function parseMinutesConstraint(rawValue, negated) {
     if (negated) {
-      throw new OfflineSearchQueryError(
-        'minutes filter does not support negation',
-      );
+      throwSearchError('minutes filter does not support negation');
     }
     const value = rawValue.trim();
     if (!value) {
-      throw new OfflineSearchQueryError('minutes requires a value');
+      throwSearchError('minutes requires a value');
     }
 
     const rangeMatch = value.match(/^(\d+)\.\.(\d+)$/);
@@ -8275,7 +8275,7 @@
       const min = parsePositiveMinutesInteger(rangeMatch[1]);
       const max = parsePositiveMinutesInteger(rangeMatch[2]);
       if (min > max) {
-        throw new OfflineSearchQueryError(
+        throwSearchError(
           `minutes range ${min}..${max} is inverted; minimum must be <= maximum`,
         );
       }
@@ -8285,18 +8285,14 @@
     const cmpMatch = value.match(/^(<=|>=|<|>)(\d+)$/);
     if (cmpMatch) {
       const op = /** @type {'<' | '<=' | '>' | '>='} */ (cmpMatch[1]);
-      const num = parsePositiveMinutesInteger(cmpMatch[2]);
-      return { op, value: num };
+      return { op, value: parsePositiveMinutesInteger(cmpMatch[2]) };
     }
 
     if (/^\d+$/.test(value)) {
-      const num = parsePositiveMinutesInteger(value);
-      return { op: '=', value: num };
+      return { op: '=', value: parsePositiveMinutesInteger(value) };
     }
 
-    throw new OfflineSearchQueryError(
-      'minutes must be a positive integer, comparison (<, <=, >, >=), or range (N..M)',
-    );
+    throwSearchError(MINUTES_SYNTAX_ERROR);
   }
 
   /**
@@ -8517,7 +8513,7 @@
     const errorMessage = `${operator} must be an ISO date, YYYY-MM-DD, or relative span (e.g. 24h, 7d, P1W)`;
     let normalized = unquoteSearchValue(value);
     if (!normalized) {
-      throw new OfflineSearchQueryError(errorMessage);
+      throwSearchError(errorMessage);
     }
 
     if (/^date:/i.test(normalized)) {
@@ -8529,7 +8525,7 @@
       normalized = normalized.slice(1).trim();
     }
     if (!normalized || normalized.includes('/')) {
-      throw new OfflineSearchQueryError(errorMessage);
+      throwSearchError(errorMessage);
     }
 
     try {
@@ -8538,7 +8534,7 @@
         return relative;
       }
     } catch {
-      throw new OfflineSearchQueryError(errorMessage);
+      throwSearchError(errorMessage);
     }
 
     const dateOnlyMatch = normalized.match(STRICT_ISO_DATE_ONLY_RE);
@@ -8552,18 +8548,18 @@
         day < 1 ||
         day > daysInUtcMonth(year, month - 1)
       ) {
-        throw new OfflineSearchQueryError(errorMessage);
+        throwSearchError(errorMessage);
       }
       return Date.UTC(year, month - 1, day, 0, 0, 0, 0);
     }
 
     if (!STRICT_ISO_DATETIME_RE.test(normalized)) {
-      throw new OfflineSearchQueryError(errorMessage);
+      throwSearchError(errorMessage);
     }
 
     const timestamp = Date.parse(normalized);
     if (!isFiniteNum(timestamp)) {
-      throw new OfflineSearchQueryError(errorMessage);
+      throwSearchError(errorMessage);
     }
     return timestamp;
   }
@@ -8575,7 +8571,7 @@
   function normalizeDomainFilter(raw) {
     let cleaned = unquoteSearchValue(raw).trim().toLowerCase();
     if (!cleaned) {
-      throw new OfflineSearchQueryError('domain requires a value');
+      throwSearchError('domain requires a value');
     }
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
       try {
@@ -8591,7 +8587,7 @@
     }
     cleaned = cleaned.replace(/:\d+$/, '').replace(/^\.+|\.+$/g, '');
     if (!cleaned || /\s/.test(cleaned) || !/[\p{L}\p{N}]/u.test(cleaned)) {
-      throw new OfflineSearchQueryError('domain must be a valid hostname');
+      throwSearchError('domain must be a valid hostname');
     }
     return cleaned;
   }
@@ -8685,18 +8681,18 @@
    */
   function applySearchDateOperator(filters, rawValue, negated, now) {
     if (negated) {
-      throw new OfflineSearchQueryError('Date filters do not support negation');
+      throwSearchError('Date filters do not support negation');
     }
     const value = unquoteSearchValue(rawValue);
     if (!value) {
-      throw new OfflineSearchQueryError('date requires a value');
+      throwSearchError('date requires a value');
     }
     const slashIndex = value.indexOf('/');
     if (slashIndex !== -1) {
       const startPart = value.slice(0, slashIndex).trim();
       const endPart = value.slice(slashIndex + 1).trim();
       if (!startPart && !endPart) {
-        throw new OfflineSearchQueryError(
+        throwSearchError(
           'date must be an ISO date, YYYY-MM-DD, or relative span (e.g. 24h, 7d, P1W)',
         );
       }
@@ -8732,7 +8728,7 @@
   function parseStateTokenValues(rawValue) {
     const unquoted = unquoteSearchValue(rawValue);
     if (!unquoted) {
-      throw new OfflineSearchQueryError('is requires a value');
+      throwSearchError('is requires a value');
     }
     const rawParts = unquoted.toLowerCase().split(',');
     /** @type {ExplicitSearchStateFilter[]} */
@@ -8740,10 +8736,10 @@
     for (const rawPart of rawParts) {
       const state = rawPart.trim();
       if (!state) {
-        throw new OfflineSearchQueryError('is requires a value');
+        throwSearchError('is requires a value');
       }
       if (!isExplicitSearchStateFilter(state)) {
-        throw new OfflineSearchQueryError(`Unsupported is:${state} filter`);
+        throwSearchError(`Unsupported is:${state} filter`);
       }
       states.push(state);
     }
@@ -8784,7 +8780,7 @@
         filters.excludeHidden = true;
         return;
       }
-      throw new OfflineSearchQueryError(`Unsupported -is:${state} filter`);
+      throwSearchError(`Unsupported -is:${state} filter`);
     }
     clearStateFilters(filters);
     filters[state] = true;
@@ -8796,7 +8792,7 @@
    */
   function hasSearchFilters(filters) {
     return Object.values(filters).some((val) =>
-      Array.isArray(val) ? val.length > 0 : val !== undefined,
+      isArray(val) ? val.length > 0 : val !== undefined,
     );
   }
 
@@ -8808,7 +8804,7 @@
   function parseOfflineSearchQuery(rawQuery, options = {}) {
     const queryStr = rawQuery.trim();
     if (queryStr.length > MAX_SEARCH_LENGTH) {
-      throw new OfflineSearchQueryError(
+      throwSearchError(
         `Search queries are limited to ${MAX_SEARCH_LENGTH} characters`,
       );
     }
@@ -8876,7 +8872,7 @@
       const name = operator[1].toLowerCase();
       const value = unquoteSearchValue(operator[2]);
       if (!value) {
-        throw new OfflineSearchQueryError(`${name} requires a value`);
+        throwSearchError(`${name} requires a value`);
       }
 
       switch (name) {
@@ -8891,7 +8887,7 @@
         case 'category': {
           const normalizedCat = normalizeCategoryValue(value);
           if (!normalizedCat) {
-            throw new OfflineSearchQueryError('category requires a value');
+            throwSearchError('category requires a value');
           }
           if (negated) {
             pushSearchFilterValue(filters, 'excludeCategories', normalizedCat);
@@ -8903,10 +8899,10 @@
         case 'has': {
           const normalizedHas = value.trim().toLowerCase();
           if (!normalizedHas) {
-            throw new OfflineSearchQueryError('has requires a value');
+            throwSearchError('has requires a value');
           }
           if (!isSearchHasFilter(normalizedHas)) {
-            throw new OfflineSearchQueryError(
+            throwSearchError(
               `Unsupported ${negated ? '-has' : 'has'}:${normalizedHas} filter`,
             );
           }
@@ -8932,17 +8928,13 @@
         }
         case 'before':
           if (negated) {
-            throw new OfflineSearchQueryError(
-              'before filter does not support negation',
-            );
+            throwSearchError('before filter does not support negation');
           }
           filters.before = parseSearchDate(value, 'before', now);
           break;
         case 'after':
           if (negated) {
-            throw new OfflineSearchQueryError(
-              'after filter does not support negation',
-            );
+            throwSearchError('after filter does not support negation');
           }
           filters.after = parseSearchDate(value, 'after', now);
           break;
@@ -8966,9 +8958,7 @@
             ? `"${words.join(' ').replace(/"/g, '""')}"`
             : '';
           if (!phrase) {
-            throw new OfflineSearchQueryError(
-              `${name} requires a searchable word`,
-            );
+            throwSearchError(`${name} requires a searchable word`);
           }
           /** @type {'title' | 'author' | 'content'} */
           const target =
@@ -9003,7 +8993,7 @@
         case 'inurl': {
           const cleaned = value.trim();
           if (!cleaned) {
-            throw new OfflineSearchQueryError(`${name} requires a value`);
+            throwSearchError(`${name} requires a value`);
           }
           if (negated) pushSearchFilterValue(filters, 'excludeUrl', cleaned);
           else pushSearchFilterValue(filters, 'url', cleaned);
@@ -9021,7 +9011,7 @@
     const compiled = compileFtsEntries(ftsEntries);
     const hasFilters = hasSearchFilters(filters);
     if (queryStr && !compiled.text && !hasFilters) {
-      throw new OfflineSearchQueryError(EMPTY_SEARCH_QUERY_MESSAGE);
+      throwSearchError(EMPTY_SEARCH_QUERY_MESSAGE);
     }
 
     return {
@@ -9046,9 +9036,7 @@
       requestedSort !== 'oldest' &&
       requestedSort !== 'relevance'
     ) {
-      throw new OfflineSearchQueryError(
-        'sort must be recent, oldest, or relevance',
-      );
+      throwSearchError('sort must be recent, oldest, or relevance');
     }
     if (!parsed.text && !hasSearchFilters(parsed.filters)) {
       return requestedSort === 'oldest' ? 'oldest' : 'recent';
@@ -9761,6 +9749,8 @@
     return lexicalScore + 0.05 * clampedRank;
   }
 
+  const NO_SEARCH_MATCH = { matched: false, score: 0, sortTimestamp: 0 };
+
   /**
    * @param {CachedSearchableArticle} article
    * @param {ParsedSearchQuery} parsed
@@ -9800,7 +9790,7 @@
       !isRejected;
 
     if (article.cleared_at != null && !isSaved) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
+      return NO_SEARCH_MATCH;
     }
 
     const rawEnabled = article.feed_enabled ?? fallbackFeed?.enabled;
@@ -9814,36 +9804,30 @@
         !filters.rejected &&
         !isFeedEnabled
       ) {
-        return { matched: false, score: 0, sortTimestamp: 0 };
+        return NO_SEARCH_MATCH;
       }
 
       if (filters.excludeHidden) {
         if (isHidden || (!filters.rejected && !filters.saved && isRejected)) {
-          return { matched: false, score: 0, sortTimestamp: 0 };
+          return NO_SEARCH_MATCH;
         }
       } else if (!filters.hidden && !filters.rejected && !filters.saved) {
         if ((isHidden && !isPureHideOnOpenRead) || isRejected) {
-          return { matched: false, score: 0, sortTimestamp: 0 };
+          return NO_SEARCH_MATCH;
         }
       }
     } else if (filters.excludeHidden && isHidden) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
+      return NO_SEARCH_MATCH;
     }
 
-    if (filters.unread && isRead) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
-    }
-    if (filters.read && !isRead) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
-    }
-    if (filters.saved && !isSaved) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
-    }
-    if (filters.hidden && !isHidden) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
-    }
-    if (filters.rejected && !isRejected) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
+    if (
+      (filters.unread && isRead) ||
+      (filters.read && !isRead) ||
+      (filters.saved && !isSaved) ||
+      (filters.hidden && !isHidden) ||
+      (filters.rejected && !isRejected)
+    ) {
+      return NO_SEARCH_MATCH;
     }
 
     if (
@@ -9855,7 +9839,7 @@
         feedMatchModes?.get(filters.feed.trim().toLowerCase()),
       )
     ) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
+      return NO_SEARCH_MATCH;
     }
     if (
       filters.excludeFeeds?.some((f) =>
@@ -9867,7 +9851,7 @@
         ),
       )
     ) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
+      return NO_SEARCH_MATCH;
     }
 
     /** @type {string | undefined} */
@@ -9889,14 +9873,14 @@
         getResolvedFeedCategory(),
       )
     ) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
+      return NO_SEARCH_MATCH;
     }
     if (
       filters.excludeCategories?.some((c) =>
         matchesCategoryPredicate(article, c, getResolvedFeedCategory()),
       )
     ) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
+      return NO_SEARCH_MATCH;
     }
 
     if (filters.has?.length || filters.excludeHas?.length) {
@@ -9905,107 +9889,91 @@
        * @returns {boolean | undefined}
        */
       const matchesCachedHas = (value) => {
-        switch (value) {
-          case 'audio':
-            return article.enclosure_kind === 'audio';
-          case 'video':
-            return article.enclosure_kind === 'video';
-          case 'comments':
-            return (
-              typeof article.comments_url === 'string' &&
-              article.comments_url.trim().length > 0
-            );
-          case 'notes':
-            return (
-              typeof article.note === 'string' && article.note.trim().length > 0
-            );
-          case 'highlights':
-            // Highlight records are not cached on OfflineArticle, so the result is unknown.
-            return undefined;
+        if (value === 'audio' || value === 'video') {
+          return article.enclosure_kind === value;
         }
+        if (value === 'comments') {
+          return (
+            typeof article.comments_url === 'string' &&
+            article.comments_url.trim().length > 0
+          );
+        }
+        if (value === 'notes') {
+          return (
+            typeof article.note === 'string' && article.note.trim().length > 0
+          );
+        }
+        // Highlight records are not cached on OfflineArticle, so the result is unknown.
+        return undefined;
       };
 
-      if (filters.has?.some((h) => matchesCachedHas(h) !== true)) {
-        return { matched: false, score: 0, sortTimestamp: 0 };
-      }
-      if (filters.excludeHas?.some((h) => matchesCachedHas(h) !== false)) {
-        return { matched: false, score: 0, sortTimestamp: 0 };
+      if (
+        filters.has?.some((h) => matchesCachedHas(h) !== true) ||
+        filters.excludeHas?.some((h) => matchesCachedHas(h) !== false)
+      ) {
+        return NO_SEARCH_MATCH;
       }
     }
 
-    if (filters.minutes && filters.minutes.length > 0) {
+    if (filters.minutes?.length) {
       const readingMinutes = article.reading_time_minutes;
       if (
         typeof readingMinutes !== 'number' ||
         !Number.isInteger(readingMinutes) ||
         readingMinutes <= 0
       ) {
-        return { matched: false, score: 0, sortTimestamp: 0 };
+        return NO_SEARCH_MATCH;
       }
-      for (const constraint of filters.minutes) {
-        if (constraint.op === '<' && !(readingMinutes < constraint.value)) {
-          return { matched: false, score: 0, sortTimestamp: 0 };
-        }
-        if (constraint.op === '<=' && !(readingMinutes <= constraint.value)) {
-          return { matched: false, score: 0, sortTimestamp: 0 };
-        }
-        if (constraint.op === '>' && !(readingMinutes > constraint.value)) {
-          return { matched: false, score: 0, sortTimestamp: 0 };
-        }
-        if (constraint.op === '>=' && !(readingMinutes >= constraint.value)) {
-          return { matched: false, score: 0, sortTimestamp: 0 };
-        }
-        if (constraint.op === '=' && readingMinutes !== constraint.value) {
-          return { matched: false, score: 0, sortTimestamp: 0 };
-        }
-        if (
-          constraint.op === '..' &&
-          (readingMinutes < constraint.min || readingMinutes > constraint.max)
-        ) {
-          return { matched: false, score: 0, sortTimestamp: 0 };
-        }
+      for (const c of filters.minutes) {
+        const ok =
+          c.op === '..'
+            ? readingMinutes >= c.min && readingMinutes <= c.max
+            : c.op === '<'
+              ? readingMinutes < c.value
+              : c.op === '<='
+                ? readingMinutes <= c.value
+                : c.op === '>'
+                  ? readingMinutes > c.value
+                  : c.op === '>='
+                    ? readingMinutes >= c.value
+                    : readingMinutes === c.value;
+        if (!ok) return NO_SEARCH_MATCH;
       }
     }
 
     const pubTimestamp = effectivePublicationTimestamp(article);
-    if (filters.before !== undefined) {
-      if (pubTimestamp === null || !(pubTimestamp < filters.before)) {
-        return { matched: false, score: 0, sortTimestamp: 0 };
-      }
-    }
-    if (filters.after !== undefined) {
-      if (pubTimestamp === null || !(pubTimestamp >= filters.after)) {
-        return { matched: false, score: 0, sortTimestamp: 0 };
-      }
+    if (
+      (filters.before !== undefined &&
+        (pubTimestamp === null || !(pubTimestamp < filters.before))) ||
+      (filters.after !== undefined &&
+        (pubTimestamp === null || !(pubTimestamp >= filters.after)))
+    ) {
+      return NO_SEARCH_MATCH;
     }
 
     if (filters.url?.length || filters.excludeUrl?.length) {
       const lowerUrl = (article.url || '').toLowerCase();
       if (
-        filters.url?.some((sub) => !lowerUrl.includes(sub.trim().toLowerCase()))
-      ) {
-        return { matched: false, score: 0, sortTimestamp: 0 };
-      }
-      if (
+        filters.url?.some(
+          (sub) => !lowerUrl.includes(sub.trim().toLowerCase()),
+        ) ||
         filters.excludeUrl?.some((sub) =>
           lowerUrl.includes(sub.trim().toLowerCase()),
         )
       ) {
-        return { matched: false, score: 0, sortTimestamp: 0 };
+        return NO_SEARCH_MATCH;
       }
     }
 
     if (
-      filters.domain?.some((dom) => !matchesDomainHost(article.url || '', dom))
-    ) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
-    }
-    if (
+      filters.domain?.some(
+        (dom) => !matchesDomainHost(article.url || '', dom),
+      ) ||
       filters.excludeDomain?.some((dom) =>
         matchesDomainHost(article.url || '', dom),
       )
     ) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
+      return NO_SEARCH_MATCH;
     }
 
     const entries = parsed.ftsEntries ?? [];
@@ -10021,7 +9989,7 @@
         getResolvedFeedCategory,
       );
       if (!evaluateOfflineFtsClauses(ftsPlan, fields)) {
-        return { matched: false, score: 0, sortTimestamp: 0 };
+        return NO_SEARCH_MATCH;
       }
       if (sort === 'relevance') {
         const personalized = computeOfflinePersonalizedRankScore(
@@ -10635,7 +10603,7 @@
           return (
             payload !== null &&
             typeof payload === 'object' &&
-            !Array.isArray(payload) &&
+            !isArray(payload) &&
             payload.signature === requestedSignature
           );
         })
@@ -10648,7 +10616,7 @@
       if (
         payload !== null &&
         typeof payload === 'object' &&
-        !Array.isArray(payload)
+        !isArray(payload)
       ) {
         const entryCat =
           typeof payload.category === 'string' ? payload.category : '';
@@ -10672,7 +10640,7 @@
             if (
               payload === null ||
               typeof payload !== 'object' ||
-              Array.isArray(payload)
+              isArray(payload)
             ) {
               return false;
             }
@@ -10692,7 +10660,7 @@
         sameScopeFallbacks[0];
     const rawPayload = matched?.payload;
     const digest =
-      rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
+      rawPayload && typeof rawPayload === 'object' && !isArray(rawPayload)
         ? /** @type {Record<string, unknown>} */ (rawPayload)
         : null;
     if (!digest) {
@@ -10725,7 +10693,7 @@
     const briefing =
       digest.briefing &&
       typeof digest.briefing === 'object' &&
-      !Array.isArray(digest.briefing)
+      !isArray(digest.briefing)
         ? /** @type {Record<string, unknown>} */ (digest.briefing)
         : null;
     const headlineText =
@@ -10896,14 +10864,14 @@
       /** @type {HTMLLIElement[]} */
       const storyElements = [];
       for (const rawItem of rawItems) {
-        if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+        if (!rawItem || typeof rawItem !== 'object' || isArray(rawItem)) {
           continue;
         }
         const itemObj = /** @type {Record<string, unknown>} */ (rawItem);
         const nestedArticle =
           itemObj.article &&
           typeof itemObj.article === 'object' &&
-          !Array.isArray(itemObj.article)
+          !isArray(itemObj.article)
             ? /** @type {Record<string, unknown>} */ (itemObj.article)
             : itemObj;
         const fallbackTitle =
@@ -10949,9 +10917,9 @@
       results.append(section);
     };
 
-    const rawTakeaways = Array.isArray(briefing?.takeaways)
+    const rawTakeaways = isArray(briefing?.takeaways)
       ? briefing.takeaways
-      : Array.isArray(digest.takeaways)
+      : isArray(digest.takeaways)
         ? digest.takeaways
         : [];
     const takeaways = rawTakeaways.filter(
@@ -10974,7 +10942,7 @@
       results.append(takeawaySection);
     }
 
-    const rawUncertainty = Array.isArray(briefing?.uncertainty)
+    const rawUncertainty = isArray(briefing?.uncertainty)
       ? briefing.uncertainty
       : [];
     const uncertaintyNotes = rawUncertainty.filter(
@@ -10997,50 +10965,44 @@
       results.append(uncertaintySection);
     }
 
-    const topSignal = Array.isArray(briefing?.topSignal)
+    const topSignal = isArray(briefing?.topSignal)
       ? briefing.topSignal
-      : Array.isArray(digest.topStories)
+      : isArray(digest.topStories)
         ? digest.topStories
         : [];
     appendStorySection('Top signal', 'top-signal', topSignal);
 
-    const worthYourTime = Array.isArray(briefing?.worthYourTime)
+    const worthYourTime = isArray(briefing?.worthYourTime)
       ? briefing.worthYourTime
-      : Array.isArray(digest.missedStories)
+      : isArray(digest.missedStories)
         ? digest.missedStories
         : [];
     appendStorySection('Worth your time', 'worth-your-time', worthYourTime);
 
-    const whatChanged = Array.isArray(briefing?.whatChanged)
+    const whatChanged = isArray(briefing?.whatChanged)
       ? briefing.whatChanged
       : [];
     appendStorySection('What changed', 'what-changed', whatChanged);
 
-    const legacySections = Array.isArray(briefing?.sections)
-      ? briefing.sections
-      : [];
+    const legacySections = isArray(briefing?.sections) ? briefing.sections : [];
     for (let index = 0; index < legacySections.length; index += 1) {
       const sec = legacySections[index];
-      if (!sec || typeof sec !== 'object' || Array.isArray(sec)) continue;
+      if (!sec || typeof sec !== 'object' || isArray(sec)) continue;
       const secObj = /** @type {Record<string, unknown>} */ (sec);
       const secTitle =
         typeof secObj.title === 'string' && secObj.title.trim()
           ? secObj.title.trim()
           : `Section ${index + 1}`;
-      const secItems = Array.isArray(secObj.items) ? secObj.items : [];
+      const secItems = isArray(secObj.items) ? secObj.items : [];
       appendStorySection(secTitle, `section-${index}`, secItems);
     }
 
-    const rawThemes = Array.isArray(digest.themes) ? digest.themes : [];
+    const rawThemes = isArray(digest.themes) ? digest.themes : [];
     /** @type {HTMLDivElement[]} */
     const themeCards = [];
     for (let tIndex = 0; tIndex < rawThemes.length; tIndex += 1) {
       const rawTheme = rawThemes[tIndex];
-      if (
-        !rawTheme ||
-        typeof rawTheme !== 'object' ||
-        Array.isArray(rawTheme)
-      ) {
+      if (!rawTheme || typeof rawTheme !== 'object' || isArray(rawTheme)) {
         continue;
       }
       const themeObj = /** @type {Record<string, unknown>} */ (rawTheme);
@@ -11052,13 +11014,13 @@
         typeof themeObj.summary === 'string' && themeObj.summary.trim()
           ? themeObj.summary.trim()
           : '';
-      const rawThemeArticles = Array.isArray(themeObj.articles)
+      const rawThemeArticles = isArray(themeObj.articles)
         ? themeObj.articles
         : [];
       /** @type {HTMLLIElement[]} */
       const themeStoryItems = [];
       for (const rawArt of rawThemeArticles) {
-        if (!rawArt || typeof rawArt !== 'object' || Array.isArray(rawArt)) {
+        if (!rawArt || typeof rawArt !== 'object' || isArray(rawArt)) {
           continue;
         }
         const record = resolveDigestCachedArticle(
@@ -11105,7 +11067,7 @@
       results.append(themesSection);
     }
 
-    const rawAllArticles = Array.isArray(digest.allArticles)
+    const rawAllArticles = isArray(digest.allArticles)
       ? digest.allArticles
       : [];
     appendStorySection('All included', 'all-articles', rawAllArticles);
@@ -11116,7 +11078,7 @@
       if (focusedArticleId) {
         for (const candidate of results.querySelectorAll('article')) {
           if (
-            candidate instanceof HTMLElement &&
+            isHtmlEl(candidate) &&
             getAttr(candidate, DATA_ARTICLE_ID) === focusedArticleId &&
             (!focusedSection ||
               getAttr(candidate, DATA_DIGEST_SECTION) === focusedSection)
