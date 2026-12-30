@@ -295,6 +295,7 @@ export function buildReaderArticleHref(
     mode?: string | null;
     from?: string | null;
     queued?: boolean;
+    related?: boolean;
     skipOpen?: boolean;
   } = {},
 ): string {
@@ -309,6 +310,7 @@ export function buildReaderArticleHref(
   if (options.queued) {
     params.set('queued', '1');
   }
+  if (options.related) params.set('related', '1');
   if (options.skipOpen) {
     params.set('skipOpen', '1');
   }

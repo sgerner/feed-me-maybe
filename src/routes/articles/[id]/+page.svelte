@@ -335,6 +335,7 @@
     type ReaderFocusContext,
   } from '#lib/utils/sidebar-state.ts';
   import RedditComments from '#lib/components/RedditComments.svelte';
+  import RelatedReading from '#lib/components/RelatedReading.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     applyQueuePageResponse,
@@ -939,6 +940,9 @@
   let prefetchingQueue = $state(false);
   let failedPrefetchKey = $state<string | null>(null);
 
+  const isRelatedArticle = $derived(
+    page.url.searchParams.get('related') === '1',
+  );
   const rawFrom = $derived(page.url.searchParams.get('from'));
   const validatedFrom = $derived(validateStreamOrigin(rawFrom));
   const readerIndex = $derived(readerQueue?.ids.indexOf(article.id) ?? -1);
@@ -960,6 +964,7 @@
   }
 
   const previousId = $derived.by(() => {
+    if (isRelatedArticle) return null;
     if (readerIndex >= 0 && readerQueue) {
       for (let idx = readerIndex - 1; idx >= 0; idx--) {
         const candidate = readerQueue.ids[idx];
@@ -984,6 +989,7 @@
   });
 
   const nextId = $derived.by(() => {
+    if (isRelatedArticle) return null;
     if (readerIndex >= 0 && readerQueue) {
       for (let idx = readerIndex + 1; idx < readerQueue.ids.length; idx++) {
         const candidate = readerQueue.ids[idx];
@@ -4175,6 +4181,13 @@
   $effect(() => {
     if (typeof window === 'undefined') return;
     const currentId = article.id;
+    // A related article keeps the return path, but is not a step in the
+    // original stream. Leave the stored queue intact for browser Back.
+    if (isRelatedArticle) {
+      readerQueue = null;
+      dismissedQueueIds = [];
+      return;
+    }
     const currentRawFrom = rawFrom;
     const currentNeighbors = pageData.neighbors ?? null;
     const expectedSource =
@@ -8520,6 +8533,7 @@
     return buildReaderArticleHref(article.id, {
       mode,
       from: preservedFrom,
+      related: isRelatedArticle,
       skipOpen: true,
     });
   }
@@ -12056,6 +12070,16 @@
               {/each}
             </ul>
           </section>
+        {/if}
+
+        {#if !isOfflineReader}
+          {#key article.id}
+            <RelatedReading
+              articleId={article.id}
+              from={returnPath}
+              signInHref={readerSignInHref}
+            />
+          {/key}
         {/if}
 
         {#if isRedditPost}
