@@ -511,6 +511,97 @@ describe('ranking recency boost for undated articles', () => {
     }
   });
 
+  it('keeps a fresh winner when copies outside the score sample change the leading feeds', async () => {
+    const {
+      queryGlobalArticlePage,
+      decodeArticleCursor,
+      buildGlobalStreamFilter,
+    } = await import('./ranking');
+    const { db } = testDb;
+    const now = 1_830_000_000_000;
+    const paper = insertTestFeed(db, { now });
+    const other = insertTestFeed(db, { now });
+
+    // Two high-base copies appear to lead different feeds. In the full
+    // ranking the fresher copies lead both stories in the same feed.
+    for (const id of ['a', 'b']) {
+      insertTestArticle(db, {
+        id: 'wire-' + id,
+        feedId: insertTestFeed(db, { now }),
+        heuristicScore: 99.5,
+        publishedAt: null,
+        now,
+      });
+      insertTestArticle(db, {
+        id: 'paper-' + id,
+        feedId: paper,
+        externalUrl: 'https://example.com/wire-' + id,
+        heuristicScore: 92,
+        now,
+      });
+    }
+    for (let i = 0; i < 110; i++) {
+      insertTestArticle(db, {
+        id: 'archive-' + i,
+        feedId: paper,
+        heuristicScore: Math.max(96, 99 - i),
+        publishedAt: null,
+        now,
+      });
+    }
+    insertTestArticle(db, {
+      id: 'late',
+      feedId: other,
+      heuristicScore: 90,
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'weak',
+      feedId: paper,
+      externalUrl: 'https://example.com/late',
+      heuristicScore: 1,
+      now,
+    });
+
+    const options = { limit: 2, snapshotAt: now, unreadOnly: true };
+    const prepare = vi.spyOn(db, 'prepare');
+    try {
+      const page = queryGlobalArticlePage<{
+        id: string;
+        clusterMembers?: { id: string }[];
+      }>(db, options);
+      const rawQuery = prepare.mock.calls
+        .map(([sql]) => String(sql))
+        .find((sql) => sql.includes('ORDER BY rank_score DESC,'));
+      expect(rawQuery).toBeDefined();
+      // The third singleton scores 97 - 5. A maximum boost of 8 keeps base scores down to 84.
+      const plan = db
+        .prepare('EXPLAIN QUERY PLAN ' + rawQuery)
+        .all(84, 92, ...buildGlobalStreamFilter(options).params) as {
+        detail: string;
+      }[];
+      expect(plan.map((row) => row.detail).join('\n')).toContain(
+        'SEARCH a USING INDEX idx_articles_visible_rank',
+      );
+      expect(page.articles.map((a) => a.id)).toEqual(['paper-b', 'late']);
+      expect(
+        page.articles.map((a) => a.clusterMembers?.map((m) => m.id)),
+      ).toEqual([['wire-b'], ['weak']]);
+      expect(decodeArticleCursor(page.nextCursor!, 'ranked')).toMatchObject({
+        id: 'late',
+        score: 98,
+      });
+      const next = queryGlobalArticlePage(db, {
+        limit: 2,
+        cursor: page.nextCursor!,
+        unreadOnly: true,
+      });
+      expect(next.articles.map((a) => a.id)).toEqual(['paper-a', 'archive-0']);
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
   it('preserves a late feed winner and its weak copies across a long raw-score tie', async () => {
     const { queryGlobalArticlePage } = await import('./ranking');
     const { db } = testDb;
