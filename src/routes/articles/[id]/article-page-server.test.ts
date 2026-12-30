@@ -2274,7 +2274,7 @@ describe('/articles/[id]/+page.server load', () => {
     expect(uneditedPayload.latest_revision).toBeNull();
   });
 
-  it('returns cross-feed canonical sibling coverage deduplicated per feed, excludes current/same-feed/hidden rows, and uses idx_articles_canonical_url', async () => {
+  it('returns cross-feed canonical sibling coverage deduplicated per feed, excludes unavailable rows and feeds, and uses idx_articles_canonical_url', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { load, _buildReaderSiblingCoverageSql } =
       await import('./+page.server');
@@ -2318,6 +2318,23 @@ describe('/articles/[id]/+page.server load', () => {
       'Hidden Feed',
       now,
       now,
+    );
+    for (const [id, title] of [
+      ['feed-disabled', 'Disabled Feed'],
+      ['feed-global-hidden', 'Globally Excluded Feed'],
+      ['feed-snoozed', 'Snoozed Feed'],
+    ]) {
+      insertFeed.run(id, `https://${id}.example/rss`, title, now, now);
+    }
+    db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+      'feed-disabled',
+    );
+    db.prepare('UPDATE feeds SET hide_globally = 1 WHERE id = ?').run(
+      'feed-global-hidden',
+    );
+    db.prepare('UPDATE feeds SET snoozed_until = ? WHERE id = ?').run(
+      now + 60_000,
+      'feed-snoozed',
     );
 
     // Current article with tracking params & trailing slash
@@ -2425,6 +2442,34 @@ describe('/articles/[id]/+page.server load', () => {
       now,
       now,
     );
+
+    for (const [id, feedId, clearedAt, snoozedUntil] of [
+      ['art-cleared', 'feed-hidden', now, null],
+      ['art-snoozed', 'feed-hidden', null, now + 60_000],
+      ['art-disabled-feed', 'feed-disabled', null, null],
+      ['art-globally-hidden-feed', 'feed-global-hidden', null, null],
+      ['art-snoozed-feed', 'feed-snoozed', null, null],
+    ]) {
+      insertArticle.run(
+        id,
+        feedId,
+        'https://story.example.com/deep-dive',
+        null,
+        null,
+        id,
+        'Summary',
+        '<p>Body</p>',
+        0,
+        0,
+        now,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        'UPDATE articles SET cleared_at = ?, snoozed_until = ? WHERE id = ?',
+      ).run(clearedAt, snoozedUntil, id);
+    }
 
     // A significant query parameter is a different story.
     insertArticle.run(
@@ -2574,6 +2619,8 @@ describe('/articles/[id]/+page.server load', () => {
           'url:https://story.example.com/deep-dive',
           'art-main',
           'feed-main',
+          now,
+          now,
         ) as Array<{ detail: string }>
     )
       .map((row) => row.detail)

@@ -345,6 +345,11 @@ function buildReaderSiblingCoverageSql(): string {
       AND COALESCE(a.hidden, 0) = 0
       AND COALESCE(a.rejected, 0) = 0
       AND COALESCE(a.thumbs_down, 0) = 0
+      AND a.cleared_at IS NULL
+      AND COALESCE(a.snoozed_until, 0) <= ?
+      AND COALESCE(f.enabled, 0) = 1
+      AND COALESCE(f.hide_globally, 0) = 0
+      AND COALESCE(f.snoozed_until, 0) <= ?
     ORDER BY COALESCE(a.published_at, a.fetched_at, 0) DESC, a.id DESC
     LIMIT ${MAX_READER_SIBLING_CANDIDATES}
   `;
@@ -375,12 +380,15 @@ function queryReaderSiblingCoverage(
   const targetCanonicalUrl = resolveCanonicalStoryUrl(targetRef);
   if (!targetCanonicalUrl) return [];
 
+  const now = Date.now();
   const candidates = db
     .prepare(buildReaderSiblingCoverageSql())
     .all(
       'url:' + targetCanonicalUrl,
       currentId,
       currentFeedId,
+      now,
+      now,
     ) as RawSiblingCoverageRow[];
 
   const seenFeeds = new Set<string>();
