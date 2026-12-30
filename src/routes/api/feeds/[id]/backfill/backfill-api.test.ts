@@ -8,6 +8,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import { encrypt } from '#lib/server/ai/crypto.ts';
 import {
   createTestDb,
   insertTestFeed,
@@ -18,6 +19,12 @@ import {
   protectFeedSecret,
 } from '#lib/server/feed-auth.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
+import {
+  claimNextJob,
+  DEFAULT_AI_BACKFILL_BATCH_SIZE,
+  enqueueAiBackfill,
+  enqueueArticleCrawlBackfill,
+} from '#lib/server/feed/job-queue.ts';
 import { applySettingsMutation } from '#lib/server/settings.ts';
 import { POST } from './+server.ts';
 
@@ -829,5 +836,224 @@ describe('POST /api/feeds/[id]/backfill & archive ingestion', () => {
       next_page_url: 'https://overlap.example.com/feed.xml?page=5',
       next_page_offset: 0,
     });
+  });
+
+  it('suppresses live AI, crawl, and webhook fan-out during archive backfill without starving live posts or idle AI backfill', async () => {
+    const now = Date.now();
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-backfill-ai-key' }));
+    testDb.db
+      .prepare(
+        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        'test-backfill-ai-cfg',
+        'test-provider',
+        'test-model',
+        creds.encrypted,
+        creds.nonce,
+        now,
+        now,
+      );
+
+    const feedId = insertTestFeed(testDb.db, {
+      id: 'feed-fanout-suppression',
+      url: 'https://archive-fanout.example.com/feed.xml',
+      title: 'Archive Fanout Feed',
+    });
+    testDb.db
+      .prepare(
+        'UPDATE feeds SET fetch_full_text = 1, next_page_url = ? WHERE id = ?',
+      )
+      .run('https://archive-fanout.example.com/feed.xml?page=2', feedId);
+
+    testDb.db
+      .prepare(
+        `INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        'wh-archive-ingested',
+        'https://hooks.example.com/ingested',
+        'Archive Ingested Hook',
+        null,
+        JSON.stringify(['article.ingested']),
+        now,
+        now,
+      );
+
+    const fetchMock = vi.fn().mockImplementation(async (input: unknown) => {
+      const url = typeof input === 'string' ? input : (input as URL).href;
+      if (url === 'https://hooks.example.com/ingested') {
+        return new Response('ok', { status: 200 });
+      }
+      const pageNum = Number(new URL(url).searchParams.get('page') || '2');
+      const entries = Array.from({ length: 10 }, (_, idx) => ({
+        id: `archive-p${pageNum}-${idx}`,
+        url: `https://archive-fanout.example.com/posts/p${pageNum}-${idx}`,
+        title: `Archive Page ${pageNum} Post ${idx}`,
+        updated: '2020-01-01T00:00:00Z',
+      }));
+      return buildAtomPage({
+        nextUrl:
+          pageNum < 5
+            ? `https://archive-fanout.example.com/feed.xml?page=${pageNum + 1}`
+            : undefined,
+        entries,
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await callPost(feedId);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      ok: boolean;
+      pagesFetched: number;
+      articlesNew: number;
+      nextPageUrl: string | null;
+    };
+    expect(body).toMatchObject({
+      ok: true,
+      pagesFetched: 3,
+      articlesNew: 30,
+      nextPageUrl: 'https://archive-fanout.example.com/feed.xml?page=5',
+    });
+
+    // Flush microtasks so any async webhook dispatch would have been recorded
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const unreadArchiveCount = testDb.db
+      .prepare(
+        'SELECT COUNT(*) as count FROM articles WHERE feed_id = ? AND read = 0',
+      )
+      .get(feedId) as { count: number };
+    expect(unreadArchiveCount.count).toBe(30);
+
+    const countJobsByType = (type: string): number =>
+      (
+        testDb.db
+          .prepare('SELECT COUNT(*) as count FROM jobs WHERE type = ?')
+          .get(type) as { count: number }
+      ).count;
+
+    expect(countJobsByType('ai_process')).toBe(0);
+    expect(countJobsByType('article_crawl')).toBe(0);
+    expect(countJobsByType('webhook_deliver')).toBe(0);
+
+    // Live ingestion (archiveMode: false) on the same feed still enqueues AI, crawl, and webhooks
+    const liveNow = now + 5_000;
+    const liveOutcome = commitFetchedFeedResult({
+      feedId,
+      archiveMode: false,
+      now: liveNow,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'live-full-2026',
+            url: 'https://archive-fanout.example.com/posts/live-full-2026',
+            title: 'Fresh 2026 Full Post',
+            summary: 'Fresh live full post summary for immediate AI scoring.',
+            content:
+              '<p>This is a full-length live article published in 2026 that should be scored immediately without waiting behind archive backfill items.</p>'.repeat(
+                5,
+              ),
+            bodyOrigin: 'full',
+            categories: [],
+          },
+          {
+            guid: 'live-summary-2026',
+            url: 'https://archive-fanout.example.com/posts/live-summary-2026',
+            title: 'Fresh 2026 Summary Post',
+            summary: 'Short teaser that needs full-text crawl.',
+            bodyOrigin: 'summary',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(liveOutcome.success).toBe(true);
+    expect(liveOutcome.articlesNew).toBe(2);
+
+    const liveFullArticle = testDb.db
+      .prepare('SELECT id FROM articles WHERE feed_id = ? AND guid = ?')
+      .get(feedId, 'live-full-2026') as { id: string };
+    const liveSummaryArticle = testDb.db
+      .prepare('SELECT id FROM articles WHERE feed_id = ? AND guid = ?')
+      .get(feedId, 'live-summary-2026') as { id: string };
+
+    await vi.waitFor(() => {
+      const completedWebhooks = (
+        testDb.db
+          .prepare(
+            "SELECT COUNT(*) as count FROM jobs WHERE type = 'webhook_deliver' AND status = 'completed'",
+          )
+          .get() as { count: number }
+      ).count;
+      expect(completedWebhooks).toBe(2);
+    });
+    expect(countJobsByType('webhook_deliver')).toBe(2);
+    expect(countJobsByType('ai_process')).toBe(1);
+    expect(countJobsByType('article_crawl')).toBe(1);
+
+    // Live posts claim at position 1 without being starved behind archive items
+    const claimedAi = claimNextJob(liveNow + 100, {
+      allowFeed: false,
+      allowCrawl: false,
+      allowWebhook: false,
+      allowAi: true,
+    });
+    expect(claimedAi?.type).toBe('ai_process');
+    expect((claimedAi?.payload as { articleId?: string })?.articleId).toBe(
+      liveFullArticle.id,
+    );
+
+    const claimedCrawl = claimNextJob(liveNow + 100, {
+      allowFeed: false,
+      allowAi: false,
+      allowWebhook: false,
+      allowCrawl: true,
+    });
+    expect(claimedCrawl?.type).toBe('article_crawl');
+    expect((claimedCrawl?.payload as { articleId?: string })?.articleId).toBe(
+      liveSummaryArticle.id,
+    );
+
+    // Complete live jobs so idle backfill waves can pick up surviving unread archive items within their existing caps
+    testDb.db
+      .prepare(
+        "UPDATE jobs SET status = 'completed', completed_at = ? WHERE id IN (?, ?)",
+      )
+      .run(liveNow + 200, claimedAi!.id, claimedCrawl!.id);
+
+    const backfilledCrawlCount = enqueueArticleCrawlBackfill({
+      now: liveNow + 250,
+    });
+    expect(backfilledCrawlCount).toBe(8);
+
+    // Disable fetch_full_text and clear queued crawl jobs so surviving unread archive items are eligible for idle AI backfill
+    testDb.db
+      .prepare('UPDATE feeds SET fetch_full_text = 0 WHERE id = ?')
+      .run(feedId);
+    testDb.db
+      .prepare(
+        "DELETE FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .run();
+
+    const backfilledAiCount = enqueueAiBackfill({
+      now: liveNow + 300,
+      onlyWhenIdle: true,
+    });
+    expect(backfilledAiCount).toBe(DEFAULT_AI_BACKFILL_BATCH_SIZE);
+    expect(
+      (
+        testDb.db
+          .prepare(
+            "SELECT COUNT(*) as count FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+          )
+          .get() as { count: number }
+      ).count,
+    ).toBe(DEFAULT_AI_BACKFILL_BATCH_SIZE);
   });
 });

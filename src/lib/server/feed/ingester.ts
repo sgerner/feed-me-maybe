@@ -1675,7 +1675,8 @@ export function commitFetchedFeedResult(options: {
   const deferredBodyPrefIds = new Set<string>();
   const aiQueuedArticleIds = new Set<string>();
   const healedToFullArticleIds = new Set<string>();
-  const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
+  const queueAi =
+    !archiveMode && fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
   const supportsBodyOrigin = hasArticleColumn('body_origin');
   const supportsReadingTime = hasArticleColumn('reading_time_minutes');
@@ -1758,7 +1759,7 @@ export function commitFetchedFeedResult(options: {
         });
         feedRemoveSelector = (state.removeSelector || '').trim();
         queueFullTextCrawl = Boolean(
-          fetchResult.items.length > 0 && state.fetchFullText,
+          !archiveMode && fetchResult.items.length > 0 && state.fetchFullText,
         );
       } else {
         const feedCrawlConfig = db
@@ -1840,6 +1841,7 @@ export function commitFetchedFeedResult(options: {
           };
         }
         queueFullTextCrawl = Boolean(
+          !archiveMode &&
           supportsFetchFullText &&
           fetchResult.items.length > 0 &&
           liveFeed?.enabled &&
@@ -3332,7 +3334,9 @@ export function commitFetchedFeedResult(options: {
                   )
                 ) {
                   cancelNonForcedQueuedArticleCrawl.run(existing.id);
-                  healedToFullArticleIds.add(existing.id);
+                  if (!archiveMode) {
+                    healedToFullArticleIds.add(existing.id);
+                  }
                 }
               }
             }
@@ -4094,7 +4098,7 @@ export function commitFetchedFeedResult(options: {
           }
           if (isVisible) {
             visibleNewArticleIds.push(articleId);
-            if (!filterSuppressedReadIds.has(articleId)) {
+            if (!archiveMode && !filterSuppressedReadIds.has(articleId)) {
               if (shouldCrawl) {
                 crawlCandidateIds.push(articleId);
                 deferredBodyPrefIds.add(articleId);
@@ -4107,6 +4111,7 @@ export function commitFetchedFeedResult(options: {
         }
 
         if (
+          !archiveMode &&
           visibleNewArticleIds.length > 0 &&
           hasEnabledWebhookForEvent('article.ingested')
         ) {
@@ -4123,7 +4128,7 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
-      if (crawlCandidateIds.length > 0) {
+      if (!archiveMode && crawlCandidateIds.length > 0) {
         enqueueArticleCrawlBatch(crawlCandidateIds, {
           feedId,
           now: batchFetchedAt,
@@ -4196,7 +4201,7 @@ export function commitFetchedFeedResult(options: {
         (id) =>
           !crawlPendingArticleIds.has(id) && !postDeferredHiddenIds.has(id),
       );
-      if (eligibleAiIds.length > 0) {
+      if (!archiveMode && eligibleAiIds.length > 0) {
         enqueueAiProcessBatch(eligibleAiIds, {
           feedId,
           now: batchFetchedAt,
@@ -4336,25 +4341,27 @@ export function commitFetchedFeedResult(options: {
       .prepare('SELECT enabled FROM feeds WHERE id = ?')
       .get(feedId) as { enabled: number | null } | undefined;
     if (postCommitFeed?.enabled) {
-      for (const healedId of healedToFullArticleIds) {
-        if (
-          !crawlQueuedArticleIds.has(healedId) &&
-          !aiQueuedArticleIds.has(healedId)
-        ) {
-          try {
-            queueFallbackScoringAfterTerminalCrawl(healedId, {
-              now: commitTimestamp,
-            });
-          } catch (err) {
-            recordAppError({
-              source: 'feed.ingester.healed_origin.enqueue',
-              error: err,
-              details: { articleId: healedId, feedId },
-            });
+      if (!archiveMode) {
+        for (const healedId of healedToFullArticleIds) {
+          if (
+            !crawlQueuedArticleIds.has(healedId) &&
+            !aiQueuedArticleIds.has(healedId)
+          ) {
+            try {
+              queueFallbackScoringAfterTerminalCrawl(healedId, {
+                now: commitTimestamp,
+              });
+            } catch (err) {
+              recordAppError({
+                source: 'feed.ingester.healed_origin.enqueue',
+                error: err,
+                details: { articleId: healedId, feedId },
+              });
+            }
           }
         }
       }
-      if (webhookDispatches.length > 0) {
+      if (!archiveMode && webhookDispatches.length > 0) {
         if (
           'dispatchWebhookEventsBatch' in webhooksMod &&
           typeof webhooksMod.dispatchWebhookEventsBatch === 'function'
