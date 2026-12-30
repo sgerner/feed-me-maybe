@@ -372,6 +372,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       expect(Array.from(links, (a) => a.getAttribute('href'))).toEqual([
         '/settings/memory?pref=topic%2Ba%2Fb',
         '/settings/memory?pref=phrase',
+        '/settings/memory#reading-interest-mode',
       ]);
       expect(links[0].textContent).toContain('Topic · Kernel');
       const close = dialog.querySelector('[aria-label="Close"]');
@@ -384,7 +385,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         }),
       ).toBe(false);
       press('Tab', true);
-      expect(env.document.activeElement).toBe(links[1]);
+      expect(env.document.activeElement).toBe(links[2]);
       press('Tab');
       expect(env.document.activeElement).toBe(close);
       press('Escape');

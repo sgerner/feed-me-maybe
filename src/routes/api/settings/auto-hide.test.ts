@@ -42,6 +42,18 @@ describe('automatic hides from learned preferences', () => {
     } as Parameters<typeof load>[0]);
   }
 
+  it('offers local reading modes without turning on highlight learning by default', async () => {
+    expect(await memory()).toMatchObject({ readingInterestMode: 'reading' });
+    expect((await update('true', 'reading_interest_mode')).status).toBe(400);
+    expect((await update('highlights', 'reading_interest_mode')).status).toBe(
+      200,
+    );
+    expect(await memory()).toMatchObject({ readingInterestMode: 'highlights' });
+    expect((await update('off', 'reading_interest_mode')).status).toBe(200);
+    expect((await update('true', 'reset_training')).status).toBe(200);
+    expect(await memory()).toMatchObject({ readingInterestMode: 'off' });
+  });
+
   it('defaults on, rejects malformed values and preserves the choice across a training reset', async () => {
     expect(await memory()).toMatchObject({ autoHideStrongDislikes: true });
     expect((await update('false')).status).toBe(200);

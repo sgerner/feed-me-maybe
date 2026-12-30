@@ -94,15 +94,20 @@ describe('/settings/memory', () => {
     } as never)) as PageData;
   }
 
-  async function mountAutoHideControl() {
+  async function mountRankingControls() {
     mounted = mount(MemoryPage, {
       target: domEnv.container,
       props: { data: await loadMemory() },
     });
     flushSync();
-    return domEnv.container.querySelector<HTMLInputElement>(
-      '#auto-hide-strong-dislikes',
-    )!;
+    return {
+      input: domEnv.container.querySelector<HTMLInputElement>(
+        '#auto-hide-strong-dislikes',
+      )!,
+      select: domEnv.container.querySelector<HTMLSelectElement>(
+        '#reading-interest-mode',
+      )!,
+    };
   }
 
   function toggle(input: HTMLInputElement) {
@@ -112,7 +117,7 @@ describe('/settings/memory', () => {
   }
 
   it('lets an empty Memory turn off future automatic hides and review older ones', async () => {
-    const input = await mountAutoHideControl();
+    const { input } = await mountRankingControls();
     expect(normalizedText(domEnv.container)).toContain(
       'No preferences learned yet',
     );
@@ -159,7 +164,7 @@ describe('/settings/memory', () => {
       )
       .run(now, now);
     applySettingsMutation('auto_hide_strong_dislikes', 'false');
-    const input = await mountAutoHideControl();
+    const { input } = await mountRankingControls();
     expect(input.checked).toBe(false);
     expect(
       domEnv.document.getElementById('pref-card-topic-ads'),
@@ -189,7 +194,7 @@ describe('/settings/memory', () => {
   });
 
   it('guards a pending save and rolls back the checkbox on failure without losing focus', async () => {
-    const input = await mountAutoHideControl();
+    const { input } = await mountRankingControls();
     const save = Promise.withResolvers<Response>();
     csrfMocks.fetchWithCsrf.mockReturnValueOnce(save.promise);
     input.focus();
@@ -215,6 +220,76 @@ describe('/settings/memory', () => {
     expect(input.getAttribute('aria-busy')).toBe('false');
     expect(input.getAttribute('aria-disabled')).toBe('false');
     expect(domEnv.document.activeElement).toBe(input);
+  });
+
+  function chooseMode(select: HTMLSelectElement, value: string) {
+    select.querySelector<HTMLOptionElement>(
+      `option[value="${value}"]`,
+    )!.selected = true;
+    select.dispatchEvent(new domEnv.window.Event('change', { bubbles: true }));
+    flushSync();
+  }
+
+  it('explains the local bonus on empty Memory and persists all three modes', async () => {
+    const { select } = await mountRankingControls();
+    expect(select.value).toBe('reading');
+    expect(
+      normalizedText(
+        domEnv.container.querySelector('label[for="reading-interest-mode"]'),
+      ),
+    ).toBe('Recent reading in local ranking');
+    const help = normalizedText(
+      domEnv.document.getElementById(select.getAttribute('aria-describedby')!),
+    );
+    expect(help).toContain('90 days');
+    expect(help).toContain('regular preference learning');
+    expect(help).toContain('counts as a deep read');
+    expect(help).toContain('selected text and your notes');
+    for (const value of ['highlights', 'off', 'reading']) {
+      chooseMode(select, value);
+      await vi.waitFor(() => {
+        expect(select.getAttribute('aria-busy')).toBe('false');
+        expect(
+          normalizedText(domEnv.container.querySelector('[role="status"]')),
+        ).toContain('Scores will refresh in the background.');
+      });
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+        '/api/settings',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: 'reading_interest_mode', value }),
+        },
+      );
+      expect(select.value).toBe(value);
+      expect((await loadMemory()).readingInterestMode).toBe(value);
+    }
+  });
+
+  it('keeps focus, guards pending changes, and restores the saved mode after a failure', async () => {
+    applySettingsMutation('reading_interest_mode', 'off');
+    const { select, input } = await mountRankingControls();
+    expect(select.value).toBe('off');
+    const save = Promise.withResolvers<Response>();
+    csrfMocks.fetchWithCsrf.mockReturnValueOnce(save.promise);
+    select.focus();
+    chooseMode(select, 'highlights');
+    expect(select.getAttribute('aria-busy')).toBe('true');
+    expect(select.getAttribute('aria-disabled')).toBe('true');
+    expect(input.getAttribute('aria-disabled')).toBe('true');
+    chooseMode(select, 'reading');
+    expect(select.value).toBe('highlights');
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+    save.reject(new Error('Network unavailable'));
+    await vi.waitFor(() => {
+      expect(
+        normalizedText(domEnv.container.querySelector('[role="alert"]')),
+      ).toContain('Could not save your recent reading setting.');
+    });
+    expect(select.value).toBe('off');
+    expect(select.getAttribute('aria-disabled')).toBe('false');
+    expect(input.getAttribute('aria-disabled')).toBe('false');
+    expect(domEnv.document.activeElement).toBe(select);
   });
 
   it('matches server reload output on optimistic mixed-polarity delete and restore', async () => {

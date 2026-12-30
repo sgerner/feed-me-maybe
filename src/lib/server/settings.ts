@@ -9,6 +9,8 @@ import {
   type FeedFilter,
 } from '#lib/constants/article-sort.ts';
 import {
+  getReadingInterestMode,
+  READING_INTEREST_MODE,
   readingExclusionsForDeletedPreferences,
   type DeletedInterest,
 } from '#lib/server/reading-interests.ts';
@@ -37,7 +39,8 @@ import {
   resolveNetPreferences,
   type PreferenceMemoryInputRow,
 } from '#lib/server/preferences.ts';
-import { wakePoller } from '#lib/server/poller.ts';
+import { scheduleReadingDepthRefresh, wakePoller } from '#lib/server/poller.ts';
+import { advanceReadingProgressRevision } from '#lib/server/local-ranking-refresh.ts';
 import {
   getRankingFeedbackRevision,
   queueActiveWindowRankingRefresh,
@@ -988,6 +991,23 @@ export function applySettingsMutation(
   const db = getDb();
 
   if (key === 'ranking_provider') return updateRankingProvider(value);
+
+  if (key === READING_INTEREST_MODE) {
+    if (value !== 'off' && value !== 'reading' && value !== 'highlights') {
+      return { success: false, message: 'Unknown recent reading setting.' };
+    }
+    const changed = db
+      .transaction(() => {
+        if (getReadingInterestMode(db) === value) return false;
+        const now = Date.now();
+        upsertAppSetting(db, key, value, now);
+        advanceReadingProgressRevision(db, now);
+        return true;
+      })
+      .immediate();
+    if (changed) scheduleReadingDepthRefresh();
+    return { success: true, changed };
+  }
 
   if (key === AUTO_HIDE_STRONG_DISLIKES) {
     if (value !== 'true' && value !== 'false') {

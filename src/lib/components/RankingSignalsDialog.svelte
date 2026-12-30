@@ -180,7 +180,13 @@
             <h4 class="font-semibold">Recent interests</h4>
             <p class="mt-1">{reasons.recentTerms.join(' · ')}</p>
             <p class="text-xs text-[var(--fmm-ink-secondary)]">
-              These local matches fade over time.
+              These local matches fade over 90 days.
+              <a
+                href="/settings/memory#reading-interest-mode"
+                class="text-[var(--fmm-accent-fg)] underline underline-offset-2"
+              >
+                Adjust recent reading in Memory
+              </a>
             </p>
           </div>
         {/if}

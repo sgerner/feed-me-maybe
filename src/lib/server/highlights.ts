@@ -5,7 +5,10 @@ import {
   type UserTagSummary,
 } from '#lib/article-tags.ts';
 import { getArticleTagsMap } from '#lib/server/article-tags.ts';
-import { getDb } from '#lib/server/db/index.ts';
+import { getDb, isCurrentDb } from '#lib/server/db/index.ts';
+import { advanceReadingProgressRevision } from '#lib/server/local-ranking-refresh.ts';
+import { scheduleReadingDepthRefresh } from '#lib/server/poller.ts';
+import { highlightDepthChanged } from '#lib/server/reading-interests.ts';
 import {
   MAX_HIGHLIGHT_BODY_ORIGIN_LENGTH,
   MAX_HIGHLIGHT_CONTEXT_LENGTH,
@@ -129,6 +132,24 @@ export function listArticleHighlightsOrThrow(
   return listArticleHighlights(articleId, db);
 }
 
+// Commit the local revision with the highlight. An outer transaction or a
+// separate database can catch up on its own next ranking pass.
+function writeHighlight(
+  db: Database.Database,
+  now: number,
+  writeAndCheckDepth: () => boolean,
+) {
+  const changed = db
+    .transaction(() => {
+      if (!writeAndCheckDepth()) return false;
+      advanceReadingProgressRevision(db, now);
+      return true;
+    })
+    .immediate();
+  if (changed && !db.inTransaction && isCurrentDb(db))
+    scheduleReadingDepthRefresh();
+}
+
 export interface CreateArticleHighlightInput {
   quoteText: unknown;
   prefixText?: unknown;
@@ -205,30 +226,33 @@ export function createArticleHighlight(
     }
   }
 
-  ensureArticleExists(articleId, db);
-
   const id = crypto.randomUUID();
   const now = Date.now();
   const nextReviewAt = now + REVIEW_DAY_MS;
-  db.prepare(
-    `INSERT INTO article_highlights (
+  writeHighlight(db, now, () => {
+    ensureArticleExists(articleId, db);
+    const refresh = highlightDepthChanged(db, articleId, now, now);
+    db.prepare(
+      `INSERT INTO article_highlights (
        id, article_id, quote_text, prefix_text, suffix_text, note,
        body_origin, created_at, updated_at,
        review_count, review_interval_days, last_reviewed_at,
        next_review_at, review_muted
      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, NULL, ?, 0)`,
-  ).run(
-    id,
-    articleId,
-    quoteText,
-    prefixText,
-    suffixText,
-    note,
-    bodyOrigin,
-    now,
-    now,
-    nextReviewAt,
-  );
+    ).run(
+      id,
+      articleId,
+      quoteText,
+      prefixText,
+      suffixText,
+      note,
+      bodyOrigin,
+      now,
+      now,
+      nextReviewAt,
+    );
+    return refresh;
+  });
 
   return {
     id,
@@ -307,13 +331,18 @@ export function deleteArticleHighlight(
   highlightId: string,
   db: Database.Database = getDb(),
 ): { deleted: true; id: string } {
-  const result = db
-    .prepare('DELETE FROM article_highlights WHERE id = ? AND article_id = ?')
-    .run(highlightId, articleId);
-
-  if (result.changes === 0) {
-    throw new HighlightError('Highlight not found', 404);
-  }
+  const now = Date.now();
+  writeHighlight(db, now, () => {
+    const createdAt = db
+      .prepare(
+        'DELETE FROM article_highlights WHERE id = ? AND article_id = ? RETURNING created_at',
+      )
+      .pluck()
+      .get(highlightId, articleId) as number | undefined;
+    if (createdAt === undefined)
+      throw new HighlightError('Highlight not found', 404);
+    return highlightDepthChanged(db, articleId, createdAt, now);
+  });
 
   return { deleted: true, id: highlightId };
 }
