@@ -3323,9 +3323,10 @@
   /**
    * @param {Node} node
    * @param {string | null | undefined} [baseUrl]
+   * @param {boolean} [hideImages]
    * @returns {Node | null}
    */
-  function sanitizeDomNode(node, baseUrl) {
+  function sanitizeDomNode(node, baseUrl, hideImages) {
     if (node.nodeType === Node.TEXT_NODE) {
       return document.createTextNode(node.textContent || '');
     }
@@ -3409,8 +3410,13 @@
       ) {
         return null;
       }
-      if (safeSrc) setAttr(container, 'src', safeSrc);
-      if (safeSrcset) setAttr(container, 'srcset', safeSrcset);
+      if (hideImages) {
+        if (safeSrc) setAttr(container, 'data-deferred-src', safeSrc);
+        if (safeSrcset) setAttr(container, 'data-deferred-srcset', safeSrcset);
+      } else {
+        if (safeSrc) setAttr(container, 'src', safeSrc);
+        if (safeSrcset) setAttr(container, 'srcset', safeSrcset);
+      }
       if (!container.hasAttribute('alt')) {
         setAttr(container, 'alt', getAttr(node, 'alt') || '');
       }
@@ -3424,7 +3430,11 @@
         baseUrl,
       );
       if (safeSrcset) {
-        setAttr(container, 'srcset', safeSrcset);
+        setAttr(
+          container,
+          hideImages ? 'data-deferred-srcset' : 'srcset',
+          safeSrcset,
+        );
       }
     } else if (tag === 'PRE' && container instanceof HTMLElement) {
       if (!(getAttr(container, 'tabindex') || '').trim()) {
@@ -3432,7 +3442,7 @@
       }
     }
     for (const child of node.childNodes) {
-      const cleanChild = sanitizeDomNode(child, baseUrl);
+      const cleanChild = sanitizeDomNode(child, baseUrl, hideImages);
       if (cleanChild) container.append(cleanChild);
     }
     if (tag === 'A' && container instanceof HTMLElement) {
@@ -3504,8 +3514,9 @@
    * @param {string | null | undefined} rawHtml
    * @param {string | null | undefined} [baseUrl]
    * @param {boolean} [allowEmpty]
+   * @param {boolean} [hideImages]
    */
-  function renderRichBody(container, rawHtml, baseUrl, allowEmpty) {
+  function renderRichBody(container, rawHtml, baseUrl, allowEmpty, hideImages) {
     container.replaceChildren();
     let source = String(rawHtml || '').trim();
     if (!source) {
@@ -3553,10 +3564,13 @@
     const parsedRoot =
       parsed.body && parsed.body.childNodes.length > 0 ? parsed.body : parsed;
     for (const child of parsedRoot.childNodes) {
-      const clean = sanitizeDomNode(child, baseUrl);
+      const clean = sanitizeDomNode(child, baseUrl, hideImages);
       if (clean) container.append(clean);
     }
     assignOfflineHeadingIds(container);
+    if (hideImages) {
+      syncOfflineBodyImages(container, true);
+    }
     if (!container.textContent?.trim() && !container.querySelector('img')) {
       container.textContent =
         readableText(source) || 'This article has no cached text.';
@@ -5174,6 +5188,7 @@
 
   /**
    * @param {HTMLElement} bodyEl
+   * @returns {{ hideImages: boolean }}
    */
   function applyOfflineReaderTypography(bodyEl) {
     const store = getOfflineLocalStorage();
@@ -5215,12 +5230,18 @@
       'wide',
     );
     const theme = rec?.surfaceTheme;
+    const hideImages = rec?.hideImages === true;
     document.documentElement?.setAttribute(
       themeAttribute,
       theme === 'light' || theme === 'sepia' || theme === 'high-contrast'
         ? theme
         : 'dark',
     );
+    if (hideImages) {
+      setAttr(bodyEl, 'data-hide-images', 'true');
+    } else {
+      bodyEl.removeAttribute('data-hide-images');
+    }
     const style = bodyEl.style;
     style.setProperty('--reader-font-scale', String(scale ?? 1));
     style.setProperty('--reader-font-family', fam);
@@ -5228,6 +5249,7 @@
     if (document.body && document.body.style) {
       document.body.style.setProperty('--reader-max-width', width);
     }
+    return { hideImages };
   }
 
   /**
@@ -6341,9 +6363,13 @@
       }
     };
 
-    pushUrl(getAttr(firstContentImg, 'src'));
+    pushUrl(
+      getAttr(firstContentImg, 'src') ||
+        getAttr(firstContentImg, 'data-deferred-src'),
+    );
     for (const url of extractOfflineSrcsetUrls(
-      getAttr(firstContentImg, 'srcset'),
+      getAttr(firstContentImg, 'srcset') ||
+        getAttr(firstContentImg, 'data-deferred-srcset'),
       baseUrl,
     )) {
       if (!candidateUrls.includes(url)) candidateUrls.push(url);
@@ -6354,7 +6380,8 @@
         const mime = (getAttr(sourceEl, 'type') || '').trim();
         if (mime && !/^image\//i.test(mime)) continue;
         for (const url of extractOfflineSrcsetUrls(
-          getAttr(sourceEl, 'srcset'),
+          getAttr(sourceEl, 'srcset') ||
+            getAttr(sourceEl, 'data-deferred-srcset'),
           baseUrl,
         )) {
           if (!candidateUrls.includes(url)) candidateUrls.push(url);
@@ -6422,28 +6449,240 @@
   }
 
   /**
+   * @param {Element} img
+   */
+  function deferOfflineImageElement(img) {
+    const src = getAttr(img, 'src');
+    if (src !== null) {
+      setAttr(img, 'data-deferred-src', src);
+      img.removeAttribute('src');
+    }
+    const srcset = getAttr(img, 'srcset');
+    if (srcset !== null) {
+      setAttr(img, 'data-deferred-srcset', srcset);
+      img.removeAttribute('srcset');
+    }
+    img.removeAttribute('data-image-revealed');
+    const picture = img.closest('picture');
+    if (picture) {
+      picture.removeAttribute('data-image-revealed');
+      for (const sourceEl of picture.querySelectorAll('source')) {
+        const sourceSrcset = getAttr(sourceEl, 'srcset');
+        if (sourceSrcset !== null) {
+          setAttr(sourceEl, 'data-deferred-srcset', sourceSrcset);
+          sourceEl.removeAttribute('srcset');
+        }
+        const sourceSrc = getAttr(sourceEl, 'src');
+        if (sourceSrc !== null) {
+          setAttr(sourceEl, 'data-deferred-src', sourceSrc);
+          sourceEl.removeAttribute('src');
+        }
+      }
+    }
+  }
+
+  /**
+   * @param {Element} img
+   * @param {boolean} markRevealed
+   */
+  function restoreOfflineImageElement(img, markRevealed) {
+    const deferredSrc = getAttr(img, 'data-deferred-src');
+    if (deferredSrc !== null) {
+      if (!img.hasAttribute('src')) {
+        setAttr(img, 'src', deferredSrc);
+      }
+      img.removeAttribute('data-deferred-src');
+    }
+    const deferredSrcset = getAttr(img, 'data-deferred-srcset');
+    if (deferredSrcset !== null) {
+      if (!img.hasAttribute('srcset')) {
+        setAttr(img, 'srcset', deferredSrcset);
+      }
+      img.removeAttribute('data-deferred-srcset');
+    }
+    if (markRevealed) {
+      setAttr(img, 'data-image-revealed', 'true');
+    } else {
+      img.removeAttribute('data-image-revealed');
+    }
+    const picture = img.closest('picture');
+    if (picture) {
+      for (const sourceEl of picture.querySelectorAll('source')) {
+        const sourceDeferredSrcset = getAttr(sourceEl, 'data-deferred-srcset');
+        if (sourceDeferredSrcset !== null) {
+          if (!sourceEl.hasAttribute('srcset')) {
+            setAttr(sourceEl, 'srcset', sourceDeferredSrcset);
+          }
+          sourceEl.removeAttribute('data-deferred-srcset');
+        }
+        const sourceDeferredSrc = getAttr(sourceEl, 'data-deferred-src');
+        if (sourceDeferredSrc !== null) {
+          if (!sourceEl.hasAttribute('src')) {
+            setAttr(sourceEl, 'src', sourceDeferredSrc);
+          }
+          sourceEl.removeAttribute('data-deferred-src');
+        }
+      }
+      if (markRevealed) {
+        setAttr(picture, 'data-image-revealed', 'true');
+      } else {
+        picture.removeAttribute('data-image-revealed');
+      }
+    }
+  }
+
+  /**
+   * @param {Element} img
+   */
+  function appendOfflineImageTitleCaptionForImage(img) {
+    const titleText = normalizeOfflineImageText(getAttr(img, 'title'));
+    if (!titleText) return;
+    const figure = img.closest('figure');
+    const figCaptionEl = figure ? figure.querySelector('figcaption') : null;
+    const figCaptionText = figCaptionEl
+      ? normalizeOfflineImageText(figCaptionEl.textContent)
+      : '';
+    if (titleText.toLowerCase() === figCaptionText.toLowerCase()) return;
+    const wrapperTarget = img.closest('picture') || img;
+    const captionAnchor =
+      wrapperTarget.closest('a[href], button') || wrapperTarget;
+    if (!captionAnchor.parentNode) return;
+    const nextEl = captionAnchor.nextElementSibling;
+    if (
+      nextEl &&
+      getAttr(nextEl, 'data-image-title-caption') === 'true' &&
+      nextEl.textContent === titleText
+    ) {
+      return;
+    }
+    const captionEl = createEl('span');
+    captionEl.className = 'article-image-title-caption';
+    setAttr(captionEl, 'data-image-title-caption', 'true');
+    setAttr(captionEl, 'data-tts-ignore', 'true');
+    captionEl.textContent = titleText;
+    captionAnchor.after(captionEl);
+  }
+
+  /**
+   * @param {string} captionText
+   * @param {() => void} onReveal
+   * @param {boolean} [isHero]
+   * @returns {HTMLButtonElement}
+   */
+  function createOfflineImagePlaceholder(captionText, onReveal, isHero) {
+    const placeholder = /** @type {HTMLButtonElement} */ (createEl('button'));
+    placeholder.type = 'button';
+    placeholder.className = 'article-image-placeholder';
+    setAttr(placeholder, 'data-reader-image-placeholder', 'true');
+    if (isHero) {
+      setAttr(placeholder, 'data-reader-hero-placeholder', 'true');
+    }
+    setAttr(placeholder, 'data-tts-ignore', 'true');
+
+    const labelEl = createEl('span');
+    labelEl.className = 'article-image-placeholder-label';
+    labelEl.textContent = 'Show image';
+    placeholder.append(labelEl);
+
+    if (captionText) {
+      const captionEl = createEl('span');
+      captionEl.className = 'article-image-placeholder-caption';
+      captionEl.textContent = captionText;
+      placeholder.append(captionEl);
+    }
+
+    placeholder.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      onReveal();
+    });
+    return placeholder;
+  }
+
+  /**
+   * @param {HTMLElement} container
+   * @param {boolean} hideImages
+   */
+  function syncOfflineBodyImages(container, hideImages) {
+    for (const existing of Array.from(
+      container.querySelectorAll('[data-reader-image-placeholder="true"]'),
+    )) {
+      existing.remove();
+    }
+    if (!hideImages) {
+      for (const img of Array.from(container.querySelectorAll('img'))) {
+        restoreOfflineImageElement(img, false);
+      }
+      appendOfflineImageTitleCaptions(container);
+      return;
+    }
+    for (const captionEl of Array.from(
+      container.querySelectorAll('[data-image-title-caption="true"]'),
+    )) {
+      captionEl.remove();
+    }
+    for (const img of Array.from(container.querySelectorAll('img'))) {
+      if (getAttr(img, 'data-image-revealed') === 'true') {
+        restoreOfflineImageElement(img, true);
+        appendOfflineImageTitleCaptionForImage(img);
+        continue;
+      }
+      deferOfflineImageElement(img);
+      const anchor = img.closest('a[href]');
+      const picture = img.closest('picture');
+      const wrapperTarget = picture || img;
+      const insertAnchor = anchor || wrapperTarget;
+      if (!insertAnchor.parentNode) continue;
+
+      const figure = img.closest('figure');
+      const figureHasSingleImage =
+        figure !== null && figure.querySelectorAll('img').length === 1;
+      const captionText =
+        normalizeOfflineImageText(getAttr(img, 'alt')) ||
+        normalizeOfflineImageText(getAttr(img, 'title')) ||
+        (figureHasSingleImage
+          ? normalizeOfflineImageText(
+              figure.querySelector('figcaption')?.textContent,
+            )
+          : '');
+      const placeholder = createOfflineImagePlaceholder(
+        captionText,
+        () => {
+          restoreOfflineImageElement(img, true);
+          placeholder.hidden = true;
+          placeholder.remove();
+          appendOfflineImageTitleCaptionForImage(img);
+          const focusTarget =
+            anchor instanceof HTMLElement
+              ? anchor
+              : img instanceof HTMLElement
+                ? img
+                : null;
+          if (focusTarget) {
+            if (focusTarget === img && !focusTarget.hasAttribute('tabindex')) {
+              setAttr(focusTarget, 'tabindex', '-1');
+            }
+            if (typeof focusTarget.focus === 'function') {
+              focusTarget.focus({ preventScroll: true });
+            }
+          }
+        },
+        false,
+      );
+      insertAnchor.after(placeholder);
+    }
+  }
+
+  /**
    * @param {HTMLElement} container
    */
   function appendOfflineImageTitleCaptions(container) {
+    const hideImages = getAttr(container, 'data-hide-images') === 'true';
     for (const img of Array.from(container.querySelectorAll('img'))) {
-      const titleText = normalizeOfflineImageText(getAttr(img, 'title'));
-      if (!titleText) continue;
-      const figure = img.closest('figure');
-      const figCaptionEl = figure ? figure.querySelector('figcaption') : null;
-      const figCaptionText = figCaptionEl
-        ? normalizeOfflineImageText(figCaptionEl.textContent)
-        : '';
-      if (titleText.toLowerCase() === figCaptionText.toLowerCase()) continue;
-      const wrapperTarget = img.closest('picture') || img;
-      const captionAnchor =
-        wrapperTarget.closest('a[href], button') || wrapperTarget;
-      if (!captionAnchor.parentNode) continue;
-      const captionEl = createEl('span');
-      captionEl.className = 'article-image-title-caption';
-      setAttr(captionEl, 'data-image-title-caption', 'true');
-      setAttr(captionEl, 'data-tts-ignore', 'true');
-      captionEl.textContent = titleText;
-      captionAnchor.after(captionEl);
+      if (hideImages && getAttr(img, 'data-image-revealed') !== 'true') {
+        continue;
+      }
+      appendOfflineImageTitleCaptionForImage(img);
     }
   }
 
@@ -6859,7 +7098,7 @@
     const body = createEl('div');
     body.className = 'article-body';
     setAttr(body, 'dir', 'auto');
-    applyOfflineReaderTypography(body);
+    let hideImages = applyOfflineReaderTypography(body).hideImages;
     const resolvedArticleLang =
       (typeof article.language === 'string' && article.language.trim()) ||
       (typeof article.feed_language === 'string' &&
@@ -6874,6 +7113,7 @@
       article.content || article.summary,
       readerBaseUrl,
       Boolean(enclosureNotice),
+      hideImages,
     );
     appendOfflineImageTitleCaptions(body);
 
@@ -7704,7 +7944,21 @@
         key === OFFLINE_TYPOGRAPHY_KEY ||
         key === OFFLINE_LEGACY_SCALE_KEY
       ) {
-        applyOfflineReaderTypography(body);
+        const nextHideImages = applyOfflineReaderTypography(body).hideImages;
+        if (nextHideImages !== hideImages) {
+          if (nextHideImages) {
+            for (const img of Array.from(body.querySelectorAll('img'))) {
+              img.removeAttribute('data-image-revealed');
+            }
+            for (const pic of Array.from(body.querySelectorAll('picture'))) {
+              pic.removeAttribute('data-image-revealed');
+            }
+            heroRevealed = false;
+          }
+          hideImages = nextHideImages;
+          syncOfflineBodyImages(body, hideImages);
+          syncOfflineHeroVisibility(hideImages);
+        }
       }
     };
 
@@ -7743,17 +7997,68 @@
       : null;
     /** @type {HTMLElement | null} */
     let heroContainer = null;
+    /** @type {HTMLElement | null} */
+    let heroImgEl = null;
+    /** @type {HTMLButtonElement | null} */
+    let heroPlaceholderEl = null;
+    let heroRevealed = false;
+    const heroAltText =
+      'Illustration for ' + (article.title || 'Untitled story');
+    /**
+     * @param {boolean} shouldHide
+     */
+    const syncOfflineHeroVisibility = (shouldHide) => {
+      if (!heroContainer || !heroImgEl) return;
+      if (shouldHide && !heroRevealed) {
+        setAttr(heroContainer, 'data-hide-images', 'true');
+        deferOfflineImageElement(heroImgEl);
+        if (!heroPlaceholderEl) {
+          const placeholder = createOfflineImagePlaceholder(
+            heroAltText,
+            () => {
+              heroRevealed = true;
+              if (heroImgEl) {
+                restoreOfflineImageElement(heroImgEl, true);
+              }
+              if (heroPlaceholderEl) {
+                heroPlaceholderEl.hidden = true;
+                heroPlaceholderEl.remove();
+                heroPlaceholderEl = null;
+              }
+              if (heroImgEl && typeof heroImgEl.focus === 'function') {
+                heroImgEl.focus({ preventScroll: true });
+              }
+            },
+            true,
+          );
+          heroPlaceholderEl = placeholder;
+          heroContainer.append(placeholder);
+        }
+      } else {
+        if (!shouldHide) {
+          heroContainer.removeAttribute('data-hide-images');
+        }
+        restoreOfflineImageElement(heroImgEl, shouldHide);
+        if (heroPlaceholderEl) {
+          heroPlaceholderEl.hidden = true;
+          heroPlaceholderEl.remove();
+          heroPlaceholderEl = null;
+        }
+      }
+    };
     if (heroSrc && shouldShowOfflineHero(heroSrc, body, readerBaseUrl)) {
       heroContainer = createEl('div');
       heroContainer.className = 'article-hero';
       const heroImg = createEl('img');
-      setAttr(heroImg, 'src', heroSrc);
-      setAttr(
-        heroImg,
-        'alt',
-        'Illustration for ' + (article.title || 'Untitled story'),
-      );
+      heroImgEl = heroImg;
+      if (hideImages) {
+        setAttr(heroImg, 'data-deferred-src', heroSrc);
+      } else {
+        setAttr(heroImg, 'src', heroSrc);
+      }
+      setAttr(heroImg, 'alt', heroAltText);
       setAttr(heroImg, 'decoding', 'async');
+      setAttr(heroImg, 'tabindex', '-1');
       let heroFailed = false;
       heroImg.addEventListener('error', () => {
         if (heroFailed) return;
@@ -7764,6 +8069,7 @@
         }
       });
       heroContainer.append(heroImg);
+      syncOfflineHeroVisibility(hideImages);
     }
 
     body.addEventListener('click', (event) => {
