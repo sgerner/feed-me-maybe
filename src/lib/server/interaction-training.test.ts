@@ -369,6 +369,124 @@ describe('training from explicit article rejections', () => {
     ]);
   });
 
+  it.each(['delete_archived_pref_', 'clear_archived_training'])(
+    'does not replay reset-fenced deltas after %s',
+    (cleanupKey) => {
+      library.db
+        .prepare('UPDATE articles SET title = ? WHERE id = ?')
+        .run('rare orbital telescope', 'one');
+      library.db
+        .prepare('UPDATE articles SET title = ? WHERE id = ?')
+        .run('rare orbital telescope', 'two');
+
+      const oldSave = applyArticleState({
+        articleIds: ['one'],
+        action: 'save',
+      });
+      expect(applySettingsMutation('reset_training', 'true').success).toBe(
+        true,
+      );
+      const oldPreference = library.db
+        .prepare(
+          `SELECT original_id AS id, label FROM user_preference_memory_archive
+         WHERE label LIKE 'phrase:%' LIMIT 1`,
+        )
+        .get() as { id: string; label: string };
+      expect(oldPreference).toBeTruthy();
+      const cleanup = cleanupKey.startsWith('delete_archived_pref_')
+        ? cleanupKey + oldPreference.id
+        : cleanupKey;
+      expect(applySettingsMutation(cleanup, 'true').success).toBe(true);
+
+      // A new article learns the same feature under a fresh preference id.
+      act('save', 'two');
+      const newPreference = library.db
+        .prepare(
+          `SELECT id FROM user_preference_memory
+         WHERE label = ?`,
+        )
+        .pluck()
+        .get(oldPreference.label) as string;
+      expect(newPreference).toBeTruthy();
+      expect(newPreference).not.toBe(oldPreference.id);
+      expect(
+        applySettingsMutation('delete_pref_' + newPreference, 'true').success,
+      ).toBe(true);
+      expect(
+        applySettingsMutation('restore_pref_' + newPreference, 'true').success,
+      ).toBe(true);
+
+      const restoredPreference = library.db
+        .prepare(
+          `SELECT id, evidence_count FROM user_preference_memory
+         WHERE label = ?`,
+        )
+        .get(oldPreference.label) as
+        { id: string; evidence_count: number } | undefined;
+      expect(restoredPreference).toEqual({
+        id: newPreference,
+        evidence_count: 1,
+      });
+
+      undoArticleState(oldSave.operationId);
+      const survivingPreference = library.db
+        .prepare(
+          `SELECT id, evidence_count FROM user_preference_memory
+         WHERE label = ?`,
+        )
+        .get(oldPreference.label) as
+        { id: string; evidence_count: number } | undefined;
+      expect(survivingPreference).toEqual({
+        id: newPreference,
+        evidence_count: 1,
+      });
+    },
+  );
+
+  it('does not discount a fresh preference when the old reset-fenced save is withdrawn first', () => {
+    library.db
+      .prepare('UPDATE articles SET title = ? WHERE id = ?')
+      .run('rare orbital telescope', 'one');
+    library.db
+      .prepare('UPDATE articles SET title = ? WHERE id = ?')
+      .run('rare orbital telescope', 'two');
+
+    const oldSave = applyArticleState({ articleIds: ['one'], action: 'save' });
+    expect(applySettingsMutation('reset_training', 'true').success).toBe(true);
+    const oldPreference = library.db
+      .prepare(
+        `SELECT original_id AS id, label FROM user_preference_memory_archive
+         WHERE label LIKE 'phrase:%' LIMIT 1`,
+      )
+      .get() as { id: string; label: string };
+    expect(oldPreference).toBeTruthy();
+    expect(
+      applySettingsMutation('delete_archived_pref_' + oldPreference.id, 'true')
+        .success,
+    ).toBe(true);
+    undoArticleState(oldSave.operationId);
+
+    act('save', 'two');
+    const newPreference = library.db
+      .prepare(`SELECT id FROM user_preference_memory WHERE label = ?`)
+      .pluck()
+      .get(oldPreference.label) as string;
+    expect(newPreference).toBeTruthy();
+    expect(
+      applySettingsMutation('delete_pref_' + newPreference, 'true').success,
+    ).toBe(true);
+    expect(
+      applySettingsMutation('restore_pref_' + newPreference, 'true').success,
+    ).toBe(true);
+    expect(
+      library.db
+        .prepare(
+          `SELECT id, evidence_count FROM user_preference_memory WHERE label = ?`,
+        )
+        .get(oldPreference.label),
+    ).toEqual({ id: newPreference, evidence_count: 1 });
+  });
+
   it('retains independent evidence across the archive of an already suppressed decision', () => {
     act('save', 'one', 'two');
     act('reject', 'one');
