@@ -6,10 +6,10 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   hasStoredSensitiveFeedCredentials,
   inspectStoredFeedSecrets,
+  redactUrlCredentials,
   resolveStoredFeedOutboundHeaders,
 } from '#lib/server/feed-auth.ts';
 import type { SafeFetchError } from '#lib/server/network.ts';
-import { redactUrlCredentials } from '#lib/server/opml.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { isSavedPagesFeedRow } from '#lib/server/saved-pages.ts';
 import {
@@ -17,6 +17,7 @@ import {
   resolveEffectiveAutoMarkReadDays,
 } from '#lib/server/settings.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
+import { isWebhookFeedRow } from '#lib/server/webhook-ingest.ts';
 import { fetchFeed } from './fetcher.ts';
 import { commitFetchedFeedResult } from './ingester.ts';
 
@@ -74,6 +75,48 @@ type BackfillFeedRow = {
   custom_headers: string | null;
   auto_mark_read_days: number | null;
 };
+
+function parseBackfillMetadataObject(
+  sourceMetadata: string | null | undefined,
+): Record<string, unknown> {
+  if (!sourceMetadata || typeof sourceMetadata !== 'string') return {};
+  try {
+    const parsed: unknown = JSON.parse(sourceMetadata);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { ...(parsed as Record<string, unknown>) };
+    }
+  } catch {
+    // Ignore malformed metadata JSON and treat as empty object.
+  }
+  return {};
+}
+
+export function isBackfillExhaustedInMetadata(
+  sourceMetadata: string | null | undefined,
+): boolean {
+  return parseBackfillMetadataObject(sourceMetadata).backfillExhausted === true;
+}
+
+export function writeBackfillExhaustedMetadata(
+  sourceMetadata: string | null | undefined,
+  exhausted = true,
+): string {
+  const next = parseBackfillMetadataObject(sourceMetadata);
+  if (exhausted) {
+    next.backfillExhausted = true;
+  } else {
+    delete next.backfillExhausted;
+  }
+  return JSON.stringify(next);
+}
+
+export function clearBackfillExhaustedMetadata(
+  sourceMetadata: string | null | undefined,
+): string {
+  const next = parseBackfillMetadataObject(sourceMetadata);
+  delete next.backfillExhausted;
+  return JSON.stringify(next);
+}
 
 function sanitizeHttpCursorUrl(value: unknown): string | null {
   if (typeof value !== 'string' || !value.trim()) return null;
@@ -148,6 +191,15 @@ export async function backfillFeedArchive(options: {
     };
   }
 
+  if (feedRecord.source_type === 'web_scrape' || isWebhookFeedRow(feedRecord)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Archive backfill is not supported for this feed type.',
+      reason: 'unsupported_source_type',
+    };
+  }
+
   const autoMarkReadDays = resolveEffectiveAutoMarkReadDays(
     feedRecord.auto_mark_read_days,
     getGlobalAutoMarkReadDays(db),
@@ -158,13 +210,42 @@ export async function backfillFeedArchive(options: {
     expectedOffset: number;
     nextCursor: string | null;
     nextOffset: number;
+    markExhausted?: boolean;
   }): boolean => {
     return db
       .transaction(() => {
+        const shouldMarkExhausted = Boolean(params.markExhausted);
+        let nextSourceMetadata: string | null = null;
+        if (shouldMarkExhausted) {
+          const currentRow = db
+            .prepare(
+              `SELECT source_metadata
+               FROM feeds
+               WHERE id = ?
+                 AND enabled = 1
+                 AND url = ?
+                 AND next_page_url IS ?
+                 AND COALESCE(next_page_offset, 0) = ?`,
+            )
+            .get(
+              feedId,
+              feedRecord.url,
+              params.expectedCursor,
+              params.expectedOffset,
+            ) as { source_metadata: string | null } | undefined;
+          if (!currentRow) return false;
+          nextSourceMetadata = writeBackfillExhaustedMetadata(
+            currentRow.source_metadata,
+            true,
+          );
+        }
         const result = db
           .prepare(
             `UPDATE feeds
-             SET next_page_url = ?, next_page_offset = ?, updated_at = ?
+             SET next_page_url = ?,
+                 next_page_offset = ?,
+                 ${shouldMarkExhausted ? 'source_metadata = ?,' : ''}
+                 updated_at = ?
              WHERE id = ?
                AND enabled = 1
                AND url = ?
@@ -176,6 +257,7 @@ export async function backfillFeedArchive(options: {
             params.nextCursor !== null
               ? normalizeCursorOffset(params.nextOffset)
               : 0,
+            ...(shouldMarkExhausted ? [nextSourceMetadata] : []),
             resolveNow(),
             feedId,
             feedRecord.url,
@@ -269,6 +351,7 @@ export async function backfillFeedArchive(options: {
         expectedOffset: expectedDbOffset,
         nextCursor: null,
         nextOffset: 0,
+        markExhausted: true,
       });
       if (!cleared) {
         return {
@@ -330,6 +413,7 @@ export async function backfillFeedArchive(options: {
           expectedOffset: expectedDbOffset,
           nextCursor: null,
           nextOffset: 0,
+          markExhausted: true,
         });
         currentUrl = cleared ? null : readLiveCursor();
       } else {
@@ -354,6 +438,7 @@ export async function backfillFeedArchive(options: {
         expectedOffset: expectedDbOffset,
         nextCursor: null,
         nextOffset: 0,
+        markExhausted: true,
       });
       if (!cleared) {
         return {
@@ -386,6 +471,7 @@ export async function backfillFeedArchive(options: {
         expectedOffset: expectedDbOffset,
         nextCursor: candidateNextUrl,
         nextOffset: 0,
+        markExhausted: candidateNextUrl === null,
       });
       if (!advanced) {
         return {

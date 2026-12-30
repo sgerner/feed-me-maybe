@@ -17,7 +17,10 @@ import {
   MAX_DIAGNOSTIC_ERROR_LENGTH,
   redactBoundedSecrets,
 } from '#lib/server/ai/redact.ts';
-import { normalizeSourceUrl } from '#lib/server/source-url.ts';
+import {
+  normalizeFeedSourceUrl,
+  normalizeSourceUrl,
+} from '#lib/server/source-url.ts';
 import {
   clearPendingRedirectMetadata,
   extractPendingRedirectUrlFromMetadata,
@@ -36,6 +39,11 @@ import {
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
 import { applyFeedFilterRulesToArticles } from '#lib/server/feed/filter-rules.ts';
+import {
+  clearBackfillExhaustedMetadata,
+  isBackfillExhaustedInMetadata,
+  writeBackfillExhaustedMetadata,
+} from '#lib/server/feed/backfill.ts';
 import {
   clearFaviconRetryMetadata,
   discoverWebsiteIconUrl,
@@ -194,6 +202,7 @@ interface IngestResult {
   success: boolean;
   articlesFound: number;
   articlesNew: number;
+  jobsQueued?: number;
   notModified?: boolean;
   aiEligibilityMutated?: boolean;
   skipped?: boolean;
@@ -260,10 +269,12 @@ function isFetchLogStillActive(
     includeUseProxy?: boolean;
     includeSourceType?: boolean;
     includeDedupStrategy?: boolean;
+    includeSourceMetadata?: boolean;
   },
 ):
   | {
       active: true;
+      url: string;
       fetchFullText: boolean;
       cssSelector: string | null;
       removeSelector: string | null;
@@ -271,6 +282,7 @@ function isFetchLogStillActive(
       useProxy: number | null;
       sourceType: string | null;
       dedupStrategy: DedupStrategy;
+      sourceMetadata: string | null;
     }
   | { active: false; disabled: boolean; feedExists: boolean } {
   const row = db
@@ -285,6 +297,7 @@ function isFetchLogStillActive(
                ${columnOptions?.includeUseProxy ? 'f.use_proxy' : '0'} AS use_proxy,
                ${columnOptions?.includeSourceType ? 'f.source_type' : "'rss'"} AS source_type,
                ${columnOptions?.includeDedupStrategy ? 'f.dedup_strategy' : "'default'"} AS dedup_strategy,
+               ${columnOptions?.includeSourceMetadata ? 'f.source_metadata' : 'NULL'} AS source_metadata,
                l.status AS log_status,
                CASE
                  WHEN l.rowid IS NOT NULL AND EXISTS (
@@ -309,6 +322,7 @@ function isFetchLogStillActive(
         use_proxy: number | null;
         source_type: string | null;
         dedup_strategy: string | null;
+        source_metadata: string | null;
         log_status: string | null;
         has_newer_log: number;
       }
@@ -330,6 +344,7 @@ function isFetchLogStillActive(
   }
   return {
     active: true,
+    url: row.url,
     fetchFullText: Boolean(row.fetch_full_text),
     cssSelector: row.css_selector ?? null,
     removeSelector: row.remove_selector ?? null,
@@ -337,6 +352,7 @@ function isFetchLogStillActive(
     useProxy: row.use_proxy ?? null,
     sourceType: row.source_type ?? null,
     dedupStrategy: normalizeDedupStrategy(row.dedup_strategy),
+    sourceMetadata: row.source_metadata ?? null,
   };
 }
 
@@ -1287,6 +1303,13 @@ export async function ingestFeed(
                 workingMeta = clearPendingRedirectMetadata(workingMeta);
                 metaChanged = true;
               }
+              if (
+                migratedRedirect &&
+                isBackfillExhaustedInMetadata(workingMeta)
+              ) {
+                workingMeta = clearBackfillExhaustedMetadata(workingMeta);
+                metaChanged = true;
+              }
               if (faviconRetryUpdate === null) {
                 if (extractFaviconRetryAtFromMetadata(workingMeta) !== null) {
                   workingMeta = clearFaviconRetryMetadata(workingMeta);
@@ -1313,6 +1336,8 @@ export async function ingestFeed(
                      redirected_from_url = ?,
                      etag = ?,
                      last_modified_header = ?,
+                     ${hasFeedColumn('next_page_url') ? 'next_page_url = NULL,' : ''}
+                     ${hasFeedColumn('next_page_offset') ? 'next_page_offset = 0,' : ''}
                      poll_suspended_reason = NULL,
                      ${nextMetaOn304 !== null ? 'source_metadata = ?,' : ''}
                      ${iconUpdateOn304 !== null ? 'icon_url = ?,' : ''}
@@ -1541,6 +1566,7 @@ export function commitFetchedFeedResult(options: {
   const supportsFeedBlogrollUrl = hasFeedColumn('blogroll_url');
   const supportsFeedNextPageUrl = hasFeedColumn('next_page_url');
   const supportsFeedNextPageOffset = hasFeedColumn('next_page_offset');
+  const supportsSourceMetadata = hasFeedColumn('source_metadata');
   const sanitizedNextPageUrl = (() => {
     const raw =
       options.nextPageUrl !== undefined
@@ -1583,37 +1609,6 @@ export function commitFetchedFeedResult(options: {
         metadataValues.push(options.recordHttpStatus);
       }
     }
-    if (hasFeedColumn('source_metadata')) {
-      const currentMetaRow = db
-        .prepare('SELECT source_metadata FROM feeds WHERE id = ?')
-        .get(feedId) as { source_metadata: string | null } | undefined;
-      if (currentMetaRow) {
-        let nextSourceMetadata = currentMetaRow.source_metadata ?? '{}';
-        let sourceMetadataChanged = false;
-        if (
-          extractPendingRedirectUrlFromMetadata(nextSourceMetadata) !== null
-        ) {
-          nextSourceMetadata = clearPendingRedirectMetadata(nextSourceMetadata);
-          sourceMetadataChanged = true;
-        }
-        if (options.faviconRetryAt === null) {
-          if (extractFaviconRetryAtFromMetadata(nextSourceMetadata) !== null) {
-            nextSourceMetadata = clearFaviconRetryMetadata(nextSourceMetadata);
-            sourceMetadataChanged = true;
-          }
-        } else if (typeof options.faviconRetryAt === 'number') {
-          nextSourceMetadata = writeFaviconRetryMetadata(
-            nextSourceMetadata,
-            options.faviconRetryAt,
-          );
-          sourceMetadataChanged = true;
-        }
-        if (sourceMetadataChanged) {
-          metadataUpdates.push('source_metadata = ?');
-          metadataValues.push(nextSourceMetadata);
-        }
-      }
-    }
     if (coercedTitle && !options.customTitle) {
       metadataUpdates.push('title = ?');
       metadataValues.push(coercedTitle);
@@ -1638,25 +1633,6 @@ export function commitFetchedFeedResult(options: {
       metadataUpdates.push('blogroll_url = ?');
       metadataValues.push(validatedBlogrollUrl);
     }
-    if (supportsFeedNextPageUrl) {
-      if (options.migratedRedirect) {
-        metadataUpdates.push('next_page_url = ?');
-        metadataValues.push(sanitizedNextPageUrl);
-        if (supportsFeedNextPageOffset) {
-          metadataUpdates.push('next_page_offset = 0');
-        }
-      } else if (sanitizedNextPageUrl) {
-        metadataUpdates.push(
-          "next_page_url = CASE WHEN next_page_url IS NULL OR TRIM(next_page_url) = '' THEN ? ELSE next_page_url END",
-        );
-        metadataValues.push(sanitizedNextPageUrl);
-        if (supportsFeedNextPageOffset) {
-          metadataUpdates.push(
-            "next_page_offset = CASE WHEN next_page_url IS NULL OR TRIM(next_page_url) = '' THEN 0 ELSE next_page_offset END",
-          );
-        }
-      }
-    }
 
     metadataUpdates.push('etag = ?', 'last_modified_header = ?');
     metadataValues.push(
@@ -1675,7 +1651,10 @@ export function commitFetchedFeedResult(options: {
   const deferredBodyPrefIds = new Set<string>();
   const aiQueuedArticleIds = new Set<string>();
   const healedToFullArticleIds = new Set<string>();
-  const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
+  let aiJobsQueued = 0;
+  let healedJobsQueued = 0;
+  const queueAi =
+    !archiveMode && fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
   const supportsBodyOrigin = hasArticleColumn('body_origin');
   const supportsReadingTime = hasArticleColumn('reading_time_minutes');
@@ -1718,6 +1697,8 @@ export function commitFetchedFeedResult(options: {
       let dedupStrategy: DedupStrategy = 'default';
       let crawlSettings = normalizeCrawlSettings({});
       let feedRemoveSelector = '';
+      let currentFeedUrl: string;
+      let currentFeedSourceMetadata: string | null;
       if (options.logId) {
         const state = isFetchLogStillActive(
           db,
@@ -1732,6 +1713,7 @@ export function commitFetchedFeedResult(options: {
             includeUseProxy: supportsUseProxy,
             includeSourceType: supportsSourceType,
             includeDedupStrategy: supportsDedupStrategy,
+            includeSourceMetadata: supportsSourceMetadata,
           },
         );
         if (!state.active) {
@@ -1748,6 +1730,8 @@ export function commitFetchedFeedResult(options: {
             articlesNew: 0,
           };
         }
+        currentFeedUrl = state.url;
+        currentFeedSourceMetadata = state.sourceMetadata;
         isRedditFeed = state.sourceType === 'reddit';
         dedupStrategy = state.dedupStrategy;
         crawlSettings = normalizeCrawlSettings({
@@ -1758,7 +1742,7 @@ export function commitFetchedFeedResult(options: {
         });
         feedRemoveSelector = (state.removeSelector || '').trim();
         queueFullTextCrawl = Boolean(
-          fetchResult.items.length > 0 && state.fetchFullText,
+          !archiveMode && fetchResult.items.length > 0 && state.fetchFullText,
         );
       } else {
         const feedCrawlConfig = db
@@ -1772,7 +1756,8 @@ export function commitFetchedFeedResult(options: {
                   ${supportsSourceType ? 'source_type' : "'rss' AS source_type"},
                   ${supportsDedupStrategy ? 'dedup_strategy' : "'default' AS dedup_strategy"},
                   ${supportsFeedNextPageUrl ? 'next_page_url' : 'NULL AS next_page_url'},
-                  ${supportsFeedNextPageOffset ? 'next_page_offset' : '0 AS next_page_offset'}
+                  ${supportsFeedNextPageOffset ? 'next_page_offset' : '0 AS next_page_offset'},
+                  ${supportsSourceMetadata ? 'source_metadata' : 'NULL AS source_metadata'}
            FROM feeds WHERE id = ?`,
           )
           .get(feedId) as
@@ -1788,6 +1773,7 @@ export function commitFetchedFeedResult(options: {
               dedup_strategy: string | null;
               next_page_url: string | null;
               next_page_offset: number | null;
+              source_metadata: string | null;
             }
           | undefined;
         const currentFeedCursorOffset = feedCrawlConfig
@@ -1818,6 +1804,8 @@ export function commitFetchedFeedResult(options: {
             articlesNew: 0,
           };
         }
+        currentFeedUrl = feedCrawlConfig.url;
+        currentFeedSourceMetadata = feedCrawlConfig.source_metadata ?? null;
         isRedditFeed = feedCrawlConfig.source_type === 'reddit';
         dedupStrategy = normalizeDedupStrategy(feedCrawlConfig.dedup_strategy);
         crawlSettings = normalizeCrawlSettings({
@@ -1840,6 +1828,7 @@ export function commitFetchedFeedResult(options: {
           };
         }
         queueFullTextCrawl = Boolean(
+          !archiveMode &&
           supportsFetchFullText &&
           fetchResult.items.length > 0 &&
           liveFeed?.enabled &&
@@ -3332,7 +3321,9 @@ export function commitFetchedFeedResult(options: {
                   )
                 ) {
                   cancelNonForcedQueuedArticleCrawl.run(existing.id);
-                  healedToFullArticleIds.add(existing.id);
+                  if (!archiveMode) {
+                    healedToFullArticleIds.add(existing.id);
+                  }
                 }
               }
             }
@@ -4094,7 +4085,7 @@ export function commitFetchedFeedResult(options: {
           }
           if (isVisible) {
             visibleNewArticleIds.push(articleId);
-            if (!filterSuppressedReadIds.has(articleId)) {
+            if (!archiveMode && !filterSuppressedReadIds.has(articleId)) {
               if (shouldCrawl) {
                 crawlCandidateIds.push(articleId);
                 deferredBodyPrefIds.add(articleId);
@@ -4107,6 +4098,7 @@ export function commitFetchedFeedResult(options: {
         }
 
         if (
+          !archiveMode &&
           visibleNewArticleIds.length > 0 &&
           hasEnabledWebhookForEvent('article.ingested')
         ) {
@@ -4123,7 +4115,7 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
-      if (crawlCandidateIds.length > 0) {
+      if (!archiveMode && crawlCandidateIds.length > 0) {
         enqueueArticleCrawlBatch(crawlCandidateIds, {
           feedId,
           now: batchFetchedAt,
@@ -4196,8 +4188,8 @@ export function commitFetchedFeedResult(options: {
         (id) =>
           !crawlPendingArticleIds.has(id) && !postDeferredHiddenIds.has(id),
       );
-      if (eligibleAiIds.length > 0) {
-        enqueueAiProcessBatch(eligibleAiIds, {
+      if (!archiveMode && eligibleAiIds.length > 0) {
+        aiJobsQueued += enqueueAiProcessBatch(eligibleAiIds, {
           feedId,
           now: batchFetchedAt,
           db,
@@ -4249,6 +4241,72 @@ export function commitFetchedFeedResult(options: {
           feedUpdates.push('fetch_count_since_change = ?');
           feedValues.push((options.fetchCountSinceChange || 0) + 1);
         }
+        const backfillExhausted =
+          supportsSourceMetadata &&
+          isBackfillExhaustedInMetadata(currentFeedSourceMetadata);
+        if (supportsSourceMetadata) {
+          let nextSourceMetadata = currentFeedSourceMetadata ?? '{}';
+          let sourceMetadataChanged = false;
+          if (
+            extractPendingRedirectUrlFromMetadata(nextSourceMetadata) !== null
+          ) {
+            nextSourceMetadata =
+              clearPendingRedirectMetadata(nextSourceMetadata);
+            sourceMetadataChanged = true;
+          }
+          if (options.migratedRedirect && backfillExhausted) {
+            nextSourceMetadata =
+              clearBackfillExhaustedMetadata(nextSourceMetadata);
+            sourceMetadataChanged = true;
+          }
+          if (options.faviconRetryAt === null) {
+            if (
+              extractFaviconRetryAtFromMetadata(nextSourceMetadata) !== null
+            ) {
+              nextSourceMetadata =
+                clearFaviconRetryMetadata(nextSourceMetadata);
+              sourceMetadataChanged = true;
+            }
+          } else if (typeof options.faviconRetryAt === 'number') {
+            nextSourceMetadata = writeFaviconRetryMetadata(
+              nextSourceMetadata,
+              options.faviconRetryAt,
+            );
+            sourceMetadataChanged = true;
+          }
+          if (sourceMetadataChanged) {
+            feedUpdates.push('source_metadata = ?');
+            feedValues.push(nextSourceMetadata);
+          }
+        }
+        if (supportsFeedNextPageUrl) {
+          const effectiveFeedUrl =
+            options.migratedRedirect?.url ?? currentFeedUrl;
+          const effectiveNextPageUrl =
+            sanitizedNextPageUrl &&
+            effectiveFeedUrl &&
+            normalizeFeedSourceUrl(sanitizedNextPageUrl) ===
+              normalizeFeedSourceUrl(effectiveFeedUrl)
+              ? null
+              : sanitizedNextPageUrl;
+          if (options.migratedRedirect) {
+            feedUpdates.push('next_page_url = ?');
+            feedValues.push(effectiveNextPageUrl);
+            if (supportsFeedNextPageOffset) {
+              feedUpdates.push('next_page_offset = 0');
+            }
+          } else if (effectiveNextPageUrl && !backfillExhausted) {
+            feedUpdates.push(
+              "next_page_url = CASE WHEN next_page_url IS NULL OR TRIM(next_page_url) = '' THEN ? ELSE next_page_url END",
+            );
+            feedValues.push(effectiveNextPageUrl);
+            if (supportsFeedNextPageOffset) {
+              feedUpdates.push(
+                "next_page_offset = CASE WHEN next_page_url IS NULL OR TRIM(next_page_url) = '' THEN 0 ELSE next_page_offset END",
+              );
+            }
+          }
+        }
         feedUpdates.push(...metadataUpdates, 'updated_at = ?');
         feedValues.push(...metadataValues, completedAt, feedId);
         if (options.expectedUrl !== undefined) {
@@ -4281,6 +4339,12 @@ export function commitFetchedFeedResult(options: {
           if (supportsFeedNextPageOffset) {
             archiveFeedUpdates.push('next_page_offset = ?');
             archiveFeedValues.push(finalNextPageOffset);
+          }
+          if (finalNextPageUrl === null && supportsSourceMetadata) {
+            archiveFeedUpdates.push('source_metadata = ?');
+            archiveFeedValues.push(
+              writeBackfillExhaustedMetadata(currentFeedSourceMetadata, true),
+            );
           }
           archiveFeedUpdates.push('updated_at = ?');
           archiveFeedValues.push(completedAt);
@@ -4336,25 +4400,30 @@ export function commitFetchedFeedResult(options: {
       .prepare('SELECT enabled FROM feeds WHERE id = ?')
       .get(feedId) as { enabled: number | null } | undefined;
     if (postCommitFeed?.enabled) {
-      for (const healedId of healedToFullArticleIds) {
-        if (
-          !crawlQueuedArticleIds.has(healedId) &&
-          !aiQueuedArticleIds.has(healedId)
-        ) {
-          try {
-            queueFallbackScoringAfterTerminalCrawl(healedId, {
-              now: commitTimestamp,
-            });
-          } catch (err) {
-            recordAppError({
-              source: 'feed.ingester.healed_origin.enqueue',
-              error: err,
-              details: { articleId: healedId, feedId },
-            });
+      if (!archiveMode) {
+        for (const healedId of healedToFullArticleIds) {
+          if (
+            !crawlQueuedArticleIds.has(healedId) &&
+            !aiQueuedArticleIds.has(healedId)
+          ) {
+            try {
+              healedJobsQueued += queueFallbackScoringAfterTerminalCrawl(
+                healedId,
+                {
+                  now: commitTimestamp,
+                },
+              );
+            } catch (err) {
+              recordAppError({
+                source: 'feed.ingester.healed_origin.enqueue',
+                error: err,
+                details: { articleId: healedId, feedId },
+              });
+            }
           }
         }
       }
-      if (webhookDispatches.length > 0) {
+      if (!archiveMode && webhookDispatches.length > 0) {
         if (
           'dispatchWebhookEventsBatch' in webhooksMod &&
           typeof webhooksMod.dispatchWebhookEventsBatch === 'function'
@@ -4410,10 +4479,14 @@ export function commitFetchedFeedResult(options: {
     }
   }
 
+  const jobsQueued =
+    crawlQueuedArticleIds.size + aiJobsQueued + healedJobsQueued;
+
   return {
     success: true,
     articlesFound: fetchResult.items.length,
     articlesNew,
+    jobsQueued,
     aiEligibilityMutated: articlesNew > 0 || aiPromptMutated,
     status: 'completed',
     feedTitle: coercedTitle,

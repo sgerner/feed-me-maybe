@@ -3827,7 +3827,7 @@ export function hasBlockingArticleCrawlJob(
 export function queueFallbackScoringAfterTerminalCrawl(
   articleId: string,
   options: { now?: number } = {},
-): void {
+): number {
   const db = getDb();
   const now = options.now ?? Date.now();
   const row = db
@@ -3865,7 +3865,7 @@ export function queueFallbackScoringAfterTerminalCrawl(
     | undefined;
 
   if (!row) {
-    return;
+    return 0;
   }
 
   if (
@@ -3876,7 +3876,7 @@ export function queueFallbackScoringAfterTerminalCrawl(
     row.thumbs_down
   ) {
     settlePendingAiMetadataIfIneligibleForArticles([articleId], now, db);
-    return;
+    return 0;
   }
 
   const activeCrawl = db
@@ -3891,7 +3891,7 @@ export function queueFallbackScoringAfterTerminalCrawl(
       `,
     )
     .get(ARTICLE_CRAWL_JOB_TYPE, articleId);
-  if (activeCrawl) return;
+  if (activeCrawl) return 0;
 
   if (
     !row.read &&
@@ -3926,13 +3926,13 @@ export function queueFallbackScoringAfterTerminalCrawl(
            AND CASE WHEN json_valid(payload) = 1
                     THEN json_extract(payload, '$.articleId') END = ?`,
       ).run(AI_PROCESS_JOB_TYPE, articleId);
-      return;
+      return 0;
     }
   }
 
   const activeAi = readActiveJob(AI_PROCESS_JOB_TYPE, 'articleId', articleId);
   if (activeAi) {
-    return;
+    return 0;
   }
 
   const aiConfigured = isAiProcessingConfigured();
@@ -4020,10 +4020,11 @@ export function queueFallbackScoringAfterTerminalCrawl(
           feedId: row.feed_id,
           now,
         });
-        if (queuedAi) return;
+        if (queuedAi) return 1;
       }
     }
   }
+  return 0;
 }
 
 export function enqueueArticleCrawl(
