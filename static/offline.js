@@ -2164,15 +2164,20 @@
           typeof rec.enabled === 'boolean' || typeof rec.enabled === 'number'
             ? rec.enabled
             : null,
-        default_sort:
-          rec.default_sort === 'ranked' ||
-          rec.default_sort === 'newest' ||
-          rec.default_sort === 'oldest'
-            ? rec.default_sort
-            : null,
+        default_sort: parseArticleSort(rec.default_sort),
       });
     }
     return feeds;
+  }
+
+  /**
+   * @param {unknown} value
+   * @returns {'ranked' | 'newest' | 'oldest' | null}
+   */
+  function parseArticleSort(value) {
+    return value === 'ranked' || value === 'newest' || value === 'oldest'
+      ? value
+      : null;
   }
 
   /**
@@ -2286,12 +2291,9 @@
               storedSort !== undefined
                 ? storedSort
                 : parsedSummary?.globalSettings?.defaultArticleSort;
-            if (
-              candidateSort === 'newest' ||
-              candidateSort === 'oldest' ||
-              candidateSort === 'ranked'
-            ) {
-              defaultSort = candidateSort;
+            const normalizedSort = parseArticleSort(candidateSort);
+            if (normalizedSort) {
+              defaultSort = normalizedSort;
             } else if (candidateSort === 'latest') {
               defaultSort = 'newest';
             }
@@ -2302,11 +2304,8 @@
             if (candidateFilter === 'unread' || candidateFilter === 'all') {
               defaultFeedFilter = candidateFilter;
             }
-            const feedMetaValue = metaMap.get(
-              'layout-feed-summary:' + trimmedScope,
-            );
-            if (feedMetaValue !== undefined) {
-              feeds = parseStoredFeedMetadata(feedMetaValue);
+            if (rawSummary !== undefined) {
+              feeds = parseStoredFeedMetadata(rawSummary);
             }
           }
           return {
@@ -11146,7 +11145,8 @@
         };
 
         const initialSearchParams = new URLSearchParams(location.search);
-        const isStreamPath = path === '/' || path.startsWith('/feeds/');
+        const isFeedPath = path.startsWith('/feeds/');
+        const isStreamPath = path === '/' || isFeedPath;
         /** @type {'ranked' | 'newest' | 'oldest' | null} */
         let feedDefaultSort = null;
         /**
@@ -11155,23 +11155,20 @@
          */
         const resolveEffectiveSort = (rawSort) => {
           if (path === '/saved') {
-            if (rawSort === 'ranked') return 'ranked';
-            if (rawSort === 'oldest') return 'oldest';
-            return 'newest';
+            return rawSort === 'ranked' || rawSort === 'oldest'
+              ? rawSort
+              : 'newest';
           }
-          return rawSort === 'ranked'
-            ? 'ranked'
-            : rawSort === 'newest' || rawSort === 'latest'
+          return (
+            parseArticleSort(rawSort) ||
+            (rawSort === 'latest'
               ? 'newest'
-              : rawSort === 'oldest'
-                ? 'oldest'
-                : rawSort === 'recent' || rawSort === 'relevance'
-                  ? rawSort
-                  : path.startsWith('/feeds/')
-                    ? feedDefaultSort || defaultSort
-                    : isStreamPath
-                      ? defaultSort
-                      : rawSort;
+              : rawSort === 'recent' || rawSort === 'relevance'
+                ? rawSort
+                : isStreamPath
+                  ? feedDefaultSort || defaultSort
+                  : rawSort)
+          );
         };
         const activeOutbox = (outbox || [])
           .filter(
@@ -11207,31 +11204,20 @@
           }
         }
         const cachedIds = new Set(ownedArticles.map((item) => item.id));
-        if (path.startsWith('/feeds/')) {
+        if (isFeedPath) {
           const matchedFeed = feeds.find(
             (item) => '/feeds/' + encodeURIComponent(item.id) === path,
           );
-          if (
-            matchedFeed &&
-            (matchedFeed.default_sort === 'ranked' ||
-              matchedFeed.default_sort === 'newest' ||
-              matchedFeed.default_sort === 'oldest')
-          ) {
-            feedDefaultSort = matchedFeed.default_sort;
-          } else {
-            const articleWithSort = ownedArticles.find(
-              (item) =>
-                typeof item.feed_id === 'string' &&
-                item.feed_id.length > 0 &&
-                '/feeds/' + encodeURIComponent(item.feed_id) === path &&
-                (item.feed_default_sort === 'ranked' ||
-                  item.feed_default_sort === 'newest' ||
-                  item.feed_default_sort === 'oldest'),
+          feedDefaultSort =
+            matchedFeed?.default_sort ||
+            parseArticleSort(
+              ownedArticles.find(
+                (item) =>
+                  item.feed_id &&
+                  '/feeds/' + encodeURIComponent(item.feed_id) === path &&
+                  parseArticleSort(item.feed_default_sort),
+              )?.feed_default_sort,
             );
-            if (articleWithSort && articleWithSort.feed_default_sort) {
-              feedDefaultSort = articleWithSort.feed_default_sort;
-            }
-          }
         }
         const ownArticles = sortStreamArticles(
           ownedArticles,
