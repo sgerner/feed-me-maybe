@@ -138,6 +138,7 @@ async function buildOfflineDataFallbackResponse(
     }
   }
   const includeLayoutMeta = invalidated.startsWith('1');
+  const isFeedDetailRoute = /^\/feeds\/([^/]+)$/.test(routePath);
   const hideOnOpenKey = `hide-on-open:${activeScope}`;
   const openModeKey = `article-open-mode:${activeScope}`;
   const defaultSortKey = `default-article-sort:${activeScope}`;
@@ -146,7 +147,7 @@ async function buildOfflineDataFallbackResponse(
     ? [hideOnOpenKey, openModeKey, defaultSortKey, defaultFilterKey]
     : [defaultSortKey, defaultFilterKey];
   const [layoutSummary, metaValues, cachedArticle] = await Promise.all([
-    includeLayoutMeta
+    includeLayoutMeta || isFeedDetailRoute
       ? getCachedLayoutFeedSummary(activeScope).catch(() => null)
       : Promise.resolve(null),
     getMetaValues(metaKeys).catch(

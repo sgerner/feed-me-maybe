@@ -132,6 +132,7 @@ export interface OfflineArticle {
   feed_category?: string | null;
   feed_language?: string | null;
   feed_open_mode?: string | null;
+  feed_default_sort?: OfflineArticleSort | null;
   feed_enabled?: boolean | number | null;
   feed_hide_globally?: boolean | number | null;
   feed_snoozed_until?: number | null;
@@ -221,6 +222,7 @@ export interface CachedLayoutFeedItem {
   icon_url: string | null;
   category: string | null;
   enabled?: boolean | number;
+  default_sort?: OfflineArticleSort | null;
   poll_suspended_reason?: string | null;
   last_http_status?: number | null;
   redirected_from_url?: string | null;

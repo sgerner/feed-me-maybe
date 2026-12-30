@@ -1281,6 +1281,7 @@ function hasCachedArticleChanged(
     (previous.feed_category ?? null) !== (next.feed_category ?? null) ||
     (previous.feed_language ?? null) !== (next.feed_language ?? null) ||
     (previous.feed_open_mode ?? null) !== (next.feed_open_mode ?? null) ||
+    (previous.feed_default_sort ?? null) !== (next.feed_default_sort ?? null) ||
     (previous.feed_enabled ?? null) !== (next.feed_enabled ?? null) ||
     (previous.feed_hide_globally ?? null) !==
       (next.feed_hide_globally ?? null) ||
@@ -1422,6 +1423,13 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     ...(rest as T),
     ...(normalizedPreBoost !== undefined
       ? { preBoostState: normalizedPreBoost }
+      : {}),
+    ...(article.feed_default_sort !== undefined
+      ? {
+          feed_default_sort: normalizeOptionalArticleSort(
+            article.feed_default_sort,
+          ),
+        }
       : {}),
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
@@ -5880,6 +5888,14 @@ export async function cacheOfflineSnapshot(
   }
 }
 
+function normalizeOptionalArticleSort(
+  value: unknown,
+): OfflineArticleSort | null {
+  return value === 'ranked' || value === 'newest' || value === 'oldest'
+    ? value
+    : null;
+}
+
 function layoutSummaryMetaKey(scope: string): string {
   return `${LAYOUT_SUMMARY_KEY_PREFIX}${scope}`;
 }
@@ -5935,6 +5951,11 @@ function normalizeLayoutFeedSummary(
           ...(feed.enabled !== undefined
             ? {
                 enabled: feed.enabled === false || feed.enabled === 0 ? 0 : 1,
+              }
+            : {}),
+          ...(feed.default_sort !== undefined
+            ? {
+                default_sort: normalizeOptionalArticleSort(feed.default_sort),
               }
             : {}),
           ...(feed.poll_suspended_reason !== undefined
@@ -6114,6 +6135,7 @@ export type ReconcileCachedFeedAction =
       title?: string | null;
       category?: string | null;
       openMode?: string | null;
+      defaultSort?: OfflineArticleSort | null;
     };
 
 export type ReconcileCachedFeedUpdateEntry = {
@@ -6124,6 +6146,7 @@ export type ReconcileCachedFeedUpdateEntry = {
   title?: string | null;
   category?: string | null;
   openMode?: string | null;
+  defaultSort?: OfflineArticleSort | null;
 };
 
 function isFlagTrue(value: unknown): boolean {
@@ -6871,10 +6894,15 @@ async function reconcileCachedLayoutSummaryForFeedMap(
             ? action.category.trim()
             : null
           : feed.category;
+      const nextDefaultSort =
+        action.defaultSort !== undefined
+          ? normalizeOptionalArticleSort(action.defaultSort)
+          : feed.default_sort;
       if (
         nextEnabled !== feed.enabled ||
         nextTitle !== feed.title ||
-        nextCategory !== feed.category
+        nextCategory !== feed.category ||
+        nextDefaultSort !== feed.default_sort
       ) {
         summaryChanged = true;
       }
@@ -6883,6 +6911,9 @@ async function reconcileCachedLayoutSummaryForFeedMap(
         enabled: nextEnabled,
         title: nextTitle,
         category: nextCategory,
+        ...(nextDefaultSort !== undefined
+          ? { default_sort: nextDefaultSort }
+          : {}),
       });
       continue;
     }
@@ -7074,6 +7105,13 @@ async function reconcileCachedFeedMap(
             ...(action.openMode !== undefined
               ? { feed_open_mode: action.openMode }
               : {}),
+            ...(action.defaultSort !== undefined
+              ? {
+                  feed_default_sort: normalizeOptionalArticleSort(
+                    action.defaultSort,
+                  ),
+                }
+              : {}),
             ...(action.category !== undefined
               ? { feed_category: action.category || null }
               : {}),
@@ -7242,6 +7280,9 @@ export async function reconcileCachedFeedUpdates(
       ...(entry.title !== undefined ? { title: entry.title } : {}),
       ...(entry.category !== undefined ? { category: entry.category } : {}),
       ...(entry.openMode !== undefined ? { openMode: entry.openMode } : {}),
+      ...(entry.defaultSort !== undefined
+        ? { defaultSort: entry.defaultSort }
+        : {}),
     });
   }
   await reconcileCachedFeedMap(userScope, actionsByFeedId);

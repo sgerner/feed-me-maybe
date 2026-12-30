@@ -1085,6 +1085,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         title: 'Shell Feed Title',
         category: 'Platform',
         openMode: null,
+        defaultSort: null,
       },
       { resumed: false },
     );

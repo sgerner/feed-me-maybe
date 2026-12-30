@@ -1437,8 +1437,26 @@
   const effectiveDefaultFeedFilter = $derived<'all' | 'unread'>(
     savedDefaultFeedFilterOverride ?? serverDefaultFeedFilter,
   );
+  const isFallbackData = $derived(
+    hasSyntheticOfflineFallback(pageData, pageStore.data),
+  );
+  const hasExplicitSortQuery = $derived.by(() => {
+    try {
+      const raw = pageStore.url?.searchParams?.get('sort');
+      return (
+        raw === 'ranked' ||
+        raw === 'newest' ||
+        raw === 'latest' ||
+        raw === 'oldest'
+      );
+    } catch {
+      return false;
+    }
+  });
   const currentSort = $derived<ArticleSort>(
-    pageData.sort || defaultArticleSort,
+    isFallbackData && !hasExplicitSortQuery && isArticleSort(feed.default_sort)
+      ? feed.default_sort
+      : pageData.sort || defaultArticleSort,
   );
   const currentUnreadOnly = $derived(Boolean(pageData.unreadOnly));
   const totalHiddenArticles = $derived(
@@ -1518,9 +1536,6 @@
 
   // Count refreshes can replace page data while reusing the loaded articles.
   const loadedArticles = $derived(pageData.articles);
-  const isFallbackData = $derived(
-    hasSyntheticOfflineFallback(pageData, pageStore.data),
-  );
   const shouldHydrateOfflineFeed = $derived(
     isFallbackData ||
       (typeof navigator !== 'undefined' && navigator.onLine === false),
@@ -1589,11 +1604,17 @@
             (metaSource.feed_enabled === false || metaSource.feed_enabled === 0)
               ? metaSource.feed_enabled
               : feed.enabled;
+          const nextDefaultSort = isArticleSort(feed.default_sort)
+            ? feed.default_sort
+            : isArticleSort(metaSource.feed_default_sort)
+              ? metaSource.feed_default_sort
+              : feed.default_sort;
           if (
             nextTitle !== feed.title ||
             nextUrl !== feed.url ||
             nextCategory !== feed.category ||
-            nextEnabled !== feed.enabled
+            nextEnabled !== feed.enabled ||
+            nextDefaultSort !== feed.default_sort
           ) {
             feed = {
               ...feed,
@@ -1601,6 +1622,7 @@
               url: nextUrl,
               category: nextCategory,
               enabled: nextEnabled,
+              default_sort: nextDefaultSort,
             };
           }
         }
@@ -1625,6 +1647,8 @@
           url: offlineFallbackFeed.url ?? rawIncomingFeed.url,
           category: offlineFallbackFeed.category ?? rawIncomingFeed.category,
           enabled: offlineFallbackFeed.enabled ?? rawIncomingFeed.enabled,
+          default_sort:
+            offlineFallbackFeed.default_sort ?? rawIncomingFeed.default_sort,
           poll_suspended_reason:
             offlineFallbackFeed.poll_suspended_reason ??
             rawIncomingFeed.poll_suspended_reason,
@@ -2805,6 +2829,9 @@
       const savedEnabled = !!data.feed.enabled;
       const savedHideGlobally = !!data.feed.hide_globally;
       const savedOpenMode = data.feed.open_mode ?? null;
+      const savedDefaultSort = isArticleSort(data.feed.default_sort)
+        ? data.feed.default_sort
+        : null;
 
       if (!unmounted) {
         saveSuccess = true;
@@ -2845,6 +2872,7 @@
           title: savedTitle,
           category: savedCategory,
           openMode: savedOpenMode,
+          defaultSort: savedDefaultSort,
         },
         {
           resumed: !wasEnabled && savedEnabled,
@@ -2927,6 +2955,10 @@
       const savedSort = isArticleSort(result.feed.default_sort)
         ? result.feed.default_sort
         : nextSort;
+      await syncOfflineFeedAction(offlineScope, [targetFeedId], {
+        type: 'update',
+        defaultSort: savedSort,
+      }).catch(() => undefined);
       if (unmounted || pageData.feedId !== targetFeedId) {
         return {
           ok: true,

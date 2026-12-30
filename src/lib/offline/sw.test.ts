@@ -422,6 +422,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
         error_count: 0,
         enabled: true,
         saved_count: 0,
+        default_sort: null,
       },
       articles: [],
       page: 1,

@@ -2751,6 +2751,7 @@ export type SearchFeedMetadata = {
   url?: string | null;
   site_url?: string | null;
   enabled?: boolean | number | null;
+  default_sort?: 'ranked' | 'newest' | 'oldest' | null;
 };
 
 function decodeHtmlEntities(value: string): string {
