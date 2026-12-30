@@ -5076,14 +5076,17 @@ describe('feed ingester identity and duplicate handling', () => {
       poll_suspended_reason: null,
     });
 
-    // Uncontested pure 308 -> 304 Not Modified also migrates URL and headers
+    // Uncontested pure 308 -> 304 Not Modified also migrates URL, headers, and clears backfill cursors
     db.prepare(
-      'INSERT INTO feeds (id, url, etag, last_modified_header, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO feeds (id, url, etag, last_modified_header, next_page_url, next_page_offset, source_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(
       'feed-migrate-304',
       'https://legacy.example/atom.xml',
       '"etag-v1"',
       'Tue, 02 Jan 2026 00:00:00 GMT',
+      'https://legacy.example/atom.xml?page=2',
+      12,
+      JSON.stringify({ backfillExhausted: true, retained: 'metadata' }),
       now,
       now,
     );
@@ -5102,7 +5105,7 @@ describe('feed ingester identity and duplicate handling', () => {
     expect(
       db
         .prepare(
-          'SELECT url, redirected_from_url, etag, last_modified_header, last_http_status FROM feeds WHERE id = ?',
+          'SELECT url, redirected_from_url, etag, last_modified_header, next_page_url, next_page_offset, last_http_status FROM feeds WHERE id = ?',
         )
         .get('feed-migrate-304'),
     ).toEqual({
@@ -5110,7 +5113,43 @@ describe('feed ingester identity and duplicate handling', () => {
       redirected_from_url: 'https://legacy.example/atom.xml',
       etag: '"etag-v2"',
       last_modified_header: null,
+      next_page_url: null,
+      next_page_offset: 0,
       last_http_status: 304,
+    });
+    const migrated304Metadata = db
+      .prepare('SELECT source_metadata FROM feeds WHERE id = ?')
+      .get('feed-migrate-304') as { source_metadata: string | null };
+    expect(
+      JSON.parse(migrated304Metadata.source_metadata ?? '{}'),
+    ).toMatchObject({ retained: 'metadata' });
+    expect(
+      JSON.parse(migrated304Metadata.source_metadata ?? '{}'),
+    ).not.toHaveProperty('backfillExhausted');
+
+    // Normal non-redirect 304 preserves existing backfill cursors
+    db.prepare(
+      'UPDATE feeds SET next_page_url = ?, next_page_offset = ? WHERE id = ?',
+    ).run('https://modern.example/atom.xml?page=3', 24, 'feed-migrate-304');
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      notModified: true,
+      httpStatus: 304,
+      etag: '"etag-v2"',
+      items: [],
+    });
+    expect((await ingestFeed({ feedId: 'feed-migrate-304' })).success).toBe(
+      true,
+    );
+    expect(
+      db
+        .prepare(
+          'SELECT next_page_url, next_page_offset FROM feeds WHERE id = ?',
+        )
+        .get('feed-migrate-304'),
+    ).toEqual({
+      next_page_url: 'https://modern.example/atom.xml?page=3',
+      next_page_offset: 24,
     });
   });
 

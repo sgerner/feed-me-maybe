@@ -7941,6 +7941,122 @@ describe('previewOpml and selective importOpml', () => {
       }
     });
 
+    it('clears backfill cursors on OPML URL migrations and source_type switches while preserving them on metadata-only updates', () => {
+      const db = getDb();
+      const now = Date.now();
+      const urlMigrateId = 'feed-opml-cursor-url-migrate';
+      const sourceSwitchId = 'feed-opml-cursor-source-switch';
+      const metadataOnlyId = 'feed-opml-cursor-meta-only';
+      const feedIds = [urlMigrateId, sourceSwitchId, metadataOnlyId];
+      const oldMigrateUrl = 'https://old-opml-cursor.example/rss.xml';
+      const newMigrateUrl = 'https://new-opml-cursor.example/feed.xml';
+      const switchUrl = 'https://switch-opml-cursor.example/news';
+      const metaUrl = 'https://meta-opml-cursor.example/rss.xml';
+
+      try {
+        const insertFeed = db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, source_type, next_page_url, next_page_offset,
+            enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, 'rss', ?, ?, 1, ?, ?)`,
+        );
+        insertFeed.run(
+          urlMigrateId,
+          oldMigrateUrl,
+          'Old Migrate Title',
+          'Tech',
+          'https://old-opml-cursor.example/rss.xml?page=2',
+          10,
+          now,
+          now,
+        );
+        insertFeed.run(
+          sourceSwitchId,
+          switchUrl,
+          'Switch Target',
+          'News',
+          'https://switch-opml-cursor.example/rss.xml?page=3',
+          20,
+          now,
+          now,
+        );
+        insertFeed.run(
+          metadataOnlyId,
+          metaUrl,
+          'Original Title',
+          'Original',
+          'https://meta-opml-cursor.example/rss.xml?page=4',
+          30,
+          now,
+          now,
+        );
+
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Migrated Title" type="rss" xmlUrl="${newMigrateUrl}" fmmRedirectedFromUrl="${oldMigrateUrl}" category="Tech" />
+  <outline text="Switch Target" type="rss" xmlUrl="${switchUrl}" category="News"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="article"
+    fmmWebScrapeTitleSelector="h2"
+    fmmWebScrapeLinkSelector="a" />
+  <outline text="Updated Metadata Title" type="rss" xmlUrl="${metaUrl}" category="Updated" />
+</body></opml>`;
+
+        const result = importOpml(xml);
+        expect(result.updated).toBe(3);
+        expect(result.errors).toEqual([]);
+
+        const rows = db
+          .prepare(
+            `SELECT id, url, source_type, title, category, next_page_url, next_page_offset
+             FROM feeds
+             WHERE id IN (?, ?, ?)
+             ORDER BY id`,
+          )
+          .all(...feedIds) as Array<{
+          id: string;
+          url: string;
+          source_type: string;
+          title: string;
+          category: string;
+          next_page_url: string | null;
+          next_page_offset: number;
+        }>;
+
+        expect(rows).toEqual([
+          {
+            id: metadataOnlyId,
+            url: metaUrl,
+            source_type: 'rss',
+            title: 'Updated Metadata Title',
+            category: 'Updated',
+            next_page_url: 'https://meta-opml-cursor.example/rss.xml?page=4',
+            next_page_offset: 30,
+          },
+          {
+            id: sourceSwitchId,
+            url: switchUrl,
+            source_type: 'web_scrape',
+            title: 'Switch Target',
+            category: 'News',
+            next_page_url: null,
+            next_page_offset: 0,
+          },
+          {
+            id: urlMigrateId,
+            url: newMigrateUrl,
+            source_type: 'rss',
+            title: 'Migrated Title',
+            category: 'Tech',
+            next_page_url: null,
+            next_page_offset: 0,
+          },
+        ]);
+      } finally {
+        db.prepare('DELETE FROM feeds WHERE id IN (?, ?, ?)').run(...feedIds);
+      }
+    });
+
     it('clears etag and last_modified_header on web_scrape selector updates for enabled, paused, and re-enabled feeds', () => {
       const db = getDb();
       const now = Date.now();

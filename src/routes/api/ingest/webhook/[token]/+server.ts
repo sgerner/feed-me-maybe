@@ -4,6 +4,7 @@ import {
   PRIVATE_NO_STORE_CACHE_CONTROL,
 } from '#lib/server/auth/tokens.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import {
   findWebhookFeedByToken,
   MAX_WEBHOOK_INGEST_BODY_BYTES,
@@ -87,6 +88,10 @@ export const POST: RequestHandler = async ({ params, request }) => {
       { error: result.error || 'Failed to ingest webhook item' },
       500,
     );
+  }
+
+  if ((result.jobsQueued ?? 0) > 0) {
+    wakePoller();
   }
 
   const inserted = result.articlesNew > 0;
