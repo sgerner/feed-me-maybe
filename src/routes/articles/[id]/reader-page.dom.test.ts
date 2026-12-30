@@ -14,6 +14,7 @@ import {
   clearSessionExpired,
   isSessionExpired,
 } from '#lib/client/session-auth.ts';
+import { waitForInFlightReaderTriage } from '#lib/client/reader-triage.ts';
 import { READER_QUEUE_STORAGE_KEY } from '#lib/reader-queue.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
@@ -872,7 +873,12 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       triggerEscape: (event: KeyboardEvent) =>
         registeredViewHandler?.onEscape?.(event) ?? false,
       setPageUrl(href: string) {
-        pageUrl.current = new URL(href, pageUrl.current);
+        const url = new URL(href, pageUrl.current);
+        for (const [beforeNavigate] of globalThis.__readerPageTestMocks!
+          .beforeNavigate.mock.calls) {
+          beforeNavigate({ to: { url } });
+        }
+        pageUrl.current = url;
       },
       setPageData: reactiveState.setData,
       unmountPage,
@@ -7657,6 +7663,154 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     );
   });
 
+  it('keeps the stepped list position and queue across related and sibling links', async () => {
+    const storedReaderQueue = JSON.stringify({
+      ids: ['first', 'second', 'art-1', 'next'],
+      source: '/saved',
+      pagination: { kind: 'articles', limit: 2, nextCursor: null },
+    });
+    const { target, setPageUrl, setPageData, flushUi, dispatchPrimaryClick } =
+      await mountReaderPage({
+        storedReaderQueue,
+        pageUrl: 'http://localhost/articles/art-1?from=%2Fsaved',
+      });
+    const scrollKey = 'feed-me-maybe:article-list-scroll:/saved';
+    sessionStorage.setItem(
+      scrollKey,
+      JSON.stringify({ page: 1, scrollTop: 345, targetArticleId: 'first' }),
+    );
+    const article = {
+      id: 'related',
+      title: 'Related',
+      url: 'https://example.com/story',
+      content: '<p>Story</p>',
+    };
+    setPageUrl('/articles/related?from=%2Fsaved&related=1');
+    setPageData({
+      article,
+      siblingCoverage: [
+        { id: 'sibling', feed_title: 'Other feed', title: 'Another account' },
+      ],
+    });
+    await flushUi();
+    const href = target
+      .querySelector('[data-sibling-article-link]')!
+      .getAttribute('href')!;
+    expect(href).toBe('/articles/sibling?from=%2Fsaved&related=1');
+    setPageUrl(href);
+    setPageData({
+      article: { ...article, id: 'sibling', saved: true },
+      neighbors: { previous: 'art-1', next: 'next' },
+    });
+    await flushUi();
+    target
+      .querySelector<HTMLButtonElement>('[aria-label="Save article"]')!
+      .click();
+    await waitForInFlightReaderTriage();
+    await flushUi();
+    expect(sessionStorage.getItem(READER_QUEUE_STORAGE_KEY)).toBe(
+      storedReaderQueue,
+    );
+    expect(target.querySelector('[aria-label="Next article"]')).toBeNull();
+    dispatchPrimaryClick(
+      target.querySelector('[aria-label="Back to article list"]')!,
+    );
+    await flushUi();
+    expect(globalThis.__readerPageTestMocks!.goto).toHaveBeenCalledWith(
+      '/saved',
+      { replace: true },
+    );
+    expect(JSON.parse(sessionStorage.getItem(scrollKey)!)).toEqual({
+      page: 2,
+      scrollTop: 345,
+      targetArticleId: 'art-1',
+    });
+  });
+
+  it('dismisses a related queue member without advancing, and skips it after Back', async () => {
+    const { target, setPageUrl, setPageData, flushUi } = await mountReaderPage({
+      storedReaderQueue: JSON.stringify({
+        ids: ['a', 'art-1', 'c'],
+        source: '/inbox',
+      }),
+      pageUrl: 'http://localhost/articles/art-1?from=%2Finbox&related=1',
+    });
+    target
+      .querySelector<HTMLButtonElement>(
+        '[aria-label="Dislike and hide article"]',
+      )!
+      .click();
+    await waitForInFlightReaderTriage();
+    await flushUi();
+    expect(globalThis.__readerPageTestMocks!.goto).not.toHaveBeenCalled();
+    expect(
+      JSON.parse(sessionStorage.getItem(READER_QUEUE_STORAGE_KEY)!),
+    ).toMatchObject({
+      ids: ['a', 'art-1', 'c'],
+      dismissedIds: ['art-1'],
+    });
+    setPageUrl('/articles/a?from=%2Finbox');
+    setPageData({
+      article: {
+        id: 'a',
+        title: 'Original',
+        url: 'https://example.com/a',
+        content: '<p>Original</p>',
+      },
+      neighbors: { next: 'art-1' },
+    });
+    await flushUi();
+    expect(
+      target.querySelector('[aria-label="Next article"]')?.getAttribute('href'),
+    ).toContain('/articles/c?');
+  });
+
+  it('updates only the matching saved item and blocks pagination and speech auto-advance', async () => {
+    const { target, fetchMock, speechSynthesis, flushUi } =
+      await mountReaderPage({
+        storedReaderQueue: JSON.stringify({
+          ids: ['a', 'art-1'],
+          dismissedIds: ['a'],
+          source: '/saved',
+          pagination: { kind: 'articles', nextCursor: 'more' },
+        }),
+        pageUrl: 'http://localhost/articles/art-1?from=%2Fsaved&related=1',
+        articleOverrides: { saved: true },
+        content: '<p>Single paragraph</p>',
+      });
+    expect(target.querySelector('[aria-label="Next article"]')).toBeNull();
+    const auto = target.querySelector<HTMLButtonElement>(
+      '[data-reader-speech-auto-advance]',
+    )!;
+    if (auto.getAttribute('aria-pressed') !== 'true') auto.click();
+    target
+      .querySelector<HTMLButtonElement>('[aria-label="Read article aloud"]')!
+      .click();
+    await flushUi();
+    expect(auto.getAttribute('aria-pressed')).toBe('true');
+    speechSynthesis.utterances[0]!.onend?.();
+    await flushUi();
+    speechSynthesis.utterances[1]!.onend?.();
+    await flushUi();
+    expect(globalThis.__readerPageTestMocks!.goto).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    const save = target.querySelector<HTMLButtonElement>(
+      '[aria-label="Save article"]',
+    )!;
+    for (const dismissedIds of [['a', 'art-1'], ['a']]) {
+      save.click();
+      await waitForInFlightReaderTriage();
+      await flushUi();
+      expect(
+        JSON.parse(sessionStorage.getItem(READER_QUEUE_STORAGE_KEY)!),
+      ).toMatchObject({
+        ids: ['a', 'art-1'],
+        dismissedIds,
+        pagination: { nextCursor: 'more' },
+      });
+    }
+  });
+
   it('supports retry and an empty result, then aborts when the reader goes offline', async () => {
     let calls = 0;
     let signal: AbortSignal | null | undefined;
@@ -7772,8 +7926,11 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     const hnLink = section?.querySelector(
       '[data-sibling-article-link="art-sib-hn"]',
     ) as HTMLAnchorElement | null;
-    expect(hnLink?.getAttribute('href')).toBe('/articles/art-sib-hn');
-    expect(hnLink?.getAttribute('data-sveltekit-preload-data')).toBe('off');
+    expect(hnLink?.getAttribute('href')).toBe(
+      '/articles/art-sib-hn?from=%2F&related=1',
+    );
+    expect(hnLink?.getAttribute('data-sveltekit-preload-data')).toBe('false');
+    expect(hnLink?.getAttribute('data-sveltekit-preload-code')).toBe('false');
     expect(hnLink?.textContent).toContain('Hacker News');
     expect(hnLink?.textContent).toContain('HN: Cross-Feed Story');
 
@@ -7792,7 +7949,9 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     const blogLink = section?.querySelector(
       '[data-sibling-article-link="art-sib-blog"]',
     ) as HTMLAnchorElement | null;
-    expect(blogLink?.getAttribute('href')).toBe('/articles/art-sib-blog');
+    expect(blogLink?.getAttribute('href')).toBe(
+      '/articles/art-sib-blog?from=%2F&related=1',
+    );
     expect(
       section?.querySelector('[data-sibling-discussion-link="art-sib-blog"]'),
     ).toBeNull();

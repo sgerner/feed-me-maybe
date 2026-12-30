@@ -694,6 +694,7 @@ export function parseStoredReaderQueue(
   context: {
     articleId: string;
     rawFrom: string | null | undefined;
+    requireMembership?: boolean;
     scope?: string | null;
     referrer?: string | null;
     currentOrigin?: string | null;
@@ -762,6 +763,7 @@ export function parseStoredReaderQueue(
     !ids.includes(context.articleId) &&
     !dismissedIds.includes(context.articleId)
   ) {
+    if (context.requireMembership) return null;
     const hasPriorPages =
       pagination?.kind === 'articles' && (pagination.initialPage ?? 1) > 1;
     const connectedViaNeighbors = Boolean(

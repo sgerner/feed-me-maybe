@@ -933,7 +933,7 @@
     { mode: 'archive', label: 'Archive' },
   ] as const;
 
-  let readerQueue = $state<ReaderQueue | null>(null);
+  let queueState = $state<ReaderQueue | null>(null);
   let dismissedQueueIds = $state<string[]>([]);
   let referrerStream = $state<string | null>(null);
   let prefetchInFlight: Promise<void> | null = null;
@@ -945,6 +945,9 @@
   );
   const rawFrom = $derived(page.url.searchParams.get('from'));
   const validatedFrom = $derived(validateStreamOrigin(rawFrom));
+  // A detour can change the status of an existing queue member, but never
+  // supplies stream navigation, pagination, or a new list scroll target.
+  const readerQueue = $derived(isRelatedArticle ? null : queueState);
   const readerIndex = $derived(readerQueue?.ids.indexOf(article.id) ?? -1);
 
   const shouldFilterNeighborsToCache = $derived(
@@ -2169,7 +2172,18 @@
     isRestoringScroll: () => restoringScroll,
   });
 
-  beforeNavigate(() => {
+  beforeNavigate((navigation) => {
+    if (
+      readerQueue &&
+      navigation?.to?.url.searchParams.get('related') === '1'
+    ) {
+      syncArticleListScrollState(
+        readerQueue,
+        article.id,
+        dismissedQueueIds,
+        returnPath,
+      );
+    }
     scrollCoalescer.cancel();
     readingProgressCache.flush();
     flushReadingCheckpoint({ keepalive: true });
@@ -2417,10 +2431,6 @@
     }
   }
 
-  function syncQueueSessionStorage(nextDismissed: string[]): void {
-    persistReaderQueue(readerQueue, nextDismissed);
-  }
-
   async function prefetchNextQueuePage(): Promise<void> {
     if (prefetchInFlight) return prefetchInFlight;
     if (!readerQueue || !queueCanLoadMore(readerQueue)) return;
@@ -2467,7 +2477,7 @@
           dismissedQueueIds,
         );
         failedPrefetchKey = null;
-        readerQueue = updatedQueue;
+        queueState = updatedQueue;
         persistReaderQueue(updatedQueue, dismissedQueueIds);
         if (updatedQueue.ids.length > previousIdsLength) {
           syncArticleListScrollState(
@@ -2548,24 +2558,33 @@
   }
 
   function markQueueArticleDismissed(id: string, dismissed: boolean): void {
+    // A detached action can finish after Back. Don't add an outside article
+    // to the original stream's dismissal list.
+    if (
+      id !== article.id &&
+      queueState &&
+      !queueState.ids.includes(id) &&
+      !dismissedQueueIds.includes(id)
+    )
+      return;
     const next = dismissed
       ? dismissedQueueIds.includes(id)
         ? dismissedQueueIds
         : [...dismissedQueueIds, id]
       : dismissedQueueIds.filter((item) => item !== id);
     dismissedQueueIds = next;
-    if (readerQueue) {
-      readerQueue =
+    if (queueState) {
+      queueState =
         next.length > 0
-          ? { ...readerQueue, dismissedIds: next }
+          ? { ...queueState, dismissedIds: next }
           : {
-              ids: readerQueue.ids,
-              source: readerQueue.source,
-              ...(readerQueue.scope ? { scope: readerQueue.scope } : {}),
-              pagination: readerQueue.pagination ?? null,
+              ids: queueState.ids,
+              source: queueState.source,
+              ...(queueState.scope ? { scope: queueState.scope } : {}),
+              pagination: queueState.pagination ?? null,
             };
     }
-    syncQueueSessionStorage(next);
+    persistReaderQueue(queueState, next);
   }
 
   let lastRecordedOpenWatermarkKey = '';
@@ -3070,7 +3089,7 @@
       speechCompletedNaturally = false;
       speechCompletedScrollTop = null;
       const autoStartSpeechOnSwitch =
-        hadPreviousArticle && pendingSpeechAutoStart;
+        hadPreviousArticle && pendingSpeechAutoStart && !isRelatedArticle;
       pendingSpeechAutoStart = false;
       stopSpeech({ restoreFocus: false });
       if (hadPreviousArticle) {
@@ -4181,18 +4200,11 @@
   $effect(() => {
     if (typeof window === 'undefined') return;
     const currentId = article.id;
-    // A related article keeps the return path, but is not a step in the
-    // original stream. Leave the stored queue intact for browser Back.
-    if (isRelatedArticle) {
-      readerQueue = null;
-      dismissedQueueIds = [];
-      return;
-    }
     const currentRawFrom = rawFrom;
     const currentNeighbors = pageData.neighbors ?? null;
     const expectedSource =
       currentRawFrom !== null ? validatedFrom : referrerStream;
-    const currentQueue = untrack(() => readerQueue);
+    const currentQueue = isRelatedArticle ? null : untrack(() => readerQueue);
     const currentDismissed = untrack(() => dismissedQueueIds);
 
     if (
@@ -4216,7 +4228,7 @@
         const extended = extendReaderQueue(currentQueue, currentId, {
           neighbors: currentNeighbors,
         });
-        readerQueue = extended;
+        queueState = extended;
         failedPrefetchKey = null;
         persistReaderQueue(extended, currentDismissed);
         return;
@@ -4228,6 +4240,7 @@
       const stored = parseStoredReaderQueue(rawStored, {
         articleId: currentId,
         rawFrom: currentRawFrom,
+        requireMembership: isRelatedArticle,
         scope: offlineScope(),
         referrer: referrerStream
           ? `${location.origin}${referrerStream}`
@@ -4274,14 +4287,14 @@
           // Ignore malformed raw queue inspection.
         }
       }
-      readerQueue =
+      queueState =
         stored && initialDismissed.length > 0
           ? { ...stored, dismissedIds: initialDismissed }
           : stored;
       dismissedQueueIds = initialDismissed;
       failedPrefetchKey = null;
     } catch {
-      readerQueue = null;
+      queueState = null;
       dismissedQueueIds = [];
     }
   });
@@ -8445,6 +8458,7 @@
       onCompleted: async () => {
         if (
           !readerComponentMounted ||
+          isRelatedArticle ||
           !shouldHide ||
           article.id !== targetArticleId ||
           readerNavigationSeq !== navSeqAtStart
@@ -10697,7 +10711,8 @@
             <ul class="space-y-1.5">
               {#each siblingCoverage as sibling (sibling.id)}
                 {@const siblingHref = buildReaderArticleHref(sibling.id, {
-                  from: preservedFrom,
+                  from: returnPath,
+                  related: true,
                 })}
                 {@const siblingDateLabel = sibling.published_at
                   ? new Date(sibling.published_at).toLocaleDateString(
@@ -10712,7 +10727,8 @@
                   <div class="flex min-w-0 flex-1 items-center gap-2">
                     <a
                       href={siblingHref}
-                      data-sveltekit-preload-data="off"
+                      data-sveltekit-preload-data="false"
+                      data-sveltekit-preload-code="false"
                       data-sibling-article-link={sibling.id}
                       class="inline-flex min-w-0 items-center gap-1.5 font-medium underline-offset-2 transition-colors hover:text-[var(--fmm-accent)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
                       style="color: var(--fmm-ink);"
