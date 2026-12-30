@@ -1037,6 +1037,8 @@ export function buildRankedStoryClustersCte(
     visibleWhere?: string;
     unlistedAnchor?: boolean;
     preferReadLeader?: boolean;
+    /** Bind the JSON array of leader IDs immediately after the filter parameters. */
+    shortlisted?: boolean;
   } = {},
 ): string {
   const score = rankingScoreExpression(
@@ -1059,15 +1061,21 @@ export function buildRankedStoryClustersCte(
     options.visibleWhere || prefix
       ? 'a.read, a.hidden, a.cleared_at, a.snoozed_until, COALESCE(a.rejected, 0) AS rejected, a.thumbs_down,'
       : '';
+  // Without statistics, SQLite otherwise scans the entire unread index to
+  // expand a shortlist of only a few stories.
+  const candidates = options.shortlisted
+    ? `articles a INDEXED BY idx_articles_canonical_url
+       WHERE ${indexedEligibility(whereClause)} AND a.story_key IN (
+         SELECT story_key FROM articles WHERE id IN (SELECT value FROM json_each(?))
+       )`
+    : `articles a JOIN feeds f ON f.id = a.feed_id WHERE ${whereClause}`;
   return `story_candidates AS ${options.scoreWatermark !== undefined ? 'MATERIALIZED' : ''} (
         SELECT a.id, a.feed_id, a.saved, ${visibilityFields}
                ${options.partitionReadExpr ?? 'a.read'} AS rank_read,
                ${score} AS rank_score,
                ${effectiveTimestampExpression('a')} AS effective_ts,
                a.story_key AS cluster_key
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE ${whereClause}
+        FROM ${candidates}
       ),
       clustered AS (
         SELECT a.*, (${options.visibleWhere ?? '1'}) AS visible,
@@ -1137,6 +1145,7 @@ function executeGlobalArticleQuery(
     partitionParams: unknown[];
     postWindowUnreadOnly: boolean;
     retainSnapshotRanks?: boolean;
+    shortlisted: boolean;
     clusterByCanonicalUrl?: boolean;
     sort: ArticleSort;
     referenceTimeMs?: number;
@@ -1334,6 +1343,7 @@ function executeGlobalArticleQuery(
       referenceTimeMs,
       scoreWatermark,
       windowOrderPrefix,
+      shortlisted: config.shortlisted,
       preferReadLeader: decodedCursor?.shId === undefined,
       visibleWhere: visibilityWhere('a.').join(' AND '),
     });
@@ -1416,6 +1426,72 @@ function executeGlobalArticleQuery(
     ) as InternalScoredRow[];
 }
 
+// Keep a feed lookup inside each indexed candidate scan. With statistics
+// from a small feed list, SQLite can otherwise repeat a score range or
+// story-key search once per feed. LIMIT prevents flattening the subquery.
+function indexedEligibility(where: string): string {
+  return `EXISTS (SELECT 1 FROM feeds f WHERE f.id = a.feed_id AND (${where}) LIMIT 1)`;
+}
+
+/**
+ * Establish a lower bound for the kth diversified score with a bounded walk
+ * of the base-score index. Only use stories with no other copy, so adding
+ * unsampled articles cannot move a sampled leader to a different feed/read
+ * partition. Adding leaders cannot lower the nth raw score in any partition.
+ * Each slot has a fixed penalty, so the kth diversified score cannot fall.
+ * Timestamp and ID ties within a partition do not change those scores.
+ */
+function sampledScoreFloor(
+  db: Database.Database,
+  where: string,
+  params: unknown[],
+  snapshotAt: number,
+  limit: number,
+): number | undefined {
+  const score = rankingScoreExpression('a', snapshotAt);
+  // Stop at four pages of eligible singletons, with a hard cap on index
+  // visits even when most articles are read or their feeds are disabled.
+  const maxVisits = Math.min(32 * limit, 1024);
+  // Fall back for sparse filters or if a reverse seek finds even the last
+  // index entry meets the floor. Check its raw score because tied base
+  // scores can still differ enough by publication date to prune cheaply.
+  const query = `
+    WITH sample AS (
+      SELECT a.rowid AS article_row FROM articles a
+      WHERE a.hidden = 0
+      ORDER BY ${effectiveScoreExpression('a')} DESC
+      LIMIT ?
+    ), eligible AS MATERIALIZED (
+      SELECT a.feed_id, a.read, ${score} AS rank_score
+      FROM sample CROSS JOIN articles a ON a.rowid = sample.article_row
+      WHERE ${indexedEligibility(where)}
+        AND NOT EXISTS (
+          SELECT 1 FROM articles peer WHERE peer.story_key = a.story_key AND peer.id != a.id
+        )
+      LIMIT ?
+    ), ranked AS (
+      SELECT rank_score,
+             ROW_NUMBER() OVER (PARTITION BY feed_id, read ORDER BY rank_score DESC) AS feed_rank
+      FROM eligible
+    ), cutoff AS (
+      SELECT ${diversifiedScoreExpression()} AS floor FROM ranked
+      ORDER BY floor DESC LIMIT 1 OFFSET ?
+    )
+    SELECT floor FROM cutoff WHERE floor > (
+      SELECT ${score} FROM articles a
+      WHERE a.hidden = 0
+      ORDER BY ${effectiveScoreExpression('a')} ASC, a.published_at ASC LIMIT 1
+    )
+  `;
+  const floor = db
+    .prepare(query)
+    .pluck()
+    .get(maxVisits, ...params, 4 * limit, limit - 1);
+  return typeof floor === 'number' && Number.isFinite(floor)
+    ? floor
+    : undefined;
+}
+
 /**
  * Both windows sort the full library. On a live first page, only the first
  * copy in raw order can lead a story. Use the weakest diversified score among
@@ -1434,17 +1510,29 @@ function firstPageLeaders(
   snapshotAt: number,
   limit: number,
 ): string[] | null {
+  // Only discard raw scores strictly below the bound. They cannot win or
+  // precede a retained leader in its story or partition. Keep ties and
+  // account for floating point rounding in both comparisons.
+  const cutoff = sampledScoreFloor(db, where, params, snapshotAt, limit);
+  let source = `articles a JOIN feeds f ON f.id = a.feed_id WHERE ${where}`;
+  const bounds: number[] = [];
+  if (cutoff !== undefined) {
+    // Prevent the unread index from taking precedence over the score range.
+    source = `articles a INDEXED BY idx_articles_visible_rank
+      WHERE a.hidden = 0 AND ${effectiveScoreExpression('a')} >= ? AND rank_score >= ?
+        AND ${indexedEligibility(where)}`;
+    bounds.push(cutoff - MAX_RECENT_BOOST - 0.000001, cutoff - 0.000001);
+  }
   const rows = db
     .prepare(
       `
       SELECT a.id, a.story_key, a.feed_id, a.read,
              ${rankingScoreExpression('a', snapshotAt)} AS rank_score
-      FROM articles a JOIN feeds f ON f.id = a.feed_id
-      WHERE ${where}
+      FROM ${source}
       ORDER BY rank_score DESC, ${chronologicalOrderByClause('newest', 'a')}
     `,
     )
-    .iterate(...params) as Iterable<{
+    .iterate(...bounds, ...params) as Iterable<{
     id: string;
     story_key: string;
     feed_id: string;
@@ -1656,11 +1744,8 @@ function readGlobalArticlePage<T extends Record<string, unknown>>(
         )
       : null;
   const rows = executeGlobalArticleQuery(db, {
-    preWindowWhere: leaders
-      ? `${preWindowWhere} AND a.story_key IN (
-          SELECT story_key FROM articles WHERE id IN (SELECT value FROM json_each(?))
-        )`
-      : preWindowWhere,
+    shortlisted: Boolean(leaders),
+    preWindowWhere,
     preWindowParams: leaders
       ? [...preWindowParams, JSON.stringify(leaders)]
       : preWindowParams,
