@@ -4,9 +4,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import { fail } from '@sveltejs/kit';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { isArticleSort, isFeedFilter } from '#lib/constants/article-sort.ts';
-import { isJevConfigured, isSubqConfigured } from '#lib/server/ai/jev.ts';
 import { getGlobalFilterRules } from '#lib/server/feed/filter-rules.ts';
-import { getRankingProvider } from '#lib/server/ranking-provider.ts';
 import {
   getGlobalAutoMarkReadDays,
   getGlobalStreamDefaults,
@@ -49,11 +47,6 @@ export const load: PageServerLoad = async ({ locals }) => {
     globalAutoSaveRules: globalFilterRules.autoSaveRules,
     globalAutoTagRules: globalFilterRules.autoTagRules,
     speechConfig: getPublicSpeechConfig(),
-    rankingProvider: getRankingProvider(),
-    rankingProviderConfigured: {
-      jev: isJevConfigured(),
-      subq: isSubqConfigured(),
-    },
   };
 };
 

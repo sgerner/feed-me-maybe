@@ -226,7 +226,7 @@ describe('poller scheduling and startup reclaim', () => {
     }
   });
 
-  it('executes newly enqueued crawl, AI, and ranking jobs in the same poll cycle without backdated timestamps', async () => {
+  it('executes newly enqueued crawl and AI jobs in the same poll cycle without backdated timestamps', async () => {
     const originalSecret = process.env.APP_SECRET;
     process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
     const { getDb } = await import('#lib/server/db/index.ts');
@@ -235,7 +235,6 @@ describe('poller scheduling and startup reclaim', () => {
     const fetcher = await import('#lib/server/feed/fetcher.ts');
     const archiveMod = await import('#lib/server/archive.ts');
     const processorMod = await import('#lib/server/ai/processor.ts');
-    const jevMod = await import('#lib/server/ai/jev.ts');
     const db = getDb();
     const now = Date.now();
 
@@ -296,10 +295,6 @@ describe('poller scheduling and startup reclaim', () => {
         };
       });
 
-    const isJevConfiguredSpy = vi
-      .spyOn(jevMod, 'isRankingProviderConfigured')
-      .mockReturnValue(true);
-
     const aiSpy = vi
       .spyOn(processorMod, 'processArticle')
       .mockImplementation(async (articleId: string) => {
@@ -310,16 +305,6 @@ describe('poller scheduling and startup reclaim', () => {
            VALUES (?, ?, 'ready', ?, ?)
            ON CONFLICT(article_id) DO UPDATE SET analysis_status = 'ready', processed_at = excluded.processed_at`,
         ).run(`ai-meta-${articleId}`, articleId, Date.now(), Date.now());
-      });
-
-    const jevSpy = vi
-      .spyOn(jevMod, 'processJevArticle')
-      .mockImplementation(async (articleId: string) => {
-        await vi.advanceTimersByTimeAsync(500);
-        executionOrder.push(`jev_process:${articleId}`);
-        db.prepare('UPDATE articles SET jev_score = 0.85 WHERE id = ?').run(
-          articleId,
-        );
       });
 
     try {
@@ -344,7 +329,6 @@ describe('poller scheduling and startup reclaim', () => {
         'feed_fetch',
         'article_crawl',
         `ai_process:${article.id}`,
-        `jev_process:${article.id}`,
       ]);
 
       const jobs = db
@@ -360,7 +344,6 @@ describe('poller scheduling and startup reclaim', () => {
         'feed_fetch:completed',
         'article_crawl:completed',
         'ai_process:completed',
-        'jev_process:completed',
       ]);
       for (const job of jobs) {
         expect(job.completed_at).not.toBeNull();
@@ -370,9 +353,7 @@ describe('poller scheduling and startup reclaim', () => {
     } finally {
       fetchSpy.mockRestore();
       crawlSpy.mockRestore();
-      isJevConfiguredSpy.mockRestore();
       aiSpy.mockRestore();
-      jevSpy.mockRestore();
       if (originalSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = originalSecret;
     }
@@ -1755,8 +1736,6 @@ describe('poller scheduling and startup reclaim', () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
     const ingester = await import('#lib/server/feed/ingester.ts');
-    const jevMod = await import('#lib/server/ai/jev.ts');
-    const rankingFreshness = await import('#lib/server/ranking-freshness.ts');
     const { pollFeeds, startPolling, stopPolling } = await import('./poller');
     const db = getDb();
     const now = Date.now();
@@ -1802,13 +1781,6 @@ describe('poller scheduling and startup reclaim', () => {
         }
         return { success: true, articlesFound: 1, articlesNew: 1 };
       });
-    const isJevConfiguredSpy = vi
-      .spyOn(jevMod, 'isRankingProviderConfigured')
-      .mockReturnValue(true);
-    const flushRankingSpy = vi.spyOn(
-      rankingFreshness,
-      'flushRankingRefreshQueue',
-    );
 
     try {
       startPolling();
@@ -1819,12 +1791,11 @@ describe('poller scheduling and startup reclaim', () => {
       });
 
       // Seed backfill-eligible article after startup backfill so any post-stop
-      // mid-loop or exit backfill would enqueue crawl/AI/Jev jobs or flush ranking.
+      // mid-loop or exit backfill would enqueue crawl/AI jobs or flush ranking.
       db.prepare(
         `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
          VALUES ('drain-backfill-art', 'feed-drain-0', 'https://drain-0.example/post-1', 'Drain Backfill', 'Teaser', '<p>Teaser</p>', 0, 0, ?, ?, ?)`,
       ).run(now, now, now);
-      flushRankingSpy.mockClear();
 
       stopPolling();
       releasePaused();
@@ -1844,10 +1815,9 @@ describe('poller scheduling and startup reclaim', () => {
         { status: 'queued', count: 3 },
       ]);
 
-      expect(flushRankingSpy).not.toHaveBeenCalled();
       const backfillJobCount = db
         .prepare(
-          "SELECT COUNT(*) FROM jobs WHERE type IN ('article_crawl', 'ai_process', 'jev_process')",
+          "SELECT COUNT(*) FROM jobs WHERE type IN ('article_crawl', 'ai_process')",
         )
         .pluck()
         .get();
@@ -1855,8 +1825,6 @@ describe('poller scheduling and startup reclaim', () => {
     } finally {
       releasePaused();
       ingestSpy.mockRestore();
-      isJevConfiguredSpy.mockRestore();
-      flushRankingSpy.mockRestore();
       if (originalSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = originalSecret;
     }

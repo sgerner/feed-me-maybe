@@ -6,16 +6,9 @@ import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { inspectStoredFeedSecrets } from '#lib/server/feed-auth.ts';
 import { redactUrlCredentials } from '#lib/server/opml.ts';
 import {
-  isJevConfigured,
-  isRankingProviderConfigured,
-  isSubqConfigured,
-} from '#lib/server/ai/jev.ts';
-import { getRankingProvider } from '#lib/server/ranking-provider.ts';
-import {
   AI_PROCESS_JOB_TYPE,
   ARTICLE_CRAWL_JOB_TYPE,
   getProviderCooldown,
-  JEV_PROCESS_JOB_TYPE,
   WEBHOOK_DELIVER_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
 import {
@@ -29,7 +22,6 @@ const JOB_TYPE_LABELS: Record<string, string> = {
   feed_fetch: 'Feed fetch',
   article_crawl: 'Full-text crawl',
   ai_process: 'AI enrichment',
-  jev_process: 'Article ranking',
   webhook_deliver: 'Webhook delivery',
 };
 
@@ -83,7 +75,6 @@ export const load: PageServerLoad = async ({ locals }) => {
   const articleCount = (
     db.prepare('SELECT COUNT(*) as c FROM articles').get() as { c: number }
   ).c;
-  const rankingProvider = getRankingProvider();
   const now = Date.now();
   const jobCount = (
     db
@@ -103,9 +94,7 @@ export const load: PageServerLoad = async ({ locals }) => {
       ? oldestQueuedRow.oldest
       : null;
   const aiCooldownRaw = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now);
-  const jevCooldownRaw = getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now);
   const aiCooldownUntil = aiCooldownRaw > now ? aiCooldownRaw : null;
-  const jevCooldownUntil = jevCooldownRaw > now ? jevCooldownRaw : null;
 
   const credentialFeedRows = db
     .prepare(
@@ -274,150 +263,6 @@ export const load: PageServerLoad = async ({ locals }) => {
         feedTitle: row.feed_title || null,
       };
     }),
-  };
-  const jevErrors = (
-    db
-      .prepare(
-        `SELECT id, title, jev_error, jev_processed_at
-       FROM articles
-       WHERE jev_error != ''
-       ORDER BY jev_processed_at DESC, id DESC
-       LIMIT 10`,
-      )
-      .all() as Array<{
-      id: string;
-      title: string;
-      jev_error: string;
-      jev_processed_at: number | null;
-    }>
-  ).map((row) => ({
-    ...row,
-    jev_error:
-      typeof row.jev_error === 'string' && row.jev_error
-        ? redactSecrets(row.jev_error)
-        : '',
-  }));
-  const jevOldestQueuedRow = db
-    .prepare(
-      "SELECT MIN(created_at) AS oldest FROM jobs WHERE type = 'jev_process' AND status IN ('queued')",
-    )
-    .get() as { oldest?: number | null } | undefined;
-  const jevOldestQueuedJobAt =
-    typeof jevOldestQueuedRow?.oldest === 'number' &&
-    Number.isFinite(jevOldestQueuedRow.oldest)
-      ? jevOldestQueuedRow.oldest
-      : null;
-  const jevJobGroups = db
-    .prepare(
-      `
-      SELECT status, COUNT(*) AS count FROM jobs
-      WHERE type = 'jev_process' GROUP BY status
-    `,
-    )
-    .all() as Array<{ status: string; count: number }>;
-  const retryableJevRow = db
-    .prepare(
-      `SELECT COUNT(*) AS retryable_count
-       FROM articles a INDEXED BY idx_articles_visible_order
-       JOIN feeds f ON f.id = a.feed_id
-       WHERE f.enabled = 1
-         AND a.cleared_at IS NULL
-         AND a.hidden = 0
-         AND a.rejected = 0
-         AND a.thumbs_down = 0
-         AND (a.jev_score IS NULL OR a.jev_error != '')
-         AND (
-           (a.jev_score IS NULL AND a.jev_error != '')
-           OR EXISTS (
-             SELECT 1 FROM jobs j
-             WHERE j.type = ?
-               AND j.status = 'failed'
-               AND CASE WHEN json_valid(j.payload) = 1
-                        THEN json_extract(j.payload, '$.articleId') END = +a.id
-           )
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM jobs active
-           WHERE active.type = ?
-             AND active.status IN ('queued', 'processing')
-             AND CASE WHEN json_valid(active.payload) = 1
-                      THEN json_extract(active.payload, '$.articleId') END = +a.id
-         )`,
-    )
-    .get(JEV_PROCESS_JOB_TYPE, JEV_PROCESS_JOB_TYPE) as
-    { retryable_count?: number | null } | undefined;
-  const fallbackFailedJevCount =
-    (jevJobGroups.find((group) => group.status === 'failed')?.count ?? 0) ||
-    jevErrors.length;
-  const retryableJevCount =
-    typeof retryableJevRow?.retryable_count === 'number' &&
-    Number.isFinite(retryableJevRow.retryable_count)
-      ? retryableJevRow.retryable_count
-      : fallbackFailedJevCount;
-  const jevRecentJobRows = db
-    .prepare(
-      `
-      SELECT j.id, j.status, j.attempts, j.max_attempts, j.scheduled_at,
-             j.error_message, a.id AS article_id, a.title AS article_title
-      FROM (
-        SELECT id, status, attempts, max_attempts, scheduled_at, error_message, payload, created_at
-        FROM jobs WHERE type = 'jev_process'
-        ORDER BY created_at DESC, id DESC LIMIT 10
-      ) j
-      LEFT JOIN articles a
-        ON a.id = CASE WHEN json_valid(j.payload) = 1
-                       THEN json_extract(j.payload, '$.articleId') END
-      ORDER BY j.created_at DESC, j.id DESC
-    `,
-    )
-    .all() as Array<{
-    id: string;
-    status: string;
-    attempts: number;
-    max_attempts: number;
-    scheduled_at: number | null;
-    error_message: string | null;
-    article_id?: string | null;
-    article_title?: string | null;
-  }>;
-  const jev = {
-    configured: isJevConfigured(),
-    activeProvider: rankingProvider,
-    activeProviderConfigured: isRankingProviderConfigured(rankingProvider),
-    subqConfigured: isSubqConfigured(),
-    cooldownUntil: jevCooldownUntil,
-    oldestQueuedJobAt: jevOldestQueuedJobAt,
-    retryableFailedCount: retryableJevCount,
-    errors: jevErrors,
-    ...(db
-      .prepare(
-        `
-      SELECT total, total - missing AS scored, missing
-      FROM (
-        SELECT (SELECT COUNT(*) FROM articles) AS total,
-               (SELECT COUNT(*) FROM articles WHERE jev_score IS NULL) AS missing
-      )
-    `,
-      )
-      .get() as { total: number; scored: number; missing: number | null }),
-    jobs: jevJobGroups,
-    recentJobs: jevRecentJobRows.map((row) => ({
-      id: row.id,
-      status: row.status,
-      attempts: row.attempts,
-      max_attempts: row.max_attempts,
-      scheduled_at: row.scheduled_at,
-      error_message:
-        typeof row.error_message === 'string' && row.error_message
-          ? redactSecrets(row.error_message)
-          : row.error_message,
-      ...(row.article_id !== undefined
-        ? {
-            article_id: row.article_id,
-            article_title: row.article_title ?? null,
-          }
-        : {}),
-    })),
   };
   const failingFeeds = (
     db
@@ -830,7 +675,6 @@ export const load: PageServerLoad = async ({ locals }) => {
     webhooks,
     recentJobs,
     recentErrors,
-    jev,
     failingFeeds,
     suspendedFeeds,
     unreadableCredentialFeeds,

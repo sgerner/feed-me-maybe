@@ -1706,9 +1706,6 @@ describe('/articles/[id]/+page.server load', () => {
       'rejected_at',
       'updated_at',
       'heuristic_score',
-      'jev_score',
-      'jev_processed_at',
-      'jev_error',
       'combined_score',
       'ranking_refreshed_at',
       'created_at',
@@ -1741,12 +1738,12 @@ describe('/articles/[id]/+page.server load', () => {
       `INSERT INTO articles (
          id, feed_id, guid, url, title, normalized_title, summary,
          content, feed_content, archive_content, archive_title, archive_url,
-         body_origin, heuristic_score, jev_score, combined_score,
+         body_origin, heuristic_score, combined_score,
          fetched_at, created_at, updated_at
        ) VALUES (
          'art-non-crawled', 'feed-proj', 'guid-1', 'https://proj.example/1', 'Non-Crawled Story', 'non crawled story', 'Summary text.',
          ?, ?, ?, 'Archived Title', 'https://archive.ph/snap-1',
-         'full', 50, 0.8, 75, ?, ?, ?
+         'full', 50, 75, ?, ?, ?
        )`,
     ).run(feedHtml, feedHtml, archiveHtml, now, now, now);
 

@@ -448,7 +448,7 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
     expect(badPayload.field).toBe('block_rules');
   });
 
-  it('hides matching items at ingestion, skips crawl/AI/ranking/webhooks, logs filter_rule, and restores cleanly from /recovery', async () => {
+  it('hides matching items at ingestion, skips crawl/AI/webhooks, logs filter_rule, and restores cleanly from /recovery', async () => {
     const now = Date.now();
     const feedId = insertTestFeed(testDb.db, {
       title: 'Release & News Feed',
@@ -535,7 +535,7 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
     expect(byGuid.get('item-blocked')!.hidden).toBe(1);
     expect(byGuid.get('item-keep-miss')!.hidden).toBe(1);
 
-    // Verify crawl, AI, ranking, and webhook queues only include the kept article
+    // Verify crawl, AI, and webhook queues only include the kept article
     const crawlJobs = testDb.db
       .prepare("SELECT payload FROM jobs WHERE type = 'article_crawl'")
       .all() as Array<{ payload: string }>;
@@ -553,14 +553,6 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
     expect(webhookDeliveries[0].payload).toContain(keptId);
     expect(webhookDeliveries[0].payload).not.toContain(blockedId);
     expect(webhookDeliveries[0].payload).not.toContain(keepMissId);
-
-    const rankingQueueIds = (
-      testDb.db
-        .prepare('SELECT article_id FROM ranking_refresh_queue')
-        .all() as Array<{ article_id: string }>
-    ).map((r) => r.article_id);
-    expect(rankingQueueIds).not.toContain(blockedId);
-    expect(rankingQueueIds).not.toContain(keepMissId);
 
     // Verify hide reason resolution
     expect(getArticleHideReason(blockedId, testDb.db)).toBe('filter_rule');
@@ -962,7 +954,7 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
     expect(generalByGuid.get('global-visible-item')!.hidden).toBe(0);
     expect(hasSuppressedAutoHide(globalBlockedId, db)).toBe(true);
 
-    // Crawl, ranking queue, and webhook deliveries exclude globally hidden item
+    // Crawl and webhook deliveries exclude globally hidden item
     const crawledIds = (
       db
         .prepare("SELECT payload FROM jobs WHERE type = 'article_crawl'")
@@ -1811,15 +1803,6 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
       now,
     );
     insertJob.run(
-      'job-mq-jev',
-      'jev_process',
-      'queued',
-      JSON.stringify({ articleId: mutedQueuedId }),
-      now,
-    );
-
-    // Processing jobs for mutedProcessingId (must survive) + queued jev_process (deleted)
-    insertJob.run(
       'job-mp-crawl',
       'article_crawl',
       'processing',
@@ -1830,13 +1813,6 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
       'job-mp-ai',
       'ai_process',
       'processing',
-      JSON.stringify({ articleId: mutedProcessingId }),
-      now,
-    );
-    insertJob.run(
-      'job-mp-jev-queued',
-      'jev_process',
-      'queued',
       JSON.stringify({ articleId: mutedProcessingId }),
       now,
     );
@@ -1987,11 +1963,9 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
     });
   });
 
-  it('excludes mark_read articles from crawl, AI, and Jev job queues while keeping auto_save and unread articles eligible', async () => {
+  it('excludes mark_read articles from crawl and AI job queues while keeping auto_save and unread articles eligible', async () => {
     const db = testDb.db;
     const now = Date.now();
-    const prevJevApiKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'jev-test-key-mark-read';
 
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
     const creds = encrypt(JSON.stringify({ apiKey: 'sk-mark-read-test' }));
@@ -2000,229 +1974,152 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
       db
         .prepare(
           `SELECT type FROM jobs
-           WHERE type IN ('article_crawl', 'ai_process', 'jev_process')
+           WHERE type IN ('article_crawl', 'ai_process')
              AND json_extract(payload, '$.articleId') = ?
            ORDER BY type ASC`,
         )
         .pluck()
         .all(articleId) as string[];
 
-    try {
-      // 1. Full-text crawl feed (stub articles): crawl queued for auto_save & unread, skipped for mark_read
-      const crawlFeedId = insertTestFeed(db, {
+    // 1. Full-text crawl feed (stub articles): crawl queued for auto_save & unread, skipped for mark_read
+    const crawlFeedId = insertTestFeed(db, {
+      title: 'Crawl Action Gating Feed',
+      url: 'https://example.com/action-gating-crawl.xml',
+      markReadRules: 'title:Silenced',
+      autoSaveRules: 'tag:important',
+      now,
+    });
+    db.prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id = ?').run(
+      crawlFeedId,
+    );
+
+    commitFetchedFeedResult({
+      feedId: crawlFeedId,
+      fetchResult: {
+        success: true,
+        notModified: false,
         title: 'Crawl Action Gating Feed',
-        url: 'https://example.com/action-gating-crawl.xml',
-        markReadRules: 'title:Silenced',
-        autoSaveRules: 'tag:important',
-        now,
-      });
-      db.prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id = ?').run(
-        crawlFeedId,
-      );
-
-      commitFetchedFeedResult({
-        feedId: crawlFeedId,
-        fetchResult: {
-          success: true,
-          notModified: false,
-          title: 'Crawl Action Gating Feed',
-          description: 'Crawl gating test',
-          items: [
-            {
-              guid: 'crawl-mark-read',
-              title: 'Silenced Routine Stub',
-              url: 'https://example.com/crawl-silenced',
-              summary: 'Short teaser',
-              content: '',
-              categories: ['routine'],
-              publishedAt: new Date(now),
-            },
-            {
-              guid: 'crawl-auto-save',
-              title: 'Silenced Important Stub',
-              url: 'https://example.com/crawl-important',
-              summary: 'Short teaser',
-              content: '',
-              categories: ['important'],
-              publishedAt: new Date(now),
-            },
-            {
-              guid: 'crawl-unread',
-              title: 'Normal Unread Stub',
-              url: 'https://example.com/crawl-unread',
-              summary: 'Short teaser',
-              content: '',
-              categories: ['news'],
-              publishedAt: new Date(now),
-            },
-          ],
-        },
-        now,
-      });
-
-      const crawlByTitle = new Map(
-        (
-          db
-            .prepare(
-              'SELECT id, title, read, saved, hidden FROM articles WHERE feed_id = ?',
-            )
-            .all(crawlFeedId) as Array<{
-            id: string;
-            title: string;
-            read: number;
-            saved: number;
-            hidden: number;
-          }>
-        ).map((row) => [row.title, row]),
-      );
-      expect(crawlByTitle.get('Silenced Routine Stub')).toMatchObject({
-        read: 1,
-        saved: 0,
-        hidden: 0,
-      });
-      expect(
-        queuedJobsFor(crawlByTitle.get('Silenced Routine Stub')!.id),
-      ).toEqual([]);
-      expect(
-        queuedJobsFor(crawlByTitle.get('Silenced Important Stub')!.id),
-      ).toEqual(['article_crawl']);
-      expect(queuedJobsFor(crawlByTitle.get('Normal Unread Stub')!.id)).toEqual(
-        ['article_crawl'],
-      );
-
-      // 2. AI-enabled non-crawl feed: ai_process queued for auto_save & unread, skipped for mark_read
-      db.prepare('DELETE FROM provider_configs').run();
-      db.prepare(
-        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
-         VALUES ('cfg-mark-read', 'openrouter', 'qwen/qwen3-32b', ?, ?, 1, ?, ?)`,
-      ).run(creds.encrypted, creds.nonce, now, now);
-
-      const aiFeedId = insertTestFeed(db, {
-        title: 'AI Action Gating Feed',
-        url: 'https://example.com/action-gating-ai.xml',
-        markReadRules: 'title:Silenced',
-        autoSaveRules: 'tag:important',
-        now,
-      });
-
-      commitFetchedFeedResult({
-        feedId: aiFeedId,
-        fetchResult: {
-          success: true,
-          notModified: false,
-          title: 'AI Action Gating Feed',
-          description: 'AI gating test',
-          items: [
-            {
-              guid: 'ai-mark-read',
-              title: 'Silenced AI Digest',
-              url: 'https://example.com/ai-silenced',
-              summary: 'Detailed summary',
-              content: '<p>Full body text for AI analysis.</p>',
-              categories: ['routine'],
-              publishedAt: new Date(now),
-            },
-            {
-              guid: 'ai-auto-save',
-              title: 'Silenced Important AI Advisory',
-              url: 'https://example.com/ai-important',
-              summary: 'Detailed summary',
-              content: '<p>Full body text for AI analysis.</p>',
-              categories: ['important'],
-              publishedAt: new Date(now),
-            },
-          ],
-        },
-        now,
-      });
-
-      const aiByTitle = new Map(
-        (
-          db
-            .prepare('SELECT id, title FROM articles WHERE feed_id = ?')
-            .all(aiFeedId) as Array<{ id: string; title: string }>
-        ).map((row) => [row.title, row.id]),
-      );
-      expect(queuedJobsFor(aiByTitle.get('Silenced AI Digest')!)).toEqual([]);
-      expect(
-        queuedJobsFor(aiByTitle.get('Silenced Important AI Advisory')!),
-      ).toEqual(['ai_process']);
-
-      // 3. Jev-enabled feed without AI: jev_process queued for auto_save & unread, skipped for mark_read
-      const aiRuntime = await import('#lib/server/ai/runtime.ts');
-      const prevAiConfigured = vi
-        .mocked(aiRuntime.isAiProcessingConfigured)
-        .getMockImplementation();
-      vi.mocked(aiRuntime.isAiProcessingConfigured).mockReturnValue(false);
-      try {
-        const jevFeedId = insertTestFeed(db, {
-          title: 'Jev Action Gating Feed',
-          url: 'https://example.com/action-gating-jev.xml',
-          markReadRules: 'title:Silenced',
-          autoSaveRules: 'tag:important',
-          now,
-        });
-
-        commitFetchedFeedResult({
-          feedId: jevFeedId,
-          fetchResult: {
-            success: true,
-            notModified: false,
-            title: 'Jev Action Gating Feed',
-            description: 'Jev gating test',
-            items: [
-              {
-                guid: 'jev-mark-read',
-                title: 'Silenced Jev Digest',
-                url: 'https://example.com/jev-silenced',
-                summary: 'Detailed summary',
-                content: '<p>Full body text for Jev ranking.</p>',
-                categories: ['routine'],
-                publishedAt: new Date(now),
-              },
-              {
-                guid: 'jev-auto-save',
-                title: 'Silenced Important Jev Advisory',
-                url: 'https://example.com/jev-important',
-                summary: 'Detailed summary',
-                content: '<p>Full body text for Jev ranking.</p>',
-                categories: ['important'],
-                publishedAt: new Date(now),
-              },
-            ],
+        description: 'Crawl gating test',
+        items: [
+          {
+            guid: 'crawl-mark-read',
+            title: 'Silenced Routine Stub',
+            url: 'https://example.com/crawl-silenced',
+            summary: 'Short teaser',
+            content: '',
+            categories: ['routine'],
+            publishedAt: new Date(now),
           },
-          now,
-        });
+          {
+            guid: 'crawl-auto-save',
+            title: 'Silenced Important Stub',
+            url: 'https://example.com/crawl-important',
+            summary: 'Short teaser',
+            content: '',
+            categories: ['important'],
+            publishedAt: new Date(now),
+          },
+          {
+            guid: 'crawl-unread',
+            title: 'Normal Unread Stub',
+            url: 'https://example.com/crawl-unread',
+            summary: 'Short teaser',
+            content: '',
+            categories: ['news'],
+            publishedAt: new Date(now),
+          },
+        ],
+      },
+      now,
+    });
 
-        const jevByTitle = new Map(
-          (
-            db
-              .prepare('SELECT id, title FROM articles WHERE feed_id = ?')
-              .all(jevFeedId) as Array<{ id: string; title: string }>
-          ).map((row) => [row.title, row.id]),
-        );
-        expect(queuedJobsFor(jevByTitle.get('Silenced Jev Digest')!)).toEqual(
-          [],
-        );
-        expect(
-          queuedJobsFor(jevByTitle.get('Silenced Important Jev Advisory')!),
-        ).toEqual(['jev_process']);
-      } finally {
-        if (prevAiConfigured) {
-          vi.mocked(aiRuntime.isAiProcessingConfigured).mockImplementation(
-            prevAiConfigured,
-          );
-        } else {
-          vi.mocked(aiRuntime.isAiProcessingConfigured).mockReset();
-        }
-      }
-    } finally {
-      if (prevJevApiKey === undefined) {
-        delete process.env.JEV_API_KEY;
-      } else {
-        process.env.JEV_API_KEY = prevJevApiKey;
-      }
-    }
+    const crawlByTitle = new Map(
+      (
+        db
+          .prepare(
+            'SELECT id, title, read, saved, hidden FROM articles WHERE feed_id = ?',
+          )
+          .all(crawlFeedId) as Array<{
+          id: string;
+          title: string;
+          read: number;
+          saved: number;
+          hidden: number;
+        }>
+      ).map((row) => [row.title, row]),
+    );
+    expect(crawlByTitle.get('Silenced Routine Stub')).toMatchObject({
+      read: 1,
+      saved: 0,
+      hidden: 0,
+    });
+    expect(
+      queuedJobsFor(crawlByTitle.get('Silenced Routine Stub')!.id),
+    ).toEqual([]);
+    expect(
+      queuedJobsFor(crawlByTitle.get('Silenced Important Stub')!.id),
+    ).toEqual(['article_crawl']);
+    expect(queuedJobsFor(crawlByTitle.get('Normal Unread Stub')!.id)).toEqual([
+      'article_crawl',
+    ]);
+
+    // 2. AI-enabled non-crawl feed: ai_process queued for auto_save & unread, skipped for mark_read
+    db.prepare('DELETE FROM provider_configs').run();
+    db.prepare(
+      `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+         VALUES ('cfg-mark-read', 'openrouter', 'qwen/qwen3-32b', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+
+    const aiFeedId = insertTestFeed(db, {
+      title: 'AI Action Gating Feed',
+      url: 'https://example.com/action-gating-ai.xml',
+      markReadRules: 'title:Silenced',
+      autoSaveRules: 'tag:important',
+      now,
+    });
+
+    commitFetchedFeedResult({
+      feedId: aiFeedId,
+      fetchResult: {
+        success: true,
+        notModified: false,
+        title: 'AI Action Gating Feed',
+        description: 'AI gating test',
+        items: [
+          {
+            guid: 'ai-mark-read',
+            title: 'Silenced AI Digest',
+            url: 'https://example.com/ai-silenced',
+            summary: 'Detailed summary',
+            content: '<p>Full body text for AI analysis.</p>',
+            categories: ['routine'],
+            publishedAt: new Date(now),
+          },
+          {
+            guid: 'ai-auto-save',
+            title: 'Silenced Important AI Advisory',
+            url: 'https://example.com/ai-important',
+            summary: 'Detailed summary',
+            content: '<p>Full body text for AI analysis.</p>',
+            categories: ['important'],
+            publishedAt: new Date(now),
+          },
+        ],
+      },
+      now,
+    });
+
+    const aiByTitle = new Map(
+      (
+        db
+          .prepare('SELECT id, title FROM articles WHERE feed_id = ?')
+          .all(aiFeedId) as Array<{ id: string; title: string }>
+      ).map((row) => [row.title, row.id]),
+    );
+    expect(queuedJobsFor(aiByTitle.get('Silenced AI Digest')!)).toEqual([]);
+    expect(
+      queuedJobsFor(aiByTitle.get('Silenced Important AI Advisory')!),
+    ).toEqual(['ai_process']);
   });
 
   it('validates auto_tag_rules syntax, tag constraints, and shared 4000-character budget via PATCH /api/feeds/[id]', async () => {

@@ -1875,17 +1875,10 @@ describe('snapshot score watermarks on ranked continuation pages', () => {
     // Triage Page 1 articles: thumbs_up, boost, save, and reject.
     // This reinforces topics/authors on unseen unread siblings (`wm-4..wm-9`) AND clears
     // `combined_score` on cohort siblings in `ranking-freshness.ts:509-512`.
-    const prevJevKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'test-jev-configured-for-cohort-invalidation';
-    try {
-      applyArticleState({ articleIds: ['wm-1'], action: 'boost' });
-      applyArticleState({ articleIds: ['wm-2'], action: 'thumbs_up' });
-      applyArticleState({ articleIds: ['wm-2'], action: 'save' });
-      applyArticleState({ articleIds: ['wm-3'], action: 'reject' });
-    } finally {
-      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
-      else process.env.JEV_API_KEY = prevJevKey;
-    }
+    applyArticleState({ articleIds: ['wm-1'], action: 'boost' });
+    applyArticleState({ articleIds: ['wm-2'], action: 'thumbs_up' });
+    applyArticleState({ articleIds: ['wm-2'], action: 'save' });
+    applyArticleState({ articleIds: ['wm-3'], action: 'reject' });
 
     // Confirm `ranking-freshness.ts` cleared `combined_score` on cohort siblings and
     // preference reinforcement mutated live scores on unseen unread siblings (`wm-7` promoted).
@@ -2023,13 +2016,11 @@ describe('snapshot score watermarks on ranked continuation pages', () => {
     expect(visitedIds).toEqual(fullRankedUnread);
   });
 
-  it('drops zero unread items when background processor.ts and jev.ts jobs update unseen article scores mid-pagination', async () => {
+  it('drops zero unread items when background AI jobs update unseen article scores mid-pagination', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
-    const aiClientModule = await import('#lib/server/ai/client.ts');
-    const networkModule = await import('#lib/server/network.ts');
+    const aiClientModule = await import('#lib/server/ai/runtime.ts');
     const { processArticle } = await import('#lib/server/ai/processor.ts');
-    const { scoreArticleWithJev } = await import('#lib/server/ai/jev.ts');
     const { getServerStateRevision } =
       await import('#lib/server/state-revision.ts');
     const { queryGlobalArticlePage } = await import('./ranking');
@@ -2044,8 +2035,8 @@ describe('snapshot score watermarks on ranked continuation pages', () => {
     ).run(creds.encrypted, creds.nonce, now, now);
     db.prepare(
       `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
-       VALUES ('ai_enabled', 'true', ?), ('ranking_provider', 'jev', ?)`,
-    ).run(now, now);
+       VALUES ('ai_enabled', 'true', ?)`,
+    ).run(now);
     db.prepare(
       `INSERT INTO user_preference_memory
          (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
@@ -2064,7 +2055,7 @@ describe('snapshot score watermarks on ranked continuation pages', () => {
       const id = `bg-art-${i}`;
       const feedId = i % 2 === 1 ? 'bg-feed-1' : 'bg-feed-2';
       const ts = now - i * 10_000;
-      const heuristic = 80 - i * 5;
+      const heuristic = 65 - i * 5;
       db.prepare(
         `INSERT INTO articles (
            id, feed_id, url, title, summary, content,
@@ -2097,14 +2088,13 @@ describe('snapshot score watermarks on ranked continuation pages', () => {
     });
     const revBeforeBg = getServerStateRevision(db);
 
-    const prevJevKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'jev-secret-key';
-    const aiSpy = vi.spyOn(aiClientModule, 'createAiClient').mockResolvedValue({
-      providerId: 'openai',
-      modelId: 'gpt-4o-mini',
-      customBaseUrl: '',
-      completeChat: vi.fn(async () =>
-        JSON.stringify({
+    const aiSpy = vi
+      .spyOn(aiClientModule, 'getConfiguredAiClient')
+      .mockResolvedValue({
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        customBaseUrl: '',
+        analyzeArticle: vi.fn(async () => ({
           summary: 'High-signal Rust compiler deep dive.',
           topics: ['rust', 'compilers'],
           entities: ['rustc'],
@@ -2113,34 +2103,13 @@ describe('snapshot score watermarks on ranked continuation pages', () => {
           relevanceScore: 0.98,
           qualityScore: 0.95,
           noveltyScore: 0.9,
-        }),
-      ),
-    } as never);
-    const fetchSpy = vi
-      .spyOn(networkModule, 'fetchSafe')
-      .mockImplementation(async () => ({
-        finalUrl: 'https://api.typesafe.ai/v1/ask',
-        permanentRedirect: false,
-        response: new Response(
-          JSON.stringify({
-            model: 'jev-v1',
-            answers: { would_open: { noul: 0.99 } },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        ),
-      }));
-
+        })),
+      } as never);
     try {
-      // Background AI enrichment + Jev scoring promote `bg-art-5` and `bg-art-6`
-      // well above Page 1's cursor score (`~75` -> `~95`) without bumping `state_revision` on Jev writes.
       await processArticle('bg-art-5');
-      await scoreArticleWithJev('bg-art-5');
-      await scoreArticleWithJev('bg-art-6');
+      await processArticle('bg-art-6');
     } finally {
       aiSpy.mockRestore();
-      fetchSpy.mockRestore();
-      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
-      else process.env.JEV_API_KEY = prevJevKey;
     }
 
     const promotedScores = db
@@ -2148,8 +2117,8 @@ describe('snapshot score watermarks on ranked continuation pages', () => {
         "SELECT id, combined_score FROM articles WHERE id IN ('bg-art-5', 'bg-art-6') ORDER BY id",
       )
       .all() as Array<{ id: string; combined_score: number | null }>;
-    expect(promotedScores[0]?.combined_score).toBeGreaterThanOrEqual(85);
-    expect(promotedScores[1]?.combined_score).toBeGreaterThanOrEqual(80);
+    expect(promotedScores[0]?.combined_score).toBeGreaterThan(60);
+    expect(promotedScores[1]?.combined_score).toBeGreaterThan(60);
     expect(getServerStateRevision(db)).toBe(revBeforeBg);
 
     const seen = page1.articles.map((row) => String(row.id));

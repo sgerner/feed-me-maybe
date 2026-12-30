@@ -10,6 +10,5 @@ export type ArticleRankingReasons = {
   }[];
   recentTerms: string[];
   hasArticleAnalysis: boolean;
-  hasProviderScore: boolean;
   pending: boolean;
 };

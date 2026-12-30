@@ -1465,7 +1465,7 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
         ).toBeGreaterThan(0);
       }
 
-      // Jev reader profile filter & hasTrainingHistory ignore reset interactions
+      // hasTrainingHistory ignore reset interactions
       const unresetInteractions = db
         .prepare(
           `SELECT COUNT(*) AS c FROM user_interactions
@@ -1991,23 +1991,18 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
     }
   });
 
-  it('clears training_reset_at on delta-bearing and delta-free rows during restore_archived_training, restoring Jev source profiles and explicit hide penalties while keeping undone rows excluded', async () => {
+  it('clears training_reset_at on delta-bearing and delta-free rows during restore_archived_training, restoring explicit hide penalties while keeping undone rows excluded', async () => {
     const { vi } = await import('vitest');
     const { applyArticleState, undoArticleState } =
       await import('#lib/server/article-state.ts');
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
     const { getExplicitlyHiddenArticleIds, hasExplicitHide } =
       await import('#lib/server/preferences.ts');
-    const { processJevArticle } = await import('#lib/server/ai/jev.ts');
     const now = Date.now();
-    const originalJevKey = process.env.JEV_API_KEY;
-    const originalJevUrl = process.env.JEV_API_URL;
 
     vi.useFakeTimers();
     try {
       vi.setSystemTime(now);
-      process.env.JEV_API_KEY = 'test-jev-key';
-      process.env.JEV_API_URL = 'https://8.8.8.8/v1/decide';
 
       const db = await seedFeedAndArticles('preferred-source-feed', [
         {
@@ -2055,7 +2050,7 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
       await seedFeedAndArticles('candidate-source-feed', [
         {
           id: 'tr-candidate',
-          title: 'Candidate Story For Jev',
+          title: 'Candidate Story',
           fetchedAt: now,
         },
       ]);
@@ -2113,7 +2108,7 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
       vi.setSystemTime(now + 1500);
       undoArticleState(undonePosOp.operationId);
 
-      // Confirm training_reset_at is stamped and explicit hides + Jev source profiles are excluded while reset
+      // Confirm training_reset_at is stamped and explicit hides are excluded while reset
       const stampedBeforeRestore = db
         .prepare(
           `SELECT COUNT(*) AS c FROM user_interactions
@@ -2140,35 +2135,6 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
             .get('tr-manual-hide-free') as { heuristic_score: number }
         ).heuristic_score,
       ).toBe(50);
-
-      const fetchSpy = vi
-        .spyOn(globalThis, 'fetch')
-        .mockImplementation(() =>
-          Promise.resolve(
-            new Response(
-              JSON.stringify({ answers: { would_open: { noul: 0.75 } } }),
-              { status: 200 },
-            ),
-          ),
-        );
-
-      await processJevArticle('tr-candidate');
-      const resetPayload = JSON.parse(
-        String(fetchSpy.mock.calls[0]?.[1]?.body ?? '{}'),
-      ) as {
-        state: {
-          reader_profile: {
-            preferred_sources?: Array<{ source: string; interactions: number }>;
-            avoided_sources?: Array<{ source: string; interactions: number }>;
-          };
-        };
-      };
-      expect(resetPayload.state.reader_profile.preferred_sources ?? []).toEqual(
-        [],
-      );
-      expect(resetPayload.state.reader_profile.avoided_sources ?? []).toEqual(
-        [],
-      );
 
       // Restore archived training -> clears training_reset_at on BOTH delta-bearing and delta-free rows
       vi.setSystemTime(now + 2000);
@@ -2231,27 +2197,6 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
         ).heuristic_score,
       ).toBe(40);
 
-      // Jev reader profile recovers preferred_sources (excluding undone tr-undone-pos) and avoided_sources
-      await processJevArticle('tr-candidate');
-      const restoredPayload = JSON.parse(
-        String(fetchSpy.mock.calls[1]?.[1]?.body ?? '{}'),
-      ) as {
-        state: {
-          reader_profile: {
-            preferred_sources?: Array<{ source: string; interactions: number }>;
-            avoided_sources?: Array<{ source: string; interactions: number }>;
-          };
-        };
-      };
-      // tr-pos-delta (thumbs_up), tr-open-only (open/read), tr-save-only (save) = 3 distinct articles; tr-undone-pos excluded
-      expect(restoredPayload.state.reader_profile.preferred_sources).toEqual([
-        { source: 'preferred-source-feed', interactions: 3 },
-      ]);
-      // tr-neg-delta (thumbs_down), tr-manual-hide-delta (hide), tr-manual-hide-free (hide) = 3 distinct articles
-      expect(restoredPayload.state.reader_profile.avoided_sources).toEqual([
-        { source: 'avoided-source-feed', interactions: 3 },
-      ]);
-
       // No-op restore_archived_training with zero archive rows returns success: false and leaves stamped rows untouched
       db.prepare(
         `UPDATE user_interactions SET metadata = '{"training_reset_at":12345}' WHERE id = 'tr-read-row'`,
@@ -2268,10 +2213,6 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
     } finally {
       vi.restoreAllMocks();
       vi.useRealTimers();
-      if (originalJevKey === undefined) delete process.env.JEV_API_KEY;
-      else process.env.JEV_API_KEY = originalJevKey;
-      if (originalJevUrl === undefined) delete process.env.JEV_API_URL;
-      else process.env.JEV_API_URL = originalJevUrl;
     }
   });
 

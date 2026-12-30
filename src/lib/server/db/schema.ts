@@ -174,6 +174,7 @@ export const articles = sqliteTable(
     rejectedAt: integer('rejected_at', { mode: 'timestamp' }),
     stateVersion: integer('state_version').notNull().default(0),
     heuristicScore: real('heuristic_score').default(0),
+    // Reserved for databases upgraded from the retired external ranking service.
     jevScore: real('jev_score'),
     jevProcessedAt: integer('jev_processed_at', { mode: 'timestamp' }),
     jevError: text('jev_error').notNull().default(''),
@@ -230,9 +231,6 @@ export const articles = sqliteTable(
           table.clearedAt,
         )
         .where(sql`${table.snoozedUntil} IS NOT NULL`),
-      index('idx_articles_jev_errors')
-        .on(sql`${table.jevProcessedAt} DESC`, sql`${table.id} DESC`)
-        .where(sql`${table.jevError} != ''`),
       index('idx_articles_published_at').on(sql`${table.publishedAt} DESC`),
       index('idx_articles_visible_rank')
         .on(visibleRankExpr, sql`${table.publishedAt} DESC`)
@@ -297,22 +295,11 @@ export const articles = sqliteTable(
         ),
       index('idx_articles_canonical_url').on(table.storyKey, table.id),
       index('idx_articles_normalized_title').on(table.normalizedTitle),
-      index('idx_articles_jev_backfill')
-        .on(table.fetchedAt, table.id)
-        .where(sql`${table.jevScore} IS NULL`),
       index('idx_articles_ai_unread_backfill')
         .on(table.feedId, sql`${table.fetchedAt} DESC`, sql`${table.id} DESC`)
         .where(
           sql`${table.clearedAt} IS NULL AND ${table.read} = 0 AND ${table.hidden} = 0 AND ${table.rejected} = 0 AND ${table.thumbsDown} = 0 AND ${table.saved} = 0`,
         ),
-      index('idx_articles_jev_feed_backfill')
-        .on(table.feedId, sql`${table.fetchedAt} DESC`, sql`${table.id} DESC`)
-        .where(
-          sql`${table.jevScore} IS NULL AND ${table.clearedAt} IS NULL AND ${table.hidden} = 0 AND ${table.rejected} = 0 AND ${table.thumbsDown} = 0`,
-        ),
-      index('idx_articles_jev_recent_scored')
-        .on(table.fetchedAt, table.id)
-        .where(sql`${table.jevScore} IS NOT NULL`),
       index('idx_articles_unread_visible_fetched')
         .on(sql`${table.fetchedAt} DESC`, sql`${table.id} DESC`)
         .where(
@@ -547,7 +534,7 @@ export const jobs = sqliteTable(
   'jobs',
   {
     id: text('id').primaryKey(),
-    type: text('type').notNull(), // feed_fetch, article_crawl, ai_process, jev_process, memory_summarize, webhook_deliver
+    type: text('type').notNull(), // feed_fetch, article_crawl, ai_process, memory_summarize, webhook_deliver
     status: text('status').notNull().default('queued'), // queued, processing, completed, failed
     payload: text('payload').default('{}'), // JSON
     result: text('result').default('{}'), // JSON
@@ -566,9 +553,6 @@ export const jobs = sqliteTable(
     const jobWebhookIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.webhookId' END`;
     return [
       index('idx_jobs_status').on(table.status, table.scheduledAt),
-      index('idx_jobs_jev_article_id')
-        .on(jobArticleIdExpr)
-        .where(sql`${table.type} = 'jev_process'`),
       index('idx_jobs_active_type_status')
         .on(table.type, table.status)
         .where(sql`${table.status} IN ('queued', 'processing')`),

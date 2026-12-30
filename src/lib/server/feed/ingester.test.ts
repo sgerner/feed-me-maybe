@@ -385,65 +385,6 @@ describe('feed ingester identity and duplicate handling', () => {
     );
   });
 
-  it('waits for enrichment before queueing the first ranking score', async () => {
-    const { fetchFeed } = await import('./fetcher');
-    const { ingestFeed } = await import('./ingester');
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const db = getDb();
-    const now = Date.now();
-    const originalJevApiKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'test-ranking-key';
-    db.prepare(
-      'INSERT INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
-    ).run(
-      'feed-ai-before-jev',
-      'https://example.com/ai-before-jev.rss',
-      now,
-      now,
-    );
-    const { encrypt } = await import('#lib/server/ai/crypto.ts');
-    const config = encrypt(JSON.stringify({ apiKey: 'fixture-key' }));
-    db.prepare(
-      'INSERT INTO provider_configs (id, provider_id, model_id, enabled, api_key_encrypted, api_key_nonce, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
-    ).run(
-      'provider-ai-before-jev',
-      'test-provider',
-      'test-model',
-      config.encrypted,
-      config.nonce,
-      now,
-      now,
-    );
-    vi.mocked(fetchFeed).mockResolvedValueOnce({
-      success: true,
-      items: [
-        {
-          guid: 'story',
-          url: 'https://example.com/ai-before-jev/story',
-          title: 'A useful story',
-          summary: 'A grounded summary.',
-          categories: [],
-        },
-      ],
-    });
-
-    try {
-      expect(
-        (await ingestFeed({ feedId: 'feed-ai-before-jev' })).articlesNew,
-      ).toBe(1);
-      const counts = db
-        .prepare(
-          `SELECT type, COUNT(*) AS count FROM jobs
-           WHERE type IN ('ai_process', 'jev_process') GROUP BY type`,
-        )
-        .all() as Array<{ type: string; count: number }>;
-      expect(counts).toEqual([{ type: 'ai_process', count: 1 }]);
-    } finally {
-      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
-      else process.env.JEV_API_KEY = originalJevApiKey;
-    }
-  });
-
   it('preserves the UTF-16 content upgrade threshold during deduplication', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { ingestFeed } = await import('./ingester');
@@ -1308,7 +1249,7 @@ describe('feed ingester identity and duplicate handling', () => {
     }
   });
 
-  it('crawls >500-char summary teasers, skips full inline bodies unless css_selector is set, and defers Jev queueing when crawl is pending', async () => {
+  it('crawls >500-char summary teasers, skips full inline bodies unless css_selector is set', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { ingestFeed } = await import('./ingester');
     const { getDb } = await import('#lib/server/db/index.ts');
@@ -1387,15 +1328,6 @@ describe('feed ingester identity and duplicate handling', () => {
       )
       .all() as Array<{ article_id: string }>;
     expect(noSelectorCrawls).toEqual([{ article_id: teaserRow.id }]);
-
-    // Jev was NOT queued prematurely for teaserRow while crawl is pending,
-    // whereas fullRow (no crawl queued) was eligible immediately.
-    const jevJobs = db
-      .prepare(
-        "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'jev_process'",
-      )
-      .all() as Array<{ article_id: string }>;
-    expect(jevJobs.some((j) => j.article_id === teaserRow.id)).toBe(false);
 
     // With a configured css_selector, even a full inline body is queued for publisher crawl.
     vi.mocked(fetchFeed).mockResolvedValueOnce({
@@ -1705,7 +1637,7 @@ describe('feed ingester identity and duplicate handling', () => {
     }
   });
 
-  it('separates AI prompt vs ranking changes, ignores summary churn over full bodies, and skips read items while updating FTS5 and heuristic scores', async () => {
+  it('ignores summary churn over full bodies, and skips read items while updating FTS5 and heuristic scores', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { attachLazySanitizedBodies } =
       await vi.importActual<typeof import('./fetcher')>('./fetcher');
@@ -1715,271 +1647,247 @@ describe('feed ingester identity and duplicate handling', () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
     const now = Date.now();
-    const origJevKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'test-ingester-jev-key';
 
-    try {
-      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
-      db.prepare(
-        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
          VALUES ('ingester-ai-cfg', 'openai', 'gpt-4o-mini', ?, ?, 1, ?, ?)`,
-      ).run(creds.encrypted, creds.nonce, now, now);
+    ).run(creds.encrypted, creds.nonce, now, now);
 
-      db.prepare(
-        'INSERT INTO feeds (id, url, source_type, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
-      ).run('feed-eq-gate', 'https://example.com/eq.xml', 'rss', now, now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-eq-gate', 'https://example.com/eq.xml', 'rss', now, now);
 
-      const prefix1650 =
-        'Compiler optimization pass benchmark details. '.repeat(37);
-      expect(prefix1650.length).toBeGreaterThan(1600);
-      expect(prefix1650.length).toBeLessThan(2000);
+    const prefix1650 = 'Compiler optimization pass benchmark details. '.repeat(
+      37,
+    );
+    expect(prefix1650.length).toBeGreaterThan(1600);
+    expect(prefix1650.length).toBeLessThan(2000);
 
-      // 1. Crawled article receiving live aggregator score/comment churn in summary
-      // 2. Unread article whose content expands in chars 1601..2200 while keeping 1600-char prefix identical
-      // 3. Unread article receiving title-case + tail edit past 2200 chars
-      // 4. Read article receiving a substantive headline and lead rewrite
-      const body2400 = `${prefix1650}${'Extended ranking window text. '.repeat(30)}`;
-      expect(body2400.length).toBeGreaterThan(2200);
+    // 1. Crawled article receiving live aggregator score/comment churn in summary
+    // 2. Unread article whose content expands in chars 1601..2200 while keeping 1600-char prefix identical
+    // 3. Unread article receiving title-case + tail edit past 2200 chars
+    // 4. Read article receiving a substantive headline and lead rewrite
+    const body2400 = `${prefix1650}${'Extended article body text. '.repeat(30)}`;
+    expect(body2400.length).toBeGreaterThan(2200);
 
-      const insertArt = db.prepare(
-        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, heuristic_score, jev_score, combined_score, fetched_at, created_at, updated_at)
-         VALUES (?, 'feed-eq-gate', ?, ?, ?, ?, ?, ?, 55, 0.85, 79, ?, ?, ?)`,
-      );
-      const insertMeta = db.prepare(
-        `INSERT INTO article_ai_metadata (id, article_id, summary, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
+    const insertArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-eq-gate', ?, ?, ?, ?, ?, ?, 55, 79, ?, ?, ?)`,
+    );
+    const insertMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at)
          VALUES (?, ?, ?, 0.9, 0.8, 0.8, 'ready', ?, ?)`,
-      );
+    );
 
-      insertArt.run(
-        'art-crawled-churn',
-        'g-churn',
-        'https://example.com/churn',
-        'Crawled HN Story',
-        'Points: 12 | Comments: 4',
-        `<article><p>${body2400}</p></article>`,
-        0,
-        now,
-        now,
-        now,
-      );
-      insertMeta.run(
-        'm-churn',
-        'art-crawled-churn',
-        'AI summary churn',
-        now,
-        now,
-      );
+    insertArt.run(
+      'art-crawled-churn',
+      'g-churn',
+      'https://example.com/churn',
+      'Crawled HN Story',
+      'Points: 12 | Comments: 4',
+      `<article><p>${body2400}</p></article>`,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertMeta.run(
+      'm-churn',
+      'art-crawled-churn',
+      'AI summary churn',
+      now,
+      now,
+    );
 
-      insertArt.run(
-        'art-rank-only',
-        'g-rank',
-        'https://example.com/rank',
-        'Long Prefix Story',
-        'Stable summary',
-        `<p>${prefix1650}</p>`,
-        0,
-        now,
-        now,
-        now,
-      );
-      insertMeta.run('m-rank', 'art-rank-only', 'AI summary rank', now, now);
+    insertArt.run(
+      'art-rank-only',
+      'g-rank',
+      'https://example.com/rank',
+      'Long Prefix Story',
+      'Stable summary',
+      `<p>${prefix1650}</p>`,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertMeta.run('m-rank', 'art-rank-only', 'AI summary rank', now, now);
 
-      insertArt.run(
-        'art-case-tail',
-        'g-case',
-        'https://example.com/case',
-        'Original Headline Case',
-        'Stable summary',
-        `<p>${body2400} Old tail</p>`,
-        0,
-        now,
-        now,
-        now,
-      );
-      insertMeta.run('m-case', 'art-case-tail', 'AI summary case', now, now);
+    insertArt.run(
+      'art-case-tail',
+      'g-case',
+      'https://example.com/case',
+      'Original Headline Case',
+      'Stable summary',
+      `<p>${body2400} Old tail</p>`,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertMeta.run('m-case', 'art-case-tail', 'AI summary case', now, now);
 
-      insertArt.run(
-        'art-read-rewrite',
-        'g-read',
-        'https://example.com/read',
-        'Old Read Headline',
-        'Old stub',
-        '<p>Old stub</p>',
-        1,
-        now,
-        now,
-        now,
-      );
-      insertMeta.run('m-read', 'art-read-rewrite', 'AI summary read', now, now);
+    insertArt.run(
+      'art-read-rewrite',
+      'g-read',
+      'https://example.com/read',
+      'Old Read Headline',
+      'Old stub',
+      '<p>Old stub</p>',
+      1,
+      now,
+      now,
+      now,
+    );
+    insertMeta.run('m-read', 'art-read-rewrite', 'AI summary read', now, now);
 
-      vi.mocked(updateHeuristicScore).mockClear();
+    vi.mocked(updateHeuristicScore).mockClear();
 
-      vi.mocked(fetchFeed).mockResolvedValueOnce({
-        success: true,
-        items: [
-          attachLazySanitizedBodies(
-            {
-              guid: 'g-churn',
-              url: 'https://example.com/churn',
-              title: 'Crawled HN Story',
-              categories: [],
-            },
-            {
-              rawSummary: 'Points: 342 | Comments: 189',
-              summaryBase: 'https://example.com/churn',
-              rawContent: 'Points: 342 | Comments: 189',
-              contentBase: 'https://example.com/churn',
-            },
-          ),
-          attachLazySanitizedBodies(
-            {
-              guid: 'g-rank',
-              url: 'https://example.com/rank',
-              title: 'Long Prefix Story',
-              categories: [],
-            },
-            {
-              rawSummary: 'Stable summary',
-              summaryBase: 'https://example.com/rank',
-              rawContent: `<article><p>${prefix1650} Newly added paragraph inside 2200-char ranking excerpt with over 80 extra characters of detail.</p></article>`,
-              contentBase: 'https://example.com/rank',
-            },
-          ),
-          attachLazySanitizedBodies(
-            {
-              guid: 'g-case',
-              url: 'https://example.com/case',
-              title: 'original headline case',
-              categories: [],
-            },
-            {
-              rawSummary: 'Stable summary',
-              summaryBase: 'https://example.com/case',
-              rawContent: `<div class="wrapper"><p>${body2400} Brand new tail past 2200 chars with more than sixty extra characters appended at the end.</p></div>`,
-              contentBase: 'https://example.com/case',
-            },
-          ),
-          attachLazySanitizedBodies(
-            {
-              guid: 'g-read',
-              url: 'https://example.com/read',
-              title: 'Breaking Rewritten Read Headline Ftssearchabletoken',
-              categories: [],
-            },
-            {
-              rawSummary: 'Substantially rewritten lead summary',
-              summaryBase: 'https://example.com/read',
-              rawContent:
-                '<p>Substantially rewritten full article body on an already-read item that exceeds the previous stub length.</p>',
-              contentBase: 'https://example.com/read',
-            },
-          ),
-        ],
-      });
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        attachLazySanitizedBodies(
+          {
+            guid: 'g-churn',
+            url: 'https://example.com/churn',
+            title: 'Crawled HN Story',
+            categories: [],
+          },
+          {
+            rawSummary: 'Points: 342 | Comments: 189',
+            summaryBase: 'https://example.com/churn',
+            rawContent: 'Points: 342 | Comments: 189',
+            contentBase: 'https://example.com/churn',
+          },
+        ),
+        attachLazySanitizedBodies(
+          {
+            guid: 'g-rank',
+            url: 'https://example.com/rank',
+            title: 'Long Prefix Story',
+            categories: [],
+          },
+          {
+            rawSummary: 'Stable summary',
+            summaryBase: 'https://example.com/rank',
+            rawContent: `<article><p>${prefix1650} Newly added paragraph beyond AI prompt excerpt with over 80 extra characters of detail.</p></article>`,
+            contentBase: 'https://example.com/rank',
+          },
+        ),
+        attachLazySanitizedBodies(
+          {
+            guid: 'g-case',
+            url: 'https://example.com/case',
+            title: 'original headline case',
+            categories: [],
+          },
+          {
+            rawSummary: 'Stable summary',
+            summaryBase: 'https://example.com/case',
+            rawContent: `<div class="wrapper"><p>${body2400} Brand new tail past 2200 chars with more than sixty extra characters appended at the end.</p></div>`,
+            contentBase: 'https://example.com/case',
+          },
+        ),
+        attachLazySanitizedBodies(
+          {
+            guid: 'g-read',
+            url: 'https://example.com/read',
+            title: 'Breaking Rewritten Read Headline Ftssearchabletoken',
+            categories: [],
+          },
+          {
+            rawSummary: 'Substantially rewritten lead summary',
+            summaryBase: 'https://example.com/read',
+            rawContent:
+              '<p>Substantially rewritten full article body on an already-read item that exceeds the previous stub length.</p>',
+            contentBase: 'https://example.com/read',
+          },
+        ),
+      ],
+    });
 
-      const res = await ingestFeed({ feedId: 'feed-eq-gate' });
-      expect(res.success).toBe(true);
-      expect(res.articlesNew).toBe(0);
+    const res = await ingestFeed({ feedId: 'feed-eq-gate' });
+    expect(res.success).toBe(true);
+    expect(res.articlesNew).toBe(0);
 
-      // 1. Crawled item updated visible summary, preserved ready AI + jev_score, queued 0 jobs
-      expect(
-        db
-          .prepare('SELECT summary, jev_score FROM articles WHERE id = ?')
-          .get('art-crawled-churn'),
-      ).toEqual({
-        summary: 'Points: 342 | Comments: 189',
-        jev_score: 0.85,
-      });
-      expect(
-        db
-          .prepare(
-            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
-          )
-          .pluck()
-          .get('art-crawled-churn'),
-      ).toBe('ready');
+    // 1. Crawled item updated visible summary, preserved ready AI, queued 0 jobs
+    expect(
+      db
+        .prepare('SELECT summary FROM articles WHERE id = ?')
+        .get('art-crawled-churn'),
+    ).toEqual({
+      summary: 'Points: 342 | Comments: 189',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('art-crawled-churn'),
+    ).toBe('ready');
 
-      // 2. 1601..2200 expansion kept ready AI (0 ai_process jobs) but reset jev_score and queued jev_process
-      expect(
-        db
-          .prepare(
-            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
-          )
-          .pluck()
-          .get('art-rank-only'),
-      ).toBe('ready');
-      expect(
-        db
-          .prepare('SELECT jev_score FROM articles WHERE id = ?')
-          .pluck()
-          .get('art-rank-only'),
-      ).toBeNull();
+    // Changes beyond the prompt excerpt preserve ready AI metadata.
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('art-rank-only'),
+    ).toBe('ready');
 
-      // 3. Title-case + >2200-char tail edit updated stored fields, kept ready AI + jev_score
-      expect(
-        db
-          .prepare('SELECT title, jev_score FROM articles WHERE id = ?')
-          .get('art-case-tail'),
-      ).toEqual({
-        title: 'original headline case',
-        jev_score: 0.85,
-      });
-      expect(
-        db
-          .prepare(
-            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
-          )
-          .pluck()
-          .get('art-case-tail'),
-      ).toBe('ready');
+    // 3. Title-case + >2200-char tail edit updated stored fields, kept ready AI
+    expect(
+      db
+        .prepare('SELECT title FROM articles WHERE id = ?')
+        .get('art-case-tail'),
+    ).toEqual({
+      title: 'original headline case',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('art-case-tail'),
+    ).toBe('ready');
 
-      // 4. Read item updated stored text + FTS5 + heuristic score, skipped AI and ranking resets
-      expect(
-        db
-          .prepare('SELECT title, jev_score FROM articles WHERE id = ?')
-          .get('art-read-rewrite'),
-      ).toEqual({
-        title: 'Breaking Rewritten Read Headline Ftssearchabletoken',
-        jev_score: 0.85,
-      });
-      expect(
-        db
-          .prepare(
-            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
-          )
-          .pluck()
-          .get('art-read-rewrite'),
-      ).toBe('ready');
-      expect(
-        db
-          .prepare(
-            "SELECT article_id FROM article_search WHERE article_search MATCH 'Ftssearchabletoken'",
-          )
-          .all(),
-      ).toEqual([{ article_id: 'art-read-rewrite' }]);
-      expect(updateHeuristicScore).toHaveBeenCalledWith('art-read-rewrite');
+    // 4. Read item updated stored text + FTS5 + heuristic score, skipped AI resets
+    expect(
+      db
+        .prepare('SELECT title FROM articles WHERE id = ?')
+        .get('art-read-rewrite'),
+    ).toEqual({
+      title: 'Breaking Rewritten Read Headline Ftssearchabletoken',
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .pluck()
+        .get('art-read-rewrite'),
+    ).toBe('ready');
+    expect(
+      db
+        .prepare(
+          "SELECT article_id FROM article_search WHERE article_search MATCH 'Ftssearchabletoken'",
+        )
+        .all(),
+    ).toEqual([{ article_id: 'art-read-rewrite' }]);
+    expect(updateHeuristicScore).toHaveBeenCalledWith('art-read-rewrite');
 
-      // Verify exact queued jobs: ZERO ai_process jobs, and ONLY art-rank-only in jev_process
-      expect(
-        db
-          .prepare(
-            "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process'",
-          )
-          .pluck()
-          .all(),
-      ).toEqual([]);
-      expect(
-        db
-          .prepare(
-            "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process'",
-          )
-          .pluck()
-          .all(),
-      ).toEqual(['art-rank-only']);
-    } finally {
-      if (origJevKey === undefined) delete process.env.JEV_API_KEY;
-      else process.env.JEV_API_KEY = origJevKey;
-    }
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process'",
+        )
+        .pluck()
+        .all(),
+    ).toEqual([]);
   });
 
   it('handles JSON "null" and non-string originalUrl in Reddit source_metadata and maps SafeFetchError permanentFailure without errorCode', async () => {
@@ -2075,8 +1983,6 @@ describe('feed ingester identity and duplicate handling', () => {
   });
 
   it('batches 200-item commits, gates disabled webhooks, flushes same-batch duplicate URLs, and uses idx_jobs_article_lookup on full-text polls', async () => {
-    const originalJevApiKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'test-jev-ranking-key';
     vi.resetModules();
     vi.doUnmock('#lib/server/preferences.ts');
 
@@ -2085,8 +1991,7 @@ describe('feed ingester identity and duplicate handling', () => {
       const { commitFetchedFeedResult, ingestFeed } =
         await import('./ingester');
       const { fetchFeed } = await import('./fetcher');
-      const { settleArticleCrawlJob, DEFAULT_JEV_QUEUE_CAPACITY } =
-        await import('./job-queue');
+      const { settleArticleCrawlJob } = await import('./job-queue');
       const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
       const actualFetcher =
         await vi.importActual<typeof import('./fetcher')>('./fetcher');
@@ -2248,7 +2153,7 @@ describe('feed ingester identity and duplicate handling', () => {
         ).toHaveLength(1);
         expect(dispatchWebhookEvent).not.toHaveBeenCalled();
 
-        // Verify FTS5 rows, preference scores, auto-hidden articles + interactions, crawl jobs, and capped Jev jobs
+        // Verify FTS5 rows, preference scores, auto-hidden articles + interactions, crawl jobs
         expect(
           db.prepare('SELECT COUNT(*) FROM article_search').pluck().get(),
         ).toBe(200);
@@ -2299,15 +2204,6 @@ describe('feed ingester identity and duplicate handling', () => {
             .pluck()
             .get(),
         ).toBe(198);
-        // Jev scoring is gated while article_crawl is pending on teaser stubs
-        expect(
-          db
-            .prepare(
-              "SELECT COUNT(*) FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
-            )
-            .pluck()
-            .get(),
-        ).toBe(0);
 
         // Verify idx_jobs_article_lookup covering-index and idx_jobs_active_article_lookup query plans without sqlite_stat1
         const jobIndexNames = db
@@ -2358,24 +2254,6 @@ describe('feed ingester identity and duplicate handling', () => {
           ),
         ).toBe(true);
 
-        const jevDeletePlanDetails = (
-          db
-            .prepare(
-              `EXPLAIN QUERY PLAN
-               DELETE FROM jobs
-               WHERE type = 'jev_process'
-                 AND status != 'processing'
-                 AND CASE WHEN json_valid(payload) = 1
-                          THEN json_extract(payload, '$.articleId') END = ?`,
-            )
-            .all('sample-id') as Array<{ detail: string }>
-        ).map((r) => r.detail);
-        expect(
-          jevDeletePlanDetails.some((detail) =>
-            detail.includes('idx_jobs_article_lookup'),
-          ),
-        ).toBe(true);
-
         const activePlanDetails = (
           db
             .prepare(
@@ -2419,15 +2297,6 @@ describe('feed ingester identity and duplicate handling', () => {
             });
           }
         })();
-
-        expect(
-          db
-            .prepare(
-              "SELECT COUNT(*) FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
-            )
-            .pluck()
-            .get(),
-        ).toBe(DEFAULT_JEV_QUEUE_CAPACITY);
 
         const pollItems100 = items200.slice(0, 100);
         vi.mocked(fetchFeed).mockResolvedValueOnce({
@@ -2518,7 +2387,7 @@ describe('feed ingester identity and duplicate handling', () => {
         } = await import('#lib/server/preferences.ts');
         const seedParityArticle = (id: string) => {
           db.prepare(
-            'INSERT INTO articles (id, feed_id, url, title, categories, saved, hidden, state_version, jev_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0.8, ?, ?, ?)',
+            'INSERT INTO articles (id, feed_id, url, title, categories, saved, hidden, state_version, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?)',
           ).run(
             id,
             'feed-batch-200',
@@ -2580,8 +2449,6 @@ describe('feed ingester identity and duplicate handling', () => {
         closeDb();
       }
     } finally {
-      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
-      else process.env.JEV_API_KEY = originalJevApiKey;
       vi.doMock('#lib/server/preferences.ts', () => ({
         applyPreferenceModelToArticle: vi.fn(),
         updateHeuristicScore: vi.fn(),
@@ -4698,7 +4565,7 @@ describe('feed ingester identity and duplicate handling', () => {
     ).toEqual([{ article_id: storedAfterPoll1.id }]);
   });
 
-  it('runs auto-hide preference checks on GUID metadata and body edits before queueing crawl, AI, or Jev jobs', async () => {
+  it('runs auto-hide preference checks on GUID metadata and body edits before queueing crawl and AI jobs', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { ingestFeed } = await import('./ingester');
     const { applyPreferenceModelToArticle } =
@@ -4707,8 +4574,6 @@ describe('feed ingester identity and duplicate handling', () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
     const now = Date.now();
-    const originalJevApiKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'test-jev-key';
 
     const config = encrypt(JSON.stringify({ apiKey: 'fixture-key' }));
     db.prepare(
@@ -4813,14 +4678,12 @@ describe('feed ingester identity and duplicate handling', () => {
 
       const queuedJobs = db
         .prepare(
-          "SELECT type, status FROM jobs WHERE type IN ('article_crawl', 'ai_process', 'jev_process')",
+          "SELECT type, status FROM jobs WHERE type IN ('article_crawl', 'ai_process')",
         )
         .all();
       expect(queuedJobs).toEqual([]);
     } finally {
       vi.mocked(applyPreferenceModelToArticle).mockReset();
-      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
-      else process.env.JEV_API_KEY = originalJevApiKey;
     }
   });
 
@@ -6456,7 +6319,7 @@ describe('feed ingester identity and duplicate handling', () => {
     ).toBe(0);
   });
 
-  it('queues forced crawls on remove_selector feeds, defers body-based auto-hides, holds AI and Jev, and leaves fetch_full_text=0 feeds unchanged', async () => {
+  it('queues forced crawls on remove_selector feeds, defers body-based auto-hides, holds AI, and leaves fetch_full_text=0 feeds unchanged', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { ingestFeed } = await import('./ingester');
     const preferencesMock = await import('#lib/server/preferences.ts');
@@ -6467,8 +6330,6 @@ describe('feed ingester identity and duplicate handling', () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
     const now = Date.now();
-    const originalJevApiKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'test-jev-key';
 
     vi.mocked(preferencesMock.applyPreferenceModelToArticle).mockImplementation(
       actualPreferences.applyPreferenceModelToArticle,
@@ -6526,7 +6387,6 @@ describe('feed ingester identity and duplicate handling', () => {
         ]);
       }
       db.prepare('DELETE FROM jobs').run();
-      db.prepare('DELETE FROM ranking_refresh_queue').run();
 
       const pollutedFullHtml = `<article><p>${'Detailed distributed consensus benchmark analysis across geo-replicated clusters. '.repeat(8)}</p><aside class="obit-banner">In Memoriam: sponsored memorial notice.</aside></article>`;
 
@@ -6604,7 +6464,7 @@ describe('feed ingester identity and duplicate handling', () => {
       expect(res.articlesNew).toBe(2);
 
       // 1. New 'full' item on remove_selector feed stays visible (body obituary auto-hide deferred!),
-      //    queues forced crawl with removeSelector, and holds AI + Jev jobs until crawl settles.
+      //    queues forced crawl with removeSelector, and holds AI jobs until crawl settles.
       const newFullRow = db
         .prepare(
           'SELECT id, hidden, body_origin FROM articles WHERE guid = ? AND feed_id = ?',
@@ -6635,7 +6495,7 @@ describe('feed ingester identity and duplicate handling', () => {
         force: true,
       });
 
-      // 2. Non-body metadata dislike (category 'sponsored') still auto-hides immediately without queuing crawl/AI/Jev.
+      // 2. Non-body metadata dislike (category 'sponsored') still auto-hides immediately without queuing crawl/AI.
       const sponsoredRow = db
         .prepare(
           'SELECT id, hidden FROM articles WHERE guid = ? AND feed_id = ?',
@@ -6655,7 +6515,7 @@ describe('feed ingester identity and duplicate handling', () => {
       ).toBe(0);
 
       // 3. Existing item whose matching remove_selector crawl already settled as 'unchanged' is NOT left un-evaluated:
-      //    post-enqueue fallback evaluates full body preferences and auto-hides it without queuing AI/Jev.
+      //    post-enqueue fallback evaluates full body preferences and auto-hides it without queuing AI.
       expect(
         db
           .prepare('SELECT hidden FROM articles WHERE id = ?')
@@ -6723,8 +6583,6 @@ describe('feed ingester identity and duplicate handling', () => {
     } finally {
       vi.mocked(preferencesMock.applyPreferenceModelToArticle).mockReset();
       vi.mocked(preferencesMock.updateHeuristicScore).mockReset();
-      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
-      else process.env.JEV_API_KEY = originalJevApiKey;
     }
   });
 
@@ -9178,7 +9036,7 @@ describe('feed ingester identity and duplicate handling', () => {
     });
   });
 
-  it('queues article_crawl and defers AI/Jev for auto-saved summary items while protecting saved full and crawled bodies', async () => {
+  it('queues article_crawl and defers AI for auto-saved summary items while protecting saved full and crawled bodies', async () => {
     const { commitFetchedFeedResult } = await import('./ingester');
     const { crawlAndSaveArticleFullText } = await import('./article-crawl');
     const aiRuntime = await import('#lib/server/ai/runtime.ts');
@@ -9186,8 +9044,6 @@ describe('feed ingester identity and duplicate handling', () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
     const now = 180_000_000;
-    const originalJevApiKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'test-jev-key';
     const aiConfigSpy = vi
       .spyOn(aiRuntime, 'isAiProcessingConfigured')
       .mockReturnValue(true);
@@ -9275,7 +9131,7 @@ describe('feed ingester identity and duplicate handling', () => {
           )
           .all(articleId) as Array<{ type: string; status: string }>;
 
-      // Auto-saved summary item queues article_crawl and defers AI/Jev until full text arrives
+      // Auto-saved summary item queues article_crawl and defers AI until full text arrives
       expect(jobsForArticle(summaryArticle.id)).toEqual([
         { type: 'article_crawl', status: 'queued' },
       ]);
@@ -9338,8 +9194,6 @@ describe('feed ingester identity and duplicate handling', () => {
     } finally {
       aiConfigSpy.mockRestore();
       fetchPubSpy.mockRestore();
-      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
-      else process.env.JEV_API_KEY = originalJevApiKey;
     }
   });
 

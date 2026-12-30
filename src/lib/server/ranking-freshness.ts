@@ -19,18 +19,15 @@ import {
   calculateHeuristicScoresForArticles,
   getPreferenceFeatureKeysForArticles,
   reconcileAutoHiddenArticlesWithDetails,
-  updateHeuristicScore,
   updateHeuristicScores,
   updatePreferenceMemoryFromInteractions,
 } from '#lib/server/preferences.ts';
 import { reconcileRejectionTraining } from '#lib/server/interaction-training.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { finishLocalRankingPass } from '#lib/server/local-ranking-refresh.ts';
-import { getRankingProvider } from '#lib/server/ranking-provider.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
   captureAllEffectiveScores,
-  captureEffectiveScores,
   recordScoreChangesFromBeforeMap,
   withScoreMutationContext,
 } from '#lib/server/score-history.ts';
@@ -44,7 +41,6 @@ const RECENT_AFFECTED_LIMIT = 20;
 const MAX_RELATED_REFRESH_TARGETS = 60;
 const MAX_FEEDBACK_ARTICLES = 500;
 const RECENT_ARTICLE_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
-export const RANKING_REFRESH_RATE_LIMIT_MS = 10_000;
 
 type FeedbackType = Extract<
   InteractionType,
@@ -150,22 +146,6 @@ function getFeedbackTargets(
     normalizeIds(visibleArticleIds, VISIBLE_ARTICLE_LIMIT),
     true,
   );
-  const processingRows = db
-    .prepare(
-      `SELECT json_extract(j.payload, '$.articleId') AS article_id
-       FROM jobs j
-       JOIN articles a ON a.id = json_extract(j.payload, '$.articleId')
-       JOIN feeds f ON f.id = a.feed_id
-       WHERE j.type = 'jev_process' AND j.status = 'processing'
-         AND j.started_at IS NOT NULL
-         AND json_valid(j.payload) = 1
-         AND json_type(j.payload, '$.articleId') = 'text'
-         AND f.enabled = 1
-       ORDER BY j.started_at ASC LIMIT 4`,
-    )
-    .all() as Array<{ article_id: string }>;
-  const processingIds = processingRows.map((row) => row.article_id);
-
   const aiConfigured = isAiProcessingConfigured();
   const recentCutoff = now - RECENT_ARTICLE_WINDOW_MS;
   const unscoredRows = db
@@ -175,7 +155,7 @@ function getFeedbackTargets(
        WHERE f.enabled = 1
          AND a.cleared_at IS NULL
          AND a.read = 0
-         AND a.jev_score IS NULL
+         AND a.heuristic_score IS NULL
          AND a.hidden = 0
          AND a.rejected = 0
          AND a.thumbs_down = 0
@@ -200,13 +180,8 @@ function getFeedbackTargets(
          AND a.rejected = 0
          AND a.thumbs_down = 0
          AND a.fetched_at >= ?
-         AND (
-           a.jev_score IS NOT NULL
-           OR (
-             NOT ${sqlArticleCrawlUnsettled('a', 'f')}
-             AND (? = 0 OR NOT ${sqlArticleAiWaveHeld('a')})
-           )
-         )
+         AND NOT ${sqlArticleCrawlUnsettled('a', 'f')}
+         AND (? = 0 OR NOT ${sqlArticleAiWaveHeld('a')})
        ORDER BY a.fetched_at DESC, a.id DESC
        LIMIT ?`,
     )
@@ -260,7 +235,6 @@ function getFeedbackTargets(
   const interactedSet = new Set(interactedIds);
   const relatedIds = [
     ...visibleIds,
-    ...processingIds,
     ...affectedIds,
     ...unscoredRows.map((row) => row.id),
   ];
@@ -272,42 +246,6 @@ function getFeedbackTargets(
   return [...interactedIds, ...additionalIds];
 }
 
-/** Persist one article's pending refresh; callers can safely repeat this. */
-export function markArticleForRankingRefresh(
-  articleId: string,
-  requestedRevision = getRankingFeedbackRevision(),
-  now = Date.now(),
-): boolean {
-  const db = getDb();
-  if (getRankingProvider(db) === 'local') return false;
-  const article = db
-    .prepare(
-      `SELECT a.ranking_refreshed_at
-       FROM articles a
-       JOIN feeds f ON f.id = a.feed_id
-       WHERE a.id = ?
-         AND f.enabled = 1
-         AND a.cleared_at IS NULL
-         AND COALESCE(a.hidden, 0) = 0
-         AND COALESCE(a.rejected, 0) = 0
-         AND COALESCE(a.thumbs_down, 0) = 0`,
-    )
-    .get(articleId) as { ranking_refreshed_at: number | null } | undefined;
-  if (!article) return false;
-
-  const lastRefresh = Number(article.ranking_refreshed_at || 0);
-  const notBefore = Math.max(now, lastRefresh + RANKING_REFRESH_RATE_LIMIT_MS);
-  db.prepare(
-    `INSERT INTO ranking_refresh_queue
-       (article_id, requested_revision, heuristic_revision, not_before, created_at)
-     VALUES (?, ?, NULL, ?, ?)
-     ON CONFLICT(article_id) DO UPDATE SET
-       requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
-       not_before = MAX(ranking_refresh_queue.not_before, excluded.not_before)`,
-  ).run(articleId, requestedRevision, notBefore, now);
-  return true;
-}
-
 function refreshCohortTargets(input: {
   articleIds: string[];
   changedFeatureKeys: string[];
@@ -317,7 +255,6 @@ function refreshCohortTargets(input: {
   allowAutoHideReconcileUnhide?: boolean;
   preserveHiddenArticleIds?: string[];
   preserveCachedRankingIds?: string[];
-  revision: number;
   now: number;
   wakePoller?: boolean;
 }): { targetIds: string[]; enabledTargetIds: string[] } {
@@ -355,36 +292,6 @@ function refreshCohortTargets(input: {
     const enabledTargetIds = getExistingIds(combinedTargets, true).filter(
       (id) => !preserveCachedRankingIds.has(id),
     );
-    // Local scoring still runs below and wakes the background pass. Only
-    // external providers need invalidation and a durable follow-up.
-    const external = getRankingProvider(db) !== 'local';
-    if (external && enabledTargetIds.length) {
-      const enabledJson = JSON.stringify(enabledTargetIds);
-      db.prepare(
-        `INSERT INTO ranking_refresh_queue
-           (article_id, requested_revision, heuristic_revision, not_before, created_at)
-         SELECT id, ?, NULL, MAX(?, COALESCE(ranking_refreshed_at, 0) + ?), ?
-         FROM articles WHERE id IN (SELECT value FROM json_each(?))
-         ON CONFLICT(article_id) DO UPDATE SET
-           requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
-           not_before = MAX(ranking_refresh_queue.not_before, excluded.not_before)`,
-      ).run(
-        input.revision,
-        input.now,
-        RANKING_REFRESH_RATE_LIMIT_MS,
-        input.now,
-        enabledJson,
-      );
-      const beforeClearScores = captureEffectiveScores(db, enabledTargetIds);
-      db.prepare(
-        `UPDATE articles SET jev_score = NULL, jev_processed_at = NULL, jev_error = '', combined_score = NULL
-         WHERE id IN (SELECT value FROM json_each(?))`,
-      ).run(enabledJson);
-      recordScoreChangesFromBeforeMap(db, beforeClearScores, {
-        now: input.now,
-      });
-    }
-
     const unhiddenSet = new Set(reconciled.unhiddenArticleIds);
     let newlyHiddenIds: Iterable<string> = [];
     if (input.changedFeatureKeys.length > 0) {
@@ -409,16 +316,6 @@ function refreshCohortTargets(input: {
     const activeEnabledTargetIds = enabledTargetIds.filter(
       (id) => !newlyHiddenSet.has(id),
     );
-    if (external && activeEnabledTargetIds.length) {
-      db.prepare(
-        `UPDATE ranking_refresh_queue SET heuristic_revision = ?
-         WHERE requested_revision = ? AND article_id IN (SELECT value FROM json_each(?))`,
-      ).run(
-        input.revision,
-        input.revision,
-        JSON.stringify(activeEnabledTargetIds),
-      );
-    }
     return {
       targetIds: combinedTargets,
       enabledTargetIds: activeEnabledTargetIds,
@@ -433,10 +330,7 @@ function refreshCohortTargets(input: {
   return result;
 }
 
-/**
- * Learn explicit feedback and refresh a bounded ranking cohort. The only
- * expensive Jev work is durably queued for the background worker.
- */
+/** Learn explicit feedback and refresh a bounded ranking cohort. */
 export function refreshRankingAfterFeedback(input: {
   articleIds: string[];
   type: FeedbackType;
@@ -474,14 +368,13 @@ export function refreshRankingAfterFeedback(input: {
       (
         db
           .prepare(
-            `SELECT id, jev_score AS jev, heuristic_score AS heuristic,
+            `SELECT id, heuristic_score AS heuristic,
                     combined_score AS combined
              FROM articles
              WHERE id IN (SELECT value FROM json_each(?))`,
           )
           .all(JSON.stringify(articleIds)) as Array<{
           id: string;
-          jev: number | null;
           heuristic: number | null;
           combined: number | null;
         }>
@@ -565,7 +458,6 @@ export function refreshRankingAfterFeedback(input: {
           input.type === 'thumbs_up' ||
           input.type === 'boost' ||
           input.type === 'save',
-        revision,
         now,
         wakePoller: input.wakePoller,
       }),
@@ -623,7 +515,6 @@ export function refreshRankingAfterReversal(input: {
     ...(feedSiblingArticleIds?.length ? { feedSiblingArticleIds } : {}),
     preserveHiddenArticleIds: input.preserveHiddenArticleIds,
     allowAutoHideReconcileUnhide: input.allowAutoHideReconcileUnhide,
-    revision,
     now,
     wakePoller: input.wakePoller,
   });
@@ -634,385 +525,6 @@ export function refreshRankingAfterReversal(input: {
   };
 }
 
-/** Drain a small batch of durable refresh requests before ordinary backfill. */
-export async function flushRankingRefreshQueue(
-  now = Date.now(),
-  limit = 8,
-): Promise<number> {
-  const db = getDb();
-  const hasAny = db
-    .prepare('SELECT 1 FROM ranking_refresh_queue LIMIT 1')
-    .get();
-  if (!hasAny) return 0;
-
-  const { isRankingProviderConfigured } = await import('#lib/server/ai/jev.ts');
-  const rankingProviderConfigured = isRankingProviderConfigured();
-  const aiConfigured = isAiProcessingConfigured();
-  // Normally the foreign key removes these with their articles. Clean up
-  // leftovers from databases where foreign-key enforcement was disabled so
-  // they cannot keep the poller waking on work that can never be processed.
-  db.prepare(
-    `DELETE FROM ranking_refresh_queue
-     WHERE NOT EXISTS (
-       SELECT 1 FROM articles a WHERE a.id = ranking_refresh_queue.article_id
-     )`,
-  ).run();
-  const maxQueued = Math.max(1, Math.floor(limit));
-  const scanLimit = Math.max(32, maxQueued * 4);
-  const ungatedActiveJevCount = rankingProviderConfigured
-    ? (db
-        .prepare(
-          `SELECT COUNT(*) FROM jobs j
-           WHERE j.type = 'jev_process'
-             AND j.status IN ('queued', 'processing')
-             AND NOT EXISTS (
-               SELECT 1 FROM jobs crawl
-               WHERE crawl.type = 'article_crawl'
-                 AND crawl.status IN ('queued', 'processing')
-                 AND CASE WHEN json_valid(crawl.payload) = 1
-                          THEN json_extract(crawl.payload, '$.articleId') END =
-                     CASE WHEN json_valid(j.payload) = 1
-                          THEN json_extract(j.payload, '$.articleId') END
-             )`,
-        )
-        .pluck()
-        .get() as number)
-    : 0;
-  const jevQueueAtCapacity =
-    rankingProviderConfigured && ungatedActiveJevCount >= 8;
-  const activeArticleStmt = db.prepare(
-    `SELECT 1 FROM articles a
-     JOIN feeds f ON f.id = a.feed_id
-     WHERE a.id = ?
-       AND f.enabled = 1
-       AND a.cleared_at IS NULL
-       AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
-       AND COALESCE(a.hidden, 0) = 0
-       AND COALESCE(a.rejected, 0) = 0
-       AND COALESCE(a.thumbs_down, 0) = 0`,
-  );
-  const deleteInactiveQueueStmt = db.prepare(
-    'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ?',
-  );
-  const readRequestedRevisionStmt = db.prepare(
-    'SELECT requested_revision FROM ranking_refresh_queue WHERE article_id = ?',
-  );
-  const clearJevScoreStmt = db.prepare(
-    `UPDATE articles
-     SET jev_score = NULL, jev_processed_at = NULL, jev_error = ''
-     WHERE id = ?`,
-  );
-  const updateHeuristicRevisionStmt = db.prepare(
-    'UPDATE ranking_refresh_queue SET heuristic_revision = ? WHERE article_id = ? AND requested_revision = ?',
-  );
-  const readCurrentQueueStmt = db.prepare(
-    'SELECT requested_revision, heuristic_revision FROM ranking_refresh_queue WHERE article_id = ?',
-  );
-  const deleteCompletedQueueStmt = db.prepare(
-    'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision = ? AND heuristic_revision = ?',
-  );
-
-  const localScanLimit = Math.max(128, scanLimit * 4);
-  const localRows = db
-    .prepare(
-      `SELECT q.article_id, q.requested_revision, q.heuristic_revision
-       FROM ranking_refresh_queue q
-       JOIN articles a ON a.id = q.article_id
-       JOIN feeds f ON f.id = a.feed_id
-       WHERE (? = 0 OR f.enabled = 0 OR q.not_before <= ?)
-         AND (
-           ? = 0
-           OR f.enabled = 0
-           OR a.cleared_at IS NOT NULL
-           OR (COALESCE(a.read, 0) != 0 AND COALESCE(a.saved, 0) = 0)
-           OR COALESCE(a.hidden, 0) != 0
-           OR COALESCE(a.rejected, 0) != 0
-           OR COALESCE(a.thumbs_down, 0) != 0
-           OR q.heuristic_revision IS NULL
-           OR q.heuristic_revision != q.requested_revision
-         )
-       ORDER BY CASE WHEN f.enabled = 0 THEN 0 ELSE 1 END ASC,
-                q.not_before ASC,
-                q.created_at ASC,
-                q.article_id ASC
-       LIMIT ?`,
-    )
-    .all(
-      rankingProviderConfigured ? 1 : 0,
-      now,
-      rankingProviderConfigured ? 1 : 0,
-      localScanLimit,
-    ) as Array<{
-    article_id: string;
-    requested_revision: number;
-    heuristic_revision: number | null;
-  }>;
-
-  for (const row of localRows) {
-    const revision = Number(row.requested_revision || 0);
-    const activeArticle = activeArticleStmt.get(row.article_id);
-    if (!activeArticle) {
-      deleteInactiveQueueStmt.run(row.article_id, revision);
-      continue;
-    }
-
-    if (
-      row.heuristic_revision === null ||
-      Number(row.heuristic_revision) !== revision
-    ) {
-      const transaction = db.transaction(() => {
-        const current = readRequestedRevisionStmt.get(row.article_id) as
-          { requested_revision: number } | undefined;
-        if (!current || Number(current.requested_revision) !== revision)
-          return false;
-        if (rankingProviderConfigured) {
-          clearJevScoreStmt.run(row.article_id);
-        }
-        updateHeuristicScore(row.article_id);
-        updateHeuristicRevisionStmt.run(revision, row.article_id, revision);
-        return true;
-      });
-      transaction.immediate();
-    }
-
-    if (!rankingProviderConfigured) {
-      const current = readCurrentQueueStmt.get(row.article_id) as
-        | { requested_revision: number; heuristic_revision: number | null }
-        | undefined;
-      if (
-        current &&
-        Number(current.requested_revision) === revision &&
-        current.heuristic_revision !== null &&
-        Number(current.heuristic_revision) === revision
-      ) {
-        deleteCompletedQueueStmt.run(row.article_id, revision, revision);
-      }
-    }
-  }
-
-  if (!rankingProviderConfigured) return 0;
-
-  const rows = db
-    .prepare(
-      `SELECT article_id, requested_revision, heuristic_revision, not_before, feed_id
-       FROM (
-         SELECT q.article_id, q.requested_revision, q.heuristic_revision,
-                q.not_before, q.created_at, a.feed_id,
-                ROW_NUMBER() OVER (
-                  PARTITION BY a.feed_id
-                  ORDER BY q.not_before ASC, q.created_at ASC, q.article_id ASC
-                ) AS feed_rank
-         FROM ranking_refresh_queue q
-         JOIN articles a ON a.id = q.article_id
-         JOIN feeds f ON f.id = a.feed_id
-         WHERE f.enabled = 1
-           AND a.cleared_at IS NULL
-           AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
-           AND COALESCE(a.hidden, 0) = 0
-           AND COALESCE(a.rejected, 0) = 0
-           AND COALESCE(a.thumbs_down, 0) = 0
-           AND q.not_before <= ?
-           AND (
-             ? = 0
-             OR EXISTS (
-               SELECT 1 FROM jobs j_up
-               WHERE j_up.type = 'jev_process'
-                 AND j_up.status = 'queued'
-                 AND CASE WHEN json_valid(j_up.payload) = 1
-                          THEN json_extract(j_up.payload, '$.articleId') END = +q.article_id
-             )
-           )
-           AND NOT ${sqlArticleCrawlUnsettled('a', 'f', '+q.article_id')}
-           AND (? = 0 OR NOT ${sqlArticleAiWaveHeld('a', '+q.article_id')})
-       ) ranked
-       ORDER BY ranked.feed_rank ASC,
-                ranked.not_before ASC,
-                ranked.created_at ASC,
-                ranked.article_id ASC
-       LIMIT ?`,
-    )
-    .all(
-      now,
-      jevQueueAtCapacity ? 1 : 0,
-      aiConfigured ? 1 : 0,
-      scanLimit,
-    ) as Array<{
-    article_id: string;
-    requested_revision: number;
-    heuristic_revision: number | null;
-    not_before: number;
-    feed_id: string;
-  }>;
-  if (!rows.length) return 0;
-
-  const {
-    canEnqueueRankingRefreshJevJob,
-    enqueueJevProcess,
-    isArticleReadyForRanking,
-  } = await import('#lib/server/feed/job-queue.ts');
-
-  const hasQueuedJevStmt = db.prepare(
-    `SELECT 1 FROM jobs
-     WHERE type = 'jev_process'
-       AND status = 'queued'
-       AND CASE WHEN json_valid(payload) = 1
-                THEN json_extract(payload, '$.articleId') END = ?
-     LIMIT 1`,
-  );
-
-  let queued = 0;
-  let hitJevCapacity = jevQueueAtCapacity;
-  for (const row of rows) {
-    const revision = Number(row.requested_revision || 0);
-    const activeArticle = activeArticleStmt.get(row.article_id);
-    if (!activeArticle) {
-      deleteInactiveQueueStmt.run(row.article_id, revision);
-      continue;
-    }
-
-    if (
-      row.heuristic_revision === null ||
-      Number(row.heuristic_revision) !== revision
-    ) {
-      const transaction = db.transaction(() => {
-        const current = readRequestedRevisionStmt.get(row.article_id) as
-          { requested_revision: number } | undefined;
-        if (!current || Number(current.requested_revision) !== revision)
-          return false;
-        clearJevScoreStmt.run(row.article_id);
-        updateHeuristicScore(row.article_id);
-        updateHeuristicRevisionStmt.run(revision, row.article_id, revision);
-        return true;
-      });
-      transaction.immediate();
-    }
-
-    const current = readCurrentQueueStmt.get(row.article_id) as
-      | { requested_revision: number; heuristic_revision: number | null }
-      | undefined;
-    if (
-      !current ||
-      Number(current.requested_revision) !== revision ||
-      current.heuristic_revision === null ||
-      Number(current.heuristic_revision) !== revision
-    ) {
-      continue;
-    }
-    if (!rankingProviderConfigured) {
-      deleteCompletedQueueStmt.run(row.article_id, revision, revision);
-      continue;
-    }
-
-    if (hitJevCapacity && !hasQueuedJevStmt.get(row.article_id)) {
-      continue;
-    }
-
-    if (!canEnqueueRankingRefreshJevJob(row.article_id, row.feed_id, db)) {
-      continue;
-    }
-
-    if (!isArticleReadyForRanking(row.article_id, { waveAware: true })) {
-      continue;
-    }
-
-    const job = enqueueJevProcess(row.article_id, {
-      feedId: row.feed_id,
-      now,
-      feedback: true,
-    });
-    if (!job) {
-      hitJevCapacity = true;
-      continue;
-    }
-
-    const deleted = deleteCompletedQueueStmt.run(
-      row.article_id,
-      revision,
-      revision,
-    );
-    if (deleted.changes === 1) {
-      queued += 1;
-      if (queued >= maxQueued) break;
-    }
-  }
-  return queued;
-}
-
-/**
- * Queue immediate ranking refreshes for up to the 60-day, 300-row active window
- * from enabled feeds while leaving older unscored active items to backfill.
- */
-export function queueActiveWindowRankingRefresh(options: {
-  now: number;
-  revision: number;
-  respectRateLimit: boolean;
-}): number {
-  const db = getDb();
-  if (getRankingProvider(db) === 'local') return 0;
-  const activeCutoff = options.now - RECENT_ARTICLE_WINDOW_MS;
-  const result = options.respectRateLimit
-    ? db
-        .prepare(
-          `INSERT INTO ranking_refresh_queue
-             (article_id, requested_revision, heuristic_revision, not_before, created_at)
-           SELECT
-             a.id,
-             ?,
-             ?,
-             MAX(?, COALESCE(a.ranking_refreshed_at, 0) + ?),
-             ?
-           FROM articles a
-           JOIN feeds f ON f.id = a.feed_id
-           WHERE a.fetched_at >= ?
-             AND f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
-             AND COALESCE(a.rejected, 0) = 0
-           ORDER BY a.fetched_at DESC, a.id DESC
-           LIMIT ?`,
-        )
-        .run(
-          options.revision,
-          options.revision,
-          options.now,
-          RANKING_REFRESH_RATE_LIMIT_MS,
-          options.now,
-          activeCutoff,
-          RECENT_AFFECTED_SCAN_LIMIT,
-        )
-    : db
-        .prepare(
-          `INSERT INTO ranking_refresh_queue
-             (article_id, requested_revision, heuristic_revision, not_before, created_at)
-           SELECT
-             a.id,
-             ?,
-             ?,
-             ?,
-             ?
-           FROM articles a
-           JOIN feeds f ON f.id = a.feed_id
-           WHERE a.fetched_at >= ?
-             AND f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND COALESCE(a.hidden, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
-             AND COALESCE(a.rejected, 0) = 0
-           ORDER BY a.fetched_at DESC, a.id DESC
-           LIMIT ?`,
-        )
-        .run(
-          options.revision,
-          options.revision,
-          options.now,
-          options.now,
-          activeCutoff,
-          RECENT_AFFECTED_SCAN_LIMIT,
-        );
-  return result.changes;
-}
-
 /** Invalidate every cached score after the reader-wide preference profile changes. */
 export function refreshRankingAfterGlobalProfileMutation(
   options: {
@@ -1021,7 +533,6 @@ export function refreshRankingAfterGlobalProfileMutation(
   } = {},
 ): {
   revision: number;
-  articleCount: number;
   unhiddenCount: number;
 } {
   const db = getDb();
@@ -1031,11 +542,6 @@ export function refreshRankingAfterGlobalProfileMutation(
   const result = db
     .transaction(() => {
       const revision = advanceRankingFeedbackRevision(now);
-
-      db.prepare('DELETE FROM ranking_refresh_queue').run();
-      db.prepare(
-        "DELETE FROM jobs WHERE type = 'jev_process' AND status != 'processing'",
-      ).run();
 
       const reconciled = interactionsCleared
         ? {
@@ -1083,10 +589,7 @@ export function refreshRankingAfterGlobalProfileMutation(
              LEFT JOIN article_ai_metadata am ON am.article_id = a.id
            )
            UPDATE articles
-           SET jev_score = NULL,
-               jev_processed_at = NULL,
-               jev_error = '',
-               heuristic_score = computed.next_heuristic_score,
+               SET heuristic_score = computed.next_heuristic_score,
                combined_score = CASE
                  WHEN computed.analysis_status = 'ready' THEN ROUND(
                    MAX(0.0, MIN(100.0,
@@ -1175,10 +678,7 @@ export function refreshRankingAfterGlobalProfileMutation(
                  LEFT JOIN article_ai_metadata am ON am.article_id = a.id
                )
              UPDATE articles
-             SET jev_score = NULL,
-                 jev_processed_at = NULL,
-                 jev_error = '',
-                 heuristic_score = computed.next_heuristic_score,
+                 SET heuristic_score = computed.next_heuristic_score,
                  combined_score = CASE
                    WHEN computed.analysis_status = 'ready' THEN ROUND(
                      MAX(0.0, MIN(100.0,
@@ -1253,10 +753,7 @@ export function refreshRankingAfterGlobalProfileMutation(
                  LEFT JOIN article_ai_metadata am ON am.article_id = a.id
                )
              UPDATE articles
-             SET jev_score = NULL,
-                 jev_processed_at = NULL,
-                 jev_error = '',
-                 heuristic_score = computed.next_heuristic_score,
+                 SET heuristic_score = computed.next_heuristic_score,
                  combined_score = CASE
                    WHEN computed.analysis_status = 'ready' THEN ROUND(
                      MAX(0.0, MIN(100.0,
@@ -1281,70 +778,14 @@ export function refreshRankingAfterGlobalProfileMutation(
         reason: 'preference',
       });
 
-      const activeCount = queueActiveWindowRankingRefresh({
-        now,
-        revision,
-        respectRateLimit: true,
-      });
-
-      let extraQueuedCount = 0;
-      if (
-        !interactionsCleared &&
-        extraUnhiddenIds.length > 0 &&
-        getRankingProvider(db) !== 'local'
-      ) {
-        const extraRows = db
-          .prepare(
-            `SELECT a.id FROM articles a
-             JOIN feeds f ON f.id = a.feed_id
-             WHERE a.id IN (SELECT value FROM json_each(?))
-               AND f.enabled = 1
-               AND a.cleared_at IS NULL
-               AND COALESCE(a.hidden, 0) = 0
-               AND COALESCE(a.thumbs_down, 0) = 0
-               AND COALESCE(a.rejected, 0) = 0
-               AND NOT EXISTS (
-                 SELECT 1 FROM ranking_refresh_queue q WHERE q.article_id = a.id
-               )`,
-          )
-          .all(JSON.stringify(extraUnhiddenIds)) as Array<{ id: string }>;
-        if (extraRows.length > 0) {
-          const extraJson = JSON.stringify(extraRows.map((row) => row.id));
-          extraQueuedCount = db
-            .prepare(
-              `INSERT INTO ranking_refresh_queue
-                 (article_id, requested_revision, heuristic_revision, not_before, created_at)
-               SELECT
-                 a.id,
-                 ?,
-                 ?,
-                 MAX(?, COALESCE(a.ranking_refreshed_at, 0) + ?),
-                 ?
-               FROM articles a
-               WHERE a.id IN (SELECT value FROM json_each(?))
-               ON CONFLICT(article_id) DO NOTHING`,
-            )
-            .run(
-              revision,
-              revision,
-              now,
-              RANKING_REFRESH_RATE_LIMIT_MS,
-              now,
-              extraJson,
-            ).changes;
-        }
-      }
-
       // A global rebuild already covered the entire library, including any
       // pending background cursor. Reset must not read old interactions.
       finishLocalRankingPass(db, revision, now, interactionsCleared);
       return {
         revision,
-        articleCount: activeCount + extraQueuedCount,
         unhiddenCount: extraUnhiddenIds.length,
       };
     })
     .immediate();
-  if (result.articleCount > 0) wakePoller();
   return result;
 }

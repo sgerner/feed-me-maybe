@@ -1092,6 +1092,7 @@ describe('Database initialization', () => {
         266,
         267,
         268,
+        269,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -1279,7 +1280,7 @@ describe('Database initialization', () => {
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
         244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257,
-        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268,
+        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -1384,8 +1385,8 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 268');
-      expect(defaultOut).toContain('schemaMigrationCount: 74');
+      expect(defaultOut).toContain('schemaVersion: 269');
+      expect(defaultOut).toContain('schemaMigrationCount: 75');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -1395,8 +1396,8 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 268');
-      expect(healthyOut).toContain('schemaMigrationCount: 74');
+      expect(healthyOut).toContain('schemaVersion: 269');
+      expect(healthyOut).toContain('schemaMigrationCount: 75');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -2270,7 +2271,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
         244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257,
-        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268,
+        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -2381,14 +2382,14 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         {
           id: 'v13-angle-ready',
           heuristic_score: 76,
-          jev_score: 0.85,
+          jev_score: null,
           combined_score: 80,
         },
         {
           id: 'v13-wrapped-ready',
           heuristic_score: 74,
-          jev_score: 0.8,
-          combined_score: 77,
+          jev_score: null,
+          combined_score: 78,
         },
       ]);
       expect(
@@ -2492,7 +2493,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
         244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257,
-        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268,
+        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269,
       ]);
       expect(
         secondStartup
@@ -2893,6 +2894,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           266,
           267,
           268,
+          269,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -3017,7 +3019,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
         244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257,
-        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268,
+        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269,
       ]);
       expect(
         db
@@ -3322,6 +3324,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           266,
           267,
           268,
+          269,
         ]);
 
         const now = Date.now();
@@ -3641,7 +3644,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
         244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257,
-        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268,
+        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269,
       ];
       expect(
         firstCombined
@@ -4485,7 +4488,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229, 230,
       231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245,
       246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260,
-      261, 262, 263, 264, 265, 266, 267, 268,
+      261, 262, 263, 264, 265, 266, 267, 268, 269,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -4666,7 +4669,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229, 230,
       231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245,
       246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260,
-      261, 262, 263, 264, 265, 266, 267, 268,
+      261, 262, 263, 264, 265, 266, 267, 268, 269,
     ]);
   });
 
@@ -5036,7 +5039,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
         244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257,
-        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268,
+        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269,
       ]);
 
       expect(
@@ -5192,7 +5195,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
         244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257,
-        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268,
+        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269,
       ]);
     } finally {
       closeDb();
@@ -5352,7 +5355,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
         244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257,
-        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268,
+        258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269,
       ];
 
       expect(
@@ -6118,27 +6121,24 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         .all(),
     ).toEqual(['ret-wd-latest-fail-null', 'ret-wd-latest-ok']);
 
-    // - jobs prunes old feed_fetch while keeping article_crawl and jev_process tombstones
+    // - jobs prunes old feed_fetch while keeping article_crawl tombstones
     expect(
       db
         .prepare("SELECT id FROM jobs WHERE id LIKE 'ret-job-%' ORDER BY id")
         .pluck()
         .all(),
-    ).toEqual(['ret-job-crawl-tombstone', 'ret-job-jev-tombstone']);
+    ).toEqual(['ret-job-crawl-tombstone']);
   });
 
-  it('creates and recreates partial AI and Jev backfill indexes in migration 233 and initializeDatabase()', () => {
+  it('creates and recreates partial AI backfill index in migration 233 and initializeDatabase()', () => {
     const db = getDb();
-    const expectedIndexes = [
-      'idx_articles_ai_unread_backfill',
-      'idx_articles_jev_feed_backfill',
-    ];
+    const expectedIndexes = ['idx_articles_ai_unread_backfill'];
 
     const readIndexNames = () =>
       db
         .prepare(
           `SELECT name FROM sqlite_master
-           WHERE type = 'index' AND name IN (?, ?)
+           WHERE type = 'index' AND name IN (?)
            ORDER BY name`,
         )
         .pluck()
@@ -6151,10 +6151,9 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
     ).toEqual({ name: 'backfill_partial_indexes' });
     expect(readIndexNames()).toEqual(expectedIndexes);
 
-    // Dropping both indexes and re-running initializeDatabase() must recreate them.
+    // Dropping the index and re-running initializeDatabase() must recreate it.
     db.exec(`
       DROP INDEX idx_articles_ai_unread_backfill;
-      DROP INDEX idx_articles_jev_feed_backfill;
     `);
     expect(readIndexNames()).toEqual([]);
     db.prepare('DELETE FROM schema_migrations WHERE version = 233').run();
@@ -6561,7 +6560,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       expect(migrationVersions).toEqual([
         240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253,
         254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267,
-        268,
+        268, 269,
       ]);
       expect(
         upgradedDb
@@ -6645,7 +6644,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       ).toEqual([
         240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253,
         254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267,
-        268,
+        268, 269,
       ]);
       expect(
         restartedDb
@@ -6751,6 +6750,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         { version: 266, name: 'feed_webhook_ingest_tokens' },
         { version: 267, name: 'feed_next_page_url' },
         { version: 268, name: 'feed_hidden_order' },
+        { version: 269, name: 'retire_external_ranking' },
       ]);
 
       expect(
@@ -6767,7 +6767,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         title: 'Preserve V249 Article',
         read: 0,
         saved: 1,
-        jev_error: 'parse warning',
+        jev_error: '',
         feed_title: 'V249 Feed',
         category: 'Tech',
       });
@@ -6780,7 +6780,6 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         .all();
       expect(upgradedIndexes).toEqual([
         'idx_articles_feed_stats',
-        'idx_articles_jev_errors',
         'idx_opml_subscriptions_enabled_synced',
       ]);
       expect(upgradedDb.pragma('integrity_check', { simple: true })).toBe('ok');
@@ -6830,6 +6829,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         { version: 266, name: 'feed_webhook_ingest_tokens' },
         { version: 267, name: 'feed_next_page_url' },
         { version: 268, name: 'feed_hidden_order' },
+        { version: 269, name: 'retire_external_ranking' },
       ]);
       expect(
         replayedDb
@@ -6842,7 +6842,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         title: 'Preserve V249 Article',
         read: 0,
         saved: 1,
-        jev_error: 'parse warning',
+        jev_error: '',
       });
       expect(
         replayedDb
@@ -6866,7 +6866,6 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         .all();
       expect(replayedIndexes).toEqual([
         'idx_articles_feed_stats',
-        'idx_articles_jev_errors',
         'idx_opml_subscriptions_enabled_synced',
       ]);
       expect(replayedDb.pragma('integrity_check', { simple: true })).toBe('ok');

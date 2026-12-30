@@ -46,7 +46,6 @@ import {
   rankingOrderExpression,
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
-import { getRankingProviderSnapshot } from '#lib/server/ranking-provider.ts';
 import {
   DEFAULT_OFFLINE_LIMITS,
   type OfflineDigest,
@@ -822,7 +821,6 @@ function getAiCacheState(
   const normalizedBaseUrl = (config?.custom_base_url ?? '')
     .trim()
     .replace(/\/+$/, '');
-  const rankingProvider = getRankingProviderSnapshot(db);
   const revision = parseAiConfigRevision(settingsRow?.ai_config_revision);
   const configRevision = `r${revision}-${crypto
     .createHash('sha256')
@@ -850,8 +848,6 @@ function getAiCacheState(
       provider_id: config?.provider_id ?? '',
       model_id: config?.model_id ?? '',
       custom_base_url: normalizedBaseUrl,
-      ranking_provider: rankingProvider.provider,
-      ranking_provider_revision: rankingProvider.revision,
     }),
     configRevision,
   };

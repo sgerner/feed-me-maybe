@@ -1,15 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
-import {
-  MAX_MANUAL_CRAWL_RETRY_BATCH,
-  MAX_MANUAL_JEV_RETRY_BATCH,
-} from '#lib/server/feed/job-queue.ts';
+import { MAX_MANUAL_CRAWL_RETRY_BATCH } from '#lib/server/feed/job-queue.ts';
 import { POST as aiConfigPost } from './ai/config/+server';
 import { POST as aiTestPost } from './ai/test/+server';
 import { POST as articleStatePost } from './article-state/+server';
 import { POST as feedsPost } from './feeds/+server';
 import { POST as crawlRetryPost } from './feeds/crawl-retry/+server';
-import { POST as jevRetryPost } from './feeds/jev-retry/+server';
 import { POST as feedsPreviewPost } from './feeds/preview/+server';
 import { POST as opmlImportPost } from './opml/import/+server';
 import { POST as redditCommentsPost } from './reddit/comments/+server';
@@ -42,17 +38,13 @@ const routes: Array<[string, string, Handler]> = [
 
 describe('API routes with JSON object bodies', () => {
   let testDb: TestDbHandle;
-  const originalJevApiKey = process.env.JEV_API_KEY;
 
   beforeAll(() => {
-    process.env.JEV_API_KEY = 'test-jev-key';
     testDb = createTestDb('feed-me-maybe-invalid-bodies-');
   });
 
   afterAll(() => {
     testDb.cleanup();
-    if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
-    else process.env.JEV_API_KEY = originalJevApiKey;
   });
 
   function send(
@@ -100,12 +92,6 @@ describe('API routes with JSON object bodies', () => {
       crawlRetryPost as Handler,
       MAX_MANUAL_CRAWL_RETRY_BATCH,
       true,
-    ],
-    [
-      'POST /api/feeds/jev-retry',
-      jevRetryPost as Handler,
-      MAX_MANUAL_JEV_RETRY_BATCH,
-      false,
     ],
   ] as const)(
     '%s (optional JSON object body)',

@@ -42,9 +42,9 @@ describe('ranking-freshness index scaling at 20,000 articles and 15,000 interact
         id, feed_id, guid, url, title, summary, content,
         read, read_at, saved, saved_at, hidden, hidden_at,
         cleared_at, rejected, rejected_at, thumbs_down,
-        jev_score, heuristic_score, combined_score,
+        heuristic_score, combined_score,
         published_at, fetched_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertInteraction = db.prepare(`
       INSERT INTO user_interactions (
@@ -84,7 +84,6 @@ describe('ranking-freshness index scaling at 20,000 articles and 15,000 interact
         const isCleared = !isUnreadVisible && i % 2 === 0 ? ts + 10 : null;
         const isRejected = !isUnreadVisible && i % 11 === 0 ? 1 : 0;
         const isThumbsDown = !isUnreadVisible && i % 13 === 0 ? 1 : 0;
-        const jevScore = i % 5 === 0 ? null : 0.7;
         insertArticle.run(
           `rf-art-${String(i).padStart(5, '0')}`,
           `rf-feed-${i % 20}`,
@@ -103,9 +102,8 @@ describe('ranking-freshness index scaling at 20,000 articles and 15,000 interact
           isRejected,
           isRejected ? ts + 3 : null,
           isThumbsDown,
-          jevScore,
           50,
-          jevScore !== null ? 62 : null,
+          i % 5 !== 0 ? 62 : null,
           ts,
           ts,
           ts,

@@ -1057,7 +1057,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(2);
   });
 
-  it('cancels queued ai_process, jev_process, and ranking_refresh_queue work when disabling feeds via PATCH or batch disable', async () => {
+  it('cancels queued AI jobs when disabling feeds via PATCH or batch disable', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { PATCH } = await import('./[id]/+server');
     const { POST: batchPost } = await import('./batch/+server');
@@ -1097,91 +1097,38 @@ describe('feed settings, refresh, and batch APIs', () => {
     db.prepare(
       `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
        VALUES ('ai-d1', 'ai_process', 'queued', ?, 0, 3, ?),
-              ('jev-d1', 'jev_process', 'queued', ?, 0, 4, ?),
-              ('ai-d2', 'ai_process', 'queued', ?, 0, 3, ?),
-              ('jev-d2', 'jev_process', 'queued', ?, 0, 4, ?)`,
+              ('ai-d2', 'ai_process', 'queued', ?, 0, 3, ?)`,
     ).run(
       JSON.stringify({ articleId: 'art-d1', feedId: 'disable-one' }),
       now,
-      JSON.stringify({ articleId: 'art-d1' }),
-      now,
       JSON.stringify({ articleId: 'art-d2', feedId: 'disable-two' }),
       now,
-      JSON.stringify({ articleId: 'art-d2' }),
-      now,
     );
-    db.prepare(
-      `INSERT INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at)
-       VALUES ('art-d1', 1, 1, ?, ?), ('art-d2', 1, 1, ?, ?)`,
-    ).run(now, now, now, now);
 
     const patchRes = await PATCH(
       requestEvent('PATCH', { enabled: false }, { id: 'disable-one' }),
     );
     expect(patchRes.status).toBe(200);
-    expect(
-      db.prepare("SELECT id FROM jobs WHERE id IN ('ai-d1', 'jev-d1')").all(),
-    ).toEqual([]);
-    expect(
-      db
-        .prepare(
-          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'art-d1'",
-        )
-        .all(),
-    ).toEqual([]);
+    expect(db.prepare("SELECT id FROM jobs WHERE id = 'ai-d1'").all()).toEqual(
+      [],
+    );
 
     const batchRes = await batchPost(
       requestEvent('POST', { feedIds: ['disable-two'], action: 'disable' }),
     );
     expect(batchRes.status).toBe(200);
-    expect(
-      db.prepare("SELECT id FROM jobs WHERE id IN ('ai-d2', 'jev-d2')").all(),
-    ).toEqual([]);
-    expect(
-      db
-        .prepare(
-          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'art-d2'",
-        )
-        .all(),
-    ).toEqual([]);
-
-    // Re-enabling via PATCH and batch enable restores refresh entries when prior backfill completed
-    db.prepare(
-      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
-       VALUES ('done-bf-d1', 'jev_process', 'completed', ?, 1, 4, ?, ?),
-              ('done-bf-d2', 'jev_process', 'completed', ?, 1, 4, ?, ?)`,
-    ).run(
-      JSON.stringify({ articleId: 'art-d1', backfill: true }),
-      now,
-      now,
-      JSON.stringify({ articleId: 'art-d2', backfill: true }),
-      now,
-      now,
+    expect(db.prepare("SELECT id FROM jobs WHERE id = 'ai-d2'").all()).toEqual(
+      [],
     );
-
     const reEnableOne = await PATCH(
       requestEvent('PATCH', { enabled: true }, { id: 'disable-one' }),
     );
     expect(reEnableOne.status).toBe(200);
-    expect(
-      db
-        .prepare(
-          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'art-d1'",
-        )
-        .all(),
-    ).toEqual([{ article_id: 'art-d1' }]);
 
     const reEnableTwo = await batchPost(
       requestEvent('POST', { feedIds: ['disable-two'], action: 'enable' }),
     );
     expect(reEnableTwo.status).toBe(200);
-    expect(
-      db
-        .prepare(
-          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'art-d2'",
-        )
-        .all(),
-    ).toEqual([{ article_id: 'art-d2' }]);
   });
 
   it('validates and saves fetch_full_text and css_selector in PATCH /api/feeds/[id] and cancels queued crawl jobs on disable, clear, or delete', async () => {
@@ -7340,23 +7287,9 @@ describe('feed settings, refresh, and batch APIs', () => {
       now,
     );
     insertJob.run(
-      'api-muted-jev',
-      'jev_process',
-      'queued',
-      JSON.stringify({ articleId: 'art-api-muted' }),
-      now,
-    );
-    insertJob.run(
       'api-proc-ai',
       'ai_process',
       'processing',
-      JSON.stringify({ articleId: 'art-api-processing' }),
-      now,
-    );
-    insertJob.run(
-      'api-proc-jev',
-      'jev_process',
-      'queued',
       JSON.stringify({ articleId: 'art-api-processing' }),
       now,
     );

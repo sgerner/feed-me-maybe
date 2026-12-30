@@ -481,7 +481,7 @@ describe('interaction side effects', () => {
     }
   });
 
-  it('sets read=1 and resolves neighbors before mode=app extraction, avoids preference_model hides, preserves digest scores, and learns AI features on feedback', async () => {
+  it('sets read=1 and resolves neighbors before mode=app extraction, avoids preference_model hides, preserves digest summaries, and learns AI features on feedback', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applySettingsMutation } = await import('./settings');
     const { recordInteraction } = await import('./interactions');
@@ -501,11 +501,11 @@ describe('interaction side effects', () => {
 
     db.prepare(
       `INSERT OR REPLACE INTO articles
-         (id, feed_id, url, title, content, summary, jev_score, read, hidden, published_at, fetched_at, created_at, updated_at)
+         (id, feed_id, url, title, content, summary, heuristic_score, read, hidden, published_at, fetched_at, created_at, updated_at)
        VALUES
-         ('consol-prev', 'feed-consol', 'https://example.com/c-prev', 'Prev Story', '<p>Full body prev</p>', 'Prev', 0.9, 0, 0, ?, ?, ?, ?),
-         ('consol-curr', 'feed-consol', 'https://example.com/c-curr', 'Curr Story', '', '', 0.95, 0, 0, ?, ?, ?, ?),
-         ('consol-next', 'feed-consol', 'https://example.com/c-next', 'Next Story', '<p>Full body next</p>', 'Next', 0.8, 0, 0, ?, ?, ?, ?)`,
+         ('consol-prev', 'feed-consol', 'https://example.com/c-prev', 'Prev Story', '<p>Full body prev</p>', 'Prev', 50, 0, 0, ?, ?, ?, ?),
+         ('consol-curr', 'feed-consol', 'https://example.com/c-curr', 'Curr Story', '', '', 50, 0, 0, ?, ?, ?, ?),
+         ('consol-next', 'feed-consol', 'https://example.com/c-next', 'Next Story', '<p>Full body next</p>', 'Next', 50, 0, 0, ?, ?, ?, ?)`,
     ).run(
       now - 1_000,
       now - 1_000,
@@ -536,7 +536,7 @@ describe('interaction side effects', () => {
           .get('consol-curr') as { read: number; hidden: number };
         return {
           title: 'Curr Story',
-          content: `<p>${'Expanded full text body extracted during reader open while preserving ready AI metadata and jev_score. '.repeat(4)}</p>`,
+          content: `<p>${'Expanded full text body extracted during reader open while preserving ready AI metadata. '.repeat(4)}</p>`,
           imageUrl: undefined,
         };
       });
@@ -565,23 +565,19 @@ describe('interaction side effects', () => {
       // Stream neighbors resolved before hide_on_open removed the article from inbox
       expect(loaded.neighbors.previous).toBe('consol-prev');
       expect(loaded.neighbors.next).toBe('consol-next');
-      // Ready AI metadata and jev_score preserved on hide_on_open upgrade
-      const preservedScore = db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get('consol-curr') as { jev_score: number | null };
-      expect(preservedScore.jev_score).toBe(0.95);
       expect(loaded.article.ai_summary).toBe('Ready teaser AI summary');
 
-      // Digest candidate selection still sees preserved score & ready AI summary
+      // Digest candidate selection still sees ready AI summary
       const digestResult = await getWeeklyDigestArticles({
         now,
         windowDays: 7,
         forceRefresh: true,
       });
-      expect(digestResult.topStories[0]?.article.id).toBe('consol-curr');
-      expect(digestResult.topStories[0]?.article.summary).toBe(
-        'Ready teaser AI summary',
-      );
+      expect(
+        digestResult.topStories.find(
+          ({ article }) => article.id === 'consol-curr',
+        )?.article.summary,
+      ).toBe('Ready teaser AI summary');
 
       // Subsequent thumbs_up learns from preserved AI topics/entities
       recordInteraction('consol-curr', 'thumbs_up');
@@ -1022,7 +1018,7 @@ describe('interaction side effects', () => {
     ).toEqual({ evidence_count: 1 });
   });
 
-  it('treats repeated online save, hide, and read calls as no-ops without inflating preference evidence, revisions, jev_score, or auto-hides', async () => {
+  it('treats repeated online save, hide, and read calls as no-ops without inflating preference evidence, revisions, combined_score, or auto-hides', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { getRankingFeedbackRevision } = await import('./ranking-freshness');
     const { POST } = await import('../../routes/api/interactions/+server');
@@ -1041,8 +1037,8 @@ describe('interaction side effects', () => {
 
     const insertArticle = db.prepare(
       `INSERT OR REPLACE INTO articles
-        (id, feed_id, url, title, author, jev_score, fetched_at, created_at, updated_at)
-       VALUES (?, 'feed-online-idempotent', ?, ?, ?, 0.82, ?, ?, ?)`,
+        (id, feed_id, url, title, author, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-online-idempotent', ?, ?, ?, 82, ?, ?, ?)`,
     );
     insertArticle.run(
       'online-save-1',
@@ -1116,9 +1112,9 @@ describe('interaction side effects', () => {
       success: true,
     });
 
-    // Seed cohort peer jev_score snapshot after initial mutations
+    // Seed cohort peer combined_score snapshot after initial mutations
     db.prepare(
-      "UPDATE articles SET jev_score = 0.77, hidden = 0 WHERE id = 'online-cohort-peer'",
+      "UPDATE articles SET combined_score = 77, hidden = 0 WHERE id = 'online-cohort-peer'",
     ).run();
     const revAfterFirst = getRankingFeedbackRevision();
     const evidenceBeforeRepeats = db
@@ -1155,9 +1151,9 @@ describe('interaction side effects', () => {
     ]);
     expect(
       db
-        .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')
+        .prepare('SELECT hidden, combined_score FROM articles WHERE id = ?')
         .get('online-cohort-peer'),
-    ).toEqual({ hidden: 0, jev_score: 0.77 });
+    ).toEqual({ hidden: 0, combined_score: 77 });
   });
 
   it('routes state-changing read, save, and reversals through cohort invalidation while skipping repeated no-ops', async () => {
@@ -1175,47 +1171,40 @@ describe('interaction side effects', () => {
     ).run('feed-zf-vis', 'https://zf-vis.example.com/rss', 'ZF Vis', now, now);
 
     db.prepare(
-      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+      `INSERT OR REPLACE INTO articles (id, feed_id, url, title, heuristic_score, combined_score, fetched_at, created_at, updated_at)
        VALUES
-         ('zf-int-a', 'feed-zf-int', 'https://zf.example.com/1', 'Go 1.24', 0.8, 50, 71, ?, ?, ?),
-         ('zf-int-sib', 'feed-zf-int', 'https://zf.example.com/2', '日本語記事', 0.75, 50, 68, ?, ?, ?),
-         ('zf-int-vis', 'feed-zf-vis', 'https://zf-vis.example.com/1', '99%', 0.72, 50, 66, ?, ?, ?)`,
+         ('zf-int-a', 'feed-zf-int', 'https://zf.example.com/1', 'Go 1.24', 50, 71, ?, ?, ?),
+         ('zf-int-sib', 'feed-zf-int', 'https://zf.example.com/2', '日本語記事', 50, 68, ?, ?, ?),
+         ('zf-int-vis', 'feed-zf-vis', 'https://zf-vis.example.com/1', '99%', 50, 66, ?, ?, ?)`,
     ).run(now, now, now, now, now, now, now - 90 * 86400000, now, now);
 
     const resetScores = () => {
       db.prepare(
-        "UPDATE articles SET jev_score = 0.8, combined_score = 71 WHERE id IN ('zf-int-a', 'zf-int-sib', 'zf-int-vis')",
+        "UPDATE articles SET combined_score = 71 WHERE id IN ('zf-int-a', 'zf-int-sib', 'zf-int-vis')",
       ).run();
     };
     const assertCohortCleared = () => {
       for (const id of ['zf-int-a', 'zf-int-sib', 'zf-int-vis']) {
         expect(
           db
-            .prepare(
-              'SELECT jev_score, combined_score FROM articles WHERE id = ?',
-            )
+            .prepare('SELECT combined_score FROM articles WHERE id = ?')
             .get(id),
-        ).toEqual({ jev_score: null, combined_score: null });
+        ).toEqual({ combined_score: null });
       }
     };
     const assertImplicitCohortCleared = (expectedSibling: {
-      jev_score: number;
       combined_score: number;
     }) => {
       for (const id of ['zf-int-a', 'zf-int-vis']) {
         expect(
           db
-            .prepare(
-              'SELECT jev_score, combined_score FROM articles WHERE id = ?',
-            )
+            .prepare('SELECT combined_score FROM articles WHERE id = ?')
             .get(id),
-        ).toEqual({ jev_score: null, combined_score: null });
+        ).toEqual({ combined_score: null });
       }
       expect(
         db
-          .prepare(
-            'SELECT jev_score, combined_score FROM articles WHERE id = ?',
-          )
+          .prepare('SELECT combined_score FROM articles WHERE id = ?')
           .get('zf-int-sib'),
       ).toEqual(expectedSibling);
     };
@@ -1228,7 +1217,7 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertImplicitCohortCleared({ jev_score: 0.75, combined_score: 68 });
+    assertImplicitCohortCleared({ combined_score: 68 });
 
     recordInteraction('zf-int-a', 'read', {
       visibleArticleIds: ['zf-int-vis'],
@@ -1241,7 +1230,7 @@ describe('interaction side effects', () => {
     });
     expectedRev += 1;
     expect(getRankingFeedbackRevision()).toBe(expectedRev);
-    assertImplicitCohortCleared({ jev_score: 0.8, combined_score: 71 });
+    assertImplicitCohortCleared({ combined_score: 71 });
 
     recordInteraction('zf-int-a', 'unread', {
       visibleArticleIds: ['zf-int-vis'],

@@ -540,10 +540,10 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 266, name: 'feed_webhook_ingest_tokens' },
         { version: 267, name: 'feed_next_page_url' },
         { version: 268, name: 'feed_hidden_order' },
+        { version: 269, name: 'retire_external_ranking' },
       ]);
       expect(readCoveringIndexState(firstConn)).toEqual([
         'idx_articles_feed_stats',
-        'idx_articles_jev_errors',
       ]);
 
       const upgradedCols = firstConn
@@ -627,10 +627,10 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 266, name: 'feed_webhook_ingest_tokens' },
         { version: 267, name: 'feed_next_page_url' },
         { version: 268, name: 'feed_hidden_order' },
+        { version: 269, name: 'retire_external_ranking' },
       ]);
       expect(readCoveringIndexState(secondConn)).toEqual([
         'idx_articles_feed_stats',
-        'idx_articles_jev_errors',
       ]);
       expect(
         secondConn

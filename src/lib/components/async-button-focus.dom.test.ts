@@ -2992,147 +2992,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
     });
   });
 
-  describe('/settings ranking provider confirmation and OPML import focus', () => {
-    it('supports Escape dismissal when idle, keeps Confirm switch mounted and focused in flight, and restores #save-ranking-provider-trigger across HTTP 200 and HTTP 500', async () => {
-      const target = mountComponent(SettingsPageClient, {
-        data: {
-          userId: 'admin',
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: true },
-          articleOpenMode: 'app',
-          hideOnOpen: false,
-        },
-        form: null,
-      });
-      await flushUi();
-
-      const saveTrigger = target.querySelector(
-        '#save-ranking-provider-trigger',
-      ) as HTMLButtonElement;
-      expect(saveTrigger.hasAttribute('disabled')).toBe(false);
-      expect(saveTrigger.getAttribute('aria-disabled')).toBe('true');
-
-      // Guarded while unchanged
-      saveTrigger.focus();
-      saveTrigger.click();
-      expect(pressKey(saveTrigger, 'Enter').defaultPrevented).toBe(true);
-      expect(
-        target.querySelector('[aria-label="Confirm ranking provider switch"]'),
-      ).toBeNull();
-
-      // Switch provider select to subq
-      const providerSelect = target.querySelector(
-        'select[aria-describedby="ranking-provider-status"]',
-      ) as HTMLSelectElement;
-      providerSelect.value = 'subq';
-      providerSelect.dispatchEvent(new Event('change', { bubbles: true }));
-      await flushUi();
-
-      expect(saveTrigger.getAttribute('aria-disabled')).toBe('false');
-      saveTrigger.focus();
-      pressKey(saveTrigger, 'Enter');
-      await flushUi();
-
-      // Inline confirmation opens with initial focus on #confirm-ranking-provider-switch
-      const confirmGroup = target.querySelector(
-        '[aria-label="Confirm ranking provider switch"]',
-      ) as HTMLElement;
-      const confirmBtn = target.querySelector(
-        '#confirm-ranking-provider-switch',
-      ) as HTMLButtonElement;
-      expect(confirmGroup).not.toBeNull();
-      expect(document.activeElement).toBe(confirmBtn);
-
-      // Escape when idle closes confirmation and restores focus to #save-ranking-provider-trigger
-      const escIdle = pressKey(confirmBtn, 'Escape');
-      await flushUi();
-      expect(escIdle.defaultPrevented).toBe(true);
-      expect(
-        target.querySelector('[aria-label="Confirm ranking provider switch"]'),
-      ).toBeNull();
-      expect(document.activeElement).toBe(saveTrigger);
-
-      // Re-open confirmation and test HTTP 500 in-flight + settlement
-      saveTrigger.click();
-      await flushUi();
-      const confirmBtn500 = target.querySelector(
-        '#confirm-ranking-provider-switch',
-      ) as HTMLButtonElement;
-      const cancelBtn500 = findButtonByText(
-        target.querySelector(
-          '[aria-label="Confirm ranking provider switch"]',
-        ) as HTMLElement,
-        'Cancel',
-      );
-      expect(document.activeElement).toBe(confirmBtn500);
-
-      const save500 = createDeferred<{
-        ok: boolean;
-        status: number;
-        json: () => Promise<unknown>;
-      }>();
-      mocks.fetchWithCsrf.mockReturnValueOnce(save500.promise);
-
-      pressKey(confirmBtn500, 'Enter');
-      await flushUi();
-
-      // Confirmation stays mounted and Confirm switch stays focused with aria-disabled="true" & aria-busy="true"
-      expect(
-        target.querySelector('[aria-label="Confirm ranking provider switch"]'),
-      ).not.toBeNull();
-      expect(document.activeElement).toBe(confirmBtn500);
-      expect(confirmBtn500.hasAttribute('disabled')).toBe(false);
-      expect(confirmBtn500.getAttribute('aria-disabled')).toBe('true');
-      expect(confirmBtn500.getAttribute('aria-busy')).toBe('true');
-      expect(cancelBtn500.getAttribute('aria-disabled')).toBe('true');
-
-      // Escape, Cancel, and duplicate Enter/Space are blocked while savingRankingProvider is true
-      pressKey(confirmBtn500, 'Escape');
-      cancelBtn500.click();
-      expect(pressKey(confirmBtn500, 'Enter').defaultPrevented).toBe(true);
-      await flushUi();
-      expect(
-        target.querySelector('[aria-label="Confirm ranking provider switch"]'),
-      ).not.toBeNull();
-      expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
-
-      // Settle HTTP 500 -> confirmation closes and focus lands on #save-ranking-provider-trigger (still enabled to retry)
-      save500.resolve({
-        ok: false,
-        status: 500,
-        json: async () => ({ error: 'Internal Server Error' }),
-      });
-      await flushUi();
-
-      expect(
-        target.querySelector('[aria-label="Confirm ranking provider switch"]'),
-      ).toBeNull();
-      expect(document.activeElement).toBe(saveTrigger);
-      expect(saveTrigger.getAttribute('aria-disabled')).toBe('false');
-
-      // Re-open and settle HTTP 200 -> focus lands on #save-ranking-provider-trigger (now aria-disabled="true", not native disabled)
-      saveTrigger.click();
-      await flushUi();
-      const confirmBtn200 = target.querySelector(
-        '#confirm-ranking-provider-switch',
-      ) as HTMLButtonElement;
-      mocks.fetchWithCsrf.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({
-          success: true,
-          provider: 'subq',
-          configured: true,
-        }),
-      });
-      confirmBtn200.click();
-      await flushUi();
-
-      expect(document.activeElement).toBe(saveTrigger);
-      expect(saveTrigger.hasAttribute('disabled')).toBe(false);
-      expect(saveTrigger.getAttribute('aria-disabled')).toBe('true');
-    });
-
+  describe('/settings OPML import focus', () => {
     it('keeps Import OPML focusable with aria-disabled while importing', async () => {
       let setBusyFn: ((busy: boolean) => void) | undefined;
       mocks.importOpmlWithToasts.mockImplementationOnce(
@@ -3145,8 +3005,6 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       const target = mountComponent(SettingsPageClient, {
         data: {
           userId: 'admin',
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: false },
           articleOpenMode: 'app',
           hideOnOpen: false,
         },
@@ -4694,8 +4552,6 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       const settingsTarget = mountComponent(SettingsPageClient, {
         data: {
           userId: 'admin',
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: false },
           globalSettings: {
             articleOpenMode: 'app',
             hideOnOpen: false,

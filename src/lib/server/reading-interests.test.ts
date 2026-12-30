@@ -318,7 +318,6 @@ describe('reader-specific interest relative to subscription volume', () => {
           content: i % 2 ? 'Cloud formations' : 'A tutorial on mirror design',
           read: i % 3 === 0,
           saved: i % 7 === 0,
-          jevScore: i % 5 === 0 ? 0.7 : null,
           now,
         }),
       ),
@@ -879,14 +878,13 @@ describe('reader-specific interest relative to subscription volume', () => {
     const strong = adjustment();
     expect(strong).toBeGreaterThan(related);
     expect(strong).toBeLessThan(6);
-    db.prepare('UPDATE articles SET jev_score=0.5 WHERE id=?').run(id);
     updateHeuristicScores([id]);
     expect(
       db
-        .prepare('SELECT combined_score FROM articles WHERE id=?')
+        .prepare('SELECT heuristic_score FROM articles WHERE id=?')
         .pluck()
         .get(id),
-    ).toBe(51);
+    ).toBe(50 + strong);
     const changes = db.prepare('SELECT total_changes()').pluck();
     const before = changes.get();
     updateHeuristicScores([id], { skipUnchanged: true });

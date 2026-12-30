@@ -274,7 +274,7 @@ export function pruneOperationalHistory(now: number): void {
          AND status IN ('completed', 'failed')
          AND completed_at < ?
          AND (
-           type IN ('feed_fetch', 'webhook_deliver')
+           type IN ('feed_fetch', 'webhook_deliver', 'jev_process')
            OR (
              type = 'ai_process'
              AND id != COALESCE((
@@ -490,33 +490,6 @@ export function pruneOperationalHistory(now: number): void {
                ORDER BY keep_arch.completed_at DESC, keep_arch.created_at DESC, keep_arch.id DESC
                LIMIT 1
              ), '')
-           )
-           OR (
-             type = 'jev_process'
-             AND NOT (
-               (
-                 (
-                   status = 'completed'
-                   AND json_valid(payload) = 1
-                   AND COALESCE(json_extract(payload, '$.backfill'), 0) = 1
-                   AND CASE WHEN json_valid(result) = 1
-                            THEN COALESCE(json_extract(result, '$.skipped'), 0)
-                            ELSE 0 END != 1
-                   AND CASE WHEN json_valid(result) = 1
-                            THEN COALESCE(json_extract(result, '$.processed'), 1)
-                            ELSE 1 END != 0
-                 )
-                 OR (status = 'failed' AND json_valid(payload) = 1 AND COALESCE(json_extract(payload, '$.backfillRecovery'), 0) = 1)
-               )
-               AND EXISTS (
-                 SELECT 1 FROM articles a
-                 WHERE a.id = CASE
-                   WHEN json_valid(jobs.payload) = 1
-                   THEN json_extract(jobs.payload, '$.articleId')
-                 END
-                   AND a.jev_score IS NULL
-               )
-             )
            )
          )`,
     ).run(cutoff);

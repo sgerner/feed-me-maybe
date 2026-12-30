@@ -1420,7 +1420,7 @@ describe('parseOpml', () => {
     }
   });
 
-  it('calls reconcileResumedFeeds when OPML transitions feeds.enabled from 0 to 1, clearing stale jev_score and queueing crawl and refresh work', () => {
+  it('calls reconcileResumedFeeds when OPML transitions feeds.enabled from 0 to 1, queueing crawl work', () => {
     const db = getDb();
     const baseNow = Date.now();
     const pausedTime = baseNow - 60_000;
@@ -1442,9 +1442,9 @@ describe('parseOpml', () => {
     db.prepare(
       `INSERT INTO articles (
         id, feed_id, url, title, summary, content, read, saved,
-        jev_score, jev_processed_at, combined_score, heuristic_score,
+        combined_score, heuristic_score,
         fetched_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 82, ?, 78, 60, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 78, 60, ?, ?, ?)`,
     ).run(
       'resume-opml-article',
       'resume-opml-feed',
@@ -1455,10 +1455,8 @@ describe('parseOpml', () => {
       pausedTime,
       pausedTime,
       pausedTime,
-      pausedTime,
     );
 
-    // Record user ranking feedback newer than jev_processed_at so jev_score is stale
     db.prepare(
       `INSERT INTO articles (
         id, feed_id, url, title, fetched_at, created_at, updated_at
@@ -1496,25 +1494,6 @@ describe('parseOpml', () => {
         },
       ],
     });
-
-    const refreshedArticle = db
-      .prepare(
-        'SELECT jev_score, jev_processed_at, combined_score FROM articles WHERE id = ?',
-      )
-      .get('resume-opml-article') as {
-      jev_score: number | null;
-      jev_processed_at: number | null;
-      combined_score: number | null;
-    };
-    expect(refreshedArticle.jev_score).toBeNull();
-    expect(refreshedArticle.jev_processed_at).toBeNull();
-
-    const queuedRefresh = db
-      .prepare(
-        'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-      )
-      .get('resume-opml-article');
-    expect(queuedRefresh).toEqual({ article_id: 'resume-opml-article' });
 
     const crawlJobCount = db
       .prepare(
@@ -1632,7 +1611,7 @@ describe('parseOpml', () => {
       feed_title: 'Fetched Security Journal',
     });
 
-    // 4. Single OPML import that re-enables then re-disables the same paused feed does not run resume reconciliation, wipe error state, wake poller, or leave queued fetch/crawl/refresh work
+    // 4. Single OPML import that re-enables then re-disables the same paused feed does not run resume reconciliation, wipe error state, wake poller, or leave queued fetch/crawl work
     const flipUrl = 'https://flip-resume.example/rss.xml';
     const flipInitialUpdatedAt = now - 30_000;
     db.prepare(
@@ -1648,14 +1627,13 @@ describe('parseOpml', () => {
     );
     db.prepare(
       `INSERT INTO articles (
-        id, feed_id, url, title, summary, content, jev_score, jev_processed_at, combined_score, heuristic_score, fetched_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'Teaser', '<p>Teaser</p>', 84, ?, 79, 60, ?, ?, ?)`,
+        id, feed_id, url, title, summary, content, combined_score, heuristic_score, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'Teaser', '<p>Teaser</p>', 79, 60, ?, ?, ?)`,
     ).run(
       'flip-resume-article',
       'flip-resume-feed',
       'https://flip-resume.example/p1',
       'Flip Post',
-      flipInitialUpdatedAt,
       flipInitialUpdatedAt,
       flipInitialUpdatedAt,
       flipInitialUpdatedAt,
@@ -1697,11 +1675,6 @@ describe('parseOpml', () => {
       last_fetch_status: 'error',
       updated_at: flipInitialUpdatedAt,
     });
-    expect(
-      db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get('flip-resume-article'),
-    ).toEqual({ jev_score: 84 });
 
     // 4b. Enable -> disable flip in one OPML that also updates category reports updatedFeeds with enabled: false and zero queued work
     const categoryFlipSummary = importOpml(
@@ -1727,19 +1700,6 @@ describe('parseOpml', () => {
       ],
     });
     expect(wakePoller).not.toHaveBeenCalled();
-    expect(
-      db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get('flip-resume-article'),
-    ).toEqual({ jev_score: 84 });
-    expect(
-      db
-        .prepare(
-          'SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .pluck()
-        .get('flip-resume-article'),
-    ).toBe(0);
     const flipQueuedJobs = db
       .prepare(
         `SELECT COUNT(*) FROM jobs
@@ -1753,7 +1713,7 @@ describe('parseOpml', () => {
       .get();
     expect(flipQueuedJobs).toBe(0);
 
-    // 4c. Sequential imports: re-enable import runs resume reconciliation, then re-disable import cancels queued article & refresh work
+    // 4c. Sequential imports: re-enable import runs resume reconciliation, then re-disable import cancels queued article work
     const reEnableSummary = importOpml(
       `<opml version="1.0"><body><outline text="Security"><outline text="Flip Feed" xmlUrl="${flipUrl}" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmOpenMode="tab" fmmCustomTitle="false"/></outline></body></opml>`,
     );
@@ -1776,24 +1736,11 @@ describe('parseOpml', () => {
     expect(wakePoller).toHaveBeenCalledTimes(1);
     expect(
       db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get('flip-resume-article'),
-    ).toEqual({ jev_score: null });
-    expect(
-      db
         .prepare(
           "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'flip-resume-article'",
         )
         .pluck()
         .get(),
-    ).toBe(1);
-    expect(
-      db
-        .prepare(
-          'SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .pluck()
-        .get('flip-resume-article'),
     ).toBe(1);
 
     vi.mocked(wakePoller).mockClear();
@@ -1820,18 +1767,10 @@ describe('parseOpml', () => {
     expect(
       db
         .prepare(
-          "SELECT COUNT(*) FROM jobs WHERE type IN ('article_crawl', 'ai_process', 'jev_process') AND status = 'queued' AND json_extract(payload, '$.articleId') = 'flip-resume-article'",
+          "SELECT COUNT(*) FROM jobs WHERE type IN ('article_crawl', 'ai_process') AND status = 'queued' AND json_extract(payload, '$.articleId') = 'flip-resume-article'",
         )
         .pluck()
         .get(),
-    ).toBe(0);
-    expect(
-      db
-        .prepare(
-          'SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .pluck()
-        .get('flip-resume-article'),
     ).toBe(0);
 
     // 4d. Newly added feed enabled then disabled in the same OPML ends disabled with zero queued fetch jobs and no poller wake
@@ -2836,7 +2775,7 @@ describe('parseOpml', () => {
         } as Parameters<typeof importOpmlPost>[0]),
       ).rejects.toThrow(/simulated mid-transaction fetch log failure/);
 
-      // Verify complete atomic rollback across feeds, article_search, feed_fetch_logs, jobs, ranking_refresh_queue, and poller
+      // Verify complete atomic rollback across feeds, article_search, feed_fetch_logs, jobs, and poller
       expect(wakePoller).not.toHaveBeenCalled();
       expect(
         db
@@ -2900,14 +2839,6 @@ describe('parseOpml', () => {
         db
           .prepare(
             "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') IN ('rb-active-feed', 'rb-paused-feed')",
-          )
-          .pluck()
-          .get(),
-      ).toBe(0);
-      expect(
-        db
-          .prepare(
-            "SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id IN ('rb-active-art', 'rb-paused-art')",
           )
           .pluck()
           .get(),

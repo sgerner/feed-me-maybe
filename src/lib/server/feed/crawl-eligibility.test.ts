@@ -13,11 +13,6 @@ import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 vi.mock('#lib/server/ai/runtime.ts', () => ({
   isAiProcessingConfigured: vi.fn(() => false),
 }));
-vi.mock('#lib/server/ai/jev.ts', () => ({
-  isJevConfigured: vi.fn(() => false),
-  isRankingProviderConfigured: vi.fn(() => false),
-  isSubqConfigured: vi.fn(() => false),
-}));
 
 describe('unified crawl eligibility across status, feed health, retries, and worker upgrades', () => {
   let testDb: TestDbHandle;

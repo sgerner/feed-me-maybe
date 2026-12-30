@@ -288,7 +288,6 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       ],
       recentTerms: ['Linux', 'Rust'],
       hasArticleAnalysis: true,
-      hasProviderScore: false,
       pending: true,
     };
 
@@ -366,7 +365,6 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       expect(dialog.textContent).toContain('Liked · Saved');
       expect(dialog.textContent).toContain('Linux · Rust');
       expect(dialog.textContent).toContain('Article analysis');
-      expect(dialog.textContent).not.toContain('Provider score');
       expect(dialog.textContent).toContain('order may take time');
       const links = dialog.querySelectorAll('a');
       expect(Array.from(links, (a) => a.getAttribute('href'))).toEqual([
@@ -397,14 +395,13 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       expect(offlineMocks.enqueueOfflineMutation).not.toHaveBeenCalled();
     });
 
-    it('distinguishes a cached provider score from missing preferences and recent interests', async () => {
+    it('shows an undated story without matched preferences or cached analysis', async () => {
       const result: ArticleRankingReasons = {
         freshness: 'undated',
         feedback: [],
         preferences: [],
         recentTerms: [],
         hasArticleAnalysis: false,
-        hasProviderScore: true,
         pending: false,
       };
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(result)));
@@ -418,7 +415,6 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         expect(dialog.textContent).toContain('No matching preferences.'),
       );
       expect(dialog.textContent).toContain('Publication date unknown');
-      expect(dialog.textContent).toContain('Provider score');
       expect(dialog.textContent).not.toContain('Article analysis');
       expect(dialog.textContent).not.toContain('Recent interests');
       expect(dialog.textContent).not.toContain('order may take time');

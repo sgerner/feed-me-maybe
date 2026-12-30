@@ -2801,6 +2801,54 @@ const migrations: Migration[] = [
     name: 'feed_hidden_order',
     apply: ensureFeedHiddenOrderIndex,
   },
+  {
+    version: 269,
+    name: 'retire_external_ranking',
+    apply(db) {
+      // Preserve independent article analysis and local feedback on upgrade.
+      db.exec(`
+        DELETE FROM jobs WHERE type='jev_process';
+        DROP INDEX IF EXISTS idx_articles_jev_errors;
+        DROP INDEX IF EXISTS idx_articles_jev_feed_backfill;
+        DROP INDEX IF EXISTS idx_articles_jev_recent_scored;
+        DROP INDEX IF EXISTS idx_articles_jev_backfill;
+        DROP INDEX IF EXISTS idx_jobs_jev_article_id;
+        DELETE FROM app_settings
+        WHERE key IN ('ranking_provider', 'ranking_provider_revision', 'provider_cooldown_jev_process');
+        -- Hand any interrupted local repairs to the normal bounded scoring pass.
+        INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+        SELECT 'local_ranking_pass', '{"generation":"retired","reviewAt":0}', unixepoch() * 1000
+        WHERE EXISTS (SELECT 1 FROM ranking_refresh_queue);
+        DELETE FROM ranking_refresh_queue;
+        UPDATE articles
+          SET jev_score = NULL,
+              jev_processed_at = NULL,
+              jev_error = '',
+              combined_score = computed.next_combined_score
+          FROM (
+            SELECT
+              a.rowid AS target_rowid,
+              CASE
+                WHEN am.analysis_status = 'ready' THEN ROUND(
+                  MAX(0.0, MIN(100.0,
+                    MAX(0.0, MIN(100.0, COALESCE(a.heuristic_score, 50.0))) * 0.6 +
+                    MAX(0.0, MIN(1.0,
+                      COALESCE(am.ai_relevance_score, 0.0) * 0.7 +
+                      COALESCE(am.quality_score, 0.0) * 0.2 +
+                      COALESCE(am.novelty_score, 0.0) * 0.1
+                    )) * 100.0 * 0.4
+                  ))
+                )
+                ELSE NULL
+              END AS next_combined_score
+            FROM articles a
+            LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+          ) AS computed
+          WHERE articles.rowid = computed.target_rowid
+            AND (jev_score IS NOT NULL OR jev_processed_at IS NOT NULL OR jev_error != '');
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -3219,9 +3267,6 @@ export function initializeDatabase(): void {
   ).run(Date.now());
   db.prepare(
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
-  ).run(Date.now());
-  db.prepare(
-    "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'jev', ?)",
   ).run(Date.now());
   db.prepare(
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('state_lineage_id', ?, ?)",

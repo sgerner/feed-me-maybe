@@ -1843,9 +1843,9 @@ describe('article state foundation', () => {
 
     const insertArticle = db.prepare(
       `INSERT INTO articles
-        (id, feed_id, url, title, author, categories, saved, saved_at, jev_score,
+        (id, feed_id, url, title, author, categories, saved, saved_at, heuristic_score,
          fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0.75, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)`,
     );
     const readIds: string[] = [];
     const pausedIds: string[] = [];
@@ -1933,7 +1933,7 @@ describe('article state foundation', () => {
       (
         db
           .prepare(
-            'SELECT COUNT(*) AS c FROM ranking_refresh_queue WHERE article_id IN (SELECT value FROM json_each(?))',
+            'SELECT COUNT(*) AS c FROM articles WHERE read=1 AND heuristic_score > 0 AND id IN (SELECT value FROM json_each(?))',
           )
           .get(JSON.stringify(readIds)) as {
           c: number;
@@ -1970,8 +1970,7 @@ describe('article state foundation', () => {
     expect(wakePoller).toHaveBeenCalledTimes(1);
     expect(getArticleState(readIds[0])?.read).toBe(false);
 
-    // Paused-feed batch skips ranking_refresh_queue and wakePoller
-    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    // Paused-feed batch skips wakePoller
     vi.mocked(wakePoller).mockClear();
     const revBeforePaused = getRankingFeedbackRevision();
     applyArticleState({
@@ -1981,9 +1980,6 @@ describe('article state foundation', () => {
     });
     expect(getRankingFeedbackRevision()).toBe(revBeforePaused + 1);
     expect(wakePoller).not.toHaveBeenCalled();
-    expect(
-      db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get(),
-    ).toEqual({ c: 0 });
 
     // Enabling the article.read webhook loads articles in a single batched SELECT * query
     db.prepare(
@@ -3967,7 +3963,7 @@ describe('article state foundation', () => {
     expect(stillHiddenSibling.hidden).toBe(1);
     expect(stillHiddenSibling.heuristic_score).toBe(25);
 
-    // Undoing 3rd rejection drops evidence below 2.5 -> unhides sibling, refreshes score, and queues refresh
+    // Undoing 3rd rejection drops evidence below 2.5 -> unhides sibling and refreshes score
     db.prepare(
       "UPDATE articles SET heuristic_score = 99 WHERE id = 'undo-sib'",
     ).run();
@@ -3977,13 +3973,6 @@ describe('article state foundation', () => {
       .get('undo-sib') as { hidden: number; heuristic_score: number };
     expect(recoveredSibling.hidden).toBe(0);
     expect(recoveredSibling.heuristic_score).toBe(25);
-    expect(
-      db
-        .prepare(
-          "SELECT article_id FROM ranking_refresh_queue WHERE article_id = 'undo-sib'",
-        )
-        .get(),
-    ).toEqual({ article_id: 'undo-sib' });
 
     undoArticleState({ operationId: secondReject.operationId });
     undoArticleState({ operationId: firstReject.operationId });
@@ -6139,17 +6128,14 @@ describe('article state foundation', () => {
     const { wakePoller } = await import('./poller');
 
     const db = testDb.db;
-    const processedAt = Date.now() - 30_000;
     db.prepare(
       `UPDATE articles
        SET author = 'Author A',
            categories = '["systems"]',
-           jev_score = 0.82,
-           jev_processed_at = ?,
            heuristic_score = 0.5,
            combined_score = 0.74
        WHERE id IN ('state-a', 'state-b')`,
-    ).run(processedAt);
+    ).run();
 
     // 1. Non-feedback scoped mark-read undo should not refresh ranking or wake poller
     vi.mocked(wakePoller).mockClear();
@@ -6167,27 +6153,21 @@ describe('article state foundation', () => {
     expect(getRankingFeedbackRevision()).toBe(revBeforeScoped);
     expect(wakePoller).not.toHaveBeenCalled();
     expect(
-      db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get(),
-    ).toEqual({ c: 0 });
-    expect(
       db
         .prepare(
-          `SELECT read, jev_score, jev_processed_at, combined_score
+          `SELECT read, combined_score
            FROM articles
            WHERE id = 'state-a'`,
         )
         .get(),
     ).toEqual({
       read: 0,
-      jev_score: 0.82,
-      jev_processed_at: processedAt,
       combined_score: 0.74,
     });
 
     // 2. Feedback-bearing actions ('read', 'hide', 'save', 'reject', 'unread') still trigger ranking refresh on undo
     const feedbackActions = ['read', 'hide', 'save', 'reject'] as const;
     for (const action of feedbackActions) {
-      db.prepare('DELETE FROM ranking_refresh_queue').run();
       const applyOp = applyArticleState({
         articleIds: ['state-a'],
         action,
@@ -6237,9 +6217,9 @@ describe('article state foundation', () => {
     const insertArticle = db.prepare(
       `INSERT INTO articles (
          id, feed_id, guid, url, title, content, summary, categories,
-         published_at, fetched_at, heuristic_score, jev_score, combined_score,
+         published_at, fetched_at, heuristic_score, combined_score,
          read, saved, hidden, thumbs_up, thumbs_down, rejected, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, '', '', '[]', ?, ?, 50, 0.75, 0.72, 0, 0, 0, 0, 0, 0, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, '', '', '[]', ?, ?, 50, 0.72, 0, 0, 0, 0, 0, 0, ?, ?)`,
     );
     const insertAiMeta = db.prepare(
       `INSERT INTO article_ai_metadata (
@@ -6544,7 +6524,7 @@ describe('article state foundation', () => {
     expect(score()).toBe(mixedScore);
   });
 
-  it('skips preference feedback, score wipes, queue rows, and undo refresh waves when skipFeedback is true on read batches', async () => {
+  it('skips preference feedback, score wipes, and undo refresh waves when skipFeedback is true on read batches', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applyArticleState, undoArticleState } =
       await import('./article-state');
@@ -6553,15 +6533,13 @@ describe('article state foundation', () => {
 
     const db = getDb();
     const now = Date.now();
-    const processedAt = now - 60_000;
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, author, categories, read, jev_score, jev_processed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-       VALUES (?, 'feed-state', ?, ?, 'Author A', '["systems"]', 0, 0.85, ?, 55, 76, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, author, categories, read, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-state', ?, ?, 'Author A', '["systems"]', 0, 55, 76, ?, ?, ?)`,
     ).run(
       'state-sibling',
       'https://example.com/state-sibling',
       'Sibling story',
-      processedAt,
       now,
       now,
       now,
@@ -6570,12 +6548,10 @@ describe('article state foundation', () => {
       `UPDATE articles
        SET author = 'Author A',
            categories = '["systems"]',
-           jev_score = 0.82,
-           jev_processed_at = ?,
            heuristic_score = 50,
            combined_score = 74
        WHERE id IN ('state-a', 'state-b')`,
-    ).run(processedAt);
+    ).run();
 
     vi.mocked(wakePoller).mockClear();
     const revBefore = getRankingFeedbackRevision();
@@ -6596,9 +6572,6 @@ describe('article state foundation', () => {
       db.prepare('SELECT COUNT(*) AS c FROM user_preference_memory').get(),
     ).toEqual({ c: 0 });
     expect(
-      db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get(),
-    ).toEqual({ c: 0 });
-    expect(
       db
         .prepare(
           'SELECT COUNT(*) AS c FROM article_state_history WHERE operation_id = ?',
@@ -6609,16 +6582,16 @@ describe('article state foundation', () => {
     expect(
       db
         .prepare(
-          `SELECT id, read, jev_score, combined_score
+          `SELECT id, read, combined_score
            FROM articles
            WHERE id IN ('state-a', 'state-b', 'state-sibling')
            ORDER BY id`,
         )
         .all(),
     ).toEqual([
-      { id: 'state-a', read: 1, jev_score: 0.82, combined_score: 74 },
-      { id: 'state-b', read: 1, jev_score: 0.82, combined_score: 74 },
-      { id: 'state-sibling', read: 0, jev_score: 0.85, combined_score: 76 },
+      { id: 'state-a', read: 1, combined_score: 74 },
+      { id: 'state-b', read: 1, combined_score: 74 },
+      { id: 'state-sibling', read: 0, combined_score: 76 },
     ]);
 
     vi.mocked(wakePoller).mockClear();
@@ -6628,21 +6601,18 @@ describe('article state foundation', () => {
     expect(getRankingFeedbackRevision()).toBe(revBefore);
     expect(wakePoller).not.toHaveBeenCalled();
     expect(
-      db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get(),
-    ).toEqual({ c: 0 });
-    expect(
       db
         .prepare(
-          `SELECT id, read, jev_score, combined_score
+          `SELECT id, read, combined_score
            FROM articles
            WHERE id IN ('state-a', 'state-b', 'state-sibling')
            ORDER BY id`,
         )
         .all(),
     ).toEqual([
-      { id: 'state-a', read: 0, jev_score: 0.82, combined_score: 74 },
-      { id: 'state-b', read: 0, jev_score: 0.82, combined_score: 74 },
-      { id: 'state-sibling', read: 0, jev_score: 0.85, combined_score: 76 },
+      { id: 'state-a', read: 0, combined_score: 74 },
+      { id: 'state-b', read: 0, combined_score: 74 },
+      { id: 'state-sibling', read: 0, combined_score: 76 },
     ]);
   });
 
@@ -6655,7 +6625,7 @@ describe('article state foundation', () => {
     const db = getDb();
     db.prepare(
       `UPDATE articles
-       SET jev_score = 0.8, heuristic_score = 50, combined_score = 72
+       SET heuristic_score = 50, combined_score = 72
        WHERE id IN ('state-a', 'state-b')`,
     ).run();
 
@@ -6702,9 +6672,9 @@ describe('article state foundation', () => {
     expect(getRankingFeedbackRevision()).toBe(revBeforeRead);
     expect(
       db
-        .prepare('SELECT read, jev_score FROM articles WHERE id = ?')
+        .prepare('SELECT read, combined_score FROM articles WHERE id = ?')
         .get('state-a'),
-    ).toEqual({ read: 1, jev_score: 0.8 });
+    ).toEqual({ read: 1, combined_score: 72 });
 
     // Non-read actions ignore skipFeedback: true and still record feedback
     const okHideRes = await postArticleState({
@@ -6733,9 +6703,9 @@ describe('article state foundation', () => {
     const insertArticle = db.prepare(
       `INSERT INTO articles (
          id, feed_id, guid, url, title, content, summary, categories,
-         published_at, fetched_at, heuristic_score, jev_score, combined_score,
+         published_at, fetched_at, heuristic_score, combined_score,
          read, saved, hidden, thumbs_up, thumbs_down, rejected, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, '', '', '[]', ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, '', '', '[]', ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?)`,
     );
     const insertAiMeta = db.prepare(
       `INSERT INTO article_ai_metadata (
@@ -6787,7 +6757,6 @@ describe('article state foundation', () => {
         now,
         now,
         0,
-        0.75,
         0.72,
         now,
         now,
@@ -6812,7 +6781,6 @@ describe('article state foundation', () => {
       now,
       now,
       50,
-      0.81,
       0.79,
       now,
       now,
@@ -6923,27 +6891,13 @@ describe('article state foundation', () => {
       .all();
     expect(siblingOnlyPrefs).toEqual([]);
 
-    // Unrelated sibling-only match keeps its jev_score / combined_score and has 0 queued jobs
+    // Unrelated sibling-only matches retain their score.
     const sib2Match = db
-      .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+      .prepare('SELECT combined_score FROM articles WHERE id = ?')
       .get('unread-sib2-match') as {
-      jev_score: number | null;
       combined_score: number | null;
     };
-    expect(sib2Match).toEqual({ jev_score: 0.81, combined_score: 0.79 });
-    const sib2RefreshJobs = db
-      .prepare(
-        'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-      )
-      .all('unread-sib2-match');
-    expect(sib2RefreshJobs).toEqual([]);
-    const sib2JevJobs = db
-      .prepare(
-        `SELECT id FROM jobs
-         WHERE type = 'jev_process' AND payload LIKE '%unread-sib2-match%'`,
-      )
-      .all();
-    expect(sib2JevJobs).toEqual([]);
+    expect(sib2Match).toEqual({ combined_score: 0.79 });
 
     // 2. Re-opening an already-read clustered article stays on repeatChangedIds with 0 new opens or rev bumps
     const revBeforeRepeat = getRankingFeedbackRevision();
@@ -6974,7 +6928,6 @@ describe('article state foundation', () => {
       now,
       now,
       0,
-      0.77,
       0.74,
       now,
       now,
@@ -6987,17 +6940,13 @@ describe('article state foundation', () => {
     });
     expect(getRankingFeedbackRevision()).toBe(revBeforeEmpty);
     const emptyFbRow = db
-      .prepare(
-        'SELECT read, heuristic_score, jev_score FROM articles WHERE id = ?',
-      )
+      .prepare('SELECT read, heuristic_score FROM articles WHERE id = ?')
       .get('empty-fb-sib') as {
       read: number;
       heuristic_score: number;
-      jev_score: number;
     };
     expect(emptyFbRow.read).toBe(1);
     expect(emptyFbRow.heuristic_score).toBeGreaterThan(0);
-    expect(emptyFbRow.jev_score).toBe(0.77);
     expect(
       db
         .prepare(
@@ -7022,7 +6971,6 @@ describe('article state foundation', () => {
         now,
         now,
         0,
-        0.7,
         0.68,
         now,
         now,

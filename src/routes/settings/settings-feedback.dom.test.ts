@@ -116,7 +116,6 @@ vi.mock('#lib/offline/index.ts', () => ({
 
 import SettingsGeneralPage from './+page.svelte';
 import SettingsMemoryPage from './memory/+page.svelte';
-import SettingsStatusPage from './status/+page.svelte';
 
 const selectValueDesc = Object.getOwnPropertyDescriptor(
   HTMLSelectElement.prototype,
@@ -173,8 +172,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           pollInterval: 15,
           articleOpenMode: 'app',
           hideOnOpen: false,
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: false },
         } as never,
         form: null,
       },
@@ -671,252 +668,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     );
   });
 
-  it('confirms Local separately from AI and explains what switching back shares', async () => {
-    mounted = mount(SettingsGeneralPage, {
-      target: domEnv.container,
-      props: {
-        data: {
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: true },
-        } as never,
-        form: null,
-      },
-    });
-    flushSync();
-    const root = domEnv.container;
-    const select = root.querySelector<HTMLSelectElement>(
-      'select[aria-describedby="ranking-provider-status"]',
-    )!;
-    const save = root.querySelector<HTMLButtonElement>(
-      '#save-ranking-provider-trigger',
-    )!;
-    const status = root.querySelector('#ranking-provider-status')!;
-    const choose = async (value: string) => {
-      select.value = value;
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-      flushSync();
-      save.click();
-      flushSync();
-      const group = root.querySelector<HTMLElement>(
-        '[aria-label="Confirm ranking provider switch"]',
-      )!;
-      const reveal = vi.fn();
-      group.scrollIntoView = reveal;
-      await tick();
-      expect(reveal).toHaveBeenCalledWith({ block: 'center' });
-      return root.querySelector<HTMLButtonElement>(
-        '#confirm-ranking-provider-switch',
-      )!;
-    };
-    const confirm = await choose('local');
-    expect(domEnv.document.activeElement).toBe(confirm);
-    expect(confirm.getAttribute('aria-describedby')).toBe(
-      'ranking-switch-effects',
-    );
-    const effects = () =>
-      root
-        .querySelector('#ranking-switch-effects')
-        ?.textContent?.replace(/\s+/g, ' ');
-    expect(effects()).toContain('Switch to Local?');
-    expect(effects()).toContain('AI processing stays unchanged');
-    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
-    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
-      Response.json({ success: true, provider: 'local', configured: false }),
-    );
-    confirm.click();
-    await vi.waitFor(() => {
-      flushSync();
-      expect(status.textContent).toContain('Saved provider is Local');
-    });
-    expect(status.textContent).not.toContain('key');
-    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
-      '/api/settings',
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({ key: 'ranking_provider', value: 'local' }),
-      }),
-    );
-    await choose('subq');
-    const disclosure = effects();
-    expect(disclosure).toContain('Switch to SubQ Snap?');
-    expect(disclosure).toContain('article excerpts');
-    expect(disclosure).toContain('reading preferences');
-    expect(status.textContent).toContain('Saved provider is Local');
-    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledOnce();
-  });
-
-  it('shows Local without missing scores, credential warnings or external retries on /settings/status', async () => {
-    mounted = mount(SettingsStatusPage, {
-      target: domEnv.container,
-      props: {
-        data: {
-          aiCooldownUntil: Date.now() + 60_000,
-          jev: {
-            configured: true,
-            subqConfigured: true,
-            activeProvider: 'local',
-            activeProviderConfigured: false,
-            scored: 0,
-            missing: 21,
-            jobs: [],
-            recentJobs: [],
-          },
-        },
-      },
-    });
-    flushSync();
-    expect(domEnv.container.textContent).toContain('Local ranking is active');
-    expect(domEnv.container.textContent).toContain('AI enrichment cooldown');
-    expect(domEnv.container.textContent).not.toMatch(/missing scores|API key/);
-    expect(domEnv.container.querySelector('#retry-failed-jev-jobs')).toBeNull();
-  });
-
-  it('triggers POST /api/feeds/jev-retry from #retry-failed-jev-jobs and refreshes status data on /settings/status', async () => {
-    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
-      Response.json({ success: true, retried: 2 }, { status: 200 }),
-    );
-
-    mounted = mount(SettingsStatusPage, {
-      target: domEnv.container,
-      props: {
-        data: {
-          jev: {
-            configured: true,
-            activeProvider: 'jev',
-            activeProviderConfigured: true,
-            retryableFailedCount: 2,
-            scored: 12,
-            missing: 2,
-            jobs: [{ status: 'failed', count: 2 }],
-            recentJobs: [
-              {
-                id: 'jev-job-1',
-                status: 'failed',
-                attempts: 3,
-                max_attempts: 3,
-                scheduled_at: null,
-                error_message: 'Provider HTTP 502',
-                article_id: 'art-rank-1',
-                article_title: 'Deep Dive Into Local-First Sync',
-              },
-            ],
-            errors: [],
-          },
-        },
-      },
-    });
-    flushSync();
-    await tick();
-
-    const articleLink = domEnv.container.querySelector<HTMLAnchorElement>(
-      'a[href="/articles/art-rank-1"]',
-    );
-    expect(articleLink?.textContent).toContain(
-      'Deep Dive Into Local-First Sync',
-    );
-
-    const retryBtn = domEnv.container.querySelector<HTMLButtonElement>(
-      '#retry-failed-jev-jobs',
-    );
-    expect(retryBtn).not.toBeNull();
-    expect(retryBtn?.textContent).toContain('Retry failed ranking jobs (2)');
-
-    retryBtn!.click();
-    await vi.waitFor(() => expect(navMocks.refreshAll).toHaveBeenCalledOnce());
-    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
-      '/api/feeds/jev-retry',
-      expect.objectContaining({ method: 'POST' }),
-    );
-    flushSync();
-    await tick();
-
-    expect(domEnv.container.textContent).toContain(
-      'Queued 2 ranking jobs for retry.',
-    );
-  });
-
-  it('disables #retry-failed-jev-jobs and blocks submission when activeProviderConfigured is false on /settings/status', async () => {
-    mounted = mount(SettingsStatusPage, {
-      target: domEnv.container,
-      props: {
-        data: {
-          jev: {
-            configured: true,
-            activeProvider: 'subq',
-            activeProviderConfigured: false,
-            subqConfigured: false,
-            retryableFailedCount: 2,
-            scored: 5,
-            missing: 2,
-            jobs: [{ status: 'failed', count: 2 }],
-            recentJobs: [],
-            errors: [],
-          },
-        },
-      },
-    });
-    flushSync();
-    await tick();
-
-    const retryBtn = domEnv.container.querySelector<HTMLButtonElement>(
-      '#retry-failed-jev-jobs',
-    );
-    expect(retryBtn).not.toBeNull();
-    expect(retryBtn?.getAttribute('aria-disabled')).toBe('true');
-
-    retryBtn!.click();
-    flushSync();
-    await tick();
-    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
-  });
-
-  it('surfaces HTTP 409 inline on /settings/status when provider credentials were removed after page load', async () => {
-    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
-      Response.json(
-        {
-          error:
-            'Configure credentials for the active ranking provider before retrying.',
-        },
-        { status: 409 },
-      ),
-    );
-
-    mounted = mount(SettingsStatusPage, {
-      target: domEnv.container,
-      props: {
-        data: {
-          jev: {
-            configured: true,
-            activeProvider: 'jev',
-            activeProviderConfigured: true,
-            retryableFailedCount: 1,
-            scored: 5,
-            missing: 1,
-            jobs: [{ status: 'failed', count: 1 }],
-            recentJobs: [],
-            errors: [],
-          },
-        },
-      },
-    });
-    flushSync();
-    await tick();
-
-    const retryBtn = domEnv.container.querySelector<HTMLButtonElement>(
-      '#retry-failed-jev-jobs',
-    );
-    expect(retryBtn?.getAttribute('aria-disabled')).toBe('false');
-
-    retryBtn!.click();
-    await vi.waitFor(() => {
-      const alertEl = domEnv.container.querySelector('[role="alert"]');
-      expect(alertEl?.textContent).toContain(
-        'Configure credentials for the active ranking provider before retrying.',
-      );
-    });
-    expect(navMocks.refreshAll).not.toHaveBeenCalled();
-  });
-
   it('keeps Import URL button focusable with aria-disabled and aria-busy on /settings', async () => {
     let finishImport!: () => void;
     feedsMocks.importOpmlUrlWithToasts.mockImplementationOnce(
@@ -937,8 +688,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           pollInterval: 30,
           articleOpenMode: 'inline',
           hideOnOpen: false,
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: false },
         } as never,
         form: null,
       },
@@ -1054,8 +803,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           pollInterval: 15,
           articleOpenMode: 'app',
           hideOnOpen: false,
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: false },
         } as never,
         form: null,
       },
@@ -1215,8 +962,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           pollInterval: 15,
           articleOpenMode: 'app',
           hideOnOpen: false,
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: false },
         } as never,
         form: null,
       },
@@ -1241,8 +986,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       pollInterval: 15,
       articleOpenMode: 'app',
       hideOnOpen: false,
-      rankingProvider: 'jev',
-      rankingProviderConfigured: { jev: true, subq: false },
     } as never,
     form: null,
   };
@@ -1377,8 +1120,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           markReadOnScroll: false,
           defaultArticleSort: 'ranked',
           defaultFeedFilter: 'all',
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: false },
         } as never,
         form: null,
       },
@@ -1439,8 +1180,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           pollInterval: 15,
           articleOpenMode: 'app',
           hideOnOpen: false,
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: false },
           globalBlockRules: 'Sponsored',
           globalKeepRules: 'SQLite',
           globalMarkReadRules: 'title:patch notes',
@@ -1563,8 +1302,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           pollInterval: 15,
           articleOpenMode: 'app',
           hideOnOpen: false,
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: false },
           globalBlockRules: '',
           globalKeepRules: '',
           globalMarkReadRules: '',
@@ -1694,8 +1431,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           pollInterval: 15,
           articleOpenMode: 'app',
           hideOnOpen: false,
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: false },
           globalBlockRules: '',
           globalKeepRules: '',
           globalMarkReadRules: '',
@@ -1785,7 +1520,7 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     });
   });
 
-  it('marks session expired with actionable messages on HTTP 401 and safely handles non-JSON errors in global filter rules and ranking provider', async () => {
+  it('marks session expired with actionable messages on HTTP 401 and safely handles non-JSON errors in global filter rules', async () => {
     clearSessionExpired();
     mounted = mount(SettingsGeneralPage, {
       target: domEnv.container,
@@ -1795,8 +1530,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           pollInterval: 15,
           articleOpenMode: 'app',
           hideOnOpen: false,
-          rankingProvider: 'jev',
-          rankingProviderConfigured: { jev: true, subq: true },
           globalBlockRules: '',
           globalKeepRules: '',
           globalMarkReadRules: '',
@@ -1866,64 +1599,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       );
     });
 
-    // 4. saveRankingProvider 401
-    clearSessionExpired();
-    const providerSelect = domEnv.container.querySelector<HTMLSelectElement>(
-      'select[aria-describedby="ranking-provider-status"]',
-    )!;
-    const subqOption = providerSelect.querySelector<HTMLOptionElement>(
-      'option[value="subq"]',
-    )!;
-    subqOption.selected = true;
-    providerSelect.dispatchEvent(new Event('change', { bubbles: true }));
-    flushSync();
-
-    const saveProviderTrigger =
-      domEnv.container.querySelector<HTMLButtonElement>(
-        '#save-ranking-provider-trigger',
-      )!;
-    saveProviderTrigger.click();
-    flushSync();
-    await tick();
-
-    const confirmProviderBtn =
-      domEnv.container.querySelector<HTMLButtonElement>(
-        '#confirm-ranking-provider-switch',
-      )!;
-    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
-      Response.json({ error: 'Unauthorized' }, { status: 401 }),
-    );
-    confirmProviderBtn.click();
-    await vi.waitFor(() => {
-      flushSync();
-      expect(isSessionExpired()).toBe(true);
-    });
-    expect(domEnv.container.textContent).toContain(
-      'Session expired — sign in to save ranking provider.',
-    );
-
-    // 5. saveRankingProvider non-JSON 502 error handled cleanly
-    clearSessionExpired();
-    saveProviderTrigger.click();
-    flushSync();
-    await tick();
-    const confirmProviderBtn2 =
-      domEnv.container.querySelector<HTMLButtonElement>(
-        '#confirm-ranking-provider-switch',
-      )!;
-    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
-      new Response('<html>Bad Gateway</html>', {
-        status: 502,
-        headers: { 'Content-Type': 'text/html' },
-      }),
-    );
-    confirmProviderBtn2.click();
-    await vi.waitFor(() => {
-      flushSync();
-      expect(domEnv.container.textContent).toContain(
-        'Could not save ranking provider.',
-      );
-    });
     clearSessionExpired();
   });
 });

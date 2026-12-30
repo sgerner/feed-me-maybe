@@ -1737,15 +1737,11 @@ describe('feed management', () => {
       now,
     );
     insertJob.run(
-      'job-jev-manual',
-      'jev_process',
+      'job-crawl-manual',
+      'article_crawl',
       JSON.stringify({ articleId: 'u-manual-hidden' }),
       now,
     );
-    db.prepare(
-      `INSERT OR REPLACE INTO ranking_refresh_queue (article_id, requested_revision, not_before, created_at)
-       VALUES ('u-autohidden', 1, ?, ?), ('u-rejected', 1, ?, ?)`,
-    ).run(now, now, now, now);
     db.prepare(
       `INSERT OR REPLACE INTO article_ai_metadata (id, article_id, analysis_status, created_at)
        VALUES ('ai-meta-autohidden', 'u-autohidden', 'pending', ?), ('ai-meta-manual', 'u-manual-hidden', 'pending', ?)`,
@@ -1804,16 +1800,7 @@ describe('feed management', () => {
       db
         .prepare(
           `SELECT COUNT(*) FROM jobs
-           WHERE id IN ('job-crawl-autohidden', 'job-ai-autohidden', 'job-jev-manual')`,
-        )
-        .pluck()
-        .get(),
-    ).toBe(0);
-    expect(
-      db
-        .prepare(
-          `SELECT COUNT(*) FROM ranking_refresh_queue
-           WHERE article_id IN ('u-autohidden', 'u-rejected')`,
+           WHERE id IN ('job-crawl-autohidden', 'job-ai-autohidden', 'job-crawl-manual')`,
         )
         .pluck()
         .get(),

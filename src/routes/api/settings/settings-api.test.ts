@@ -38,15 +38,14 @@ describe('settings API mutations', () => {
     );
     db.prepare(
       `INSERT INTO articles
-         (id, feed_id, url, title, jev_score, heuristic_score, combined_score,
+         (id, feed_id, url, title, heuristic_score, combined_score,
           fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       'delete-pref-article',
       'delete-pref-feed',
       'https://example.com/delete-pref-article',
       'Preference target',
-      0.91,
       78,
       88,
       now,
@@ -76,48 +75,9 @@ describe('settings API mutations', () => {
     expect(result.success).toBe(true);
     expect(row).toBeUndefined();
     expect(getRankingFeedbackRevision()).toBe(revision + 1);
-    expect(
-      db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get('delete-pref-article'),
-    ).toEqual({ jev_score: null });
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('delete-pref-article'),
-    ).toEqual({ article_id: 'delete-pref-article' });
   });
 
-  it('selects a ranking provider through the settings API without returning key material', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const db = getDb();
-    const now = Date.now();
-    db.prepare(
-      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
-    ).run(
-      'ranking-feed',
-      'https://example.com/ranking.xml',
-      'Ranking',
-      now,
-      now,
-    );
-    db.prepare(
-      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(
-      'ranking-article',
-      'ranking-feed',
-      'https://example.com/ranking-article',
-      'Article',
-      0.91,
-      50,
-      77,
-      now,
-      now,
-      now,
-    );
-
+  it('rejects the retired ranking provider setting', async () => {
     const response = await POST({
       request: new Request('http://localhost/api/settings', {
         method: 'POST',
@@ -128,34 +88,8 @@ describe('settings API mutations', () => {
     } as Parameters<typeof POST>[0]);
     const payload = await response.json();
 
-    expect(response.status).toBe(200);
-    expect(payload).toMatchObject({
-      success: true,
-      provider: 'subq',
-      changed: true,
-    });
-    expect(Object.keys(payload).sort()).toEqual(
-      ['changed', 'configured', 'message', 'provider', 'success'].sort(),
-    );
-    expect(
-      db
-        .prepare(
-          "SELECT value FROM app_settings WHERE key = 'ranking_provider'",
-        )
-        .get(),
-    ).toEqual({ value: 'subq' });
-    expect(
-      db
-        .prepare('SELECT jev_score FROM articles WHERE id = ?')
-        .get('ranking-article'),
-    ).toEqual({ jev_score: null });
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('ranking-article'),
-    ).toEqual({ article_id: 'ranking-article' });
+    expect(response.status).toBe(400);
+    expect(payload.success).toBe(false);
   });
 
   it('resets learned ranking inputs while preserving article state and metadata', async () => {
@@ -249,7 +183,7 @@ describe('settings API mutations', () => {
       .get() as { c: number };
     const article = db
       .prepare(
-        'SELECT hidden, read, saved, saved_at, thumbs_up, thumbs_down, rejected, jev_score, heuristic_score, combined_score FROM articles WHERE id = ?',
+        'SELECT hidden, read, saved, saved_at, thumbs_up, thumbs_down, rejected, heuristic_score, combined_score FROM articles WHERE id = ?',
       )
       .get('article-1') as Record<string, number>;
 
@@ -290,16 +224,8 @@ describe('settings API mutations', () => {
     expect(article.thumbs_up).toBe(1);
     expect(article.thumbs_down).toBe(0);
     expect(article.rejected).toBe(0);
-    expect(article.jev_score).toBeNull();
     expect(Number.isFinite(article.heuristic_score)).toBe(true);
     expect(Number.isFinite(article.combined_score)).toBe(true);
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('article-1'),
-    ).toBeUndefined();
   });
 
   it('rolls back the entire training reset when an article update fails', async () => {
@@ -351,7 +277,7 @@ describe('settings API mutations', () => {
       now,
     );
     db.prepare(
-      "CREATE TRIGGER fail_training_reset BEFORE UPDATE OF jev_score ON articles BEGIN SELECT RAISE(ABORT, 'simulated reset failure'); END",
+      "CREATE TRIGGER fail_training_reset BEFORE UPDATE OF heuristic_score ON articles BEGIN SELECT RAISE(ABORT, 'simulated reset failure'); END",
     ).run();
 
     try {
@@ -379,13 +305,6 @@ describe('settings API mutations', () => {
         .prepare('SELECT hidden, read, saved FROM articles WHERE id = ?')
         .get('reset-rollback-article'),
     ).toEqual({ hidden: 1, read: 1, saved: 1 });
-    expect(
-      db
-        .prepare(
-          'SELECT COUNT(*) AS count FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('reset-rollback-article'),
-    ).toEqual({ count: 0 });
   });
 
   it('unhides preference_model auto-hides on delete_pref_ and reset_training while preserving manual hides, and sorts memory by decayed strength', async () => {
@@ -901,13 +820,6 @@ describe('settings API mutations', () => {
         .prepare('SELECT hidden FROM articles WHERE id = ?')
         .get('cb-unread-sibling'),
     ).toEqual({ hidden: 1 });
-    expect(
-      db
-        .prepare(
-          'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
-        )
-        .get('cb-unread-sibling'),
-    ).toBeUndefined();
     expect(
       db
         .prepare('SELECT hidden FROM articles WHERE id = ?')
@@ -1593,327 +1505,6 @@ describe('settings API mutations', () => {
     }
   });
 
-  it('scopes provider switches to at most 300 active enabled articles, updates all fallback scores in one pass, and wakes poller for backfill', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { applySettingsMutation } = await import('#lib/server/settings.ts');
-    const { calculateCombinedScore } = await import('#lib/server/scoring.ts');
-    const poller = await import('#lib/server/poller.ts');
-    const scoring = await import('#lib/server/scoring.ts');
-    const { enqueueJevBackfill } =
-      await import('#lib/server/feed/job-queue.ts');
-    const db = getDb();
-    db.exec(`
-      DELETE FROM ranking_refresh_queue;
-      DELETE FROM article_ai_metadata;
-      DELETE FROM user_interactions;
-      DELETE FROM jobs;
-      DELETE FROM articles;
-      DELETE FROM feeds;
-      DELETE FROM user_preference_memory;
-    `);
-
-    const now = Date.now();
-    const dayMs = 24 * 60 * 60 * 1000;
-    db.prepare(
-      `INSERT INTO app_settings (key, value, updated_at)
-       VALUES ('ranking_provider', 'jev', ?)
-       ON CONFLICT(key) DO UPDATE SET value = 'jev', updated_at = excluded.updated_at`,
-    ).run(now);
-    db.prepare(
-      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
-    ).run(
-      'active-switch-feed',
-      'https://example.com/active-switch.xml',
-      'Active Switch',
-      now,
-      now,
-    );
-    db.prepare(
-      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
-    ).run(
-      'paused-switch-feed',
-      'https://example.com/paused-switch.xml',
-      'Paused Switch',
-      now,
-      now,
-    );
-
-    const insertArt = db.prepare(
-      `INSERT INTO articles
-         (id, feed_id, url, title, hidden, thumbs_down, rejected, cleared_at,
-          jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    const insertMeta = db.prepare(
-      `INSERT INTO article_ai_metadata
-         (id, article_id, ai_relevance_score, quality_score, novelty_score, analysis_status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    );
-
-    db.transaction(() => {
-      for (let i = 0; i < 330; i++) {
-        const id = `recent-active-${String(i).padStart(3, '0')}`;
-        insertArt.run(
-          id,
-          'active-switch-feed',
-          `https://example.com/${id}`,
-          `Story ${i}`,
-          0,
-          0,
-          0,
-          null,
-          0.85,
-          60,
-          82,
-          now - i * 1000,
-          now,
-          now,
-        );
-      }
-      insertArt.run(
-        'recent-hidden',
-        'active-switch-feed',
-        'https://example.com/recent-hidden',
-        'Hidden',
-        1,
-        0,
-        0,
-        null,
-        0.9,
-        50,
-        78,
-        now,
-        now,
-        now,
-      );
-      insertArt.run(
-        'recent-paused',
-        'paused-switch-feed',
-        'https://example.com/recent-paused',
-        'Paused',
-        0,
-        0,
-        0,
-        null,
-        0.9,
-        50,
-        78,
-        now,
-        now,
-        now,
-      );
-      insertArt.run(
-        'recent-cleared',
-        'active-switch-feed',
-        'https://example.com/recent-cleared',
-        'Cleared',
-        0,
-        0,
-        0,
-        now,
-        0.9,
-        50,
-        78,
-        now,
-        now,
-        now,
-      );
-      insertArt.run(
-        'archive-ready',
-        'active-switch-feed',
-        'https://example.com/archive-ready',
-        'Archive Ready',
-        0,
-        0,
-        0,
-        null,
-        0.92,
-        70,
-        88,
-        now - 75 * dayMs,
-        now,
-        now,
-      );
-      insertMeta.run(
-        'meta-archive-ready',
-        'archive-ready',
-        0.8,
-        0.6,
-        0.4,
-        'ready',
-        now,
-      );
-      insertArt.run(
-        'archive-clamped',
-        'active-switch-feed',
-        'https://example.com/archive-clamped',
-        'Archive Clamped',
-        0,
-        0,
-        0,
-        null,
-        0.92,
-        125,
-        99,
-        now - 80 * dayMs,
-        now,
-        now,
-      );
-      insertMeta.run(
-        'meta-archive-clamped',
-        'archive-clamped',
-        1.4,
-        1.0,
-        1.0,
-        'ready',
-        now,
-      );
-      insertArt.run(
-        'archive-pending',
-        'active-switch-feed',
-        'https://example.com/archive-pending',
-        'Archive Pending',
-        0,
-        0,
-        0,
-        null,
-        0.92,
-        65,
-        80,
-        now - 85 * dayMs,
-        now,
-        now,
-      );
-      insertMeta.run(
-        'meta-archive-pending',
-        'archive-pending',
-        0.9,
-        0.9,
-        0.9,
-        'pending',
-        now,
-      );
-    })();
-
-    db.exec(`
-      CREATE TEMP TABLE _article_write_counter (writes INTEGER NOT NULL);
-      INSERT INTO _article_write_counter VALUES (0);
-      CREATE TEMP TRIGGER _count_article_writes AFTER UPDATE ON main.articles
-      BEGIN
-        UPDATE _article_write_counter SET writes = writes + 1;
-      END;
-    `);
-
-    const totalArticles = (
-      db.prepare('SELECT COUNT(*) AS count FROM articles').get() as {
-        count: number;
-      }
-    ).count;
-    const wakeSpy = vi.spyOn(poller, 'wakePoller');
-    const perRowSpy = vi.spyOn(scoring, 'refreshCombinedScore');
-    const preparedStatements: string[] = [];
-    const origPrepare = db.prepare.bind(db);
-    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
-      sql: string,
-    ) => {
-      preparedStatements.push(sql);
-      return origPrepare(sql);
-    }) as typeof db.prepare);
-
-    try {
-      const result = applySettingsMutation('ranking_provider', 'subq');
-      expect(result).toMatchObject({
-        success: true,
-        provider: 'subq',
-        changed: true,
-      });
-    } finally {
-      prepareSpy.mockRestore();
-      db.exec(`
-        DROP TRIGGER IF EXISTS temp._count_article_writes;
-      `);
-    }
-
-    const rowWrites = (
-      db.prepare('SELECT writes FROM _article_write_counter').get() as {
-        writes: number;
-      }
-    ).writes;
-    db.exec('DROP TABLE IF EXISTS temp._article_write_counter;');
-
-    expect(perRowSpy).not.toHaveBeenCalled();
-    expect(wakeSpy).toHaveBeenCalledTimes(1);
-    expect(rowWrites).toBe(totalArticles);
-    expect(preparedStatements.length).toBeLessThan(15);
-
-    const queuedIds = db
-      .prepare(
-        'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id ASC',
-      )
-      .pluck()
-      .all() as string[];
-    expect(queuedIds).toHaveLength(300);
-    expect(queuedIds).toContain('recent-active-000');
-    expect(queuedIds).toContain('recent-active-299');
-    expect(queuedIds).not.toContain('recent-active-300');
-    expect(queuedIds).not.toContain('recent-hidden');
-    expect(queuedIds).not.toContain('recent-paused');
-    expect(queuedIds).not.toContain('recent-cleared');
-    expect(queuedIds).not.toContain('archive-ready');
-
-    const expectedArchiveReady = calculateCombinedScore({
-      heuristic: 70,
-      aiComposite: 0.8 * 0.7 + 0.6 * 0.2 + 0.4 * 0.1,
-      jevScore: null,
-      hasAiAnalysis: true,
-    });
-    expect(
-      db
-        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
-        .get('archive-ready'),
-    ).toEqual({
-      jev_score: null,
-      combined_score: expectedArchiveReady,
-    });
-    expect(
-      db
-        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
-        .get('archive-clamped'),
-    ).toEqual({
-      jev_score: null,
-      combined_score: 100,
-    });
-    expect(
-      db
-        .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
-        .get('archive-pending'),
-    ).toEqual({
-      jev_score: null,
-      combined_score: null,
-    });
-
-    const savedSubqKey = process.env.SUBQ_API_KEY;
-    process.env.SUBQ_API_KEY = 'test-subq-key';
-    try {
-      const backfilled = enqueueJevBackfill({ now, limit: 10 });
-      expect(backfilled).toBe(4);
-      const backfillPayloads = (
-        db
-          .prepare("SELECT payload FROM jobs WHERE type = 'jev_process'")
-          .pluck()
-          .all() as string[]
-      ).map((raw) => (JSON.parse(raw) as { articleId: string }).articleId);
-      expect(backfillPayloads).toContain('recent-active-300');
-      expect(backfillPayloads).not.toContain('recent-active-000');
-    } finally {
-      if (savedSubqKey === undefined) delete process.env.SUBQ_API_KEY;
-      else process.env.SUBQ_API_KEY = savedSubqKey;
-    }
-
-    wakeSpy.mockRestore();
-    perRowSpy.mockRestore();
-  });
-
   it('rewrites articles once per row on delete_pref_* and reset_training and skips user_interactions lookups after reset_training', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
@@ -1922,7 +1513,6 @@ describe('settings API mutations', () => {
     const { calculateCombinedScore } = await import('#lib/server/scoring.ts');
     const db = getDb();
     db.exec(`
-      DELETE FROM ranking_refresh_queue;
       DELETE FROM article_ai_metadata;
       DELETE FROM user_interactions;
       DELETE FROM jobs;
@@ -1946,11 +1536,11 @@ describe('settings API mutations', () => {
     db.prepare(
       `INSERT INTO articles
          (id, feed_id, url, title, categories, read, saved, hidden, thumbs_up, thumbs_down,
-          jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+          heuristic_score, combined_score, fetched_at, created_at, updated_at)
        VALUES
-         ('sp-recent', 'single-pass-feed', 'https://example.com/sp-recent', 'Rust compiler progress', '["Rust"]', 0, 0, 0, 0, 0, 0.9, 50, 80, ?, ?, ?),
-         ('sp-old-saved', 'single-pass-feed', 'https://example.com/sp-old-saved', 'Rust async guide', '["Rust"]', 1, 1, 0, 0, 0, 0.85, 50, 80, ?, ?, ?),
-         ('sp-archive-hidden', 'single-pass-feed', 'https://example.com/sp-archive-hidden', 'Rust old hidden', '["Rust"]', 0, 0, 1, 0, 0, 0.7, 50, 70, ?, ?, ?)`,
+         ('sp-recent', 'single-pass-feed', 'https://example.com/sp-recent', 'Rust compiler progress', '["Rust"]', 0, 0, 0, 0, 0, 50, 80, ?, ?, ?),
+         ('sp-old-saved', 'single-pass-feed', 'https://example.com/sp-old-saved', 'Rust async guide', '["Rust"]', 1, 1, 0, 0, 0, 50, 80, ?, ?, ?),
+         ('sp-archive-hidden', 'single-pass-feed', 'https://example.com/sp-archive-hidden', 'Rust old hidden', '["Rust"]', 0, 0, 1, 0, 0, 50, 70, ?, ?, ?)`,
     ).run(
       now,
       now,
@@ -2011,7 +1601,6 @@ describe('settings API mutations', () => {
       combined_score: calculateCombinedScore({
         heuristic: expectedRecentHeuristic,
         aiComposite: 0.8 * 0.7 + 0.7 * 0.2 + 0.6 * 0.1,
-        jevScore: null,
         hasAiAnalysis: true,
       }),
     });
@@ -2026,7 +1615,6 @@ describe('settings API mutations', () => {
       combined_score: calculateCombinedScore({
         heuristic: expectedSavedHeuristic,
         aiComposite: 0.9 * 0.7 + 0.8 * 0.2 + 0.5 * 0.1,
-        jevScore: null,
         hasAiAnalysis: true,
       }),
     });
@@ -2113,17 +1701,16 @@ describe('settings API mutations', () => {
     expect(calculateHeuristicScore('sp-post-reset-hidden')).toBe(40);
   });
 
-  it('maintains per-article score parity, deduplicates auto-hide recovery writes, and purges stale refresh queues while preserving in-flight jobs', async () => {
+  it('maintains local score parity and deduplicates auto-hide recovery writes', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
     const { calculateHeuristicScore } =
       await import('#lib/server/preferences.ts');
     const { refreshCombinedScore } = await import('#lib/server/scoring.ts');
-    const { getRankingFeedbackRevision, RANKING_REFRESH_RATE_LIMIT_MS } =
+    const { getRankingFeedbackRevision } =
       await import('#lib/server/ranking-freshness.ts');
     const db = getDb();
     db.exec(`
-      DELETE FROM ranking_refresh_queue;
       DELETE FROM article_ai_metadata;
       DELETE FROM user_interactions;
       DELETE FROM jobs;
@@ -2135,34 +1722,27 @@ describe('settings API mutations', () => {
     const now = Date.now();
     const dayMs = 24 * 60 * 60 * 1000;
     db.prepare(
-      `INSERT INTO app_settings (key, value, updated_at)
-       VALUES ('ranking_provider', 'jev', ?)
-       ON CONFLICT(key) DO UPDATE SET value = 'jev', updated_at = excluded.updated_at`,
-    ).run(now);
-    db.prepare(
       `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
        VALUES
          ('parity-enabled-feed', 'https://example.com/parity-enabled.xml', 'Parity Enabled', 1, ?, ?),
          ('parity-paused-feed', 'https://example.com/parity-paused.xml', 'Parity Paused', 0, ?, ?)`,
     ).run(now, now, now, now);
 
-    const lastRefreshed = now - 2_000;
     db.prepare(
       `INSERT INTO articles
          (id, feed_id, url, title, categories, read, saved, hidden, thumbs_up, thumbs_down, rejected, cleared_at,
-          jev_score, heuristic_score, combined_score, ranking_refreshed_at, fetched_at, created_at, updated_at)
+          heuristic_score, combined_score, fetched_at, created_at, updated_at)
        VALUES
-         ('p-recent-ready', 'parity-enabled-feed', 'https://example.com/p-recent-ready', 'Systems programming deep dive', '["Systems","Obits"]', 1, 0, 0, 1, 0, 0, NULL, 0.91, 50, 88, ?, ?, ?, ?),
-         ('p-recent-pending', 'parity-enabled-feed', 'https://example.com/p-recent-pending', 'Systems memory safety', '["Systems"]', 0, 0, 0, 0, 0, 0, NULL, 0.77, 50, 74, NULL, ?, ?, ?),
-         ('p-recovered-auto', 'parity-enabled-feed', 'https://example.com/p-recovered-auto', 'Systems obituary roundup', '["Systems","Obits"]', 0, 0, 1, 0, 0, 0, NULL, 0.65, 30, 62, NULL, ?, ?, ?),
-         ('p-old-saved', 'parity-enabled-feed', 'https://example.com/p-old-saved', 'Saved systems reference', '["Systems"]', 1, 1, 0, 0, 0, 0, NULL, 0.84, 50, 81, NULL, ?, ?, ?),
-         ('p-manual-hidden', 'parity-enabled-feed', 'https://example.com/p-manual-hidden', 'Manually hidden item', '["Systems"]', 0, 0, 1, 0, 0, 0, NULL, 0.72, 40, 68, NULL, ?, ?, ?),
-         ('p-recent-rejected', 'parity-enabled-feed', 'https://example.com/p-recent-rejected', 'Rejected item', '["Obits"]', 0, 0, 0, 0, 1, 1, NULL, 0.25, 30, 35, NULL, ?, ?, ?),
-         ('p-recent-cleared', 'parity-enabled-feed', 'https://example.com/p-recent-cleared', 'Cleared item', '["Systems"]', 0, 0, 0, 0, 0, 0, ?, 0.61, 50, 65, NULL, ?, ?, ?),
-         ('p-paused-recent', 'parity-paused-feed', 'https://example.com/p-paused-recent', 'Paused feed item', '["Systems"]', 0, 0, 0, 0, 0, 0, NULL, 0.8, 50, 76, NULL, ?, ?, ?),
-         ('p-archive-clamped', 'parity-enabled-feed', 'https://example.com/p-archive-clamped', 'Archived clamped metadata', '[]', 0, 0, 0, 1, 0, 0, NULL, 0.95, 75, 92, NULL, ?, ?, ?)`,
+         ('p-recent-ready', 'parity-enabled-feed', 'https://example.com/p-recent-ready', 'Systems programming deep dive', '["Systems","Obits"]', 1, 0, 0, 1, 0, 0, NULL, 50, 88, ?, ?, ?),
+         ('p-recent-pending', 'parity-enabled-feed', 'https://example.com/p-recent-pending', 'Systems memory safety', '["Systems"]', 0, 0, 0, 0, 0, 0, NULL, 50, 74, ?, ?, ?),
+         ('p-recovered-auto', 'parity-enabled-feed', 'https://example.com/p-recovered-auto', 'Systems obituary roundup', '["Systems","Obits"]', 0, 0, 1, 0, 0, 0, NULL, 30, 62, ?, ?, ?),
+         ('p-old-saved', 'parity-enabled-feed', 'https://example.com/p-old-saved', 'Saved systems reference', '["Systems"]', 1, 1, 0, 0, 0, 0, NULL, 50, 81, ?, ?, ?),
+         ('p-manual-hidden', 'parity-enabled-feed', 'https://example.com/p-manual-hidden', 'Manually hidden item', '["Systems"]', 0, 0, 1, 0, 0, 0, NULL, 40, 68, ?, ?, ?),
+         ('p-recent-rejected', 'parity-enabled-feed', 'https://example.com/p-recent-rejected', 'Rejected item', '["Obits"]', 0, 0, 0, 0, 1, 1, NULL, 30, 35, ?, ?, ?),
+         ('p-recent-cleared', 'parity-enabled-feed', 'https://example.com/p-recent-cleared', 'Cleared item', '["Systems"]', 0, 0, 0, 0, 0, 0, ?, 50, 65, ?, ?, ?),
+         ('p-paused-recent', 'parity-paused-feed', 'https://example.com/p-paused-recent', 'Paused feed item', '["Systems"]', 0, 0, 0, 0, 0, 0, NULL, 50, 76, ?, ?, ?),
+         ('p-archive-clamped', 'parity-enabled-feed', 'https://example.com/p-archive-clamped', 'Archived clamped metadata', '[]', 0, 0, 0, 1, 0, 0, NULL, 75, 92, ?, ?, ?)`,
     ).run(
-      lastRefreshed,
       now - 1_000,
       now,
       now,
@@ -2221,37 +1801,6 @@ describe('settings API mutations', () => {
          ('pref-neg-obits', 'topic:obits', 'topic', 'negative', 1.0, 1.5, 5, ?, '', ?)`,
     ).run(now, now, now, now, now, now);
 
-    const seedStaleQueuesAndJobs = () => {
-      db.prepare('DELETE FROM ranking_refresh_queue').run();
-      db.prepare('DELETE FROM jobs').run();
-      db.prepare(
-        `INSERT INTO ranking_refresh_queue
-           (article_id, requested_revision, heuristic_revision, not_before, created_at)
-         VALUES
-           ('p-manual-hidden', 0, 0, ?, ?),
-           ('p-paused-recent', 0, 0, ?, ?),
-           ('p-recent-cleared', 0, 0, ?, ?),
-           ('p-archive-clamped', 0, 0, ?, ?)`,
-      ).run(
-        now - 5_000,
-        now - 5_000,
-        now - 5_000,
-        now - 5_000,
-        now - 5_000,
-        now - 5_000,
-        now - 5_000,
-        now - 5_000,
-      );
-      db.prepare(
-        `INSERT INTO jobs (id, type, payload, status, scheduled_at, started_at, created_at)
-         VALUES
-           ('job-jev-queued', 'jev_process', '{"articleId":"p-archive-clamped"}', 'queued', ?, NULL, ?),
-           ('job-jev-failed', 'jev_process', '{"articleId":"p-paused-recent"}', 'failed', ?, NULL, ?),
-           ('job-jev-inflight', 'jev_process', '{"articleId":"p-recent-ready"}', 'processing', ?, ?, ?),
-           ('job-crawl-queued', 'article_crawl', '{"articleId":"p-recent-pending"}', 'queued', ?, NULL, ?)`,
-      ).run(now, now, now, now, now, now, now, now, now);
-    };
-
     const assertCombinedParityAll = () => {
       const ids = db
         .prepare('SELECT id FROM articles ORDER BY id ASC')
@@ -2259,61 +1808,15 @@ describe('settings API mutations', () => {
         .all() as string[];
       for (const id of ids) {
         const before = db
-          .prepare(
-            'SELECT jev_score, combined_score FROM articles WHERE id = ?',
-          )
+          .prepare('SELECT combined_score FROM articles WHERE id = ?')
           .get(id) as {
-          jev_score: number | null;
           combined_score: number | null;
         };
-        expect(before.jev_score).toBeNull();
         const recomputed = refreshCombinedScore(id, db);
         expect(before.combined_score).toBe(recomputed);
       }
     };
 
-    // 1. Provider switch: purges stale queues/jobs, preserves processing & non-jev jobs,
-    //    bypasses rate-limit cooldown, and matches refreshCombinedScore across all rows.
-    seedStaleQueuesAndJobs();
-    const switchRes = applySettingsMutation('ranking_provider', 'subq');
-    expect(switchRes).toMatchObject({
-      success: true,
-      changed: true,
-      provider: 'subq',
-    });
-    assertCombinedParityAll();
-
-    const postSwitchJobs = db
-      .prepare('SELECT id, status FROM jobs ORDER BY id ASC')
-      .all() as Array<{ id: string; status: string }>;
-    expect(postSwitchJobs).toEqual([
-      { id: 'job-crawl-queued', status: 'queued' },
-      { id: 'job-jev-inflight', status: 'processing' },
-    ]);
-
-    const postSwitchQueue = db
-      .prepare(
-        'SELECT article_id, requested_revision, heuristic_revision, not_before FROM ranking_refresh_queue ORDER BY article_id ASC',
-      )
-      .all() as Array<{
-      article_id: string;
-      requested_revision: number;
-      heuristic_revision: number | null;
-      not_before: number;
-    }>;
-    expect(postSwitchQueue.map((r) => r.article_id)).toEqual([
-      'p-recent-pending',
-      'p-recent-ready',
-    ]);
-    expect(
-      postSwitchQueue.find((r) => r.article_id === 'p-recent-ready')!
-        .not_before,
-    ).toBeLessThan(lastRefreshed + RANKING_REFRESH_RATE_LIMIT_MS);
-
-    // 2. delete_pref_*: recovers p-recovered-auto without WITH recovered(...) score writes,
-    //    purges stale queues/jobs, queues recovered item at new revision respecting rate limit,
-    //    and matches per-article calculateHeuristicScore + refreshCombinedScore.
-    seedStaleQueuesAndJobs();
     db.exec(`
       CREATE TEMP TABLE _parity_writes (article_id TEXT PRIMARY KEY, writes INTEGER NOT NULL);
       CREATE TEMP TRIGGER _track_parity_writes AFTER UPDATE OF heuristic_score, combined_score ON main.articles
@@ -2360,33 +1863,6 @@ describe('settings API mutations', () => {
     expect(writeCounts.get('p-manual-hidden')).toBe(1);
 
     const revAfterDelete = getRankingFeedbackRevision();
-    const postDeleteQueue = db
-      .prepare(
-        'SELECT article_id, requested_revision, heuristic_revision, not_before FROM ranking_refresh_queue ORDER BY article_id ASC',
-      )
-      .all() as Array<{
-      article_id: string;
-      requested_revision: number;
-      heuristic_revision: number | null;
-      not_before: number;
-    }>;
-    expect(postDeleteQueue.map((r) => r.article_id)).toEqual([
-      'p-recent-pending',
-      'p-recent-ready',
-      'p-recovered-auto',
-    ]);
-    expect(
-      postDeleteQueue.every(
-        (r) =>
-          r.requested_revision === revAfterDelete &&
-          r.heuristic_revision === revAfterDelete,
-      ),
-    ).toBe(true);
-    expect(
-      postDeleteQueue.find((r) => r.article_id === 'p-recent-ready')!
-        .not_before,
-    ).toBeGreaterThanOrEqual(lastRefreshed + RANKING_REFRESH_RATE_LIMIT_MS);
-
     for (const id of [
       'p-recent-ready',
       'p-recent-pending',
@@ -2401,9 +1877,6 @@ describe('settings API mutations', () => {
     }
     assertCombinedParityAll();
 
-    // 3. reset_training: purges stale queues/jobs, preserves processing & non-jev jobs,
-    //    and matches per-article calculateHeuristicScore + refreshCombinedScore everywhere.
-    seedStaleQueuesAndJobs();
     const resetRes = applySettingsMutation('reset_training', 'true');
     expect(resetRes.success).toBe(true);
     const revAfterReset = getRankingFeedbackRevision();
@@ -2420,188 +1893,6 @@ describe('settings API mutations', () => {
       expect(actual.heuristic_score).toBe(calculateHeuristicScore(id, { db }));
     }
     assertCombinedParityAll();
-
-    const postResetQueue = db
-      .prepare(
-        'SELECT article_id, requested_revision, heuristic_revision FROM ranking_refresh_queue ORDER BY article_id ASC',
-      )
-      .all() as Array<{
-      article_id: string;
-      requested_revision: number;
-      heuristic_revision: number | null;
-    }>;
-    expect(postResetQueue).toEqual([
-      {
-        article_id: 'p-recent-pending',
-        requested_revision: revAfterReset,
-        heuristic_revision: revAfterReset,
-      },
-      {
-        article_id: 'p-recent-ready',
-        requested_revision: revAfterReset,
-        heuristic_revision: revAfterReset,
-      },
-      {
-        article_id: 'p-recovered-auto',
-        requested_revision: revAfterReset,
-        heuristic_revision: revAfterReset,
-      },
-    ]);
-    expect(
-      db.prepare('SELECT id, status FROM jobs ORDER BY id ASC').all(),
-    ).toEqual([
-      { id: 'job-crawl-queued', status: 'queued' },
-      { id: 'job-jev-inflight', status: 'processing' },
-    ]);
-  });
-
-  it('prunes stale cleared, hidden, rejected, and paused-feed entries during flushRankingRefreshQueue', async () => {
-    const { getDb } = await import('#lib/server/db/index.ts');
-    const { flushRankingRefreshQueue } =
-      await import('#lib/server/ranking-freshness.ts');
-    const db = getDb();
-    const now = Date.now();
-    const prevJevKey = process.env.JEV_API_KEY;
-    process.env.JEV_API_KEY = 'test-jev-key';
-
-    db.prepare(
-      `INSERT INTO app_settings (key, value, updated_at)
-       VALUES ('ranking_provider', 'jev', ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-    ).run(now);
-
-    db.prepare(
-      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(
-      'stale-q-active-feed',
-      'https://example.com/stale-q-active.xml',
-      'Stale Queue Active',
-      1,
-      now,
-      now,
-    );
-    db.prepare(
-      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(
-      'stale-q-paused-feed',
-      'https://example.com/stale-q-paused.xml',
-      'Stale Queue Paused',
-      0,
-      now,
-      now,
-    );
-
-    const insertArt = db.prepare(
-      `INSERT INTO articles
-         (id, feed_id, url, title, hidden, rejected, thumbs_down, cleared_at, fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    insertArt.run(
-      'sq-cleared',
-      'stale-q-active-feed',
-      'https://example.com/sq-cleared',
-      'Cleared Queued',
-      0,
-      0,
-      0,
-      now,
-      now,
-      now,
-      now,
-    );
-    insertArt.run(
-      'sq-hidden',
-      'stale-q-active-feed',
-      'https://example.com/sq-hidden',
-      'Hidden Queued',
-      1,
-      0,
-      0,
-      null,
-      now,
-      now,
-      now,
-    );
-    insertArt.run(
-      'sq-rejected',
-      'stale-q-active-feed',
-      'https://example.com/sq-rejected',
-      'Rejected Queued',
-      0,
-      1,
-      0,
-      null,
-      now,
-      now,
-      now,
-    );
-    insertArt.run(
-      'sq-paused',
-      'stale-q-paused-feed',
-      'https://example.com/sq-paused',
-      'Paused Queued',
-      0,
-      0,
-      0,
-      null,
-      now,
-      now,
-      now,
-    );
-    insertArt.run(
-      'sq-live',
-      'stale-q-active-feed',
-      'https://example.com/sq-live',
-      'Live Queued',
-      0,
-      0,
-      0,
-      null,
-      now,
-      now,
-      now,
-    );
-
-    db.prepare('DELETE FROM ranking_refresh_queue').run();
-    db.prepare("DELETE FROM jobs WHERE type = 'jev_process'").run();
-
-    const insertQueue = db.prepare(
-      `INSERT INTO ranking_refresh_queue
-         (article_id, requested_revision, heuristic_revision, not_before, created_at)
-       VALUES (?, 99, NULL, ?, ?)`,
-    );
-    for (const id of [
-      'sq-cleared',
-      'sq-hidden',
-      'sq-rejected',
-      'sq-paused',
-      'sq-live',
-    ]) {
-      insertQueue.run(id, now - 1000, now - 1000);
-    }
-
-    try {
-      const flushed = await flushRankingRefreshQueue(now, 10);
-      expect(flushed).toBe(1);
-      expect(
-        db
-          .prepare(
-            'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id',
-          )
-          .all(),
-      ).toEqual([]);
-      expect(
-        db
-          .prepare(
-            "SELECT json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'jev_process'",
-          )
-          .all(),
-      ).toEqual([{ article_id: 'sq-live' }]);
-    } finally {
-      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
-      else process.env.JEV_API_KEY = prevJevKey;
-      db.prepare("DELETE FROM jobs WHERE type = 'jev_process'").run();
-    }
   });
 
   it('groups mixed-polarity and balanced archives by (type, label) and restores full groups without false auto-hides or decay resurrection', async () => {
@@ -2626,7 +1917,6 @@ describe('settings API mutations', () => {
       vi.setSystemTime(now);
 
       db.exec(`
-        DELETE FROM ranking_refresh_queue;
         DELETE FROM article_ai_metadata;
         DELETE FROM user_interactions;
         DELETE FROM jobs;

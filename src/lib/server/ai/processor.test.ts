@@ -28,7 +28,6 @@ vi.mock('./runtime', () => ({
     }),
   })),
 }));
-vi.mock('./jev', () => ({ isRankingProviderConfigured: () => true }));
 
 describe('article enrichment', () => {
   let testDb: TestDbHandle;
@@ -66,7 +65,7 @@ describe('article enrichment', () => {
     testDb.cleanup();
   });
 
-  it('commits score refresh intent even when all ranking jobs are occupied', async () => {
+  it('updates local scores when analysis commits', async () => {
     const { processArticle } = await import('./processor');
     const db = testDb.db;
     const now = Date.now();
@@ -78,20 +77,10 @@ describe('article enrichment', () => {
       url: 'https://example.com/story',
       title: 'Story',
       content: 'Now has full text',
-      jevScore: 0.6,
       now,
     });
-    const enqueue = db.prepare(
-      "INSERT INTO jobs (id, type, status, payload, created_at) VALUES (?, 'jev_process', 'queued', '{}', ?)",
-    );
-    for (let index = 1; index <= 4; index += 1)
-      enqueue.run(`job-${index}`, now);
-
     await processArticle('story');
 
-    expect(
-      db.prepare('SELECT article_id FROM ranking_refresh_queue').pluck().all(),
-    ).toEqual(['story']);
     expect(
       db
         .prepare(
@@ -102,16 +91,10 @@ describe('article enrichment', () => {
     ).toBe('Enriched summary');
     expect(
       db
-        .prepare("SELECT jev_score FROM articles WHERE id = 'story'")
+        .prepare("SELECT combined_score FROM articles WHERE id = 'story'")
         .pluck()
         .get(),
-    ).toBeNull();
-    expect(
-      db
-        .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'jev_process'")
-        .pluck()
-        .get(),
-    ).toBe(4);
+    ).toBeTypeOf('number');
   });
 
   it('reuses canonical URL AI metadata, skips hidden items, and aborts commit when paused mid-flight', async () => {
@@ -1380,7 +1363,7 @@ describe('article enrichment', () => {
     ).toBe(true);
   });
 
-  it('reuses an article own analysis before calling analyzeArticleWithMeta and skips LLM calls and jev_score resets on read items', async () => {
+  it('reuses an article own analysis before calling analyzeArticleWithMeta on repeat requests', async () => {
     const { getConfiguredAiClient } = await import('./runtime');
     const { processArticle } = await import('./processor');
     const db = testDb.db;
@@ -1430,15 +1413,6 @@ describe('article enrichment', () => {
     expect(firstRun).toMatchObject({ model: 'mock-gpt' });
     expect(analyzeWithMetaMock).toHaveBeenCalledTimes(1);
 
-    // Simulate Jev scoring completing
-    db.prepare(
-      'UPDATE articles SET jev_score = 0.88, ranking_refreshed_at = ? WHERE id = ?',
-    ).run(now, 'self-art');
-    db.prepare('DELETE FROM ranking_refresh_queue WHERE article_id = ?').run(
-      'self-art',
-    );
-
-    // 2. Re-running on ready status or after reset to pending with equivalent prompt self-reuses without calling LLM or clearing jev_score
     db.prepare(
       `UPDATE articles SET title = ?, content = ? WHERE id = 'self-art'`,
     ).run(
@@ -1462,22 +1436,7 @@ describe('article enrichment', () => {
       analysis_status: 'ready',
       summary: 'LLM summary for Allocator Benchmarks',
     });
-    expect(
-      db
-        .prepare("SELECT jev_score FROM articles WHERE id = 'self-art'")
-        .pluck()
-        .get(),
-    ).toBe(0.88);
-    expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = 'self-art'",
-        )
-        .pluck()
-        .get(),
-    ).toBe(0);
-
-    // 3. Visible read and interactive hide_on_open articles enrich without resetting jev_score, while passive hidden or explicit manual_hide articles skip LLM calls
+    // 3. Visible read and interactive hide_on_open articles enrich, while passive hidden or explicit manual_hide articles skip LLM calls
     insertTestArticle(db, {
       id: 'already-read-art',
       feedId: 'feed-self',
@@ -1485,7 +1444,6 @@ describe('article enrichment', () => {
       title: 'Already Read',
       content: 'Readable body text for already-read item.',
       read: true,
-      jevScore: 0.75,
       now,
     });
     await processArticle('already-read-art');
@@ -1502,12 +1460,6 @@ describe('article enrichment', () => {
       analysis_status: 'ready',
       summary: 'LLM summary for Already Read',
     });
-    expect(
-      db
-        .prepare("SELECT jev_score FROM articles WHERE id = 'already-read-art'")
-        .pluck()
-        .get(),
-    ).toBe(0.75);
 
     insertTestArticle(db, {
       id: 'hide-on-open-art',
@@ -1517,7 +1469,6 @@ describe('article enrichment', () => {
       content: 'Readable body text for hide_on_open item.',
       read: true,
       hidden: true,
-      jevScore: 0.79,
       now,
     });
     await processArticle('hide-on-open-art', { interactive: true });
@@ -1532,12 +1483,6 @@ describe('article enrichment', () => {
       analysis_status: 'ready',
       summary: 'LLM summary for Hide On Open Story',
     });
-    expect(
-      db
-        .prepare("SELECT jev_score FROM articles WHERE id = 'hide-on-open-art'")
-        .pluck()
-        .get(),
-    ).toBe(0.79);
 
     insertTestArticle(db, {
       id: 'passive-hidden-art',
@@ -1593,14 +1538,13 @@ describe('article enrichment', () => {
         .get(),
     ).toBe('skipped');
 
-    // 4. Mid-flight read article commits AI metadata without resetting jev_score or queueing ranking refresh
+    // 4. Mid-flight read article commits AI metadata
     insertTestArticle(db, {
       id: 'midflight-read-art',
       feedId: 'feed-self',
       url: 'https://example.com/midflight-read',
       title: 'Midflight Read',
       content: 'Readable body text for midflight read item.',
-      jevScore: 0.81,
       now,
     });
     analyzeWithMetaMock.mockImplementationOnce(async () => {
@@ -1635,22 +1579,6 @@ describe('article enrichment', () => {
       analysis_status: 'ready',
       summary: 'Midflight summary',
     });
-    expect(
-      db
-        .prepare(
-          "SELECT jev_score FROM articles WHERE id = 'midflight-read-art'",
-        )
-        .pluck()
-        .get(),
-    ).toBe(0.81);
-    expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) FROM ranking_refresh_queue WHERE article_id = 'midflight-read-art'",
-        )
-        .pluck()
-        .get(),
-    ).toBe(0);
   });
 
   it('discards stale 200 OK and 401 responses when ai_config_revision advances mid-flight and invalidates non-ready prompt snapshots', async () => {
@@ -2862,7 +2790,6 @@ describe('article enrichment', () => {
         title: `Teaser ${source}`,
         summary: 'Brief RSS teaser.',
         content: '<p>Brief RSS teaser.</p>',
-        jevScore: 0.84,
         now,
       });
       db.prepare(
@@ -2896,7 +2823,7 @@ describe('article enrichment', () => {
       expect(outcome.status).toBe('upgraded');
       expect(outcome.queuedWork).toBe(true);
 
-      // Last-good summary and jev_score remain intact while processed_at is null and interactive job is queued
+      // Last-good summaryremains intact while processed_at is null and interactive job is queued
       expect(
         db
           .prepare(
@@ -2908,12 +2835,6 @@ describe('article enrichment', () => {
         analysis_status: 'ready',
         processed_at: null,
       });
-      expect(
-        db
-          .prepare('SELECT jev_score FROM articles WHERE id = ?')
-          .pluck()
-          .get(id),
-      ).toBe(0.84);
       expect(
         db
           .prepare(
@@ -2931,7 +2852,6 @@ describe('article enrichment', () => {
       title: 'Already Full Story',
       summary: 'Summary',
       content: '<p>Full inline RSS body that does not run a crawl upgrade.</p>',
-      jevScore: 0.79,
       now,
     });
     db.prepare(
@@ -2974,12 +2894,6 @@ describe('article enrichment', () => {
         `Grounded summary for Teaser ${source}`,
       );
       expect(refreshed.processed_at).toBeTypeOf('number');
-      expect(
-        db
-          .prepare('SELECT jev_score FROM articles WHERE id = ?')
-          .pluck()
-          .get(id),
-      ).toBe(0.84);
       // Settled again after refresh: no repeat eligibility without another upgrade
       expect(canAnalyzeExistingArticle(id, { interactive: true, db })).toBe(
         false,
@@ -3537,13 +3451,8 @@ describe('article enrichment', () => {
       sqlArticlePendingAiEnrichment,
       sqlHasPermanentTruncationFailure,
     } = await import('#lib/server/feed/enrichment-sql.ts');
-    const {
-      enqueueAiBackfill,
-      enqueueAiProcess,
-      getJob,
-      isArticleReadyForRanking,
-      runDueJobs,
-    } = await import('#lib/server/feed/job-queue.ts');
+    const { enqueueAiBackfill, enqueueAiProcess, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
     const { reconcileResumedFeeds } =
       await import('#lib/server/feed/resume.ts');
     const db = testDb.db;
@@ -3655,9 +3564,6 @@ describe('article enrichment', () => {
       pending_ai: 1,
       wave_held: 1,
     });
-    expect(isArticleReadyForRanking('art-ready-503', { waveAware: true })).toBe(
-      false,
-    );
 
     // Enqueue remaining 3 permanent failures and exhaust HTTP 503 retries
     const jobTrunc = enqueueAiProcess('art-ready-trunc', {
@@ -3693,8 +3599,6 @@ describe('article enrichment', () => {
         pending_ai: 0,
         wave_held: 0,
       });
-      expect(isArticleReadyForRanking(id, { waveAware: true })).toBe(true);
-      expect(isArticleReadyForRanking(id)).toBe(true);
 
       const meta = db
         .prepare(
@@ -4772,7 +4676,7 @@ describe('article enrichment', () => {
       await import('./prompt-snapshots');
     const runtime = await import('./runtime');
     const { processArticle } = await import('./processor');
-    const { enqueueAiProcess, isArticleReadyForRanking, runDueJobs } =
+    const { enqueueAiProcess, runDueJobs } =
       await import('#lib/server/feed/job-queue.ts');
     const db = testDb.db;
     const now = Date.now();
@@ -4938,7 +4842,7 @@ describe('article enrichment', () => {
       processed_at: null,
     });
 
-    // 3. Error before provider call (getConfiguredAiClient throws permanent 400) -> active identityUnavailable failure records analysis_error and unblocks ranking
+    // 3. Error before provider call (getConfiguredAiClient throws permanent 400) -> active identityUnavailable failure records analysis_error
     vi.mocked(runtime.getConfiguredAiClient).mockRejectedValueOnce(
       new ProviderHttpError('Pre-call client initialization failure', 400),
     );
@@ -4982,9 +4886,6 @@ describe('article enrichment', () => {
         'AI analysis failed for art-precall-identity: Pre-call client initialization failure',
       processed_at: null,
     });
-    expect(
-      isArticleReadyForRanking('art-precall-identity', { waveAware: true }),
-    ).toBe(true);
   });
 
   it('rejects empty, whitespace-only, and HTML-only summaries in processArticle even when contentType and scores are populated', async () => {

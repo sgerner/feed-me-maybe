@@ -4,7 +4,7 @@
 
 Feed Me Maybe is a self-hosted, single-user RSS reader built on SvelteKit 3 and Svelte 5. One
 Node.js process serves the pages and API and runs background work. All state lives in one SQLite
-database, so there is no separate queue or database server. AI providers, ranking providers and the
+database, so there is no separate queue or database server. AI providers and the
 Cloudflare proxy worker are optional external services.
 
 ```
@@ -15,7 +15,7 @@ SvelteKit server (hooks: database init, auth, poller start)
       │
       ├── routes ──► src/lib/server ──► SQLite (WAL)
       │                    ▲
-      └── poller ──► job queue ──► feeds, publishers, AI and ranking providers, webhooks
+      └── poller ──► job queue ──► feeds, publishers, AI providers, webhooks
 ```
 
 ## Directory structure
@@ -55,7 +55,6 @@ history and syncs followed OPML lists.
 | `feed_fetch`      | Fetch a feed and ingest its articles        |
 | `article_crawl`   | Retrieve full text from the publisher       |
 | `ai_process`      | Analyze an article with the AI provider     |
-| `jev_process`     | Score an article with the ranking provider  |
 | `webhook_deliver` | Send a webhook event and record the attempt |
 
 The poll interval defaults to 15 minutes and can be set per feed.
@@ -83,15 +82,7 @@ Each article has a heuristic score from 0 to 100:
    + adjustment learned from earlier reactions
 ```
 
-Learned preferences decay with a 45-day half-life. `scoring.ts` blends the heuristic with provider
-results into `combined_score`:
-
-- With a ranking provider score: 70% provider, 20% heuristic, 10% AI analysis.
-- With AI analysis only: 60% heuristic, 40% AI analysis.
-- With neither: the ranked view uses the heuristic score.
-
-The ranked view also adjusts for article age (`ranking.ts`). The AI provider is configured in
-**Settings > AI** and the ranking provider (Jev or SubQ Snap) in **Settings > General**.
+Learned preferences decay with a 45-day half-life. Ranking runs locally. With article analysis enabled in **Settings > AI**, the combined score uses 60% local heuristics and 40% article analysis. Without analysis, the ranked view uses local heuristics alone. The ranked view also adjusts for freshness and source diversity.
 
 ## Offline
 

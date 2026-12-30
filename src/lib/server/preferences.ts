@@ -2156,9 +2156,6 @@ export function applyPreferenceModelToArticle(
         now,
         serializeAutoHideMetadata(prefState.matchedFeatures),
       );
-      db.prepare('DELETE FROM ranking_refresh_queue WHERE article_id = ?').run(
-        articleId,
-      );
     }
   }
 }
@@ -2350,7 +2347,6 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
     COALESCE(a.boosted, 0) AS boosted,
     COALESCE(a.thumbs_down, 0) AS thumbs_down,
     a.cleared_at,
-    a.jev_score,
     a.title,
     a.summary,
     substr(a.content, 1, 8000) AS content,
@@ -3289,7 +3285,6 @@ type BatchScoringRow = ArticleContext & {
   boosted: number;
   thumbs_down: number;
   cleared_at: number | null;
-  jev_score: number | null;
   has_ai_analysis: number;
   ai_relevance_score: number;
   quality_score: number;
@@ -3388,10 +3383,6 @@ function computeBatchArticleScore(
   const combinedScore = calculateCombinedScore({
     heuristic: localScore,
     aiComposite,
-    jevScore:
-      row.jev_score == null || !Number.isFinite(Number(row.jev_score))
-        ? null
-        : Number(row.jev_score),
     hasAiAnalysis: row.has_ai_analysis === 1,
   });
   return { heuristicScore: localScore, combinedScore };
@@ -3410,13 +3401,6 @@ export function getArticleRankingReasons(
     .prepare(
       `
     SELECT a.published_at,
-           (EXISTS (SELECT 1 FROM ranking_refresh_queue q WHERE q.article_id = a.id)
-            OR EXISTS (
-              SELECT 1 FROM jobs j
-              WHERE j.type = 'jev_process' AND j.status IN ('queued', 'processing')
-                AND CASE WHEN json_valid(j.payload) = 1
-                         THEN json_extract(j.payload, '$.articleId') END = +a.id
-            )) AS refresh_pending,
            CASE WHEN a.read = 0 AND a.saved = 0 AND ${sqlArticleCrawlUnsettled('a', 'f')}
                 THEN 1 ELSE 0 END AS unsettled
       FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?
@@ -3426,7 +3410,6 @@ export function getArticleRankingReasons(
     | {
         published_at: number | null;
         unsettled: number;
-        refresh_pending: number;
       }
     | undefined;
   if (!info) return null;
@@ -3479,11 +3462,9 @@ export function getArticleRankingReasons(
       ),
     ].slice(0, 3),
     hasArticleAnalysis: row.has_ai_analysis === 1,
-    hasProviderScore: row.jev_score != null && Number.isFinite(row.jev_score),
     pending:
-      Boolean(info.refresh_pending) ||
       computeEffectiveArticleScore(heuristicScore, combinedScore) !==
-        row.effective_score,
+      row.effective_score,
   };
 }
 
@@ -3728,17 +3709,6 @@ function applyAutoHides(
     ).run(...params);
   }
 
-  for (
-    let offset = 0;
-    offset < newlyHiddenIds.length;
-    offset += SQLITE_IN_CHUNK_SIZE
-  ) {
-    const chunk = newlyHiddenIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
-    db.prepare(
-      `DELETE FROM ranking_refresh_queue WHERE article_id IN (${chunk.map(() => '?').join(', ')})`,
-    ).run(...chunk);
-  }
-
   return hiddenIds;
 }
 
@@ -3765,7 +3735,7 @@ function loadBatchScoringRows(
                COALESCE(a.rejected, 0) AS rejected, a.thumbs_up,
                COALESCE(a.boosted, 0) AS boosted, a.thumbs_down,
                a.cleared_at,
-               a.jev_score, a.title, a.summary, ${includeContent ? 'substr(a.content, 1, 8000)' : "''"} AS content,
+               a.title, a.summary, ${includeContent ? 'substr(a.content, 1, 8000)' : "''"} AS content,
                substr(a.author, 1, 512) AS author, a.categories,
                CASE WHEN am.analysis_status = 'ready' THEN 1 ELSE 0 END AS has_ai_analysis,
                COALESCE(am.ai_relevance_score, 0) AS ai_relevance_score,

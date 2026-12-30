@@ -1,6 +1,5 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import type { RankingProvider } from '#lib/server/ranking-provider.ts';
   import { SvelteSet } from 'svelte/reactivity';
   import { refreshAll } from '$app/navigation';
   import { fly } from 'svelte/transition';
@@ -96,34 +95,6 @@
         };
         oldestQueuedJobAt: number | null;
         activeFailures: WebhookFailureItem[];
-      };
-      jev?: {
-        configured: boolean;
-        activeProvider?: RankingProvider;
-        activeProviderConfigured?: boolean;
-        subqConfigured?: boolean;
-        cooldownUntil?: number | null;
-        oldestQueuedJobAt?: number | null;
-        retryableFailedCount?: number;
-        errors?: Array<{
-          id: string;
-          title: string;
-          jev_error: string;
-          jev_processed_at: number | null;
-        }>;
-        scored: number;
-        missing: number | null;
-        jobs: Array<{ status: string; count: number }>;
-        recentJobs: Array<{
-          id: string;
-          status: string;
-          attempts: number;
-          max_attempts: number;
-          scheduled_at: number | null;
-          error_message: string | null;
-          article_id?: string | null;
-          article_title?: string | null;
-        }>;
       };
       feedCount?: number;
       articleCount?: number;
@@ -221,24 +192,10 @@
   let retryingFailing = $state(false);
   let retryingSuspended = $state(false);
   let retryingCrawls = $state(false);
-  let retryingJev = $state(false);
-  let jevRetryMessage = $state('');
-  let jevRetryFailed = $state(false);
-
   const retryableSuspendedCount = $derived(
     (pageData.suspendedFeeds ?? []).filter(
       (feed) => !isConfigSuspendedReason(feed.poll_suspended_reason),
     ).length,
-  );
-
-  const activeRankingProviderConfigured = $derived(
-    Boolean(pageData.jev?.activeProviderConfigured ?? pageData.jev?.configured),
-  );
-
-  const retryableJevCount = $derived(
-    pageData.jev?.retryableFailedCount ??
-      ((pageData.jev?.jobs ?? []).find((group) => group.status === 'failed')
-        ?.count ?? 0) + (pageData.jev?.errors?.length ?? 0),
   );
 
   function formatDiagnosticScalar(value: unknown): string {
@@ -446,53 +403,6 @@
       // Ensure unexpected crawl retry rejections do not prevent focus restoration.
     } finally {
       retryingCrawls = false;
-      await tick();
-      focusGuard.retain(() => findElementById('main-content'));
-    }
-  }
-
-  async function handleRetryFailedJevJobs(trigger?: HTMLElement | null) {
-    if (retryingJev || !activeRankingProviderConfigured) return;
-    const focusGuard = createFocusGuard(trigger);
-    retryingJev = true;
-    jevRetryMessage = '';
-    jevRetryFailed = false;
-    try {
-      const response = await fetchWithCsrf('/api/feeds/jev-retry', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      const payload = (await response.json().catch(() => null)) as {
-        queuedCount?: number;
-        retried?: number;
-        error?: string;
-      } | null;
-      if (!response.ok) {
-        throw new Error(
-          typeof payload?.error === 'string' && payload.error
-            ? payload.error
-            : 'Could not retry failed ranking jobs.',
-        );
-      }
-      const queuedCount = Number(payload?.queuedCount ?? payload?.retried ?? 0);
-      jevRetryMessage =
-        queuedCount > 0
-          ? `Queued ${queuedCount} ranking ${queuedCount === 1 ? 'job' : 'jobs'} for retry.`
-          : 'No eligible failed ranking jobs to retry.';
-      try {
-        await refreshAll();
-      } catch {
-        // Keep inline retry confirmation if background reload fails.
-      }
-    } catch (error) {
-      jevRetryFailed = true;
-      jevRetryMessage =
-        error instanceof Error && error.message
-          ? error.message
-          : 'Could not retry failed ranking jobs.';
-    } finally {
-      retryingJev = false;
       await tick();
       focusGuard.retain(() => findElementById('main-content'));
     }
@@ -916,126 +826,6 @@
               {/if}
             </p>
           </div>
-        {/each}
-      </div>
-    {/if}
-  </div>
-{/if}
-
-{#if pageData.jev}
-  <h3 class="mb-3 mt-8 text-sm font-semibold">Article Ranking</h3>
-{/if}
-{#if pageData.jev?.activeProvider === 'local'}
-  <p class="glass-card p-3 text-xs">
-    Local ranking is active. No ranking requests go to Jev or SubQ.
-    <a class="underline" href="/settings#ranking-provider-heading">
-      Change ranking provider
-    </a>
-  </p>
-{:else if pageData.jev}
-  <div class="glass-card space-y-2 p-3 text-xs">
-    {#if pageData.jev.activeProvider}
-      <p>
-        Selected provider: {pageData.jev.activeProvider === 'subq'
-          ? 'SubQ Snap'
-          : 'Jev'} · {pageData.jev.activeProviderConfigured
-          ? 'configured'
-          : 'API key missing'}
-      </p>
-      <p>
-        Jev key: {pageData.jev.configured ? 'configured' : 'missing'} · SubQ key:
-        {pageData.jev.subqConfigured ? 'configured' : 'missing'}
-      </p>
-    {/if}
-    <p>
-      {#if pageData.jev.cooldownUntil}
-        Cooldown active until {new Date(
-          pageData.jev.cooldownUntil,
-        ).toLocaleString()}
-      {:else if pageData.jev.activeProvider}
-        {pageData.jev.activeProviderConfigured
-          ? 'Active provider ready'
-          : 'Paused: active provider API key not configured'}
-      {:else}
-        {pageData.jev.configured
-          ? 'Configured'
-          : 'Paused: API key not configured'}
-      {/if} · {pageData.jev.scored} scored · {pageData.jev.missing ?? 0} missing scores
-    </p>
-    {#if pageData.jev.oldestQueuedJobAt}
-      <p>
-        Oldest queued job {new Date(
-          pageData.jev.oldestQueuedJobAt,
-        ).toLocaleString()}
-      </p>
-    {/if}
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <p>
-        {#if pageData.jev.jobs.length > 0}
-          {#each pageData.jev.jobs as group (group.status)}
-            <span class="mr-3">{group.count} {group.status}</span>
-          {/each}
-        {:else}
-          <span class="text-[var(--fmm-ink-muted)]">
-            No queued ranking jobs
-          </span>
-        {/if}
-      </p>
-      <SpinnerButton
-        id="retry-failed-jev-jobs"
-        baseClass="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
-        busy={retryingJev}
-        ariaDisabled={retryableJevCount === 0 ||
-          !activeRankingProviderConfigured}
-        label={retryableJevCount > 0
-          ? `Retry failed ranking jobs (${retryableJevCount})`
-          : 'Retry failed ranking jobs'}
-        busyLabel="Queuing ranking retries…"
-        onclick={(event) => void handleRetryFailedJevJobs(event.currentTarget)}
-      />
-    </div>
-    {#if jevRetryMessage}
-      <p
-        class={jevRetryFailed
-          ? 'text-[var(--fmm-error-fg)]'
-          : 'text-[var(--fmm-success-fg)]'}
-        role={jevRetryFailed ? 'alert' : 'status'}
-        aria-live="polite"
-      >
-        {jevRetryMessage}
-      </p>
-    {/if}
-    <p>
-      Missing scores are backfilled gradually. Failed jobs stop after their
-      retry budget is exhausted.
-    </p>
-    {#each pageData.jev.recentJobs as job (job.id)}
-      <div class="border-t border-[var(--fmm-rule)] pt-2">
-        <p>
-          {#if job.article_id}
-            <a class="underline" href="/articles/{job.article_id}">
-              {job.article_title || 'Untitled article'}
-            </a>
-            ·
-          {/if}
-          {job.status} · attempt {job.attempts}/{job.max_attempts}{#if job.status === 'queued' && job.scheduled_at}
-            · scheduled {new Date(job.scheduled_at).toLocaleString()}{/if}
-        </p>
-        {#if job.error_message}<p class="text-[var(--fmm-error-fg)]">
-            {job.error_message}
-          </p>{/if}
-      </div>
-    {/each}
-    {#if pageData.jev.errors?.length}
-      <div class="space-y-1 border-t border-[var(--fmm-rule)] pt-2">
-        <p class="font-medium">Recent ranking errors</p>
-        {#each pageData.jev.errors as item (item.id)}
-          <p class="text-[var(--fmm-error-fg)]">
-            <a class="underline" href="/articles/{item.id}">
-              {item.title || 'Untitled article'}
-            </a>
-            · {item.jev_error}
-          </p>
         {/each}
       </div>
     {/if}

@@ -1139,15 +1139,7 @@ describe('AI settings model search combobox and listbox accessibility', () => {
       processingSection
         .querySelector('#ai-processing-description')
         ?.textContent?.replace(/\s+/g, ' '),
-    ).toContain(
-      'Jev or SubQ can still receive articles and reading preferences',
-    );
-    expect(
-      processingSection.querySelector(
-        'a[href="/settings#ranking-provider-heading"]',
-      ),
-    ).not.toBeNull();
-
+    ).toContain('Article ranking continues locally.');
     // Pause background AI processing -> visible role="status" feedback inside processing card
     toggle.checked = false;
     toggle.dispatchEvent(new Event('change', { bubbles: true }));
