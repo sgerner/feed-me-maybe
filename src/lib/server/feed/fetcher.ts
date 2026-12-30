@@ -2685,7 +2685,6 @@ export function extractRssChannelNextPageUrl(
         .split(':')
         .at(-1)
         ?.toLowerCase();
-      if (childTag === 'item') break;
       if (childTag !== 'link') continue;
       const rel = getAttr(child, 'rel')?.trim().toLowerCase();
       const isNext = rel === 'next' || rel === IANA_NEXT_REL;
