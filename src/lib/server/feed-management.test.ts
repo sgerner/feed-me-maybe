@@ -2274,4 +2274,190 @@ describe('feed management', () => {
 
     expect(dispatchAllFeedsRefresh({ force: true }).jobs).toEqual([]);
   });
+
+  it('exempts webhook feeds from polling staleness while evaluating dormancy and preserving status precedence', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getAllFeedHealth, getFeedHealth } =
+      await import('./feed-management');
+    const db = getDb();
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+
+    db.prepare('DELETE FROM jobs').run();
+    db.prepare('DELETE FROM feed_fetch_logs').run();
+    db.prepare('DELETE FROM articles').run();
+    db.prepare('DELETE FROM feeds').run();
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, source_type, enabled, poll_interval_mins,
+         fetch_count_since_change, error_count, poll_suspended_reason,
+         last_fetch_status, last_fetch_at, last_error, created_at, updated_at
+       ) VALUES
+         ('wh-new', 'internal://webhook/wh-new', 'WH New', 'webhook', 1, NULL, 0, 0, NULL, 'never', NULL, '', ?, ?),
+         ('wh-recent', 'internal://webhook/wh-recent', 'WH Recent', 'webhook', 1, NULL, 0, 0, NULL, 'success', ?, '', ?, ?),
+         ('wh-31m', 'internal://webhook/wh-31m', 'WH 31m', 'webhook', 1, NULL, 25, 0, NULL, 'success', ?, '', ?, ?),
+         ('wh-empty-31d', 'internal://webhook/wh-empty-31d', 'WH Empty 31d', 'webhook', 1, NULL, 0, 0, NULL, 'never', NULL, '', ?, ?),
+         ('wh-inactive-95d', 'internal://webhook/wh-inactive-95d', 'WH Inactive 95d', 'webhook', 1, NULL, 55, 0, NULL, 'success', ?, '', ?, ?),
+         ('wh-disabled', 'internal://webhook/wh-disabled', 'WH Disabled', 'webhook', 0, NULL, 0, 0, NULL, 'success', ?, '', ?, ?),
+         ('wh-suspended', 'internal://webhook/wh-suspended', 'WH Suspended', 'webhook', 1, NULL, 0, 0, 'manual_pause', 'success', ?, '', ?, ?),
+         ('wh-error', 'internal://webhook/wh-error', 'WH Error', 'webhook', 1, NULL, 0, 2, NULL, 'error', ?, 'Ingest failure', ?, ?),
+         ('wh-url-prefix', 'internal://webhook/wh-url-prefix', 'WH Prefix Only', 'rss', 1, NULL, 20, 0, NULL, 'success', ?, '', ?, ?)`,
+    ).run(
+      now - 5 * 60_000,
+      now,
+      now - 5 * 60_000,
+      now - dayMs,
+      now,
+      now - 31 * 60_000,
+      now - 2 * dayMs,
+      now,
+      now - 31 * dayMs,
+      now,
+      now - 95 * dayMs,
+      now - 120 * dayMs,
+      now,
+      now - 95 * dayMs,
+      now - 120 * dayMs,
+      now,
+      now - 31 * 60_000,
+      now - dayMs,
+      now,
+      now - 31 * 60_000,
+      now - dayMs,
+      now,
+      now - 31 * 60_000,
+      now - dayMs,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, published_at, fetched_at, created_at, updated_at
+       ) VALUES
+         ('wh-art-recent', 'wh-recent', 'g-recent', 'https://example.com/recent', 'Recent', ?, ?, ?, ?),
+         ('wh-art-31m', 'wh-31m', 'g-31m', 'https://example.com/31m', '31m', ?, ?, ?, ?),
+         ('wh-art-95d', 'wh-inactive-95d', 'g-95d', 'https://example.com/95d', 'Old', ?, ?, ?, ?),
+         ('wh-art-disabled', 'wh-disabled', 'g-dis', 'https://example.com/dis', 'Disabled Old', ?, ?, ?, ?),
+         ('wh-art-prefix', 'wh-url-prefix', 'g-prefix', 'https://example.com/prefix', 'Prefix', ?, ?, ?, ?)`,
+    ).run(
+      now - 5 * 60_000,
+      now - 5 * 60_000,
+      now - 5 * 60_000,
+      now - 5 * 60_000,
+      now - 31 * 60_000,
+      now - 31 * 60_000,
+      now - 31 * 60_000,
+      now - 31 * 60_000,
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 31 * 60_000,
+      now - 31 * 60_000,
+      now - 31 * 60_000,
+      now - 31 * 60_000,
+    );
+
+    const expectedByFeed: Record<string, Record<string, unknown>> = {
+      'wh-new': {
+        status: 'never',
+        stale: false,
+        dormant: false,
+        quietBackoffMultiplier: 1,
+        nextDueAt: null,
+      },
+      'wh-recent': {
+        status: 'healthy',
+        stale: false,
+        dormant: false,
+        quietBackoffMultiplier: 1,
+        nextDueAt: null,
+      },
+      'wh-31m': {
+        status: 'healthy',
+        stale: false,
+        dormant: false,
+        quietBackoffMultiplier: 1,
+        nextDueAt: null,
+        ageMins: 31,
+      },
+      'wh-empty-31d': {
+        status: 'dormant',
+        stale: false,
+        dormant: true,
+        quietBackoffMultiplier: 1,
+        nextDueAt: null,
+        totalItemCount: 0,
+      },
+      'wh-inactive-95d': {
+        status: 'dormant',
+        stale: false,
+        dormant: true,
+        quietBackoffMultiplier: 1,
+        nextDueAt: null,
+        totalItemCount: 1,
+        lastActivityAt: now - 95 * dayMs,
+      },
+      'wh-disabled': {
+        status: 'disabled',
+        stale: false,
+        dormant: false,
+        quietBackoffMultiplier: 1,
+        nextDueAt: null,
+      },
+      'wh-suspended': {
+        status: 'suspended',
+        stale: false,
+        dormant: false,
+        quietBackoffMultiplier: 1,
+        nextDueAt: null,
+      },
+      'wh-error': {
+        status: 'error',
+        stale: false,
+        dormant: false,
+        quietBackoffMultiplier: 1,
+        nextDueAt: null,
+        errorCount: 2,
+      },
+      'wh-url-prefix': {
+        status: 'healthy',
+        stale: false,
+        dormant: false,
+        quietBackoffMultiplier: 1,
+        nextDueAt: null,
+      },
+    };
+
+    const allById = new Map(
+      getAllFeedHealth(now).map((entry) => [entry.feedId, entry]),
+    );
+    for (const [feedId, expected] of Object.entries(expectedByFeed)) {
+      expect(getFeedHealth(feedId, now)).toMatchObject(expected);
+      expect(allById.get(feedId)).toMatchObject(expected);
+    }
+
+    // Active fetch log and queued job precedence remain intact on webhook feeds
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('wh-active-fetch', 'wh-31m', 'fetching', ?, ?)`,
+    ).run(now - 1000, now - 1000);
+    expect(getFeedHealth('wh-31m', now)).toMatchObject({
+      status: 'fetching',
+      stale: false,
+      nextDueAt: null,
+    });
+    expect(
+      getAllFeedHealth(now).find((entry) => entry.feedId === 'wh-31m'),
+    ).toMatchObject({
+      status: 'fetching',
+      stale: false,
+      nextDueAt: null,
+    });
+  });
 });
