@@ -136,6 +136,9 @@ export interface OfflineArticle {
   feed_enabled?: boolean | number | null;
   feed_hide_globally?: boolean | number | null;
   feed_snoozed_until?: number | null;
+  feed_audio_playback_rate?: number | null;
+  feed_audio_skip_intro_secs?: number | null;
+  feed_audio_skip_outro_secs?: number | null;
   cleared_at?: number | null;
   read?: boolean | null;
   read_at?: number | null;

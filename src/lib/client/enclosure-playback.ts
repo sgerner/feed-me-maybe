@@ -1,5 +1,11 @@
-export const ENCLOSURE_PLAYBACK_RATES = [1, 1.25, 1.5, 1.75, 2] as const;
-export type EnclosurePlaybackRate = (typeof ENCLOSURE_PLAYBACK_RATES)[number];
+import {
+  ENCLOSURE_PLAYBACK_RATES,
+  normalizeAudioPlaybackRate,
+  normalizeAudioSkipSeconds,
+  type EnclosurePlaybackRate,
+} from '#lib/constants/audio-playback.ts';
+
+export { ENCLOSURE_PLAYBACK_RATES, type EnclosurePlaybackRate };
 
 export const ENCLOSURE_RESUME_STORAGE_KEY = 'fmm:enclosure-resume:v1';
 export const ENCLOSURE_RESUME_MAX_ENTRIES = 200;
@@ -12,9 +18,13 @@ export const ENCLOSURE_QUEUE_MAX_ENTRIES = 100;
 export interface StoredAudioTrack {
   articleId: string;
   articleTitle: string;
+  feedId?: string | null;
   feedTitle: string | null;
   enclosureUrl: string;
   durationSeconds: number | null;
+  audioPlaybackRate?: EnclosurePlaybackRate | null;
+  audioSkipIntroSecs?: number | null;
+  audioSkipOutroSecs?: number | null;
 }
 
 interface StoredResumeEntry {
@@ -180,9 +190,13 @@ export function readEnclosureAudioQueue(
       const record = entry as {
         articleId?: unknown;
         articleTitle?: unknown;
+        feedId?: unknown;
         feedTitle?: unknown;
         enclosureUrl?: unknown;
         durationSeconds?: unknown;
+        audioPlaybackRate?: unknown;
+        audioSkipIntroSecs?: unknown;
+        audioSkipOutroSecs?: unknown;
       };
       if (
         typeof record.articleId !== 'string' ||
@@ -195,7 +209,20 @@ export function readEnclosureAudioQueue(
       const key = `${record.articleId}:${record.enclosureUrl}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      items.push({
+      const feedId =
+        typeof record.feedId === 'string' && record.feedId.trim()
+          ? record.feedId.trim()
+          : undefined;
+      const audioPlaybackRate = normalizeAudioPlaybackRate(
+        record.audioPlaybackRate,
+      );
+      const audioSkipIntroSecs = normalizeAudioSkipSeconds(
+        record.audioSkipIntroSecs,
+      );
+      const audioSkipOutroSecs = normalizeAudioSkipSeconds(
+        record.audioSkipOutroSecs,
+      );
+      const item: StoredAudioTrack = {
         articleId: record.articleId,
         articleTitle:
           typeof record.articleTitle === 'string' ? record.articleTitle : '',
@@ -208,7 +235,20 @@ export function readEnclosureAudioQueue(
           record.durationSeconds > 0
             ? Math.round(record.durationSeconds)
             : null,
-      });
+      };
+      if (feedId !== undefined) {
+        item.feedId = feedId;
+      }
+      if (audioPlaybackRate !== null) {
+        item.audioPlaybackRate = audioPlaybackRate;
+      }
+      if (audioSkipIntroSecs !== null) {
+        item.audioSkipIntroSecs = audioSkipIntroSecs;
+      }
+      if (audioSkipOutroSecs !== null) {
+        item.audioSkipOutroSecs = audioSkipOutroSecs;
+      }
+      items.push(item);
       if (items.length >= ENCLOSURE_QUEUE_MAX_ENTRIES) break;
     }
     return items;

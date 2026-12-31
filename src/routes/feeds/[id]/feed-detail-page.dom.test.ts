@@ -3546,6 +3546,262 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     );
   });
 
+  it('validates, saves, and resets per-feed audio playback speed and intro/outro skip overrides via API and feed settings DOM', async () => {
+    const { createTestDb, insertTestFeed } =
+      await import('#lib/server/db/test-db.ts');
+    const { PATCH } = await import('../../api/feeds/[id]/+server');
+    const testDb = createTestDb('feed-detail-audio-prefs-');
+    try {
+      const db = testDb.db;
+      const now = Date.now();
+      const feedId = insertTestFeed(db, {
+        id: 'feed-audio-1',
+        url: 'https://podcast.example.com/rss.xml',
+        title: 'Interview Show',
+        enabled: 1,
+        now,
+      });
+
+      // PATCH API rejects unsupported playback speeds with HTTP 400 + field
+      for (const badRate of [0.5, 1.3, 3, '1.5', true]) {
+        const res = await PATCH({
+          params: { id: feedId },
+          locals: { sessionId: 'sess-1' },
+          request: new Request(`http://localhost/api/feeds/${feedId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audio_playback_rate: badRate }),
+          }),
+        } as never);
+        expect(res.status).toBe(400);
+        const body = (await res.json()) as { field?: string };
+        expect(body.field).toBe('audio_playback_rate');
+      }
+
+      // PATCH API rejects out-of-range or non-integer intro/outro skip seconds
+      for (const field of [
+        'audio_skip_intro_secs',
+        'audio_skip_outro_secs',
+      ] as const) {
+        for (const badSkip of [-1, 12.5, 601, '45']) {
+          const res = await PATCH({
+            params: { id: feedId },
+            locals: { sessionId: 'sess-1' },
+            request: new Request(`http://localhost/api/feeds/${feedId}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ [field]: badSkip }),
+            }),
+          } as never);
+          expect(res.status).toBe(400);
+          const body = (await res.json()) as { field?: string };
+          expect(body.field).toBe(field);
+        }
+      }
+
+      // PATCH API saves valid overrides
+      const saveRes = await PATCH({
+        params: { id: feedId },
+        locals: { sessionId: 'sess-1' },
+        request: new Request(`http://localhost/api/feeds/${feedId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audio_playback_rate: 1.5,
+            audio_skip_intro_secs: 45,
+            audio_skip_outro_secs: 30,
+          }),
+        }),
+      } as never);
+      expect(saveRes.status).toBe(200);
+      const savedBody = (await saveRes.json()) as {
+        feed: {
+          audio_playback_rate: number | null;
+          audio_skip_intro_secs: number | null;
+          audio_skip_outro_secs: number | null;
+        };
+      };
+      expect(savedBody.feed.audio_playback_rate).toBe(1.5);
+      expect(savedBody.feed.audio_skip_intro_secs).toBe(45);
+      expect(savedBody.feed.audio_skip_outro_secs).toBe(30);
+
+      // PATCH API clears overrides on null or empty string
+      const clearRes = await PATCH({
+        params: { id: feedId },
+        locals: { sessionId: 'sess-1' },
+        request: new Request(`http://localhost/api/feeds/${feedId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audio_playback_rate: '',
+            audio_skip_intro_secs: null,
+            audio_skip_outro_secs: '',
+          }),
+        }),
+      } as never);
+      expect(clearRes.status).toBe(200);
+      const clearedBody = (await clearRes.json()) as {
+        feed: {
+          audio_playback_rate: number | null;
+          audio_skip_intro_secs: number | null;
+          audio_skip_outro_secs: number | null;
+        };
+      };
+      expect(clearedBody.feed.audio_playback_rate).toBeNull();
+      expect(clearedBody.feed.audio_skip_intro_secs).toBeNull();
+      expect(clearedBody.feed.audio_skip_outro_secs).toBeNull();
+    } finally {
+      testDb.cleanup();
+    }
+
+    // DOM test: placeholders, dirty tracking, validation error, save, and reset to defaults
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          feed: {
+            id: 'feed-1',
+            url: 'https://podcast.example.com/rss.xml',
+            title: 'Interview Show',
+            category: 'Podcasts',
+            enabled: 1,
+            error_count: 0,
+            audio_playback_rate: 1.5,
+            audio_skip_intro_secs: 45,
+            audio_skip_outro_secs: 30,
+          },
+          health: null,
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          feed: {
+            id: 'feed-1',
+            url: 'https://podcast.example.com/rss.xml',
+            title: 'Interview Show',
+            category: 'Podcasts',
+            enabled: 1,
+            error_count: 0,
+            audio_playback_rate: null,
+            audio_skip_intro_secs: null,
+            audio_skip_outro_secs: null,
+          },
+          health: null,
+        }),
+      });
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://podcast.example.com/rss.xml',
+        title: 'Interview Show',
+        category: 'Podcasts',
+        enabled: 1,
+        error_count: 0,
+        audio_playback_rate: null,
+        audio_skip_intro_secs: null,
+        audio_skip_outro_secs: null,
+      },
+    });
+
+    const settingsBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Settings'),
+    );
+    expect(settingsBtn).toBeDefined();
+    settingsBtn!.click();
+    await flushUi();
+
+    const speedSelect = target.querySelector<HTMLSelectElement>(
+      '#feed-audio-playback-rate',
+    );
+    const introInput = target.querySelector<HTMLInputElement>(
+      '#feed-audio-skip-intro-secs',
+    );
+    const outroInput = target.querySelector<HTMLInputElement>(
+      '#feed-audio-skip-outro-secs',
+    );
+    expect(speedSelect).not.toBeNull();
+    expect(introInput).not.toBeNull();
+    expect(outroInput).not.toBeNull();
+    expect(speedSelect!.value).toBe('');
+    expect(introInput!.placeholder).toBe('Use global default (0s)');
+    expect(outroInput!.placeholder).toBe('Use global default (0s)');
+
+    // Invalid intro skip (> 600) fails client-side validation
+    introInput!.value = '650';
+    introInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(introInput!.closest('label')?.textContent).toContain('Modified');
+
+    const saveBtn = findButtonByText(target, 'Save Changes');
+    saveBtn.click();
+    await flushUi();
+    expect(introInput!.getAttribute('aria-invalid')).toBe('true');
+    expect(target.querySelector('#feed-settings-error')?.textContent).toContain(
+      '0 to 600',
+    );
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    const selectOption = (selectEl: HTMLSelectElement, value: string) => {
+      for (const option of Array.from(selectEl.querySelectorAll('option'))) {
+        if (option.value === value) {
+          option.setAttribute('selected', '');
+        } else {
+          option.removeAttribute('selected');
+        }
+      }
+      selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    // Fix to valid overrides and save
+    selectOption(speedSelect!, '1.5');
+    introInput!.value = '45';
+    introInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    outroInput!.value = '30';
+    outroInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(introInput!.getAttribute('aria-invalid')).toBeNull();
+
+    saveBtn.click();
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          audio_playback_rate: 1.5,
+          audio_skip_intro_secs: 45,
+          audio_skip_outro_secs: 30,
+        }),
+      }),
+    );
+
+    // Clear overrides back to defaults and save
+    selectOption(speedSelect!, '');
+    introInput!.value = '';
+    introInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    outroInput!.value = '';
+    outroInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    saveBtn.click();
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          audio_playback_rate: null,
+          audio_skip_intro_secs: null,
+          audio_skip_outro_secs: null,
+        }),
+      }),
+    );
+  });
+
   it('shows Find replacement feed on gone_410, error_limit, and pre-suspension error blocks, but not on credentials_unreadable, auth_redirect, or duplicate_redirect', async () => {
     const resetMount = async (target: HTMLElement) => {
       if (mountedInstance) {

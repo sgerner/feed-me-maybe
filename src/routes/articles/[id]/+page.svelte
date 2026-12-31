@@ -59,6 +59,10 @@
     linkifyAudioTimestamps,
   } from '#lib/utils/podcast-timestamps.ts';
   import {
+    normalizeAudioPlaybackRate,
+    normalizeAudioSkipSeconds,
+  } from '#lib/constants/audio-playback.ts';
+  import {
     clearEnclosureResumePosition,
     ENCLOSURE_PLAYBACK_RATES,
     ENCLOSURE_RESUME_SAVE_INTERVAL_MS,
@@ -424,6 +428,9 @@
     feed_enabled?: boolean | number | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
+    feed_audio_playback_rate?: number | null;
+    feed_audio_skip_intro_secs?: number | null;
+    feed_audio_skip_outro_secs?: number | null;
     feed_css_selector?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
@@ -1535,54 +1542,48 @@
     }
   }
 
+  function buildCurrentAudioTrack(enclosureUrl: string) {
+    return {
+      articleId: article.id,
+      articleTitle: article.title,
+      feedId: article.feed_id ?? null,
+      feedTitle: article.feed_title ?? null,
+      enclosureUrl,
+      durationSeconds: parseEnclosureDuration(
+        article.enclosure_duration_seconds,
+      ),
+      audioPlaybackRate: normalizeAudioPlaybackRate(
+        article.feed_audio_playback_rate,
+      ),
+      audioSkipIntroSecs: normalizeAudioSkipSeconds(
+        article.feed_audio_skip_intro_secs,
+      ),
+      audioSkipOutroSecs: normalizeAudioSkipSeconds(
+        article.feed_audio_skip_outro_secs,
+      ),
+    };
+  }
+
   function handleAudioPlayToggle() {
     if (!resolvedEnclosure || resolvedEnclosure.kind !== 'audio') return;
     if (isCurrentAudioActive) {
       void toggleAudioPlayPause();
       return;
     }
-    void loadAndPlayAudio({
-      articleId: article.id,
-      articleTitle: article.title,
-      feedTitle: article.feed_title ?? null,
-      enclosureUrl: resolvedEnclosure.url,
-      durationSeconds: parseEnclosureDuration(
-        article.enclosure_duration_seconds,
-      ),
-    });
+    void loadAndPlayAudio(buildCurrentAudioTrack(resolvedEnclosure.url));
   }
 
   function handleAudioEnqueue(position: 'next' | 'last') {
     if (!resolvedEnclosure || resolvedEnclosure.kind !== 'audio') return;
-    enqueueAudioTrack(
-      {
-        articleId: article.id,
-        articleTitle: article.title,
-        feedTitle: article.feed_title ?? null,
-        enclosureUrl: resolvedEnclosure.url,
-        durationSeconds: parseEnclosureDuration(
-          article.enclosure_duration_seconds,
-        ),
-      },
-      position,
-    );
+    enqueueAudioTrack(buildCurrentAudioTrack(resolvedEnclosure.url), position);
   }
 
   function handleAudioSeekTo(seconds: number) {
     if (!resolvedEnclosure || resolvedEnclosure.kind !== 'audio') return;
     if (!Number.isFinite(seconds) || seconds < 0) return;
-    void loadAndPlayAudio(
-      {
-        articleId: article.id,
-        articleTitle: article.title,
-        feedTitle: article.feed_title ?? null,
-        enclosureUrl: resolvedEnclosure.url,
-        durationSeconds: parseEnclosureDuration(
-          article.enclosure_duration_seconds,
-        ),
-      },
-      { startSeconds: seconds },
-    );
+    void loadAndPlayAudio(buildCurrentAudioTrack(resolvedEnclosure.url), {
+      startSeconds: seconds,
+    });
   }
 
   async function handleBookmarkAudioTimestamp() {
@@ -2695,6 +2696,18 @@
       feed_enabled: source.feed_enabled ?? fallback?.feed_enabled ?? true,
       feed_open_mode:
         source.feed_open_mode ?? fallback?.feed_open_mode ?? 'app',
+      feed_audio_playback_rate:
+        source.feed_audio_playback_rate ??
+        fallback?.feed_audio_playback_rate ??
+        null,
+      feed_audio_skip_intro_secs:
+        source.feed_audio_skip_intro_secs ??
+        fallback?.feed_audio_skip_intro_secs ??
+        null,
+      feed_audio_skip_outro_secs:
+        source.feed_audio_skip_outro_secs ??
+        fallback?.feed_audio_skip_outro_secs ??
+        null,
       published_at: source.published_at ?? fallback?.published_at ?? null,
       fetched_at: source.fetched_at ?? fallback?.fetched_at ?? null,
       read: Boolean(source.read),
@@ -2833,6 +2846,12 @@
           feed_category: incomingArticle.feed_category ?? null,
           feed_language: incomingArticle.feed_language ?? null,
           feed_open_mode: incomingArticle.feed_open_mode ?? null,
+          feed_audio_playback_rate:
+            incomingArticle.feed_audio_playback_rate ?? null,
+          feed_audio_skip_intro_secs:
+            incomingArticle.feed_audio_skip_intro_secs ?? null,
+          feed_audio_skip_outro_secs:
+            incomingArticle.feed_audio_skip_outro_secs ?? null,
           feed_enabled: incomingArticle.feed_enabled ?? true,
           read: Boolean(incomingArticle.read),
           read_at: incomingArticle.read_at ?? null,
@@ -3486,6 +3505,9 @@
       feed_category: article.feed_category,
       feed_language: article.feed_language ?? null,
       feed_open_mode: article.feed_open_mode,
+      feed_audio_playback_rate: article.feed_audio_playback_rate ?? null,
+      feed_audio_skip_intro_secs: article.feed_audio_skip_intro_secs ?? null,
+      feed_audio_skip_outro_secs: article.feed_audio_skip_outro_secs ?? null,
       ...(article.feed_enabled !== undefined
         ? { feed_enabled: article.feed_enabled }
         : {}),

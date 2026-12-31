@@ -1617,8 +1617,16 @@ export function syncSelectElementValue(
     const resolvedValue = options.some((opt) => opt.value === targetValue)
       ? targetValue
       : '';
+    let matchedOption: HTMLOptionElement | null = null;
     for (const opt of options) {
-      opt.selected = opt.value === resolvedValue;
+      if (opt.value === resolvedValue && matchedOption === null) {
+        matchedOption = opt;
+      } else {
+        opt.selected = false;
+      }
+    }
+    if (matchedOption) {
+      matchedOption.selected = true;
     }
     if (node.value !== resolvedValue) {
       try {

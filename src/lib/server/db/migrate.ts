@@ -2861,6 +2861,15 @@ const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 271,
+    name: 'feed_audio_preferences',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'audio_playback_rate', 'REAL');
+      ensureColumn(db, 'feeds', 'audio_skip_intro_secs', 'INTEGER');
+      ensureColumn(db, 'feeds', 'audio_skip_outro_secs', 'INTEGER');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

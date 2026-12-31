@@ -542,6 +542,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 268, name: 'feed_hidden_order' },
         { version: 269, name: 'retire_external_ranking' },
         { version: 270, name: 'feed_ignore_entry_updates' },
+        { version: 271, name: 'feed_audio_preferences' },
       ]);
       expect(readCoveringIndexState(firstConn)).toEqual([
         'idx_articles_feed_stats',
@@ -630,6 +631,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 268, name: 'feed_hidden_order' },
         { version: 269, name: 'retire_external_ranking' },
         { version: 270, name: 'feed_ignore_entry_updates' },
+        { version: 271, name: 'feed_audio_preferences' },
       ]);
       expect(readCoveringIndexState(secondConn)).toEqual([
         'idx_articles_feed_stats',

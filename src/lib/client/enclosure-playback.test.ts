@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   clearEnclosureResumePosition,
+  ENCLOSURE_QUEUE_STORAGE_KEY,
   ENCLOSURE_RESUME_MAX_ENTRIES,
   ENCLOSURE_RESUME_STORAGE_KEY,
   isNearEnclosureCompletion,
+  readEnclosureAudioQueue,
   readEnclosureResumePosition,
+  writeEnclosureAudioQueue,
   writeEnclosureResumePosition,
 } from './enclosure-playback.ts';
 
@@ -120,5 +123,62 @@ describe('enclosure playback resume storage', () => {
     expect(() =>
       clearEnclosureResumePosition('ep-1', throwingStorage),
     ).not.toThrow();
+  });
+
+  it('round-trips feedId and per-feed audio preferences in queue storage while keeping legacy entries compatible', () => {
+    const storage = createMemoryStorage();
+    writeEnclosureAudioQueue(
+      [
+        {
+          articleId: 'ep-1',
+          articleTitle: 'Interview',
+          feedId: 'feed-1',
+          feedTitle: 'Interview Show',
+          enclosureUrl: 'https://cdn.example.com/ep1.mp3',
+          durationSeconds: 1800,
+          audioPlaybackRate: 1.5,
+          audioSkipIntroSecs: 45,
+          audioSkipOutroSecs: 30,
+        },
+      ],
+      storage,
+    );
+
+    expect(readEnclosureAudioQueue(storage)).toEqual([
+      {
+        articleId: 'ep-1',
+        articleTitle: 'Interview',
+        feedId: 'feed-1',
+        feedTitle: 'Interview Show',
+        enclosureUrl: 'https://cdn.example.com/ep1.mp3',
+        durationSeconds: 1800,
+        audioPlaybackRate: 1.5,
+        audioSkipIntroSecs: 45,
+        audioSkipOutroSecs: 30,
+      },
+    ]);
+
+    // Legacy queued entries without feedId or audio preferences still parse cleanly
+    storage.setItem(
+      ENCLOSURE_QUEUE_STORAGE_KEY,
+      JSON.stringify([
+        {
+          articleId: 'ep-legacy',
+          articleTitle: 'Legacy Episode',
+          feedTitle: 'Old Show',
+          enclosureUrl: 'https://cdn.example.com/legacy.mp3',
+          durationSeconds: 900,
+        },
+      ]),
+    );
+    expect(readEnclosureAudioQueue(storage)).toEqual([
+      {
+        articleId: 'ep-legacy',
+        articleTitle: 'Legacy Episode',
+        feedTitle: 'Old Show',
+        enclosureUrl: 'https://cdn.example.com/legacy.mp3',
+        durationSeconds: 900,
+      },
+    ]);
   });
 });
