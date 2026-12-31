@@ -3776,6 +3776,30 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   flex-shrink: 0;
 }
 
+.audio-mini-player-speed-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
+
+.audio-mini-player-speed-override {
+  border-color: var(--fmm-accent);
+}
+
+.audio-mini-player-speed-badge {
+  font-size: 0.625rem;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  padding: 0.1875rem 0.3125rem;
+  border: 1px solid var(--fmm-accent);
+  color: var(--fmm-accent);
+  background: var(--fmm-canvas);
+  flex-shrink: 0;
+}
+
 .audio-mini-player-error {
   margin: 0.375rem auto 0;
   max-width: 80rem;

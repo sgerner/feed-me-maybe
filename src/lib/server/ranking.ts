@@ -914,7 +914,10 @@ const ARTICLE_COLUMNS = `
   a.enclosure_url, a.enclosure_kind, a.enclosure_duration_seconds, a.categories,
   a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.snoozed_until, a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
   a.heuristic_score, a.combined_score,
-  f.title as feed_title, f.category as feed_category, f.url as feed_url, f.open_mode as feed_open_mode
+  f.title as feed_title, f.category as feed_category, f.url as feed_url, f.open_mode as feed_open_mode,
+  f.audio_playback_rate as feed_audio_playback_rate,
+  f.audio_skip_intro_secs as feed_audio_skip_intro_secs,
+  f.audio_skip_outro_secs as feed_audio_skip_outro_secs
 `;
 
 function articleColumnsSql(db: Database.Database): string {

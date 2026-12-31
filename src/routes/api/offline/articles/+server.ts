@@ -262,7 +262,10 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
                    f.open_mode AS feed_open_mode, f.default_sort AS feed_default_sort,
                    f.enabled AS feed_enabled,
                    f.hide_globally AS feed_hide_globally,
-                   f.snoozed_until AS feed_snoozed_until`;
+                   f.snoozed_until AS feed_snoozed_until,
+                   f.audio_playback_rate AS feed_audio_playback_rate,
+                   f.audio_skip_intro_secs AS feed_audio_skip_intro_secs,
+                   f.audio_skip_outro_secs AS feed_audio_skip_outro_secs`;
   const aiSummaryJoin = `LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'`;
   const referenceTimeMs = Date.now();
   const offlineUnreadVisibleWhere =
@@ -754,6 +757,9 @@ export const POST: RequestHandler = async ({ locals, request }) => {
               f.enabled AS feed_enabled,
               f.hide_globally AS feed_hide_globally,
               f.snoozed_until AS feed_snoozed_until,
+              f.audio_playback_rate AS feed_audio_playback_rate,
+              f.audio_skip_intro_secs AS feed_audio_skip_intro_secs,
+              f.audio_skip_outro_secs AS feed_audio_skip_outro_secs,
               (
                 SELECT CASE
                   WHEN j.status IN ('queued', 'processing') THEN 'pending'

@@ -1,5 +1,11 @@
 <script lang="ts">
   import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
+  import {
+    AUDIO_SKIP_MAX_SECS,
+    AUDIO_SKIP_MIN_SECS,
+    ENCLOSURE_PLAYBACK_RATES,
+    isEnclosurePlaybackRate,
+  } from '#lib/constants/audio-playback.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -141,6 +147,9 @@
     dedup_strategy?: string | null;
     poll_interval_mins?: number | null;
     auto_mark_read_days?: number | null;
+    audio_playback_rate?: number | null;
+    audio_skip_intro_secs?: number | null;
+    audio_skip_outro_secs?: number | null;
     hide_globally?: boolean | number | null;
     snoozed_until?: number | null;
     use_proxy?: boolean | number | null;
@@ -269,6 +278,9 @@
     dedupStrategy: DedupStrategy;
     pollInterval: string;
     autoMarkReadDays: string;
+    audioPlaybackRate: string;
+    audioSkipIntroSecs: string;
+    audioSkipOutroSecs: string;
     useProxy: boolean;
     fetchFullText: boolean;
     cssSelector: string;
@@ -313,6 +325,18 @@
         sourceFeed?.auto_mark_read_days == null
           ? ''
           : String(sourceFeed.auto_mark_read_days),
+      audioPlaybackRate:
+        sourceFeed?.audio_playback_rate == null
+          ? ''
+          : String(sourceFeed.audio_playback_rate),
+      audioSkipIntroSecs:
+        sourceFeed?.audio_skip_intro_secs == null
+          ? ''
+          : String(sourceFeed.audio_skip_intro_secs),
+      audioSkipOutroSecs:
+        sourceFeed?.audio_skip_outro_secs == null
+          ? ''
+          : String(sourceFeed.audio_skip_outro_secs),
       useProxy: Boolean(sourceFeed?.use_proxy),
       fetchFullText: Boolean(sourceFeed?.fetch_full_text),
       cssSelector: String(sourceFeed?.css_selector ?? ''),
@@ -522,6 +546,9 @@
     | 'url'
     | 'poll_interval_mins'
     | 'auto_mark_read_days'
+    | 'audio_playback_rate'
+    | 'audio_skip_intro_secs'
+    | 'audio_skip_outro_secs'
     | 'css_selector'
     | 'auth_username'
     | 'auth_password'
@@ -574,6 +601,13 @@
     initialBaseline.autoMarkReadDays,
   );
   const globalAutoMarkReadDays = $derived(pageData.globalAutoMarkReadDays ?? 0);
+  let audioPlaybackRate = $state(initialBaseline.audioPlaybackRate);
+  let audioSkipIntroSecs = $state<string | number | null>(
+    initialBaseline.audioSkipIntroSecs,
+  );
+  let audioSkipOutroSecs = $state<string | number | null>(
+    initialBaseline.audioSkipOutroSecs,
+  );
   let useProxy = $state(initialBaseline.useProxy);
   let fetchFullText = $state(initialBaseline.fetchFullText);
   let cssSelector = $state(initialBaseline.cssSelector);
@@ -730,6 +764,17 @@
   const autoMarkReadDaysDirty = $derived(
     String(autoMarkReadDays ?? '').trim() !== baseline.autoMarkReadDays.trim(),
   );
+  const audioPlaybackRateDirty = $derived(
+    (audioPlaybackRate || '') !== (baseline.audioPlaybackRate || ''),
+  );
+  const audioSkipIntroSecsDirty = $derived(
+    String(audioSkipIntroSecs ?? '').trim() !==
+      baseline.audioSkipIntroSecs.trim(),
+  );
+  const audioSkipOutroSecsDirty = $derived(
+    String(audioSkipOutroSecs ?? '').trim() !==
+      baseline.audioSkipOutroSecs.trim(),
+  );
   const enabledDirty = $derived(enabled !== baseline.enabled);
   const hideGloballyDirty = $derived(hideGlobally !== baseline.hideGlobally);
   const useProxyDirty = $derived(useProxy !== baseline.useProxy);
@@ -804,6 +849,9 @@
       dedupStrategyDirty,
       pollIntervalDirty,
       autoMarkReadDaysDirty,
+      audioPlaybackRateDirty,
+      audioSkipIntroSecsDirty,
+      audioSkipOutroSecsDirty,
       enabledDirty,
       hideGloballyDirty,
       useProxyDirty,
@@ -1248,6 +1296,9 @@
       explicitField === 'default_sort' ||
       explicitField === 'poll_interval_mins' ||
       explicitField === 'auto_mark_read_days' ||
+      explicitField === 'audio_playback_rate' ||
+      explicitField === 'audio_skip_intro_secs' ||
+      explicitField === 'audio_skip_outro_secs' ||
       explicitField === 'css_selector' ||
       explicitField === 'auth_username' ||
       explicitField === 'auth_password' ||
@@ -1312,6 +1363,25 @@
       lower.includes('auto mark read')
     ) {
       return 'auto_mark_read_days';
+    }
+    if (
+      lower.includes('audio_playback_rate') ||
+      lower.includes('playback speed') ||
+      lower.includes('playback rate')
+    ) {
+      return 'audio_playback_rate';
+    }
+    if (
+      lower.includes('audio_skip_intro_secs') ||
+      lower.includes('intro skip')
+    ) {
+      return 'audio_skip_intro_secs';
+    }
+    if (
+      lower.includes('audio_skip_outro_secs') ||
+      lower.includes('outro skip')
+    ) {
+      return 'audio_skip_outro_secs';
     }
     if (lower.includes('poll') || lower.includes('interval')) {
       return 'poll_interval_mins';
@@ -1710,6 +1780,9 @@
       dedupStrategy = nextBaseline.dedupStrategy;
       pollInterval = nextBaseline.pollInterval;
       autoMarkReadDays = nextBaseline.autoMarkReadDays;
+      audioPlaybackRate = nextBaseline.audioPlaybackRate;
+      audioSkipIntroSecs = nextBaseline.audioSkipIntroSecs;
+      audioSkipOutroSecs = nextBaseline.audioSkipOutroSecs;
       useProxy = nextBaseline.useProxy;
       fetchFullText = nextBaseline.fetchFullText;
       cssSelector = nextBaseline.cssSelector;
@@ -1753,6 +1826,15 @@
         if (!pollIntervalDirty) pollInterval = nextBaseline.pollInterval;
         if (!autoMarkReadDaysDirty) {
           autoMarkReadDays = nextBaseline.autoMarkReadDays;
+        }
+        if (!audioPlaybackRateDirty) {
+          audioPlaybackRate = nextBaseline.audioPlaybackRate;
+        }
+        if (!audioSkipIntroSecsDirty) {
+          audioSkipIntroSecs = nextBaseline.audioSkipIntroSecs;
+        }
+        if (!audioSkipOutroSecsDirty) {
+          audioSkipOutroSecs = nextBaseline.audioSkipOutroSecs;
         }
         if (!useProxyDirty) useProxy = nextBaseline.useProxy;
         if (!fetchFullTextDirty) fetchFullText = nextBaseline.fetchFullText;
@@ -1894,6 +1976,9 @@
     dedupStrategy = nextBaseline.dedupStrategy;
     pollInterval = nextBaseline.pollInterval;
     autoMarkReadDays = nextBaseline.autoMarkReadDays;
+    audioPlaybackRate = nextBaseline.audioPlaybackRate;
+    audioSkipIntroSecs = nextBaseline.audioSkipIntroSecs;
+    audioSkipOutroSecs = nextBaseline.audioSkipOutroSecs;
     useProxy = nextBaseline.useProxy;
     fetchFullText = nextBaseline.fetchFullText;
     cssSelector = nextBaseline.cssSelector;
@@ -2563,6 +2648,18 @@
         feed.auto_mark_read_days == null
           ? null
           : Number(feed.auto_mark_read_days);
+      const existingAudioPlaybackRate =
+        feed.audio_playback_rate == null
+          ? null
+          : Number(feed.audio_playback_rate);
+      const existingAudioSkipIntroSecs =
+        feed.audio_skip_intro_secs == null
+          ? null
+          : Number(feed.audio_skip_intro_secs);
+      const existingAudioSkipOutroSecs =
+        feed.audio_skip_outro_secs == null
+          ? null
+          : Number(feed.audio_skip_outro_secs);
       const existingUseProxy = Boolean(feed.use_proxy);
       const existingFetchFullText = Boolean(feed.fetch_full_text);
       const existingCssSelector = String(feed.css_selector ?? '').trim();
@@ -2616,6 +2713,57 @@
         nextAutoMarkReadDays = parsedDays;
       }
 
+      let nextAudioPlaybackRate: number | null = null;
+      const trimmedAudioPlaybackRate = String(audioPlaybackRate ?? '').trim();
+      if (trimmedAudioPlaybackRate !== '') {
+        const parsedRate = Number(trimmedAudioPlaybackRate);
+        if (!isEnclosurePlaybackRate(parsedRate)) {
+          saveErrorField = 'audio_playback_rate';
+          throw new Error(
+            `Playback speed must be one of ${ENCLOSURE_PLAYBACK_RATES.map((r) => `${r}x`).join(', ')}.`,
+          );
+        }
+        nextAudioPlaybackRate = parsedRate;
+      }
+
+      let nextAudioSkipIntroSecs: number | null = null;
+      const trimmedAudioSkipIntroSecs = String(audioSkipIntroSecs ?? '').trim();
+      if (trimmedAudioSkipIntroSecs !== '') {
+        const parsedIntro = /^\d+$/.test(trimmedAudioSkipIntroSecs)
+          ? Number(trimmedAudioSkipIntroSecs)
+          : NaN;
+        if (
+          !Number.isInteger(parsedIntro) ||
+          parsedIntro < AUDIO_SKIP_MIN_SECS ||
+          parsedIntro > AUDIO_SKIP_MAX_SECS
+        ) {
+          saveErrorField = 'audio_skip_intro_secs';
+          throw new Error(
+            `Intro skip must be a whole number from ${AUDIO_SKIP_MIN_SECS} to ${AUDIO_SKIP_MAX_SECS} seconds.`,
+          );
+        }
+        nextAudioSkipIntroSecs = parsedIntro;
+      }
+
+      let nextAudioSkipOutroSecs: number | null = null;
+      const trimmedAudioSkipOutroSecs = String(audioSkipOutroSecs ?? '').trim();
+      if (trimmedAudioSkipOutroSecs !== '') {
+        const parsedOutro = /^\d+$/.test(trimmedAudioSkipOutroSecs)
+          ? Number(trimmedAudioSkipOutroSecs)
+          : NaN;
+        if (
+          !Number.isInteger(parsedOutro) ||
+          parsedOutro < AUDIO_SKIP_MIN_SECS ||
+          parsedOutro > AUDIO_SKIP_MAX_SECS
+        ) {
+          saveErrorField = 'audio_skip_outro_secs';
+          throw new Error(
+            `Outro skip must be a whole number from ${AUDIO_SKIP_MIN_SECS} to ${AUDIO_SKIP_MAX_SECS} seconds.`,
+          );
+        }
+        nextAudioSkipOutroSecs = parsedOutro;
+      }
+
       const payload: Record<string, unknown> = {};
       if (
         !isWebhookFeed &&
@@ -2649,6 +2797,15 @@
       }
       if (nextAutoMarkReadDays !== existingAutoMarkReadDays) {
         payload.auto_mark_read_days = nextAutoMarkReadDays;
+      }
+      if (nextAudioPlaybackRate !== existingAudioPlaybackRate) {
+        payload.audio_playback_rate = nextAudioPlaybackRate;
+      }
+      if (nextAudioSkipIntroSecs !== existingAudioSkipIntroSecs) {
+        payload.audio_skip_intro_secs = nextAudioSkipIntroSecs;
+      }
+      if (nextAudioSkipOutroSecs !== existingAudioSkipOutroSecs) {
+        payload.audio_skip_outro_secs = nextAudioSkipOutroSecs;
       }
       if (!isWebhookFeed && useProxy !== existingUseProxy) {
         payload.use_proxy = useProxy;
@@ -5140,6 +5297,126 @@
             class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
           >
             Leave blank for global default, or enter 0 for Never (1–365 days).
+          </span>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            Audio Playback Speed{@render dirtyBadge(audioPlaybackRateDirty)}
+          </span>
+          <select
+            id="feed-audio-playback-rate"
+            class="select glass-input"
+            bind:value={audioPlaybackRate}
+            onchange={() => {
+              if (saveErrorField === 'audio_playback_rate') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'audio_playback_rate'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'audio_playback_rate' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-audio-playback-rate-help feed-settings-error'
+              : 'feed-audio-playback-rate-help'}
+            onmousedown={(event) => guardAriaDisabledClick(event, saving)}
+            onclick={(event) => guardAriaDisabledClick(event, saving)}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, saving, {
+                keys: SELECT_ACTIVATION_KEYS,
+              })}
+          >
+            <option value="">Use global default</option>
+            {#each ENCLOSURE_PLAYBACK_RATES as rate (rate)}
+              <option value={String(rate)}>{rate}x</option>
+            {/each}
+          </select>
+          <span
+            id="feed-audio-playback-rate-help"
+            class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
+          >
+            Override playback speed for podcast episodes from this feed.
+          </span>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            Audio Intro Skip (seconds){@render dirtyBadge(
+              audioSkipIntroSecsDirty,
+            )}
+          </span>
+          <input
+            id="feed-audio-skip-intro-secs"
+            class="input glass-input"
+            type="number"
+            min={AUDIO_SKIP_MIN_SECS}
+            max={AUDIO_SKIP_MAX_SECS}
+            step="1"
+            bind:value={audioSkipIntroSecs}
+            oninput={() => {
+              if (saveErrorField === 'audio_skip_intro_secs') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="Use global default (0s)"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'audio_skip_intro_secs'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'audio_skip_intro_secs' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-audio-skip-intro-secs-help feed-settings-error'
+              : 'feed-audio-skip-intro-secs-help'}
+          />
+          <span
+            id="feed-audio-skip-intro-secs-help"
+            class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
+          >
+            Skip the opening seconds of fresh episodes (0–600s).
+          </span>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            Audio Outro Skip (seconds){@render dirtyBadge(
+              audioSkipOutroSecsDirty,
+            )}
+          </span>
+          <input
+            id="feed-audio-skip-outro-secs"
+            class="input glass-input"
+            type="number"
+            min={AUDIO_SKIP_MIN_SECS}
+            max={AUDIO_SKIP_MAX_SECS}
+            step="1"
+            bind:value={audioSkipOutroSecs}
+            oninput={() => {
+              if (saveErrorField === 'audio_skip_outro_secs') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="Use global default (0s)"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'audio_skip_outro_secs'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'audio_skip_outro_secs' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-audio-skip-outro-secs-help feed-settings-error'
+              : 'feed-audio-skip-outro-secs-help'}
+          />
+          <span
+            id="feed-audio-skip-outro-secs-help"
+            class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
+          >
+            Finish episodes early before the closing outro (0–600s).
           </span>
         </label>
         <label class="flex items-center gap-3 pt-5">

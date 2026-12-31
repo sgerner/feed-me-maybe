@@ -373,7 +373,10 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
       f.title as feed_title, f.url as feed_url,
       f.site_url as feed_site_url, f.category as feed_category,
-      f.open_mode as feed_open_mode, f.enabled as feed_enabled
+      f.open_mode as feed_open_mode, f.enabled as feed_enabled,
+      f.audio_playback_rate as feed_audio_playback_rate,
+      f.audio_skip_intro_secs as feed_audio_skip_intro_secs,
+      f.audio_skip_outro_secs as feed_audio_skip_outro_secs
     `;
 
     if (feedId) {

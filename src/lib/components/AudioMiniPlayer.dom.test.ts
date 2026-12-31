@@ -892,4 +892,57 @@ describe('AudioMiniPlayer component', () => {
     expect(sleepCoarseMatch![1]).toContain('min-width: 2.75rem;');
     expect(sleepCoarseMatch![1]).toContain('min-height: 2.75rem;');
   });
+
+  it('syncs speed selector with active feed override and shows subtle override indicator', async () => {
+    mounted = mount(AudioMiniPlayer, {
+      target: env.container,
+      props: { inert: false, offline: false },
+    });
+    flushSync();
+
+    const audioEl = env.container.querySelector<HTMLAudioElement>(
+      '#root-audio-player-element',
+    )!;
+    bindMediaProps(audioEl, 1800);
+
+    await loadAndPlayAudio({
+      articleId: 'ep-override',
+      articleTitle: 'Interview Episode',
+      feedId: 'feed-interview',
+      feedTitle: 'Interview Podcast',
+      enclosureUrl: 'https://cdn.example.com/interview.mp3',
+      durationSeconds: 1800,
+      audioPlaybackRate: 1.5,
+    });
+    flushSync();
+
+    const speedSelect = env.container.querySelector<HTMLSelectElement>(
+      '#audio-mini-player-speed',
+    );
+    expect(speedSelect).not.toBeNull();
+    expect(speedSelect!.value).toBe('1.5');
+    expect(speedSelect!.getAttribute('data-feed-speed-override')).toBe('true');
+    expect(
+      env.container
+        .querySelector('#audio-mini-player-speed-override-badge')
+        ?.textContent?.trim(),
+    ).toBe('Feed');
+
+    // Switching to a track without feed override clears indicator and reverts to global speed
+    await loadAndPlayAudio({
+      articleId: 'ep-default',
+      articleTitle: 'News Episode',
+      feedId: 'feed-news',
+      feedTitle: 'News Podcast',
+      enclosureUrl: 'https://cdn.example.com/news.mp3',
+      durationSeconds: 600,
+    });
+    flushSync();
+
+    expect(speedSelect!.value).toBe('1');
+    expect(speedSelect!.getAttribute('data-feed-speed-override')).toBeNull();
+    expect(
+      env.container.querySelector('#audio-mini-player-speed-override-badge'),
+    ).toBeNull();
+  });
 });

@@ -224,6 +224,10 @@
     type FocusGuard,
   } from '#lib/utils/focus.ts';
   import {
+    normalizeAudioPlaybackRate,
+    normalizeAudioSkipSeconds,
+  } from '#lib/constants/audio-playback.ts';
+  import {
     isHistoryStream,
     isUnreadOnlyStream,
     shouldRemoveArticleFromStream,
@@ -245,10 +249,20 @@
       {
         articleId: article.id,
         articleTitle: article.title,
+        feedId: article.feed_id ?? null,
         feedTitle: article.feed_title ?? null,
         enclosureUrl,
         durationSeconds: parseEnclosureDuration(
           article.enclosure_duration_seconds,
+        ),
+        audioPlaybackRate: normalizeAudioPlaybackRate(
+          article.feed_audio_playback_rate,
+        ),
+        audioSkipIntroSecs: normalizeAudioSkipSeconds(
+          article.feed_audio_skip_intro_secs,
+        ),
+        audioSkipOutroSecs: normalizeAudioSkipSeconds(
+          article.feed_audio_skip_outro_secs,
         ),
       },
       position,
@@ -295,6 +309,9 @@
     feed_title_highlight?: string | null;
     feed_category?: string | null;
     feed_open_mode?: string | null;
+    feed_audio_playback_rate?: number | null;
+    feed_audio_skip_intro_secs?: number | null;
+    feed_audio_skip_outro_secs?: number | null;
     feed_url?: string | null;
     feed_enabled?: boolean | number | null;
     read?: boolean | null;

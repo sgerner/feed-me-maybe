@@ -1,3 +1,7 @@
+import {
+  normalizeAudioPlaybackRate,
+  normalizeAudioSkipSeconds,
+} from '#lib/constants/audio-playback.ts';
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import type { ReaderCrawlStatus } from '#lib/client/reader-crawl.ts';
@@ -264,6 +268,15 @@ function buildClientArticlePayload(
         : null,
     feed_use_proxy: article.feed_use_proxy,
     feed_open_mode: article.feed_open_mode,
+    feed_audio_playback_rate: normalizeAudioPlaybackRate(
+      article.feed_audio_playback_rate,
+    ),
+    feed_audio_skip_intro_secs: normalizeAudioSkipSeconds(
+      article.feed_audio_skip_intro_secs,
+    ),
+    feed_audio_skip_outro_secs: normalizeAudioSkipSeconds(
+      article.feed_audio_skip_outro_secs,
+    ),
     published_at: article.published_at,
     fetched_at: article.fetched_at,
     snoozed_until:
@@ -870,6 +883,9 @@ export const load: PageServerLoad = async ({
            f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
            f.category as feed_category, f.language as feed_language,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
+           f.audio_playback_rate as feed_audio_playback_rate,
+           f.audio_skip_intro_secs as feed_audio_skip_intro_secs,
+           f.audio_skip_outro_secs as feed_audio_skip_outro_secs,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
            f.remove_selector as feed_remove_selector,
            f.url_rewrite_rules as feed_url_rewrite_rules,

@@ -76,6 +76,7 @@
   );
   const canSeek = $derived(!offline && audioState.metadataReady);
   const queueCount = $derived(audioState.queue.length);
+  const isFeedSpeedOverride = $derived(audioState.isFeedPlaybackRateOverride);
   const isSleepTimerActive = $derived(audioState.sleepTimerMode !== 'off');
   const sleepTimerBadgeText = $derived(
     audioState.sleepTimerMode === 'duration'
@@ -373,25 +374,45 @@
             </span>
           </div>
 
-          <select
-            id="audio-mini-player-speed"
-            aria-label="Playback speed"
-            use:syncSelectElementValue={{
-              value: String(audioState.playbackRate),
-              count: ENCLOSURE_PLAYBACK_RATES.length,
-            }}
-            onchange={handleSpeedChange}
-            class="audio-mini-player-speed"
-          >
-            {#each ENCLOSURE_PLAYBACK_RATES as rate (rate)}
-              <option
-                value={String(rate)}
-                selected={audioState.playbackRate === rate}
+          <div class="audio-mini-player-speed-wrap">
+            <select
+              id="audio-mini-player-speed"
+              aria-label={isFeedSpeedOverride
+                ? 'Playback speed (feed override)'
+                : 'Playback speed'}
+              title={isFeedSpeedOverride
+                ? 'Using feed playback speed override'
+                : 'Playback speed'}
+              data-feed-speed-override={isFeedSpeedOverride
+                ? 'true'
+                : undefined}
+              use:syncSelectElementValue={{
+                value: String(audioState.playbackRate),
+                count: ENCLOSURE_PLAYBACK_RATES.length,
+              }}
+              onchange={handleSpeedChange}
+              class="audio-mini-player-speed"
+              class:audio-mini-player-speed-override={isFeedSpeedOverride}
+            >
+              {#each ENCLOSURE_PLAYBACK_RATES as rate (rate)}
+                <option
+                  value={String(rate)}
+                  selected={audioState.playbackRate === rate}
+                >
+                  {rate}x
+                </option>
+              {/each}
+            </select>
+            {#if isFeedSpeedOverride}
+              <span
+                id="audio-mini-player-speed-override-badge"
+                class="audio-mini-player-speed-badge"
+                title="Using feed playback speed override"
               >
-                {rate}x
-              </option>
-            {/each}
-          </select>
+                Feed
+              </span>
+            {/if}
+          </div>
 
           <div
             class="audio-mini-player-sleep-wrap"

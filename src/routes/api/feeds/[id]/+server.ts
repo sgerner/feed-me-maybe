@@ -9,6 +9,12 @@ import {
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { isArticleSort } from '#lib/constants/article-sort.ts';
+import {
+  AUDIO_SKIP_MAX_SECS,
+  AUDIO_SKIP_MIN_SECS,
+  ENCLOSURE_PLAYBACK_RATES,
+  isEnclosurePlaybackRate,
+} from '#lib/constants/audio-playback.ts';
 import { isDedupStrategy } from '#lib/constants/dedup-strategies.ts';
 import {
   cancelActiveFetchLogsForFeeds,
@@ -919,6 +925,76 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     } else {
       updates.push('auto_mark_read_days = ?');
       values.push(body.auto_mark_read_days);
+    }
+  }
+
+  if (body.audio_playback_rate !== undefined) {
+    if (body.audio_playback_rate === null || body.audio_playback_rate === '') {
+      updates.push('audio_playback_rate = ?');
+      values.push(null);
+    } else if (!isEnclosurePlaybackRate(body.audio_playback_rate)) {
+      return Response.json(
+        {
+          error: `audio_playback_rate must be one of ${ENCLOSURE_PLAYBACK_RATES.join(', ')}`,
+          field: 'audio_playback_rate',
+        },
+        { status: 400 },
+      );
+    } else {
+      updates.push('audio_playback_rate = ?');
+      values.push(body.audio_playback_rate);
+    }
+  }
+
+  if (body.audio_skip_intro_secs !== undefined) {
+    if (
+      body.audio_skip_intro_secs === null ||
+      body.audio_skip_intro_secs === ''
+    ) {
+      updates.push('audio_skip_intro_secs = ?');
+      values.push(null);
+    } else if (
+      typeof body.audio_skip_intro_secs !== 'number' ||
+      !Number.isInteger(body.audio_skip_intro_secs) ||
+      body.audio_skip_intro_secs < AUDIO_SKIP_MIN_SECS ||
+      body.audio_skip_intro_secs > AUDIO_SKIP_MAX_SECS
+    ) {
+      return Response.json(
+        {
+          error: `audio_skip_intro_secs must be an integer between ${AUDIO_SKIP_MIN_SECS} and ${AUDIO_SKIP_MAX_SECS}`,
+          field: 'audio_skip_intro_secs',
+        },
+        { status: 400 },
+      );
+    } else {
+      updates.push('audio_skip_intro_secs = ?');
+      values.push(body.audio_skip_intro_secs);
+    }
+  }
+
+  if (body.audio_skip_outro_secs !== undefined) {
+    if (
+      body.audio_skip_outro_secs === null ||
+      body.audio_skip_outro_secs === ''
+    ) {
+      updates.push('audio_skip_outro_secs = ?');
+      values.push(null);
+    } else if (
+      typeof body.audio_skip_outro_secs !== 'number' ||
+      !Number.isInteger(body.audio_skip_outro_secs) ||
+      body.audio_skip_outro_secs < AUDIO_SKIP_MIN_SECS ||
+      body.audio_skip_outro_secs > AUDIO_SKIP_MAX_SECS
+    ) {
+      return Response.json(
+        {
+          error: `audio_skip_outro_secs must be an integer between ${AUDIO_SKIP_MIN_SECS} and ${AUDIO_SKIP_MAX_SECS}`,
+          field: 'audio_skip_outro_secs',
+        },
+        { status: 400 },
+      );
+    } else {
+      updates.push('audio_skip_outro_secs = ?');
+      values.push(body.audio_skip_outro_secs);
     }
   }
 

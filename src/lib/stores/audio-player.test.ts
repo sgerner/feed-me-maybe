@@ -1629,3 +1629,186 @@ describe('audio-player store', () => {
     }
   });
 });
+
+describe('per-feed audio speed and intro/outro skip preferences', () => {
+  let storage: Storage;
+  let mockAudio: MockAudioHandle;
+
+  const INTERVIEW_EPISODE: AudioTrack = {
+    articleId: 'interview-1',
+    articleTitle: 'Long Interview Episode',
+    feedId: 'feed-interview',
+    feedTitle: 'Slow Interview Show',
+    enclosureUrl: 'https://cdn.example.com/interview-1.mp3',
+    durationSeconds: 1800,
+    audioPlaybackRate: 1.5,
+    audioSkipIntroSecs: 45,
+    audioSkipOutroSecs: 30,
+  };
+
+  const NEWS_EPISODE: AudioTrack = {
+    articleId: 'news-1',
+    articleTitle: 'Daily News Brief',
+    feedId: 'feed-news',
+    feedTitle: 'Fast News Show',
+    enclosureUrl: 'https://cdn.example.com/news-1.mp3',
+    durationSeconds: 600,
+  };
+
+  beforeEach(() => {
+    storage = createMemoryStorage();
+    mockAudio = createMockAudioElement(1800);
+    resetAudioPlayerForTests();
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: null,
+      offline: false,
+    });
+    attachAudioElement(mockAudio.el);
+  });
+
+  afterEach(() => {
+    resetAudioPlayerForTests();
+    vi.restoreAllMocks();
+  });
+
+  it('applies per-feed playback speed and intro skip on fresh episodes and switches back to global speed on queue advance', async () => {
+    setAudioPlaybackRate(1.25);
+    enqueueAudioTrack(NEWS_EPISODE);
+
+    await loadAndPlayAudio(INTERVIEW_EPISODE);
+    expect(getAudioPlayerState().playbackRate).toBe(1.5);
+    expect(getAudioPlayerState().isFeedPlaybackRateOverride).toBe(true);
+    expect(mockAudio.getPlaybackRate()).toBe(1.5);
+
+    handleAudioLoadedMetadata();
+    expect(mockAudio.getCurrentTime()).toBe(45);
+    expect(getAudioPlayerState().currentTime).toBe(45);
+
+    // Reaching outro threshold (1800 - 30 = 1770) finishes the episode and advances to news show
+    mockAudio.setDuration(600);
+    mockAudio.setCurrentTime(1770);
+    // Keep duration 1800 while evaluating outro on interview episode
+    mockAudio.setDuration(1800);
+    handleAudioTimeUpdateEvent();
+    await Promise.resolve();
+
+    expect(getAudioPlayerState().track?.articleId).toBe('news-1');
+    expect(getAudioPlayerState().playbackRate).toBe(1.25);
+    expect(getAudioPlayerState().isFeedPlaybackRateOverride).toBe(false);
+    expect(mockAudio.getPlaybackRate()).toBe(1.25);
+    expect(readEnclosureResumePosition('interview-1', storage)).toBeNull();
+  });
+
+  it('does not apply intro skip when a saved resume position or explicit startSeconds exists', async () => {
+    writeEnclosureResumePosition('interview-1', 320, 1800, storage, 1000);
+
+    await loadAndPlayAudio(INTERVIEW_EPISODE);
+    handleAudioLoadedMetadata();
+    expect(mockAudio.getCurrentTime()).toBe(320);
+    expect(getAudioPlayerState().currentTime).toBe(320);
+
+    // Explicit startSeconds takes precedence over intro skip even with no resume position
+    resetAudioPlayerForTests();
+    configureAudioPlayerForTests({
+      storage: createMemoryStorage(),
+      mediaSession: null,
+    });
+    attachAudioElement(mockAudio.el);
+    mockAudio.setCurrentTime(0);
+
+    await loadAndPlayAudio(INTERVIEW_EPISODE, { startSeconds: 10 });
+    handleAudioLoadedMetadata();
+    expect(mockAudio.getCurrentTime()).toBe(10);
+    expect(getAudioPlayerState().currentTime).toBe(10);
+  });
+
+  it('guards short episodes shorter than intro + outro + 10s safety margin so they play normally', async () => {
+    const shortTrailer: AudioTrack = {
+      ...INTERVIEW_EPISODE,
+      articleId: 'trailer-1',
+      enclosureUrl: 'https://cdn.example.com/trailer-1.mp3',
+      durationSeconds: 40,
+    };
+    mockAudio.setDuration(40);
+
+    await loadAndPlayAudio(shortTrailer);
+    handleAudioLoadedMetadata();
+    expect(mockAudio.getCurrentTime()).toBe(0);
+    expect(getAudioPlayerState().currentTime).toBe(0);
+
+    // Crossing 15s (which would be past 40 - 30 = 10s without guard) must not end playback
+    mockAudio.setCurrentTime(25);
+    handleAudioTimeUpdateEvent();
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().track?.articleId).toBe('trailer-1');
+  });
+
+  it('honors end_of_episode sleep timer when outro skip completes an episode', async () => {
+    enqueueAudioTrack(NEWS_EPISODE);
+    await loadAndPlayAudio(INTERVIEW_EPISODE);
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+    writeEnclosureResumePosition('interview-1', 1200, 1800, storage, 1000);
+    setAudioSleepTimer({ mode: 'end_of_episode' });
+
+    mockAudio.setCurrentTime(1772);
+    handleAudioTimeUpdateEvent();
+    await Promise.resolve();
+
+    expect(mockAudio.pauseMock).toHaveBeenCalled();
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().sleepTimerMode).toBe('off');
+    expect(getAudioPlayerState().track?.articleId).toBe('interview-1');
+    expect(getAudioPlayerState().queue).toHaveLength(1);
+    expect(readEnclosureResumePosition('interview-1', storage)).toBeNull();
+  });
+
+  it('suppresses automatic outro completion after manually seeking into the outro window', async () => {
+    enqueueAudioTrack(NEWS_EPISODE);
+    await loadAndPlayAudio(INTERVIEW_EPISODE);
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+
+    // Manually scrub into the outro (1775 >= 1800 - 30)
+    seekAudioTo(1775);
+    mockAudio.setCurrentTime(1780);
+    handleAudioTimeUpdateEvent();
+    await Promise.resolve();
+
+    // Must keep playing through the outro instead of skipping to the next episode
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().track?.articleId).toBe('interview-1');
+    expect(getAudioPlayerState().queue).toHaveLength(1);
+  });
+
+  it('falls back to global playback rate and zero skips for legacy queued tracks without feedId', async () => {
+    storage.setItem(
+      ENCLOSURE_QUEUE_STORAGE_KEY,
+      JSON.stringify([
+        {
+          articleId: 'legacy-1',
+          articleTitle: 'Legacy Episode',
+          feedTitle: 'Old Feed',
+          enclosureUrl: 'https://cdn.example.com/legacy-1.mp3',
+          durationSeconds: 1200,
+        },
+      ]),
+    );
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: null,
+      offline: false,
+    });
+    setAudioPlaybackRate(1.75);
+
+    mockAudio.setDuration(1200);
+    await playNextQueuedAudio();
+    handleAudioLoadedMetadata();
+
+    expect(getAudioPlayerState().track?.articleId).toBe('legacy-1');
+    expect(getAudioPlayerState().playbackRate).toBe(1.75);
+    expect(getAudioPlayerState().isFeedPlaybackRateOverride).toBe(false);
+    expect(mockAudio.getCurrentTime()).toBe(0);
+  });
+});
