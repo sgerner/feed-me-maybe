@@ -6692,6 +6692,7 @@ export function enqueueArticleCrawlBatch(
           offset + BATCH_ARTICLE_SELECT_CHUNK_SIZE,
         );
         const isForced = forceOverwrite || force ? 1 : 0;
+        const allowDisabledFeed = force ? 1 : 0;
         const rows = db
           .prepare(
             `SELECT a.id, a.feed_id, a.body_origin, a.summary, a.content,
@@ -6703,7 +6704,7 @@ export function enqueueArticleCrawlBatch(
            FROM articles a
            JOIN feeds f ON f.id = a.feed_id
            WHERE a.id IN (${chunk.map(() => '?').join(', ')})
-             AND f.enabled = 1
+             AND (? = 1 OR f.enabled = 1)
              AND (? = 1 OR f.fetch_full_text = 1)
              AND a.cleared_at IS NULL
              AND a.hidden = 0
@@ -6711,7 +6712,7 @@ export function enqueueArticleCrawlBatch(
              AND COALESCE(a.thumbs_down, 0) = 0
              AND (? = 1 OR COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)`,
           )
-          .all(...chunk, isForced, isForced) as Array<{
+          .all(...chunk, allowDisabledFeed, isForced, isForced) as Array<{
           id: string;
           feed_id: string;
           body_origin: string | null;

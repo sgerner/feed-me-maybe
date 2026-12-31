@@ -570,7 +570,7 @@ function getCrawlSkipOutcome(
   }
   if (!options.interactive) {
     if (
-      !row.feed_enabled ||
+      (!row.feed_enabled && !options.force) ||
       (!row.feed_fetch_full_text && !options.forceOverwrite && !options.force)
     ) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
