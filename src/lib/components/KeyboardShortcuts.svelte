@@ -58,6 +58,7 @@
       { key: 'j', description: 'Focus next article' },
       { key: 'k', description: 'Focus previous article' },
       { key: 'o', description: 'Open focused article' },
+      { key: 'e', description: 'Expand or collapse focused article inline' },
       { key: 'v', description: 'Open original link in new tab' },
       { key: 'b', description: 'Open original link in background tab' },
       { key: 'c', description: 'Open discussion link in new tab' },

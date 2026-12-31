@@ -17,7 +17,10 @@ import {
   resolveArticlePublisherTargetUrl,
   updateArticleArchiveSnapshot,
 } from '#lib/server/feed/article-crawl.ts';
-import { resolveArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
+import {
+  hasStoredFullArticleBody,
+  resolveArticleBodyOrigin,
+} from '#lib/server/feed/body-origin.ts';
 import {
   ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
   settleArticleCrawlJob,
@@ -29,6 +32,46 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 import { sanitizeHtml, stripHtmlToText } from '#lib/utils/format.ts';
 
 const MAX_SSE_ARTICLE_CONTENT_CHARS = 250_000;
+
+export const GET: RequestHandler = async ({ locals, params }) => {
+  if (!locals.sessionId)
+    return Response.json({ error: 'Unauthorized' }, { status: 401 });
+
+  const db = getDb();
+  const article = getArticleCrawlRow(params.id, db);
+  if (!article)
+    return Response.json({ error: 'Article not found' }, { status: 404 });
+
+  const baseUrl =
+    article.url?.trim() ||
+    article.external_url?.trim() ||
+    article.feed_url?.trim() ||
+    undefined;
+  const bodyOrigin = resolveArticleBodyOrigin({
+    bodyOrigin: article.body_origin,
+    summary: article.summary,
+    content: article.content,
+  });
+  const sanitizedContent = sanitizeHtml(article.content, baseUrl);
+  const hasSanitizedContent = hasNonEmptyArticleBody(sanitizedContent);
+  const content = hasSanitizedContent
+    ? sanitizedContent
+    : sanitizeHtml(article.summary, baseUrl);
+  const hasFullBody =
+    hasSanitizedContent &&
+    hasStoredFullArticleBody({
+      bodyOrigin: article.body_origin,
+      summary: article.summary,
+      content: article.content,
+      resolvedOrigin: bodyOrigin,
+    });
+
+  return Response.json({
+    content,
+    hasFullBody,
+    bodyOrigin,
+  });
+};
 
 export const POST: RequestHandler = async ({
   locals,

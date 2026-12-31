@@ -329,7 +329,22 @@
     'hide',
     'thumbs_down',
   ]);
+  type ExpandedArticleBodyOrigin = 'empty' | 'summary' | 'full' | 'crawled';
+
+  type ExpandedArticleBodyState = {
+    status: 'loading' | 'loaded' | 'error';
+    content: string;
+    hasFullBody: boolean;
+    bodyOrigin: ExpandedArticleBodyOrigin | null;
+    notice: string | null;
+  };
+
   const expandedClusterIds = new SvelteSet<string>();
+  const expandedArticleIds = new SvelteSet<string>();
+  const expandedArticleBodies = new SvelteMap<
+    string,
+    ExpandedArticleBodyState
+  >();
 
   function toggleClusterExpanded(articleId: string): void {
     if (expandedClusterIds.has(articleId)) {
@@ -337,6 +352,115 @@
     } else {
       expandedClusterIds.add(articleId);
     }
+  }
+
+  function getFallbackInlineSummary(article: Article): string {
+    const source = article.summary;
+    if (!source) return '';
+    return sanitizeHtml(source, article.url || undefined);
+  }
+
+  function collapseArticleExpanded(articleId: string): void {
+    expandedArticleIds.delete(articleId);
+  }
+
+  async function loadExpandedArticleBody(article: Article): Promise<void> {
+    const existing = expandedArticleBodies.get(article.id);
+    if (existing?.status === 'loaded' || existing?.status === 'loading') {
+      return;
+    }
+
+    const fallbackSummary = getFallbackInlineSummary(article);
+    if (browserOffline || isSyntheticFallback || article.local_only) {
+      expandedArticleBodies.set(article.id, {
+        status: 'error',
+        content: fallbackSummary,
+        hasFullBody: false,
+        bodyOrigin: fallbackSummary ? 'summary' : 'empty',
+        notice: fallbackSummary
+          ? 'Full article text is unavailable offline. Showing the saved summary.'
+          : 'Full article text is unavailable offline.',
+      });
+      return;
+    }
+
+    expandedArticleBodies.set(article.id, {
+      status: 'loading',
+      content: '',
+      hasFullBody: false,
+      bodyOrigin: null,
+      notice: null,
+    });
+
+    try {
+      const res = await fetch(
+        `/api/articles/${encodeURIComponent(article.id)}/content`,
+        {
+          headers: { Accept: 'application/json' },
+        },
+      );
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as {
+        content?: unknown;
+        hasFullBody?: unknown;
+        bodyOrigin?: unknown;
+      };
+      const rawContent = typeof data.content === 'string' ? data.content : '';
+      const sanitizedContent = sanitizeHtml(
+        rawContent,
+        article.url || undefined,
+      );
+      const finalContent = sanitizedContent.trim()
+        ? sanitizedContent
+        : fallbackSummary;
+      const bodyOrigin: ExpandedArticleBodyOrigin | null =
+        data.bodyOrigin === 'empty' ||
+        data.bodyOrigin === 'summary' ||
+        data.bodyOrigin === 'full' ||
+        data.bodyOrigin === 'crawled'
+          ? data.bodyOrigin
+          : null;
+      const hasFullBody =
+        data.hasFullBody === true && sanitizedContent.trim().length > 0;
+      const notice = hasFullBody
+        ? null
+        : finalContent
+          ? 'Full text is unavailable inline — showing the stored summary.'
+          : 'No stored text is available for this article yet.';
+
+      expandedArticleBodies.set(article.id, {
+        status: 'loaded',
+        content: finalContent,
+        hasFullBody,
+        bodyOrigin,
+        notice,
+      });
+    } catch {
+      expandedArticleBodies.set(article.id, {
+        status: 'error',
+        content: fallbackSummary,
+        hasFullBody: false,
+        bodyOrigin: fallbackSummary ? 'summary' : 'empty',
+        notice: fallbackSummary
+          ? 'Full text is unavailable right now. Showing the saved summary.'
+          : 'Full article text is unavailable right now.',
+      });
+    }
+  }
+
+  async function toggleArticleExpanded(article: Article): Promise<void> {
+    if (expandedArticleIds.has(article.id)) {
+      expandedArticleIds.delete(article.id);
+      return;
+    }
+
+    expandedArticleIds.add(article.id);
+    if (!isBoostReview && !article.read) {
+      void interact(article.id, 'read', { keepInStream: true });
+    }
+    await loadExpandedArticleBody(article);
   }
 
   function getClusterTargetIds(article: Article): string[] {
@@ -2421,7 +2545,11 @@
   async function interact(
     articleId: string,
     requestedType: InteractionType,
-    options: { snoozedUntil?: number | null; toastMessage?: string } = {},
+    options: {
+      snoozedUntil?: number | null;
+      toastMessage?: string;
+      keepInStream?: boolean;
+    } = {},
   ) {
     if (pendingArticleIds[articleId]) return;
     const articleIndex = articles.findIndex((a: Article) => a.id === articleId);
@@ -2509,8 +2637,9 @@
             })),
           }
         : baseNextArticle;
-    const shouldRemove =
-      nextArticle && matchesArticleFilter
+    const shouldRemove = options.keepInStream
+      ? false
+      : nextArticle && matchesArticleFilter
         ? !matchesArticleFilter(nextArticle)
         : shouldRemoveArticleFromStream(type, {
             unreadOnly: isUnreadOnlyView,
@@ -2727,6 +2856,7 @@
           : null;
         if (!removedOptimistically && reconciledArticle) {
           if (
+            !options.keepInStream &&
             matchesArticleFilter &&
             !matchesArticleFilter(reconciledArticle)
           ) {
@@ -3450,6 +3580,11 @@
     }
 
     const focusedArticle = articles[focusedIndex];
+    if (e.key === 'e') {
+      e.preventDefault();
+      void toggleArticleExpanded(focusedArticle);
+      return true;
+    }
     if (e.key === 'o') {
       e.preventDefault();
       void openArticle(focusedArticle);
@@ -5816,6 +5951,10 @@
       {@const clusterMembers = article.clusterMembers ?? []}
       {@const clusterSiblingFeedCount = getClusterSiblingFeedCount(article)}
       {@const isClusterExpanded = expandedClusterIds.has(article.id)}
+      {@const isArticleExpanded = expandedArticleIds.has(article.id)}
+      {@const expandedBodyState = isArticleExpanded
+        ? expandedArticleBodies.get(article.id)
+        : undefined}
       {@const showSavedProgress =
         isSaved &&
         typeof article.reading_progress_ratio === 'number' &&
@@ -6047,6 +6186,153 @@
                       trigger,
                     )}
                 />
+              </div>
+            {/if}
+          {/snippet}
+
+          {#snippet expandedArticleBodyBlock()}
+            {#if isArticleExpanded}
+              <div
+                transition:slide={{ duration: 180, easing: cubicOut }}
+                id="article-inline-body-{article.id}"
+                data-inline-article-body={article.id}
+                data-card-action-cluster
+                role="region"
+                aria-label="Expanded article content for {article.title}"
+                class={isCompact
+                  ? 'article-inline-panel relative z-20 border-t border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-[var(--fmm-mobile-gutter)] py-3.5 text-[var(--fmm-ink)] md:px-4 md:py-4'
+                  : 'article-inline-panel relative z-20 border-t border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-[var(--fmm-mobile-gutter)] py-4 text-[var(--fmm-ink)] md:px-6 md:py-5'}
+              >
+                {#if !expandedBodyState || expandedBodyState.status === 'loading'}
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    class="flex items-center gap-2.5 py-2 text-sm text-[var(--fmm-ink-muted)]"
+                  >
+                    <span
+                      class="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-[var(--fmm-accent)] border-t-transparent"
+                      aria-hidden="true"
+                    ></span>
+                    <span>Loading article…</span>
+                  </div>
+                {:else}
+                  {#if expandedBodyState.notice}
+                    <div
+                      data-inline-article-notice
+                      class="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] px-3 py-2 text-xs text-[var(--fmm-ink-secondary)]"
+                    >
+                      <span>{expandedBodyState.notice}</span>
+                      <a
+                        href={readerAppHref(article)}
+                        class="font-medium text-[var(--fmm-accent)] underline underline-offset-2 hover:text-[var(--fmm-accent-fg)]"
+                        onauxclick={(e) => {
+                          e.stopPropagation();
+                          if (e.button === 1 && !e.altKey) {
+                            writeReaderQueue();
+                          }
+                        }}
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          if (e.button !== 0 || e.altKey) return;
+                          if (e.metaKey || e.ctrlKey || e.shiftKey) {
+                            writeReaderQueue();
+                            return;
+                          }
+                          e.preventDefault();
+                          void openArticle(article, { modeOverride: 'app' });
+                        }}
+                      >
+                        Open full reader
+                      </a>
+                    </div>
+                  {/if}
+
+                  {#if expandedBodyState.content}
+                    <div
+                      class="article-inline-body max-w-3xl text-sm leading-relaxed md:text-[0.9375rem]"
+                      data-inline-article-html
+                    >
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html expandedBodyState.content}
+                    </div>
+                  {/if}
+                {/if}
+
+                <div
+                  data-inline-article-footer
+                  class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--fmm-rule)] pt-3"
+                >
+                  <a
+                    href={readerAppHref(article)}
+                    data-inline-open-reader={article.id}
+                    class="inline-flex min-h-9 items-center gap-1.5 text-xs font-medium text-[var(--fmm-accent)] underline-offset-2 transition-colors hover:text-[var(--fmm-accent-fg)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--fmm-focus-ring)]"
+                    onauxclick={(e) => {
+                      e.stopPropagation();
+                      if (e.button === 1 && !e.altKey) {
+                        writeReaderQueue();
+                      }
+                    }}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      if (e.button !== 0 || e.altKey) return;
+                      if (e.metaKey || e.ctrlKey || e.shiftKey) {
+                        writeReaderQueue();
+                        return;
+                      }
+                      e.preventDefault();
+                      void openArticle(article, { modeOverride: 'app' });
+                    }}
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" /><path
+                        d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"
+                      />
+                    </svg>
+                    <span>Open in reader</span>
+                  </a>
+
+                  <button
+                    type="button"
+                    data-inline-collapse={article.id}
+                    class="inline-flex min-h-9 items-center gap-1.5 border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] px-2.5 py-1 text-xs font-medium text-[var(--fmm-ink-secondary)] transition-colors hover:bg-[var(--fmm-surface-hover)] hover:text-[var(--fmm-ink)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--fmm-focus-ring)]"
+                    aria-label="Collapse {article.title}"
+                    title="Collapse article (e)"
+                    onmousedown={(e) => e.stopPropagation()}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      collapseArticleExpanded(article.id);
+                    }}
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="m18 15-6-6-6 6" />
+                    </svg>
+                    <span>Collapse</span>
+                  </button>
+                </div>
               </div>
             {/if}
           {/snippet}
@@ -6552,7 +6838,7 @@
                     </a>
                   </h2>
 
-                  {#if formattedSummary}
+                  {#if formattedSummary && !isArticleExpanded}
                     <div
                       class={i === 0
                         ? 'article-card-summary mt-2 max-w-3xl line-clamp-3 text-sm leading-relaxed prose prose-sm md:text-[0.9375rem]'
@@ -6605,11 +6891,54 @@
                 <div
                   role="presentation"
                   data-card-action-cluster
-                  class="mr-auto flex items-center"
+                  class="mr-auto flex items-center gap-0.5 md:gap-1"
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => e.stopPropagation()}
                 >
+                  <button
+                    type="button"
+                    class="card-action-btn"
+                    class:card-action-btn-expanded={isArticleExpanded}
+                    data-expand-article={article.id}
+                    data-card-action
+                    aria-expanded={isArticleExpanded}
+                    aria-controls="article-inline-body-{article.id}"
+                    aria-label={isArticleExpanded
+                      ? `Collapse ${article.title}`
+                      : `Expand ${article.title}`}
+                    title={isArticleExpanded
+                      ? 'Collapse article (e)'
+                      : 'Expand article (e)'}
+                    onmousedown={(e) => e.stopPropagation()}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onauxclick={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void toggleArticleExpanded(article);
+                    }}
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                      class="transition-transform duration-150"
+                      class:rotate-180={isArticleExpanded}
+                    >
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                    <span class={isCompact ? 'hidden' : 'hidden md:inline'}>
+                      {isArticleExpanded ? 'Collapse' : 'Expand'}
+                    </span>
+                  </button>
                   <ToggleButton
                     class="card-action-btn"
                     pressedClass="card-action-btn-saved"
@@ -6778,6 +7107,49 @@
                       <span class={isCompact ? 'hidden' : undefined}>Hide</span>
                     </button>
                   {/if}
+                  <button
+                    type="button"
+                    class="card-action-btn"
+                    class:card-action-btn-expanded={isArticleExpanded}
+                    data-expand-article={article.id}
+                    data-card-action
+                    aria-expanded={isArticleExpanded}
+                    aria-controls="article-inline-body-{article.id}"
+                    aria-label={isArticleExpanded
+                      ? `Collapse ${article.title}`
+                      : `Expand ${article.title}`}
+                    title={isArticleExpanded
+                      ? 'Collapse article (e)'
+                      : 'Expand article (e)'}
+                    onmousedown={(e) => e.stopPropagation()}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onauxclick={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void toggleArticleExpanded(article);
+                    }}
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                      class="transition-transform duration-150"
+                      class:rotate-180={isArticleExpanded}
+                    >
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                    <span class={isCompact ? 'hidden' : 'hidden md:inline'}>
+                      {isArticleExpanded ? 'Collapse' : 'Expand'}
+                    </span>
+                  </button>
                   <ToggleButton
                     class="card-action-btn"
                     pressedClass="card-action-btn-saved"
@@ -7477,6 +7849,7 @@
               {/if}
             </div>
           </div>
+          {@render expandedArticleBodyBlock()}
           {#if isCompact}
             {@render clusterPanelBlock()}
             {@render autoHideAttributionBlock()}
@@ -7661,6 +8034,66 @@
   .article-card :global(button),
   .article-card :global(a) {
     touch-action: manipulation;
+  }
+
+  .card-action-btn-expanded {
+    color: var(--fmm-accent-fg);
+  }
+
+  .article-inline-body {
+    color: var(--fmm-ink);
+    overflow-wrap: anywhere;
+  }
+
+  .article-inline-body :global(p) {
+    margin-bottom: 0.9rem;
+  }
+
+  .article-inline-body :global(p:last-child) {
+    margin-bottom: 0;
+  }
+
+  .article-inline-body :global(a[href]) {
+    color: var(--fmm-accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .article-inline-body :global(ul),
+  .article-inline-body :global(ol) {
+    margin: 0.75rem 0;
+    padding-left: 1.35rem;
+  }
+
+  .article-inline-body :global(ul) {
+    list-style: disc;
+  }
+
+  .article-inline-body :global(ol) {
+    list-style: decimal;
+  }
+
+  .article-inline-body :global(blockquote) {
+    margin: 0.9rem 0;
+    border-left: 2px solid var(--fmm-accent-rule);
+    background: var(--fmm-surface-active);
+    padding: 0.65rem 1rem;
+    font-style: italic;
+  }
+
+  .article-inline-body :global(pre) {
+    margin: 0.9rem 0;
+    overflow-x: auto;
+    border: 1px solid var(--fmm-rule);
+    background: var(--fmm-canvas);
+    padding: 0.75rem 0.9rem;
+    font-size: 0.8125rem;
+  }
+
+  .article-inline-body :global(img) {
+    margin: 0.75rem 0;
+    max-width: 100%;
+    height: auto;
   }
 
   .article-menu-item {

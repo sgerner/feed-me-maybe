@@ -995,4 +995,20 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(keys).toContain('k');
     expect(keys).toContain('o');
   });
+
+  it('documents e shortcut for inline article expansion in KeyboardShortcuts Article List section', () => {
+    const shortcutsDoc = renderDom(KeyboardShortcuts, { open: true });
+    const sections = Array.from(shortcutsDoc.querySelectorAll('section'));
+    const listSection = sections.find(
+      (sec) => sec.querySelector('h4')?.textContent?.trim() === 'Article List',
+    );
+    expect(listSection).toBeDefined();
+    const keys = Array.from(listSection!.querySelectorAll('kbd')).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(keys).toContain('e');
+    expect(listSection!.textContent).toContain(
+      'Expand or collapse focused article inline',
+    );
+  });
 });

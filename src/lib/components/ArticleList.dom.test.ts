@@ -5711,4 +5711,406 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       }
     }
   });
+
+  it('expands and collapses articles inline in cards and compact densities with clickable links, caching, and propagation guards', async () => {
+    const windowOpen = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const originalFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/articles/inline-1/content') {
+        return new Response(
+          JSON.stringify({
+            content:
+              '<p>Short microblog note with <a href="https://example.com/linked">clickable link</a><script>evil()</script>.</p>',
+            hasFullBody: true,
+            bodyOrigin: 'full',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    csrfMocks.fetchWithCsrf.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          after: {
+            read: true,
+            saved: false,
+            hidden: false,
+            thumbsUp: false,
+            thumbsDown: false,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    try {
+      const articles = [
+        {
+          id: 'inline-1',
+          url: 'https://example.com/posts/inline-1',
+          title: 'Short Note One',
+          summary: '<p>Clamped preview text</p>',
+          feed_id: 'feed-1',
+          feed_title: 'Link Blog',
+          feed_open_mode: 'app',
+          published_at: Date.now() - 60_000,
+          read: false,
+          saved: false,
+        },
+      ];
+
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          articles,
+          unreadOnly: true,
+          streamOrigin: '/?unread=1',
+        },
+      });
+      flushSync();
+
+      const expandBtn = env.container.querySelector<HTMLButtonElement>(
+        '#article-inline-1 [data-expand-article="inline-1"]',
+      )!;
+      expect(expandBtn).not.toBeNull();
+      expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
+      expect(expandBtn.getAttribute('aria-controls')).toBe(
+        'article-inline-body-inline-1',
+      );
+
+      // Clicking expand stops propagation (no navigation), loads body, and marks unread article as read while keeping it in stream.
+      dispatchPointerMouseEvent(env, expandBtn, 'click');
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelector('[data-inline-article-html]'),
+        ).not.toBeNull();
+      });
+
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      expect(windowOpen).not.toHaveBeenCalled();
+      expect(expandBtn.getAttribute('aria-expanded')).toBe('true');
+
+      const inlineBody = env.container.querySelector<HTMLElement>(
+        '#article-inline-body-inline-1 [data-inline-article-html]',
+      )!;
+      expect(inlineBody.textContent).toContain('Short microblog note with');
+      expect(inlineBody.innerHTML).not.toContain('<script');
+      const inlineLink = inlineBody.querySelector<HTMLAnchorElement>('a[href]');
+      expect(inlineLink?.getAttribute('href')).toBe(
+        'https://example.com/linked',
+      );
+
+      // Inline footer has Open in reader link and Collapse button.
+      const openReaderLink = env.container.querySelector<HTMLAnchorElement>(
+        '[data-inline-open-reader="inline-1"]',
+      );
+      const collapseBtn = env.container.querySelector<HTMLButtonElement>(
+        '[data-inline-collapse="inline-1"]',
+      );
+      expect(openReaderLink?.getAttribute('href')).toContain(
+        '/articles/inline-1',
+      );
+      expect(collapseBtn).not.toBeNull();
+
+      // Unread article was marked read via interact flow without removing the expanded card.
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"action":"read"'),
+        }),
+      );
+      expect(env.container.querySelector('#article-inline-1')).not.toBeNull();
+
+      // Collapse via footer button and re-expand -> body is served from in-memory cache without re-fetching.
+      collapseBtn!.click();
+      flushSync();
+      expect(
+        env.container.querySelector('#article-inline-body-inline-1'),
+      ).toBeNull();
+      expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
+
+      expandBtn.click();
+      flushSync();
+      await tick();
+      expect(
+        env.container.querySelector('#article-inline-body-inline-1'),
+      ).not.toBeNull();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Switch to compact density and verify inline body renders and toggles cleanly.
+      writeStreamDensity('compact');
+      flushSync();
+      expect(
+        env.container
+          .querySelector('#article-inline-1')
+          ?.getAttribute('data-stream-density'),
+      ).toBe('compact');
+      expect(
+        env.container.querySelector('#article-inline-body-inline-1'),
+      ).not.toBeNull();
+    } finally {
+      globalThis.fetch = originalFetch;
+      windowOpen.mockRestore();
+      writeStreamDensity('cards');
+    }
+  });
+
+  it('toggles inline expansion with unmodified e shortcut, respects editable/modal guards, and skips mark-read in boost-review mode', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          content: '<p>Expanded via shortcut</p>',
+          hasFullBody: true,
+          bodyOrigin: 'full',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    let registeredHandler:
+      ((event: ShortcutKeyEvent) => boolean | void) | undefined;
+    const shortcutShellContext: ShortcutShellContext = {
+      focusMainContent: vi.fn(),
+      registerViewHandler(registration: ShortcutViewRegistration) {
+        registeredHandler = registration.onShortcut;
+        return () => {
+          registeredHandler = undefined;
+        };
+      },
+    };
+
+    try {
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          articles: [
+            {
+              id: 'shortcut-1',
+              url: 'https://example.com/posts/shortcut-1',
+              title: 'Shortcut Article',
+              summary: '<p>Summary text</p>',
+              feed_id: 'feed-1',
+              feed_title: 'Feed One',
+              published_at: Date.now() - 60_000,
+              read: false,
+            },
+          ],
+          feedbackMode: 'boost',
+          streamOrigin: '/recovery',
+        },
+        context: new Map([[SHORTCUT_SHELL_CONTEXT_KEY, shortcutShellContext]]),
+      });
+      flushSync();
+
+      const cardLink = env.container.querySelector<HTMLElement>(
+        '#article-shortcut-1 a.article-card-link',
+      )!;
+      cardLink.focus();
+      flushSync();
+
+      expect(registeredHandler).not.toBeNull();
+
+      // Pressing e inside an editable input must NOT toggle expansion.
+      const inputEl = document.createElement('input');
+      document.body.appendChild(inputEl);
+      const inputEvent: ShortcutKeyEvent = {
+        key: 'e',
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        repeat: false,
+        target: inputEl,
+        preventDefault: vi.fn(),
+      };
+      expect(registeredHandler!(inputEvent)).toBe(false);
+      expect(
+        env.container.querySelector('#article-inline-body-shortcut-1'),
+      ).toBeNull();
+      inputEl.remove();
+
+      // Pressing e while an aria-modal="true" dialog is open must NOT toggle expansion.
+      const modalEl = document.createElement('div');
+      modalEl.setAttribute('aria-modal', 'true');
+      document.body.appendChild(modalEl);
+      const modalEvent: ShortcutKeyEvent = {
+        key: 'e',
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        repeat: false,
+        target: cardLink,
+        preventDefault: vi.fn(),
+      };
+      expect(registeredHandler!(modalEvent)).toBe(false);
+      expect(
+        env.container.querySelector('#article-inline-body-shortcut-1'),
+      ).toBeNull();
+      modalEl.remove();
+
+      // Shift+E must not toggle expansion.
+      const shiftEvent: ShortcutKeyEvent = {
+        key: 'E',
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: true,
+        repeat: false,
+        target: cardLink,
+        preventDefault: vi.fn(),
+      };
+      expect(registeredHandler!(shiftEvent)).toBe(false);
+
+      // Unmodified e expands the focused article; boost-review mode does not mark read.
+      const expandEvent: ShortcutKeyEvent = {
+        key: 'e',
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        repeat: false,
+        target: cardLink,
+        preventDefault: vi.fn(),
+      };
+      expect(registeredHandler!(expandEvent)).toBe(true);
+      expect(expandEvent.preventDefault).toHaveBeenCalled();
+
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelector('#article-inline-body-shortcut-1')
+            ?.textContent,
+        ).toContain('Expanded via shortcut');
+      });
+      expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+      // Pressing e again collapses the article.
+      const collapseEvent: ShortcutKeyEvent = {
+        key: 'e',
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        repeat: false,
+        target: cardLink,
+        preventDefault: vi.fn(),
+      };
+      expect(registeredHandler!(collapseEvent)).toBe(true);
+      flushSync();
+      expect(
+        env.container.querySelector('#article-inline-body-shortcut-1'),
+      ).toBeNull();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('falls back to sanitized summary with reader notice when full text is unavailable or fetch fails offline', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/articles/summary-only-1/content') {
+        return new Response(
+          JSON.stringify({
+            content:
+              '<p>Stored summary with <a href="https://example.com/s">summary link</a></p>',
+            hasFullBody: false,
+            bodyOrigin: 'summary',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new TypeError('Failed to fetch');
+    }) as typeof fetch;
+
+    try {
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          articles: [
+            {
+              id: 'summary-only-1',
+              url: 'https://example.com/posts/summary-only-1',
+              title: 'Summary Only Entry',
+              summary:
+                '<p>Stored summary with <a href="https://example.com/s">summary link</a></p>',
+              feed_id: 'feed-1',
+              feed_title: 'Feed One',
+              published_at: Date.now() - 60_000,
+              read: true,
+            },
+            {
+              id: 'offline-fail-1',
+              url: 'https://example.com/posts/offline-fail-1',
+              title: 'Offline Entry',
+              summary:
+                '<p>Cached summary <a href="https://example.com/off">offline link</a><script>bad()</script></p>',
+              feed_id: 'feed-1',
+              feed_title: 'Feed One',
+              published_at: Date.now() - 120_000,
+              read: true,
+            },
+          ],
+          streamOrigin: '/',
+        },
+      });
+      flushSync();
+
+      // 1. Summary-only API response shows full sanitized summary + notice linking to reader.
+      env.container
+        .querySelector<HTMLButtonElement>(
+          '[data-expand-article="summary-only-1"]',
+        )!
+        .click();
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelector(
+            '#article-inline-body-summary-only-1 [data-inline-article-notice]',
+          ),
+        ).not.toBeNull();
+      });
+      const summaryNotice = env.container.querySelector(
+        '#article-inline-body-summary-only-1 [data-inline-article-notice]',
+      )!;
+      expect(summaryNotice.textContent).toContain('Open full reader');
+      expect(
+        env.container
+          .querySelector(
+            '#article-inline-body-summary-only-1 [data-inline-article-html] a[href]',
+          )
+          ?.getAttribute('href'),
+      ).toBe('https://example.com/s');
+
+      // 2. Network/offline fetch failure falls back to sanitized summary + notice linking to reader.
+      env.container
+        .querySelector<HTMLButtonElement>(
+          '[data-expand-article="offline-fail-1"]',
+        )!
+        .click();
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelector(
+            '#article-inline-body-offline-fail-1 [data-inline-article-notice]',
+          ),
+        ).not.toBeNull();
+      });
+      const offlineHtml = env.container.querySelector<HTMLElement>(
+        '#article-inline-body-offline-fail-1 [data-inline-article-html]',
+      )!;
+      expect(offlineHtml.textContent).toContain('Cached summary');
+      expect(offlineHtml.innerHTML).not.toContain('<script');
+      expect(offlineHtml.querySelector('a[href]')?.getAttribute('href')).toBe(
+        'https://example.com/off',
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
