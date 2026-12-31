@@ -5,8 +5,14 @@
   import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import FilterRulePreviewPanel from '#lib/components/FilterRulePreviewPanel.svelte';
+  import FilterRuleStatsSummary from '#lib/components/FilterRuleStatsSummary.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
-  import type { FilterRulePreviewResponse } from '#lib/filter-rule-preview.ts';
+  import type {
+    FilterRulePreviewResponse,
+    FilterRuleRetroactiveApplyResponse,
+    FilterRuleRetroactiveUndoResponse,
+    FilterRuleStatsByCategory,
+  } from '#lib/filter-rule-preview.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { THEMES } from '#lib/stores/theme.svelte.ts';
   import {
@@ -92,6 +98,16 @@
   let globalFilterPreviewResult = $state<FilterRulePreviewResponse | null>(
     null,
   );
+  let globalFilterRuleStats = $state<FilterRuleStatsByCategory | null>(null);
+  let globalFilterApplying = $state(false);
+  let globalFilterApplyError = $state('');
+  let globalFilterApplyResult =
+    $state<FilterRuleRetroactiveApplyResponse | null>(null);
+  let globalFilterUndoing = $state(false);
+  let globalFilterUndoError = $state('');
+  let globalFilterUndoResult = $state<FilterRuleRetroactiveUndoResponse | null>(
+    null,
+  );
   let globalFilterPreviewSnapshot = $state<{
     blockRules: string;
     keepRules: string;
@@ -132,6 +148,7 @@
     savedGlobalAutoSaveRules = nextAutoSave;
     globalAutoTagRules = nextAutoTag;
     savedGlobalAutoTagRules = nextAutoTag;
+    globalFilterRuleStats = data.globalFilterRuleStats ?? null;
   });
 
   async function saveGlobalFilterRules(triggerEl?: HTMLElement | null) {
@@ -168,6 +185,7 @@
         globalMarkReadRules?: string;
         globalAutoSaveRules?: string;
         globalAutoTagRules?: string;
+        globalFilterRuleStats?: FilterRuleStatsByCategory;
       } | null;
       if (response.status === 401) {
         markSessionExpired();
@@ -219,6 +237,9 @@
           ? result.globalAutoTagRules
           : globalAutoTagRules;
       globalAutoTagRules = savedGlobalAutoTagRules;
+      if (result.globalFilterRuleStats) {
+        globalFilterRuleStats = result.globalFilterRuleStats;
+      }
       globalFilterRulesMessage = result.message || 'Global filter rules saved.';
     } catch {
       globalFilterRulesError = 'Could not save global filter rules.';
@@ -244,6 +265,8 @@
     globalFilterPreviewOpen = true;
     globalFilterPreviewLoading = true;
     globalFilterPreviewError = '';
+    globalFilterApplyError = '';
+    globalFilterUndoError = '';
     globalFilterRulesError = '';
     globalFilterRulesErrorField = null;
     try {
@@ -303,6 +326,84 @@
       globalFilterPreviewLoading = false;
       await tick();
       focusGuard.retain();
+    }
+  }
+
+  async function applyGlobalFilterRulesRetroactively() {
+    if (
+      globalFilterApplying ||
+      globalFilterUndoing ||
+      savingGlobalFilterRules ||
+      globalFilterRulesDirty ||
+      globalFilterPreviewStale
+    ) {
+      return;
+    }
+    globalFilterApplying = true;
+    globalFilterApplyError = '';
+    globalFilterUndoError = '';
+    globalFilterUndoResult = null;
+    try {
+      const response = await fetchWithCsrf('/api/settings/apply-rules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const result = (await response.json().catch(() => null)) as
+        (FilterRuleRetroactiveApplyResponse & { error?: string }) | null;
+      if (response.status === 401) {
+        markSessionExpired();
+        globalFilterApplyError =
+          'Session expired — sign in to apply global filter rules.';
+        return;
+      }
+      if (!response.ok || !result || typeof result.runId !== 'string') {
+        globalFilterApplyError =
+          result?.error || 'Could not apply global filter rules.';
+        return;
+      }
+      globalFilterApplyResult = result;
+      if (result.stats) {
+        globalFilterRuleStats = result.stats;
+      }
+    } catch {
+      globalFilterApplyError = 'Could not apply global filter rules.';
+    } finally {
+      globalFilterApplying = false;
+    }
+  }
+
+  async function undoGlobalFilterRulesApply(runId: string) {
+    if (globalFilterUndoing || globalFilterApplying || !runId) return;
+    globalFilterUndoing = true;
+    globalFilterUndoError = '';
+    try {
+      const response = await fetchWithCsrf('/api/settings/apply-rules', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runId }),
+      });
+      const result = (await response.json().catch(() => null)) as
+        (FilterRuleRetroactiveUndoResponse & { error?: string }) | null;
+      if (response.status === 401) {
+        markSessionExpired();
+        globalFilterUndoError =
+          'Session expired — sign in to undo global filter rules.';
+        return;
+      }
+      if (!response.ok || !result || typeof result.revertedCount !== 'number') {
+        globalFilterUndoError =
+          result?.error || 'Could not undo retroactive apply.';
+        return;
+      }
+      globalFilterUndoResult = result;
+      if (result.stats) {
+        globalFilterRuleStats = result.stats;
+      }
+    } catch {
+      globalFilterUndoError = 'Could not undo retroactive apply.';
+    } finally {
+      globalFilterUndoing = false;
     }
   }
 
@@ -1086,6 +1187,13 @@
           <code>title:</code>, <code>author:</code>, <code>url:</code>,
           <code>tag:</code>.
         </span>
+        {#if globalFilterRuleStats}
+          <FilterRuleStatsSummary
+            entries={globalFilterRuleStats.block}
+            windowDays={globalFilterRuleStats.windowDays}
+            categoryLabel="Global block rules 30-day activity"
+          />
+        {/if}
       </label>
       <label class="label">
         <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
@@ -1121,6 +1229,13 @@
           per-feed keep rules, new items must match at least one rule to stay
           visible.
         </span>
+        {#if globalFilterRuleStats}
+          <FilterRuleStatsSummary
+            entries={globalFilterRuleStats.keep}
+            windowDays={globalFilterRuleStats.windowDays}
+            categoryLabel="Global keep rules 30-day activity"
+          />
+        {/if}
       </label>
       <label class="label">
         <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
@@ -1157,6 +1272,13 @@
           <code>title:</code>, <code>author:</code>, <code>url:</code>,
           <code>tag:</code>.
         </span>
+        {#if globalFilterRuleStats}
+          <FilterRuleStatsSummary
+            entries={globalFilterRuleStats.markRead}
+            windowDays={globalFilterRuleStats.windowDays}
+            categoryLabel="Global mark-read rules 30-day activity"
+          />
+        {/if}
       </label>
       <label class="label">
         <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
@@ -1193,6 +1315,13 @@
           rules). Optional prefixes: <code>title:</code>, <code>author:</code>,
           <code>url:</code>, <code>tag:</code>.
         </span>
+        {#if globalFilterRuleStats}
+          <FilterRuleStatsSummary
+            entries={globalFilterRuleStats.autoSave}
+            windowDays={globalFilterRuleStats.windowDays}
+            categoryLabel="Global auto-save rules 30-day activity"
+          />
+        {/if}
       </label>
       <label class="label">
         <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
@@ -1229,6 +1358,13 @@
           auto-save or mark-read action. Optional prefixes: <code>title:</code>,
           <code>author:</code>, <code>url:</code>, <code>tag:</code>.
         </span>
+        {#if globalFilterRuleStats}
+          <FilterRuleStatsSummary
+            entries={globalFilterRuleStats.autoTag}
+            windowDays={globalFilterRuleStats.windowDays}
+            categoryLabel="Global auto-tag rules 30-day activity"
+          />
+        {/if}
       </label>
       {#if globalFilterRulesError}
         <p
@@ -1319,6 +1455,20 @@
         stale={globalFilterPreviewStale}
         showFeedTitle={true}
         emptyMessage="No recent stored articles found across active feeds."
+        applyScopeLabel="all active feeds (global)"
+        hasUnsavedChanges={globalFilterRulesDirty}
+        applying={globalFilterApplying}
+        applyError={globalFilterApplyError}
+        applyResult={globalFilterApplyResult}
+        undoing={globalFilterUndoing}
+        undoError={globalFilterUndoError}
+        undoResult={globalFilterUndoResult}
+        onApply={() => {
+          void applyGlobalFilterRulesRetroactively();
+        }}
+        onUndo={(runId) => {
+          void undoGlobalFilterRulesApply(runId);
+        }}
         onClose={() => {
           globalFilterPreviewOpen = false;
           testGlobalFilterRulesButtonEl?.focus();

@@ -21,6 +21,7 @@ import {
 import { coerceText, stripHtml } from '#lib/server/normalization.ts';
 import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
+import { getFilterRuleStats } from '#lib/server/feed/filter-rules.ts';
 import { redactUrlCredentials } from '#lib/server/opml.ts';
 import { getOpmlSubscriptionByUrl } from '#lib/server/opml-subscriptions.ts';
 import { parseArticleSort } from '#lib/server/ranking.ts';
@@ -184,9 +185,15 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     sort,
     snapshotAt,
   });
+  const feedFilterRuleStats = getFilterRuleStats(
+    db,
+    { scope: 'feed', feedId },
+    snapshotAt,
+  );
 
   return {
     feed,
+    feedFilterRuleStats,
     blogrollSubscription,
     feedHealth,
     fetchLogs: getRecentFeedFetchLogs(feedId, 15),

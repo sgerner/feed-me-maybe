@@ -1601,4 +1601,262 @@ describe('Settings inline feedback, memory archive controls, and status retry in
 
     clearSessionExpired();
   });
+
+  it('displays 30-day global rule hit counts, enforces save-before-apply guard, confirms retroactive apply, and supports inline Undo', async () => {
+    const lastMatchedTs = Date.UTC(2026, 11, 20, 12, 0, 0);
+    const SettingsPage = (await import('./+page.svelte')).default;
+    mounted = mount(SettingsPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          pollInterval: 15,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          globalBlockRules: 'title:Sponsored',
+          globalKeepRules: '',
+          globalMarkReadRules: '',
+          globalAutoSaveRules: '',
+          globalAutoTagRules: 'security <= tag:cve',
+          globalFilterRuleStats: {
+            windowDays: 30,
+            block: [
+              {
+                rule: 'title:Sponsored',
+                hits: 4,
+                lastMatchedAt: lastMatchedTs,
+              },
+            ],
+            keep: [],
+            markRead: [],
+            autoSave: [],
+            autoTag: [
+              {
+                rule: 'security <= tag:cve',
+                hits: 0,
+                lastMatchedAt: null,
+              },
+            ],
+          },
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+
+    // 1. Inline 30-day hit counts and last-matched text render for saved rules
+    const blockStat = domEnv.container.querySelector(
+      '[data-rule-stat-item="title:Sponsored"]',
+    );
+    expect(blockStat?.textContent).toContain('4 hits');
+    expect(blockStat?.textContent).toContain('Last matched');
+    const autoTagStat = domEnv.container.querySelector(
+      '[data-rule-stat-item="security <= tag:cve"]',
+    );
+    expect(autoTagStat?.textContent).toContain('0 hits');
+    expect(autoTagStat?.textContent).toContain('No matches in 30d');
+
+    // 2. Run preview with unreadPreview counts
+    const testButton = domEnv.container.querySelector<HTMLButtonElement>(
+      '#test-global-filter-rules-trigger',
+    )!;
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        evaluatedCount: 10,
+        articleLimit: 200,
+        sampleLimit: 20,
+        totalMatched: 2,
+        counts: {
+          hiddenByBlock: 1,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 1,
+          unchanged: 8,
+        },
+        samples: [],
+        unreadPreview: {
+          evaluatedCount: 8,
+          articleLimit: 1000,
+          matchedCount: 2,
+          counts: {
+            hiddenByBlock: 1,
+            hiddenByKeep: 0,
+            autoSaved: 0,
+            markedRead: 0,
+            autoTagged: 1,
+            unchanged: 6,
+          },
+        },
+      }),
+    );
+
+    testButton.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        domEnv.container.querySelector('[data-apply-filter-rules-trigger]'),
+      ).not.toBeNull();
+    });
+
+    const applyBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '[data-apply-filter-rules-trigger]',
+    )!;
+    expect(applyBtn.disabled).toBe(false);
+
+    // 3. Editing a rule makes it unsaved/dirty -> Apply button is disabled
+    const blockTextarea = domEnv.container.querySelector<HTMLTextAreaElement>(
+      '#global-block-rules',
+    )!;
+    blockTextarea.value = 'title:Sponsored\ntitle:Ad';
+    blockTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    await tick();
+    expect(applyBtn.disabled).toBe(true);
+    expect(domEnv.container.textContent).toContain(
+      'Save your rule changes first',
+    );
+
+    // Restore original text so rules match saved state and preview snapshot
+    blockTextarea.value = 'title:Sponsored';
+    blockTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    await tick();
+    expect(applyBtn.disabled).toBe(false);
+
+    // 4. Clicking Apply opens explicit confirmation showing scope and capped unread count
+    applyBtn.click();
+    flushSync();
+    await tick();
+    const confirmBox = domEnv.container.querySelector(
+      '[data-apply-confirm-box]',
+    );
+    expect(confirmBox?.textContent).toContain('2');
+    expect(confirmBox?.textContent).toContain('all active feeds (global)');
+    expect(confirmBox?.textContent).toContain('1,000');
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1); // Only preview called so far
+
+    // 5. Confirming executes POST /api/settings/apply-rules and immediately updates stats
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-global-1',
+        scope: 'global',
+        evaluatedCount: 8,
+        articleLimit: 1000,
+        affectedCount: 2,
+        counts: {
+          hiddenByBlock: 1,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 1,
+          unchanged: 6,
+        },
+        affectedArticleIds: ['a1', 'a2'],
+        stats: {
+          windowDays: 30,
+          block: [
+            {
+              rule: 'title:Sponsored',
+              hits: 5,
+              lastMatchedAt: lastMatchedTs + 5000,
+            },
+          ],
+          keep: [],
+          markRead: [],
+          autoSave: [],
+          autoTag: [
+            {
+              rule: 'security <= tag:cve',
+              hits: 1,
+              lastMatchedAt: lastMatchedTs + 5000,
+            },
+          ],
+        },
+      }),
+    );
+
+    const confirmBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '[data-confirm-apply-filter-rules]',
+    )!;
+    confirmBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        domEnv.container.querySelector('[data-apply-result-banner]'),
+      ).not.toBeNull();
+    });
+
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/settings/apply-rules',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(
+      domEnv.container.querySelector('[data-rule-stat-item="title:Sponsored"]')
+        ?.textContent,
+    ).toContain('5 hits');
+    expect(
+      domEnv.container.querySelector(
+        '[data-rule-stat-item="security <= tag:cve"]',
+      )?.textContent,
+    ).toContain('1 hit');
+
+    // 6. Clicking Undo executes DELETE /api/settings/apply-rules and restores stats
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-global-1',
+        revertedCount: 2,
+        skippedCount: 0,
+        reverted: { unhidden: 1, unsaved: 0, unread: 0, untagged: 1 },
+        stats: {
+          windowDays: 30,
+          block: [
+            {
+              rule: 'title:Sponsored',
+              hits: 4,
+              lastMatchedAt: lastMatchedTs,
+            },
+          ],
+          keep: [],
+          markRead: [],
+          autoSave: [],
+          autoTag: [
+            {
+              rule: 'security <= tag:cve',
+              hits: 0,
+              lastMatchedAt: null,
+            },
+          ],
+        },
+      }),
+    );
+
+    const undoBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '[data-undo-apply-filter-rules]',
+    )!;
+    undoBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        domEnv.container.querySelector('[data-undo-result-banner]'),
+      ).not.toBeNull();
+    });
+
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/settings/apply-rules',
+      expect.objectContaining({
+        method: 'DELETE',
+        body: JSON.stringify({ runId: 'run-global-1' }),
+      }),
+    );
+    expect(
+      domEnv.container.querySelector('[data-rule-stat-item="title:Sponsored"]')
+        ?.textContent,
+    ).toContain('4 hits');
+    expect(
+      domEnv.container.querySelector(
+        '[data-rule-stat-item="security <= tag:cve"]',
+      )?.textContent,
+    ).toContain('0 hits');
+  });
 });

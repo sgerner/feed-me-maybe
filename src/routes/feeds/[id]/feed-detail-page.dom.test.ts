@@ -5475,4 +5475,219 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     );
     expect(findBackfillButton()).toBeNull();
   });
+
+  it('displays 30-day per-feed rule hit counts, enforces save-before-apply guard, confirms retroactive apply, and supports inline Undo', async () => {
+    const lastMatchedTs = Date.UTC(2026, 11, 21, 9, 0, 0);
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        title: 'Alpha Feed',
+        url: 'https://alpha.example.com/rss.xml',
+        category: 'Engineering',
+        enabled: 1,
+        hide_globally: 0,
+        snoozed_until: null,
+        error_count: 0,
+        block_rules: 'title:Sponsored',
+        auto_tag_rules: 'security <= tag:cve',
+      },
+      feedFilterRuleStats: {
+        windowDays: 30,
+        block: [
+          {
+            rule: 'title:Sponsored',
+            hits: 2,
+            lastMatchedAt: lastMatchedTs,
+          },
+        ],
+        keep: [],
+        markRead: [],
+        autoSave: [],
+        autoTag: [
+          {
+            rule: 'security <= tag:cve',
+            hits: 0,
+            lastMatchedAt: null,
+          },
+        ],
+      },
+    } as never);
+
+    // Open feed settings panel
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    // Verify 30-day hit counts render inline
+    expect(
+      target.querySelector('[data-rule-stat-item="title:Sponsored"]')
+        ?.textContent,
+    ).toContain('2 hits');
+    expect(
+      target.querySelector('[data-rule-stat-item="security <= tag:cve"]')
+        ?.textContent,
+    ).toContain('0 hits');
+
+    // Run Test rules with unreadPreview
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        evaluatedCount: 6,
+        articleLimit: 200,
+        sampleLimit: 20,
+        totalMatched: 2,
+        counts: {
+          hiddenByBlock: 1,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 1,
+          unchanged: 4,
+        },
+        samples: [],
+        unreadPreview: {
+          evaluatedCount: 5,
+          articleLimit: 1000,
+          matchedCount: 2,
+          counts: {
+            hiddenByBlock: 1,
+            hiddenByKeep: 0,
+            autoSaved: 0,
+            markedRead: 0,
+            autoTagged: 1,
+            unchanged: 3,
+          },
+        },
+      }),
+    );
+
+    const testBtn = target.querySelector<HTMLButtonElement>(
+      '#feed-test-filter-rules-trigger',
+    )!;
+    testBtn.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(
+        target.querySelector('[data-apply-filter-rules-trigger]'),
+      ).not.toBeNull();
+    });
+
+    const applyBtn = target.querySelector<HTMLButtonElement>(
+      '[data-apply-filter-rules-trigger]',
+    )!;
+    expect(applyBtn.disabled).toBe(false);
+
+    // Click Apply -> confirmation box shows scope 'this feed' and count 2
+    applyBtn.click();
+    await flushUi();
+    const confirmBox = target.querySelector('[data-apply-confirm-box]');
+    expect(confirmBox?.textContent).toContain('this feed');
+    expect(confirmBox?.textContent).toContain('2');
+
+    // Confirm apply -> POST /api/feeds/feed-1/apply-rules
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-feed-1',
+        scope: 'feed',
+        evaluatedCount: 5,
+        articleLimit: 1000,
+        affectedCount: 2,
+        counts: {
+          hiddenByBlock: 1,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 1,
+          unchanged: 3,
+        },
+        affectedArticleIds: ['a1', 'a2'],
+        stats: {
+          windowDays: 30,
+          block: [
+            {
+              rule: 'title:Sponsored',
+              hits: 3,
+              lastMatchedAt: lastMatchedTs + 2000,
+            },
+          ],
+          keep: [],
+          markRead: [],
+          autoSave: [],
+          autoTag: [
+            {
+              rule: 'security <= tag:cve',
+              hits: 1,
+              lastMatchedAt: lastMatchedTs + 2000,
+            },
+          ],
+        },
+      }),
+    );
+
+    target
+      .querySelector<HTMLButtonElement>('[data-confirm-apply-filter-rules]')!
+      .click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(target.querySelector('[data-apply-result-banner]')).not.toBeNull();
+    });
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1/apply-rules',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(
+      target.querySelector('[data-rule-stat-item="title:Sponsored"]')
+        ?.textContent,
+    ).toContain('3 hits');
+
+    // Click Undo -> DELETE /api/feeds/feed-1/apply-rules
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-feed-1',
+        revertedCount: 2,
+        skippedCount: 0,
+        reverted: { unhidden: 1, unsaved: 0, unread: 0, untagged: 1 },
+        stats: {
+          windowDays: 30,
+          block: [
+            {
+              rule: 'title:Sponsored',
+              hits: 2,
+              lastMatchedAt: lastMatchedTs,
+            },
+          ],
+          keep: [],
+          markRead: [],
+          autoSave: [],
+          autoTag: [
+            {
+              rule: 'security <= tag:cve',
+              hits: 0,
+              lastMatchedAt: null,
+            },
+          ],
+        },
+      }),
+    );
+
+    target
+      .querySelector<HTMLButtonElement>('[data-undo-apply-filter-rules]')!
+      .click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(target.querySelector('[data-undo-result-banner]')).not.toBeNull();
+    });
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1/apply-rules',
+      expect.objectContaining({
+        method: 'DELETE',
+        body: JSON.stringify({ runId: 'run-feed-1' }),
+      }),
+    );
+    expect(
+      target.querySelector('[data-rule-stat-item="title:Sponsored"]')
+        ?.textContent,
+    ).toContain('2 hits');
+  });
 });

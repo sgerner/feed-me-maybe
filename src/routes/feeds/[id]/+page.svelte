@@ -12,8 +12,14 @@
   import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FilterRulePreviewPanel from '#lib/components/FilterRulePreviewPanel.svelte';
+  import FilterRuleStatsSummary from '#lib/components/FilterRuleStatsSummary.svelte';
   import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
-  import type { FilterRulePreviewResponse } from '#lib/filter-rule-preview.ts';
+  import type {
+    FilterRulePreviewResponse,
+    FilterRuleRetroactiveApplyResponse,
+    FilterRuleRetroactiveUndoResponse,
+    FilterRuleStatsByCategory,
+  } from '#lib/filter-rule-preview.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import {
     createOpmlImportController,
@@ -216,6 +222,7 @@
     data: {
       articles: FeedArticle[];
       feed: FeedData;
+      feedFilterRuleStats?: FilterRuleStatsByCategory | null;
       feedHealth?: {
         status?: string;
         dormant?: boolean;
@@ -696,6 +703,17 @@
   let filterPreviewLoading = $state(false);
   let filterPreviewError = $state('');
   let filterPreviewResult = $state<FilterRulePreviewResponse | null>(null);
+  let feedFilterRuleStats = $state<FilterRuleStatsByCategory | null>(
+    untrack(() => pageData.feedFilterRuleStats ?? null),
+  );
+  let filterApplyLoading = $state(false);
+  let filterApplyError = $state('');
+  let filterApplyResult = $state<FilterRuleRetroactiveApplyResponse | null>(
+    null,
+  );
+  let filterUndoLoading = $state(false);
+  let filterUndoError = $state('');
+  let filterUndoResult = $state<FilterRuleRetroactiveUndoResponse | null>(null);
   let filterPreviewSnapshot = $state<{
     blockRules: string;
     keepRules: string;
@@ -815,6 +833,13 @@
   );
   const autoTagRulesDirty = $derived(
     autoTagRules.trim() !== baseline.autoTagRules.trim(),
+  );
+  const filterRulesDirty = $derived(
+    blockRulesDirty ||
+      keepRulesDirty ||
+      markReadRulesDirty ||
+      autoSaveRulesDirty ||
+      autoTagRulesDirty,
   );
   const authUsernameDirty = $derived(
     authUsername.trim() !== baseline.authUsername.trim(),
@@ -1819,6 +1844,13 @@
       filterPreviewSnapshot = null;
       filterPreviewLoading = false;
       filterPreviewRequest += 1;
+      feedFilterRuleStats = pageData.feedFilterRuleStats ?? null;
+      filterApplyLoading = false;
+      filterApplyError = '';
+      filterApplyResult = null;
+      filterUndoLoading = false;
+      filterUndoError = '';
+      filterUndoResult = null;
       showSettings = pageStore.url?.searchParams?.get('settings') === '1';
     } else {
       untrack(() => {
@@ -3011,6 +3043,10 @@
         saveSuccess = true;
         connectionTestResult = null;
         applySavedFeedState(data.feed);
+        if (data.filterRuleStats) {
+          feedFilterRuleStats =
+            data.filterRuleStats as FilterRuleStatsByCategory;
+        }
         saving = false;
       }
       if (typeof data.queuedCrawls === 'number' && data.queuedCrawls > 0) {
@@ -3595,6 +3631,8 @@
     filterPreviewOpen = true;
     filterPreviewLoading = true;
     filterPreviewError = '';
+    filterApplyError = '';
+    filterUndoError = '';
     try {
       const res = await fetchWithCsrf(
         `/api/feeds/${pageData.feedId}/preview-rules`,
@@ -3657,6 +3695,102 @@
         if (!unmounted) {
           focusGuard.retain();
         }
+      }
+    }
+  }
+
+  async function applyFeedFilterRulesRetroactively() {
+    if (
+      filterApplyLoading ||
+      filterUndoLoading ||
+      saving ||
+      filterRulesDirty ||
+      filterPreviewStale
+    ) {
+      return;
+    }
+    const request = filterPreviewRequest;
+    filterApplyLoading = true;
+    filterApplyError = '';
+    filterUndoError = '';
+    filterUndoResult = null;
+    try {
+      const res = await fetchWithCsrf(
+        `/api/feeds/${pageData.feedId}/apply-rules`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        },
+      );
+      const data = (await res.json().catch(() => null)) as
+        (FilterRuleRetroactiveApplyResponse & { error?: string }) | null;
+      if (request !== filterPreviewRequest || unmounted) return;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        filterApplyError = 'Session expired — sign in to apply filter rules.';
+        return;
+      }
+      if (!res.ok || !data || typeof data.runId !== 'string') {
+        filterApplyError = data?.error || 'Could not apply filter rules.';
+        return;
+      }
+      clearSessionExpired();
+      sessionExpired = false;
+      filterApplyResult = data;
+      if (data.stats) {
+        feedFilterRuleStats = data.stats;
+      }
+    } catch {
+      if (request !== filterPreviewRequest || unmounted) return;
+      filterApplyError = 'Could not apply filter rules.';
+    } finally {
+      if (request === filterPreviewRequest) {
+        filterApplyLoading = false;
+      }
+    }
+  }
+
+  async function undoFeedFilterRulesApply(runId: string) {
+    if (filterUndoLoading || filterApplyLoading || !runId) return;
+    const request = filterPreviewRequest;
+    filterUndoLoading = true;
+    filterUndoError = '';
+    try {
+      const res = await fetchWithCsrf(
+        `/api/feeds/${pageData.feedId}/apply-rules`,
+        {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ runId }),
+        },
+      );
+      const data = (await res.json().catch(() => null)) as
+        (FilterRuleRetroactiveUndoResponse & { error?: string }) | null;
+      if (request !== filterPreviewRequest || unmounted) return;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        filterUndoError = 'Session expired — sign in to undo filter rules.';
+        return;
+      }
+      if (!res.ok || !data || typeof data.revertedCount !== 'number') {
+        filterUndoError = data?.error || 'Could not undo retroactive apply.';
+        return;
+      }
+      clearSessionExpired();
+      sessionExpired = false;
+      filterUndoResult = data;
+      if (data.stats) {
+        feedFilterRuleStats = data.stats;
+      }
+    } catch {
+      if (request !== filterPreviewRequest || unmounted) return;
+      filterUndoError = 'Could not undo retroactive apply.';
+    } finally {
+      if (request === filterPreviewRequest) {
+        filterUndoLoading = false;
       }
     }
   }
@@ -6499,6 +6633,13 @@
             </code>,
             <code>author:</code>, <code>url:</code>, <code>tag:</code>.
           </span>
+          {#if feedFilterRuleStats}
+            <FilterRuleStatsSummary
+              entries={feedFilterRuleStats.block}
+              windowDays={feedFilterRuleStats.windowDays}
+              categoryLabel="Block rules 30-day activity"
+            />
+          {/if}
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
@@ -6532,6 +6673,13 @@
             One case-insensitive rule per line. When set, new items must match
             at least one rule to stay visible.
           </span>
+          {#if feedFilterRuleStats}
+            <FilterRuleStatsSummary
+              entries={feedFilterRuleStats.keep}
+              windowDays={feedFilterRuleStats.windowDays}
+              categoryLabel="Keep rules 30-day activity"
+            />
+          {/if}
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
@@ -6569,6 +6717,13 @@
             <code>title:</code>, <code>author:</code>, <code>url:</code>,
             <code>tag:</code>.
           </span>
+          {#if feedFilterRuleStats}
+            <FilterRuleStatsSummary
+              entries={feedFilterRuleStats.markRead}
+              windowDays={feedFilterRuleStats.windowDays}
+              categoryLabel="Mark-read rules 30-day activity"
+            />
+          {/if}
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
@@ -6606,6 +6761,13 @@
             rules). Optional prefixes: <code>title:</code>,
             <code>author:</code>, <code>url:</code>, <code>tag:</code>.
           </span>
+          {#if feedFilterRuleStats}
+            <FilterRuleStatsSummary
+              entries={feedFilterRuleStats.autoSave}
+              windowDays={feedFilterRuleStats.windowDays}
+              categoryLabel="Auto-save rules 30-day activity"
+            />
+          {/if}
         </label>
         <label class="label md:col-span-2">
           <span class="mb-1 block text-sm font-medium">
@@ -6644,6 +6806,13 @@
             <code>title:</code>, <code>author:</code>, <code>url:</code>,
             <code>tag:</code>.
           </span>
+          {#if feedFilterRuleStats}
+            <FilterRuleStatsSummary
+              entries={feedFilterRuleStats.autoTag}
+              windowDays={feedFilterRuleStats.windowDays}
+              categoryLabel="Auto-tag rules 30-day activity"
+            />
+          {/if}
         </label>
         <div class="md:col-span-2">
           <div class="flex flex-wrap items-center gap-2">
@@ -6678,6 +6847,20 @@
             result={filterPreviewResult}
             stale={filterPreviewStale}
             emptyMessage="This feed has no recent stored articles yet. Refresh this feed to test rules against stored items."
+            applyScopeLabel="this feed"
+            hasUnsavedChanges={filterRulesDirty}
+            applying={filterApplyLoading}
+            applyError={filterApplyError}
+            applyResult={filterApplyResult}
+            undoing={filterUndoLoading}
+            undoError={filterUndoError}
+            undoResult={filterUndoResult}
+            onApply={() => {
+              void applyFeedFilterRulesRetroactively();
+            }}
+            onUndo={(runId) => {
+              void undoFeedFilterRulesApply(runId);
+            }}
             onClose={() => {
               filterPreviewOpen = false;
               filterPreviewTriggerEl?.focus();
