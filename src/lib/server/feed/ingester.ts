@@ -38,6 +38,7 @@ import {
   normalizePublicBlogrollUrl,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
+import { WEBHOOK_FEED_URL_PREFIX } from '#lib/server/webhook-ingest.ts';
 import { applyFeedFilterRulesToArticles } from '#lib/server/feed/filter-rules.ts';
 import {
   clearBackfillExhaustedMetadata,
@@ -122,6 +123,8 @@ import {
 import crypto from 'node:crypto';
 
 export const MAX_CONSECUTIVE_POLL_ERRORS = 10;
+// Below a day so a daily column with a fixed title and summary keeps every issue.
+const REPUBLISH_WINDOW_MS = 18 * 60 * 60 * 1000;
 export type PollSuspendedReason =
   | 'gone_410'
   | 'error_limit'
@@ -2403,11 +2406,9 @@ export function commitFetchedFeedResult(options: {
 
       // From the raw items: same-title duplicates never reach preparedItems.
       const urlsInFetch = new Set(
-        dedupStrategy === 'title'
-          ? fetchResult.items
-              .filter((item) => item.url)
-              .map((item) => normalizeArticleUrl(item.url))
-          : [],
+        fetchResult.items
+          .filter((item) => item.url)
+          .map((item) => normalizeArticleUrl(item.url)),
       );
 
       // Title dedup only: without a shared GUID, trust a match just when it is at the same URL,
@@ -3681,6 +3682,68 @@ export function commitFetchedFeedResult(options: {
         }
       };
 
+      const detectRepublished =
+        dedupStrategy === 'default' &&
+        !archiveMode &&
+        !isRedditFeed &&
+        !currentFeedUrl.startsWith(WEBHOOK_FEED_URL_PREFIX);
+      const readRecentlyPublished = db.prepare(
+        `SELECT id FROM articles
+         WHERE feed_id = ? AND published_at BETWEEN ? AND ?
+         ORDER BY published_at DESC, id DESC`,
+      );
+      // Some publishers replace a story with a copy at a new URL and GUID. Treat it as the same
+      // article when the title and summary are unchanged and the old URL has left the feed.
+      const findRepublished = (
+        { item }: PreparedItem,
+        publishedAt: number | null,
+      ): ExistingArticle | undefined => {
+        if (
+          !detectRepublished ||
+          publishedAt === null ||
+          !item.summary ||
+          isPlaceholderTitle(item.title)
+        ) {
+          return undefined;
+        }
+        const recent = readRecentlyPublished
+          .pluck()
+          .all(
+            feedId,
+            publishedAt - REPUBLISH_WINDOW_MS,
+            publishedAt,
+          ) as string[];
+        return recent
+          .map((id) => existingById.get(id))
+          .find(
+            (candidate) =>
+              candidate !== undefined &&
+              titlesMatch(candidate.title, item.title) &&
+              candidate.summary === item.summary &&
+              (candidate.enclosure_url ?? null) ===
+                safeEnclosureHttpUrl(item.enclosureUrl) &&
+              !urlsInFetch.has(normalizeArticleUrl(candidate.url)),
+          );
+      };
+      const adoptRepublishedIdentity = (
+        existing: ExistingArticle,
+        { normalizedUrl, guid }: PreparedItem,
+        publishedAt: number | null,
+      ) => {
+        db.prepare(
+          'UPDATE articles SET url = ?, guid = ?, published_at = ?, updated_at = ? WHERE id = ?',
+        ).run(normalizedUrl, guid, publishedAt, batchFetchedAt, existing.id);
+        const previousGuid = normalizeGuid(existing.guid || undefined);
+        if (existingByGuid.get(previousGuid) === existing) {
+          existingByGuid.delete(previousGuid);
+        }
+        removeFromUrlIndex(normalizeArticleUrl(existing.url), existing);
+        existing.url = normalizedUrl;
+        existing.guid = guid;
+        addToUrlIndex(normalizedUrl, existing);
+        if (guid) existingByGuid.set(guid, existing);
+      };
+
       const deferredItems: PreparedItem[] = [];
       for (const prepared of preparedItems) {
         if (dedupStrategy !== 'default' || !prepared.guid) {
@@ -3776,6 +3839,16 @@ export function commitFetchedFeedResult(options: {
           publishedAt <= batchFetchedAt
             ? publishedAt
             : null;
+
+        const republished = findRepublished(prepared, storedPublishedAt);
+        if (republished) {
+          if (!ignoreEntryUpdates) {
+            flushPendingInserts();
+            adoptRepublishedIdentity(republished, prepared, storedPublishedAt);
+            reconcileExisting(republished, prepared);
+          }
+          continue;
+        }
 
         const sanitizedSummary = item.summary || '';
         const sanitizedContent = item.content || '';

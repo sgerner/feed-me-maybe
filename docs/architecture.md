@@ -72,6 +72,11 @@ An article ID is a SHA-256 hash, truncated to 32 characters, of the feed ID and 
 Without a GUID it uses the normalized URL and title. Refreshing a feed therefore does not reset
 read or saved state.
 
+If a feed replaces an item with a copy at a new URL and GUID within 18 hours, keeping the title and
+summary, the stored article takes the new URL, GUID and publication date instead of appearing twice.
+Its ID and state are kept. This applies to feeds using the default dedup strategy, except Reddit and
+webhook feeds.
+
 ## Ranking
 
 Each article has a heuristic score from 0 to 100:
