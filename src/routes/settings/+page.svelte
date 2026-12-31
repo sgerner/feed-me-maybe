@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
+  import BatchUrlImportPanel from '#lib/components/BatchUrlImportPanel.svelte';
   import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import FilterRulePreviewPanel from '#lib/components/FilterRulePreviewPanel.svelte';
@@ -596,6 +597,8 @@
   let dataPrivacySummaryEl = $state<HTMLElement | null>(null);
   let opmlPreview = $state<OpmlImportPreviewState | null>(null);
   let opmlPreviewBusy = $state(false);
+  let urlListImportOpen = $state(false);
+  let importUrlListButtonEl = $state<HTMLButtonElement | null>(null);
 
   const opmlImport = createOpmlImportController({
     getUserScope: () => String(data.userId || 'admin'),
@@ -1833,6 +1836,21 @@
             </svg>
             {importingOpml ? 'Importing…' : 'Import OPML'}
           </button>
+          <button
+            bind:this={importUrlListButtonEl}
+            type="button"
+            class="action-btn min-h-11 px-3 py-2"
+            aria-expanded={urlListImportOpen}
+            aria-disabled={importingOpml}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, importingOpml)) return;
+              urlListImportOpen = !urlListImportOpen;
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, importingOpml)}
+          >
+            Import URL list
+          </button>
           <form
             class="flex flex-1 items-center gap-2 sm:min-w-64"
             onsubmit={(event) => void opmlImport.importRemoteUrl(event)}
@@ -1895,6 +1913,22 @@
             Export OPML
           </a>
         </div>
+        {#if urlListImportOpen}
+          <BatchUrlImportPanel
+            idPrefix="settings"
+            busy={importingOpml}
+            class="mt-3 border border-[var(--fmm-rule)] bg-[var(--fmm-surface-inset)]"
+            onPreview={async (text, opts) => {
+              await opmlImport.importUrlList(text, {
+                label: opts?.label,
+                trigger: () => opts?.trigger ?? importUrlListButtonEl,
+              });
+            }}
+            onClose={() => {
+              urlListImportOpen = false;
+            }}
+          />
+        {/if}
         <OpmlImportSummary
           result={opmlImportResult}
           errorMessage={opmlImportError}
@@ -1911,6 +1945,11 @@
     preview={opmlPreview?.preview ?? null}
     busy={opmlPreviewBusy}
     sourceLabel={opmlPreview?.sourceLabel ?? ''}
+    title={opmlPreview?.title}
+    allExistingMessage={opmlPreview?.allExistingMessage}
+    invalidHeading={opmlPreview?.invalidHeading}
+    duplicateBadgeLabel={opmlPreview?.duplicateBadgeLabel}
+    emptyMessage={opmlPreview?.emptyMessage}
     onConfirm={async (selectedFeedUrls) => {
       await opmlPreview?.confirm(selectedFeedUrls);
     }}

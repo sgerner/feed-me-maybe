@@ -3,6 +3,7 @@ import { refreshAll } from '$app/navigation';
 import {
   importOpmlUrlWithToasts,
   importOpmlWithToasts,
+  previewBatchFeedsWithToasts,
   type OpmlImportResult,
   type OpmlImportSource,
   type OpmlPreviewCancel,
@@ -22,6 +23,11 @@ type OpmlDismissRestoreTarget = 'file' | 'url';
 export type OpmlImportPreviewState = {
   preview: OpmlPreviewResult;
   sourceLabel: string;
+  title?: string;
+  allExistingMessage?: string;
+  invalidHeading?: string;
+  duplicateBadgeLabel?: string;
+  emptyMessage?: string;
   confirm: (selectedFeedUrls: ReadonlyArray<string>) => Promise<void>;
   cancel: () => void;
 };
@@ -65,6 +71,13 @@ export type OpmlImportController = {
       clearUrlOnCleanSuccess?: boolean;
     },
   ) => Promise<boolean>;
+  importUrlList: (
+    text: string,
+    options?: {
+      label?: string;
+      trigger?: FocusTargetResolver;
+    },
+  ) => Promise<boolean>;
   dismissSummary: (trigger?: HTMLElement | null) => Promise<void>;
   getDismissRestoreTarget: () => OpmlDismissRestoreTarget;
 };
@@ -94,9 +107,27 @@ export function createOpmlImportController(
           cancelImport: OpmlPreviewCancel,
           source: OpmlImportSource,
         ) => {
+          const isBatchSource =
+            source.kind === 'list' || source.kind === 'blogroll';
           config.setPreview?.({
             preview,
             sourceLabel: source.label,
+            ...(isBatchSource
+              ? {
+                  title:
+                    source.kind === 'blogroll'
+                      ? 'Preview Blogroll Feeds'
+                      : 'Preview Feed List',
+                  allExistingMessage:
+                    'All discovered feeds are already subscribed.',
+                  invalidHeading: 'Invalid or unreachable URLs',
+                  duplicateBadgeLabel: 'Duplicate URL',
+                  emptyMessage:
+                    source.kind === 'blogroll'
+                      ? 'No public outbound feed links were found on this page.'
+                      : 'No feeds were found in this list.',
+                }
+              : {}),
             confirm: async (selectedFeedUrls) => {
               config.setPreviewBusy?.(true);
               try {
@@ -244,6 +275,29 @@ export function createOpmlImportController(
     return true;
   }
 
+  async function importUrlList(
+    text: string,
+    options: {
+      label?: string;
+      trigger?: FocusTargetResolver;
+    } = {},
+  ): Promise<boolean> {
+    const trimmed = text.trim();
+    if (config.isBusy() || !trimmed) return false;
+
+    dismissRestoreTarget = 'file';
+    const triggerTarget: FocusTargetResolver =
+      options.trigger ?? (() => config.getFileTriggerEl());
+    await previewBatchFeedsWithToasts(
+      { text: trimmed },
+      { kind: 'list', label: options.label?.trim() || 'Pasted URL list' },
+      buildImportOptions(triggerTarget, {
+        fallbackFocus: baseFallbackFocus,
+      }),
+    );
+    return true;
+  }
+
   async function dismissSummary(trigger?: HTMLElement | null): Promise<void> {
     const focusGuard = createFocusGuard(trigger);
     config.setResult(null);
@@ -265,6 +319,7 @@ export function createOpmlImportController(
     importFile,
     importRemoteUrl,
     previewRemoteUrl,
+    importUrlList,
     dismissSummary,
     getDismissRestoreTarget: () => dismissRestoreTarget,
   };

@@ -13,6 +13,11 @@
     preview: OpmlPreviewResult | null;
     busy?: boolean;
     sourceLabel?: string;
+    title?: string;
+    allExistingMessage?: string;
+    invalidHeading?: string;
+    duplicateBadgeLabel?: string;
+    emptyMessage?: string;
     previouslyFocused?: HTMLElement | null;
     fallbackFocus?: HTMLElement | null;
     restoreFocus?: boolean;
@@ -25,6 +30,11 @@
     preview,
     busy = false,
     sourceLabel = '',
+    title = 'Preview OPML Import',
+    allExistingMessage = 'All valid feeds in this OPML are already subscribed. Select any existing feeds below if you want to update their settings, or cancel.',
+    invalidHeading = 'Invalid outlines',
+    duplicateBadgeLabel = 'Duplicate in OPML',
+    emptyMessage = 'No feeds were found in this source.',
     previouslyFocused = null,
     fallbackFocus = null,
     restoreFocus = false,
@@ -67,6 +77,17 @@
   });
 
   const selectedCount = $derived(selectedUrls.size);
+  const truncatedCount = $derived(
+    preview?.truncatedCount ?? preview?.summary.truncatedCount ?? 0,
+  );
+  const hasAnyEntries = $derived(
+    Boolean(
+      preview &&
+      (preview.new.length > 0 ||
+        preview.existing.length > 0 ||
+        preview.invalid.length > 0),
+    ),
+  );
   const allSelected = $derived(
     selectableUrls.length > 0 && selectedCount === selectableUrls.length,
   );
@@ -138,7 +159,7 @@
     >
       <ModalHeader
         id="opml-preview-title"
-        title="Preview OPML Import"
+        {title}
         closeDisabled={busy}
         onClose={() => {
           if (!busy) onCancel();
@@ -194,6 +215,13 @@
                 : 'duplicates'} collapsed
             </span>
           {/if}
+          {#if truncatedCount > 0}
+            <span aria-hidden="true">·</span>
+            <span style="color: var(--fmm-warning-fg);">
+              {truncatedCount}
+              {truncatedCount === 1 ? 'extra URL' : 'extra URLs'} skipped
+            </span>
+          {/if}
         </p>
 
         {#if selectableUrls.length > 0}
@@ -222,13 +250,30 @@
         {/if}
       </div>
 
+      {#if truncatedCount > 0}
+        <p
+          class="mb-3 border px-3 py-2 text-xs"
+          style="border-color: var(--fmm-warning-border); background: var(--fmm-warning-bg); color: var(--fmm-warning-fg);"
+          role="status"
+        >
+          Previewed the first 25 unique URLs. {truncatedCount} additional
+          {truncatedCount === 1 ? 'URL was' : 'URLs were'} skipped.
+        </p>
+      {/if}
+
       {#if preview.summary.newCount === 0 && preview.summary.existingCount > 0}
         <p
           class="fmm-callout mb-3 px-3 py-2 text-xs text-[var(--fmm-ink-secondary)]"
           role="status"
         >
-          All valid feeds in this OPML are already subscribed. Select any
-          existing feeds below if you want to update their settings, or cancel.
+          {allExistingMessage}
+        </p>
+      {:else if !hasAnyEntries}
+        <p
+          class="fmm-callout mb-3 px-3 py-2 text-xs text-[var(--fmm-ink-secondary)]"
+          role="status"
+        >
+          {emptyMessage}
         </p>
       {/if}
 
@@ -273,7 +318,7 @@
                             class="border px-2 py-0.5 text-[11px] font-medium"
                             style="border-color: var(--fmm-warning-border); background: var(--fmm-warning-bg); color: var(--fmm-warning-fg);"
                           >
-                            Duplicate in OPML (+{entry.duplicateCount})
+                            {duplicateBadgeLabel} (+{entry.duplicateCount})
                           </span>
                         {/if}
                       </span>
@@ -332,7 +377,7 @@
                             class="border px-2 py-0.5 text-[11px] font-medium"
                             style="border-color: var(--fmm-warning-border); background: var(--fmm-warning-bg); color: var(--fmm-warning-fg);"
                           >
-                            Duplicate in OPML (+{entry.duplicateCount})
+                            {duplicateBadgeLabel} (+{entry.duplicateCount})
                           </span>
                         {/if}
                       </span>
@@ -356,7 +401,7 @@
               class="mb-2 text-xs font-semibold uppercase tracking-wide"
               style="color: var(--fmm-error-fg);"
             >
-              Invalid outlines ({preview.invalid.length})
+              {invalidHeading} ({preview.invalid.length})
             </h4>
             <ul
               class="divide-y border-y"
