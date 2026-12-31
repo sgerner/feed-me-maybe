@@ -24,6 +24,7 @@
     tagHrefBase = null,
     onTagClick = undefined,
     onTagsChange = undefined,
+    onClose = undefined,
   }: {
     articleId: string;
     tags?: string[];
@@ -33,6 +34,7 @@
     tagHrefBase?: string | null;
     onTagClick?: (tag: string) => void;
     onTagsChange?: (articleId: string, nextTags: string[]) => void;
+    onClose?: () => void;
   } = $props();
 
   let editorOpen = $state(false);
@@ -105,18 +107,27 @@
     return offline;
   }
 
-  async function openEditor(): Promise<void> {
-    if (isDisabled || checkOffline() || !canAddMore) return;
+  export async function openEditor(options?: {
+    scrollIntoView?: boolean;
+  }): Promise<boolean> {
+    if (isDisabled || checkOffline() || !canAddMore) return false;
     editorOpen = true;
     highlightedIndex = -1;
     await tick();
+    if (options?.scrollIntoView) {
+      containerEl?.scrollIntoView?.({ block: 'nearest' });
+    }
     inputEl?.focus();
+    return true;
   }
 
-  function closeEditor(): void {
+  function closeEditor(options: { notify?: boolean } = {}): void {
     editorOpen = false;
     inputValue = '';
     highlightedIndex = -1;
+    if (options.notify) {
+      onClose?.();
+    }
   }
 
   async function submitTag(rawValue: string): Promise<void> {
@@ -159,8 +170,10 @@
       inputValue = '';
       highlightedIndex = -1;
       if (nextTags.length >= MAX_ARTICLE_TAGS_PER_ARTICLE) {
-        closeEditor();
+        busy = false;
+        closeEditor({ notify: true });
       } else {
+        busy = false;
         await tick();
         inputEl?.focus();
       }
@@ -236,7 +249,7 @@
     }
     if (event.key === 'Escape') {
       event.preventDefault();
-      closeEditor();
+      closeEditor({ notify: true });
     }
   }
 
@@ -366,7 +379,7 @@
             : 'fmm-chip h-7 justify-center px-2.5 text-xs font-medium disabled:opacity-40'}
           onclick={(e) => {
             e.stopPropagation();
-            closeEditor();
+            closeEditor({ notify: true });
           }}
         >
           Cancel

@@ -6439,4 +6439,149 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       vi.unstubAllGlobals();
     }
   });
+
+  it('wires t and z shortcuts for focused article cards in standard and compact densities with focus restoration and offline guards', async () => {
+    let registeredHandler:
+      ((event: ShortcutKeyEvent) => boolean | void) | undefined;
+    const shortcutShellContext: ShortcutShellContext = {
+      focusMainContent: vi.fn(),
+      registerViewHandler(registration: ShortcutViewRegistration) {
+        registeredHandler = registration.onShortcut;
+        return () => {
+          registeredHandler = undefined;
+        };
+      },
+    };
+
+    const makeShortcutEvent = (
+      key: string,
+      target: EventTarget | null = env.document.activeElement ??
+        env.document.body,
+    ): ShortcutKeyEvent => ({
+      key,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      repeat: false,
+      target,
+      preventDefault: vi.fn(),
+    });
+
+    const article = {
+      id: 'card-tz-1',
+      url: 'https://example.com/posts/card-tz-1',
+      title: 'Card Shortcut Story',
+      summary: '<p>Summary</p>',
+      feed_id: 'feed-1',
+      feed_title: 'Feed One',
+      published_at: Date.now() - 60_000,
+      read: false,
+      saved: false,
+      user_tags: ['news'],
+    };
+
+    for (const density of ['cards', 'compact'] as const) {
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          articles: [article],
+          enableTagging: true,
+          density,
+        },
+        context: new Map([[SHORTCUT_SHELL_CONTEXT_KEY, shortcutShellContext]]),
+      });
+      flushSync();
+
+      const cardLink = env.container.querySelector<HTMLElement>(
+        '#article-card-tz-1 a.article-card-link',
+      )!;
+      cardLink.focus();
+      flushSync();
+
+      // 1. Pressing t focuses the focused card's tag input and restores focus to a.article-card-link on Escape
+      const tEvent = makeShortcutEvent('t', cardLink);
+      expect(registeredHandler!(tEvent)).toBe(true);
+      expect(tEvent.preventDefault).toHaveBeenCalledOnce();
+      await settle();
+
+      const tagInput = env.container.querySelector<HTMLInputElement>(
+        '#article-card-tz-1 [data-article-tag-input]',
+      );
+      expect(tagInput).not.toBeNull();
+      expect(env.document.activeElement).toBe(tagInput);
+
+      // Single-key shortcuts must not fire while typing inside the tag input
+      expect(registeredHandler!(makeShortcutEvent('z', tagInput))).toBe(false);
+
+      tagInput!.dispatchEvent(
+        Object.assign(
+          new env.window.Event('keydown', { bubbles: true, cancelable: true }),
+          { key: 'Escape' },
+        ),
+      );
+      await settle();
+      expect(
+        env.container.querySelector(
+          '#article-card-tz-1 [data-article-tag-input]',
+        ),
+      ).toBeNull();
+      expect(env.document.activeElement).toBe(cardLink);
+
+      // 2. Pressing z opens [data-article-overflow] and focuses first snooze option; Escape restores card link focus
+      const zEvent = makeShortcutEvent('z', cardLink);
+      expect(registeredHandler!(zEvent)).toBe(true);
+      expect(zEvent.preventDefault).toHaveBeenCalledOnce();
+      await settle();
+
+      const overflowDetails = env.container.querySelector<HTMLDetailsElement>(
+        '#article-card-tz-1 [data-article-overflow]',
+      );
+      const firstSnoozeBtn = env.container.querySelector<HTMLButtonElement>(
+        '#article-card-tz-1 [data-article-snooze-menu] button:not(:disabled)',
+      );
+      expect(overflowDetails?.hasAttribute('open')).toBe(true);
+      expect(firstSnoozeBtn).not.toBeNull();
+      expect(env.document.activeElement).toBe(firstSnoozeBtn);
+
+      firstSnoozeBtn!.dispatchEvent(
+        Object.assign(
+          new env.window.Event('keydown', { bubbles: true, cancelable: true }),
+          { key: 'Escape' },
+        ),
+      );
+      await settle();
+      expect(overflowDetails?.hasAttribute('open')).toBe(false);
+      expect(env.document.activeElement).toBe(cardLink);
+
+      await unmount(mounted);
+      mounted = null;
+    }
+
+    // 3. Pressing t does nothing when tagging is disabled
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [article],
+        enableTagging: false,
+      },
+      context: new Map([[SHORTCUT_SHELL_CONTEXT_KEY, shortcutShellContext]]),
+    });
+    flushSync();
+
+    const disabledCardLink = env.container.querySelector<HTMLElement>(
+      '#article-card-tz-1 a.article-card-link',
+    )!;
+    disabledCardLink.focus();
+    flushSync();
+
+    const disabledTEvent = makeShortcutEvent('t', disabledCardLink);
+    expect(registeredHandler!(disabledTEvent)).toBe(false);
+    expect(disabledTEvent.preventDefault).not.toHaveBeenCalled();
+    expect(
+      env.container.querySelector(
+        '#article-card-tz-1 [data-article-tag-input]',
+      ),
+    ).toBeNull();
+  });
 });

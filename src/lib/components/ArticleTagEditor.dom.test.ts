@@ -372,4 +372,72 @@ describe('ArticleTagEditor hardening (timeout, session expiry, offline, touch/ke
     const reopened = await openTagEditor();
     expect(reopened.value).toBe('');
   });
+
+  it('exports openEditor to focus the tag input and invokes onClose on Escape and Cancel but not blur', async () => {
+    const onClose = vi.fn();
+    const instance = mount(ArticleTagEditor, {
+      target: env.container,
+      props: {
+        articleId: 'article-1',
+        tags: ['tech'],
+        suggestions: ['reading'],
+        onClose,
+      },
+    }) as ReturnType<typeof ArticleTagEditor>;
+    mounted = instance;
+    flushSync();
+
+    expect(await instance.openEditor({ scrollIntoView: true })).toBe(true);
+    flushSync();
+
+    const input = env.container.querySelector<HTMLInputElement>(
+      '[data-article-tag-input]',
+    );
+    expect(input).not.toBeNull();
+    expect(env.document.activeElement).toBe(input);
+
+    // Escape closes editor and notifies onClose
+    const escEvent = Object.assign(
+      new env.window.Event('keydown', { bubbles: true, cancelable: true }),
+      { key: 'Escape' },
+    );
+    input!.dispatchEvent(escEvent);
+    flushSync();
+    await tick();
+
+    expect(escEvent.defaultPrevented).toBe(true);
+    expect(env.container.querySelector('[data-article-tag-input]')).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Cancel also notifies onClose
+    expect(await instance.openEditor()).toBe(true);
+    flushSync();
+    const cancelBtn = env.container.querySelector<HTMLButtonElement>(
+      '[data-article-tag-cancel]',
+    )!;
+    cancelBtn.click();
+    flushSync();
+    await tick();
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    // Blur closes empty editor without calling onClose
+    expect(await instance.openEditor()).toBe(true);
+    flushSync();
+    const inputAfterReopen = env.container.querySelector<HTMLInputElement>(
+      '[data-article-tag-input]',
+    )!;
+    inputAfterReopen.dispatchEvent(
+      new env.window.Event('blur', { bubbles: false }),
+    );
+    flushSync();
+    await tick();
+    expect(env.container.querySelector('[data-article-tag-input]')).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    // Offline blocks openEditor
+    setOnlineState(false);
+    expect(await instance.openEditor()).toBe(false);
+    flushSync();
+    expect(env.container.querySelector('[data-article-tag-input]')).toBeNull();
+  });
 });

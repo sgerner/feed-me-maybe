@@ -8468,4 +8468,200 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       await mounted.unmountPage();
     }
   });
+
+  it('wires t, z, and e shortcuts in the reader with focus restoration and offline guards', async () => {
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-reader-shortcuts-1',
+        title: 'Keyboard Triage Article',
+        user_tags: ['alpha'],
+        note: '',
+      },
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/tags') && init?.method === 'POST') {
+          return new Response(JSON.stringify({ tags: ['alpha', 'beta'] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/note') && init?.method === 'PATCH') {
+          return new Response(
+            JSON.stringify({
+              note: 'Saved takeaway',
+              noteUpdatedAt: '2026-12-31T15:00:00.000Z',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+
+    try {
+      // 1. Pressing t focuses [data-article-tag-input], submits on Enter, and restores reader focus on Escape
+      const tResult = mounted.triggerShortcut('t');
+      expect(tResult.handled).toBe(true);
+      expect(tResult.event.preventDefault).toHaveBeenCalledOnce();
+      await mounted.flushUi();
+
+      const tagInput = mounted.target.querySelector<HTMLInputElement>(
+        '[data-article-tag-input]',
+      );
+      expect(tagInput).not.toBeNull();
+      expect(mounted.document.activeElement).toBe(tagInput);
+
+      tagInput!.value = 'beta';
+      tagInput!.dispatchEvent(
+        new mounted.window.Event('input', { bubbles: true }),
+      );
+      flushSync();
+      tagInput!.dispatchEvent(
+        Object.assign(
+          new mounted.window.Event('keydown', {
+            bubbles: true,
+            cancelable: true,
+          }),
+          { key: 'Enter' },
+        ),
+      );
+      await vi.waitFor(() => {
+        expect(
+          mounted.target.querySelector('[data-article-tag-pill="beta"]'),
+        ).not.toBeNull();
+      });
+
+      mounted.focusMainContent.mockClear();
+      tagInput!.dispatchEvent(
+        Object.assign(
+          new mounted.window.Event('keydown', {
+            bubbles: true,
+            cancelable: true,
+          }),
+          { key: 'Escape' },
+        ),
+      );
+      await mounted.flushUi();
+      expect(
+        mounted.target.querySelector('[data-article-tag-input]'),
+      ).toBeNull();
+      expect(mounted.focusMainContent).toHaveBeenCalledOnce();
+
+      // 2. Pressing e expands [data-article-note-editor], focuses textarea, saves valid changes & restores focus on Escape
+      mounted.focusMainContent.mockClear();
+      const eResult = mounted.triggerShortcut('e');
+      expect(eResult.handled).toBe(true);
+      expect(eResult.event.preventDefault).toHaveBeenCalledOnce();
+      await mounted.flushUi();
+
+      const noteInput = mounted.target.querySelector<HTMLTextAreaElement>(
+        '[data-article-note-input]',
+      );
+      expect(noteInput).not.toBeNull();
+      expect(mounted.document.activeElement).toBe(noteInput);
+
+      noteInput!.value = 'Saved takeaway';
+      noteInput!.dispatchEvent(
+        new mounted.window.Event('input', { bubbles: true }),
+      );
+      flushSync();
+      noteInput!.dispatchEvent(
+        Object.assign(
+          new mounted.window.Event('keydown', {
+            bubbles: true,
+            cancelable: true,
+          }),
+          { key: 'Escape' },
+        ),
+      );
+      await mounted.flushUi();
+      expect(mounted.focusMainContent).toHaveBeenCalledOnce();
+      await vi.waitFor(() => {
+        expect(
+          mounted.fetchMock.mock.calls.some(
+            ([url, init]) =>
+              String(url).includes('/note') && init?.method === 'PATCH',
+          ),
+        ).toBe(true);
+      });
+
+      // 3. Pressing z opens [data-reader-snooze], focuses first preset, and restores focus on Escape and selection
+      mounted.focusMainContent.mockClear();
+      const zResult = mounted.triggerShortcut('z');
+      expect(zResult.handled).toBe(true);
+      expect(zResult.event.preventDefault).toHaveBeenCalledOnce();
+      await mounted.flushUi();
+
+      const snoozeDetails = mounted.target.querySelector<HTMLDetailsElement>(
+        '[data-reader-snooze]',
+      );
+      const firstSnoozeBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-snooze-menu button:not(:disabled)',
+      );
+      expect(snoozeDetails?.hasAttribute('open')).toBe(true);
+      expect(firstSnoozeBtn).not.toBeNull();
+      expect(mounted.document.activeElement).toBe(firstSnoozeBtn);
+
+      // Escape closes snooze menu and restores reader focus instead of summary
+      firstSnoozeBtn!.dispatchEvent(
+        Object.assign(
+          new mounted.window.Event('keydown', {
+            bubbles: true,
+            cancelable: true,
+          }),
+          { key: 'Escape' },
+        ),
+      );
+      await mounted.flushUi();
+      expect(snoozeDetails?.hasAttribute('open')).toBe(false);
+      expect(mounted.focusMainContent).toHaveBeenCalledOnce();
+
+      // Re-open via z and pick the first preset -> closes menu and restores reader focus
+      mounted.focusMainContent.mockClear();
+      expect(mounted.triggerShortcut('z').handled).toBe(true);
+      await mounted.flushUi();
+      const presetBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-snooze-menu button[data-reader-snooze-preset]',
+      )!;
+      presetBtn.click();
+      await mounted.flushUi();
+      expect(snoozeDetails?.hasAttribute('open')).toBe(false);
+      expect(mounted.focusMainContent).toHaveBeenCalledOnce();
+    } finally {
+      await mounted.unmountPage();
+    }
+  });
+
+  it('blocks t and e shortcuts when the reader is offline', async () => {
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-reader-offline-shortcuts',
+        note: '',
+      },
+    });
+
+    try {
+      mounted.window.dispatchEvent(new mounted.window.Event('offline'));
+      await mounted.flushUi();
+
+      const tResult = mounted.triggerShortcut('t');
+      expect(tResult.handled).toBe(false);
+      expect(tResult.event.preventDefault).not.toHaveBeenCalled();
+      expect(
+        mounted.target.querySelector('[data-article-tag-input]'),
+      ).toBeNull();
+
+      const eResult = mounted.triggerShortcut('e');
+      expect(eResult.handled).toBe(false);
+      expect(eResult.event.preventDefault).not.toHaveBeenCalled();
+      expect(
+        mounted.target.querySelector('[data-article-note-input]'),
+      ).toBeNull();
+    } finally {
+      await mounted.unmountPage();
+    }
+  });
 });

@@ -785,7 +785,9 @@
   let readerAllTags = $state<string[]>(
     untrack(() => (Array.isArray(pageData.allTags) ? pageData.allTags : [])),
   );
+  let tagEditor = $state<ReturnType<typeof ArticleTagEditor>>();
   let noteEditor = $state<ReturnType<typeof ArticleNoteEditor>>();
+  let readerSnoozeRestoreMainFocus = false;
   let readerNoteOverride = $state<{
     articleId: string;
     note: string;
@@ -4157,17 +4159,34 @@
     );
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: (menu) => {
-        readerMoreOpen = false;
+        const isSnoozeMenu =
+          menu instanceof Element &&
+          (menu === readerSnoozeDetailsEl ||
+            menu.hasAttribute('data-reader-snooze'));
+        if (isSnoozeMenu) {
+          readerSnoozeOpen = false;
+          readerSnoozeRestoreMainFocus = false;
+        } else {
+          readerMoreOpen = false;
+        }
         const focusWasInside =
           typeof document !== 'undefined' &&
           menu instanceof Element &&
           menu.contains(document.activeElement);
         closeDisclosureMenu(
-          menu instanceof Element ? menu : readerMoreSummaryEl,
+          menu instanceof Element
+            ? menu
+            : isSnoozeMenu
+              ? readerSnoozeDetailsEl
+              : readerMoreSummaryEl,
           {
             focusSummary: false,
             onOpenChange: (open) => {
-              readerMoreOpen = open;
+              if (isSnoozeMenu) {
+                readerSnoozeOpen = open;
+              } else {
+                readerMoreOpen = open;
+              }
             },
           },
         );
@@ -8594,6 +8613,38 @@
       }
       return true;
     }
+    if (key === 't') {
+      if (
+        lightboxOpen ||
+        isOfflineReader ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+        !tagEditor
+      ) {
+        return false;
+      }
+      event.preventDefault();
+      void tagEditor.openEditor({ scrollIntoView: true });
+      return true;
+    }
+    if (key === 'z') {
+      if (lightboxOpen || !readerSnoozeDetailsEl) return false;
+      event.preventDefault();
+      void openReaderSnoozeMenu({ restoreMainFocusOnClose: true });
+      return true;
+    }
+    if (key === 'e') {
+      if (
+        lightboxOpen ||
+        isOfflineReader ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+        !noteEditor
+      ) {
+        return false;
+      }
+      event.preventDefault();
+      void noteEditor.openEditor({ scrollIntoView: true });
+      return true;
+    }
     if (key === 'h' || key === 's' || key === 'm') {
       event.preventDefault();
       if (key === 'm') void toggleRead();
@@ -8622,16 +8673,45 @@
     });
     readerMoreOpen = false;
   }
+  async function openReaderSnoozeMenu(
+    options: { restoreMainFocusOnClose?: boolean } = {},
+  ): Promise<boolean> {
+    if (!readerSnoozeDetailsEl) return false;
+    closeReaderMore({ focusSummary: false });
+    readerSnoozeRestoreMainFocus = Boolean(options.restoreMainFocusOnClose);
+    readerSnoozeOpen = true;
+    readerSnoozeDetailsEl.open = true;
+    readerSnoozeDetailsEl.setAttribute('open', '');
+    await tick();
+    readerSnoozeDetailsEl
+      .querySelector<HTMLButtonElement>(
+        '#reader-snooze-menu button:not(:disabled)',
+      )
+      ?.focus();
+    return true;
+  }
+
   function closeReaderSnooze(
-    options: { focusSummary?: boolean; preventScroll?: boolean } = {},
+    options: {
+      focusSummary?: boolean;
+      preventScroll?: boolean;
+      restoreMainFocus?: boolean;
+    } = {},
   ) {
+    const shouldRestoreMain =
+      options.restoreMainFocus ?? readerSnoozeRestoreMainFocus;
+    readerSnoozeRestoreMainFocus = false;
     closeDisclosureMenu(readerSnoozeDetailsEl, {
       ...options,
+      focusSummary: shouldRestoreMain ? false : options.focusSummary,
       onOpenChange: (open) => {
         readerSnoozeOpen = open;
       },
     });
     readerSnoozeOpen = false;
+    if (shouldRestoreMain) {
+      shortcutShell?.focusMainContent();
+    }
   }
 
   async function snoozeArticle(preset: ArticleSnoozePreset) {
@@ -11110,11 +11190,13 @@
             data-tts-ignore
           >
             <ArticleTagEditor
+              bind:this={tagEditor}
               articleId={article.id}
               tags={readerUserTags}
               suggestions={readerAllTags}
               disabled={isOfflineReader}
               tagHrefBase="/saved"
+              onClose={() => shortcutShell?.focusMainContent()}
               onTagsChange={(id, nextTags) => {
                 if (article.id === id) {
                   const updatedTags = [...nextTags];
@@ -11169,6 +11251,7 @@
               currentAudioTime={displayedAudioTime}
               audioDurationSeconds={enclosureDurationSeconds}
               onSeekAudio={handleAudioSeekTo}
+              onEscape={() => shortcutShell?.focusMainContent()}
               onNoteChange={(id, nextNote, nextNoteUpdatedAt) => {
                 if (article.id === id) {
                   readerNoteOverride = {
@@ -13698,6 +13781,15 @@
         use:disclosureMenu={{
           onOpenChange: (open) => {
             readerSnoozeOpen = open;
+            if (!open) {
+              readerSnoozeRestoreMainFocus = false;
+            }
+          },
+          onEscapeClose: () => {
+            if (!readerSnoozeRestoreMainFocus) return false;
+            readerSnoozeRestoreMainFocus = false;
+            shortcutShell?.focusMainContent();
+            return true;
           },
         }}
       >

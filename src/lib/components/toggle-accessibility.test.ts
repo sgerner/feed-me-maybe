@@ -1011,4 +1011,32 @@ describe('ArticleList and Reader accessible toggle controls', () => {
       'Expand or collapse focused article inline',
     );
   });
+
+  it('documents t and z in Article List and t, z, and e in Article Reader sections of KeyboardShortcuts', () => {
+    const shortcutsDoc = renderDom(KeyboardShortcuts, { open: true });
+    const sections = Array.from(shortcutsDoc.querySelectorAll('section'));
+    const listSection = sections.find(
+      (sec) => sec.querySelector('h4')?.textContent?.trim() === 'Article List',
+    );
+    const readerSection = sections.find(
+      (sec) =>
+        sec.querySelector('h4')?.textContent?.trim() === 'Article Reader',
+    );
+    expect(listSection).toBeDefined();
+    expect(readerSection).toBeDefined();
+
+    const listKeys = Array.from(listSection!.querySelectorAll('kbd')).map(
+      (el) => el.textContent?.trim(),
+    );
+    expect(listKeys).toContain('t');
+    expect(listKeys).toContain('z');
+
+    const readerKeys = Array.from(readerSection!.querySelectorAll('kbd')).map(
+      (el) => el.textContent?.trim(),
+    );
+    expect(readerKeys).toContain('t');
+    expect(readerKeys).toContain('z');
+    expect(readerKeys).toContain('e');
+    expect(readerKeys).toContain('Shift+N');
+  });
 });
