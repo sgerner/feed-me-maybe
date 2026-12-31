@@ -21,6 +21,7 @@ import {
   findDoctypeEnd,
   findTagEnd,
   formatContent,
+  formatReadingProgressPill,
   isDoctypeDeclarationAt,
   isHtmlOpenTagDelimiter,
   isHtmlWhitespace,
@@ -2141,5 +2142,70 @@ describe('shared HTML scanner and entity helpers', () => {
     expect(deferredHtml).toContain('alt="src=literal alt"');
     expect(deferredHtml).not.toMatch(/<(?:img|source)\b[^>]*\ssrc=/i);
     expect(deferredHtml).not.toMatch(/<(?:img|source)\b[^>]*\ssrcset=/i);
+  });
+
+  it('formats live reading progress pill for time-left, percent, and null reading time fallback', () => {
+    expect(formatReadingProgressPill(0, 7, 'time-left')).toEqual({
+      text: '7 min left',
+      percent: 0,
+      isFallbackPercent: false,
+    });
+    expect(formatReadingProgressPill(50, 7, 'time-left')).toEqual({
+      text: '4 min left',
+      percent: 50,
+      isFallbackPercent: false,
+    });
+    expect(formatReadingProgressPill(90, 7, 'time-left')).toEqual({
+      text: '< 1 min left',
+      percent: 90,
+      isFallbackPercent: false,
+    });
+    expect(formatReadingProgressPill(1, 1, 'time-left')).toEqual({
+      text: '< 1 min left',
+      percent: 1,
+      isFallbackPercent: false,
+    });
+    expect(formatReadingProgressPill(100, 7, 'time-left')).toEqual({
+      text: 'Done',
+      percent: 100,
+      isFallbackPercent: false,
+    });
+
+    expect(formatReadingProgressPill(42, 7, 'percent')).toEqual({
+      text: '42%',
+      percent: 42,
+      isFallbackPercent: false,
+    });
+    expect(formatReadingProgressPill(100, 7, 'percent')).toEqual({
+      text: '100%',
+      percent: 100,
+      isFallbackPercent: false,
+    });
+
+    expect(formatReadingProgressPill(0, null, 'time-left')).toEqual({
+      text: '0%',
+      percent: 0,
+      isFallbackPercent: true,
+    });
+    expect(formatReadingProgressPill(42, null, 'time-left')).toEqual({
+      text: '42%',
+      percent: 42,
+      isFallbackPercent: true,
+    });
+    expect(formatReadingProgressPill(Number.NaN, null, 'time-left')).toEqual({
+      text: '0%',
+      percent: 0,
+      isFallbackPercent: true,
+    });
+    expect(formatReadingProgressPill(-10, 5, 'time-left')).toEqual({
+      text: '5 min left',
+      percent: 0,
+      isFallbackPercent: false,
+    });
+    expect(formatReadingProgressPill(120, 5, 'time-left')).toEqual({
+      text: 'Done',
+      percent: 100,
+      isFallbackPercent: false,
+    });
   });
 });

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clampReaderFontScale,
+  cycleReaderProgressIndicator,
   DEFAULT_READER_TYPOGRAPHY,
   isDefaultReaderTypography,
   isReaderTypographyStorageEvent,
@@ -12,7 +13,9 @@ import {
   parseReaderHideImages,
   parseReaderLineSpacing,
   parseReaderParagraphFocus,
+  parseReaderProgressIndicator,
   parseReaderSurfaceTheme,
+  READER_PROGRESS_INDICATOR_OPTIONS,
   READER_SURFACE_THEME_OPTIONS,
   READER_TYPOGRAPHY_CHANGED_EVENT,
   READER_TYPOGRAPHY_STORAGE_KEY,
@@ -96,6 +99,19 @@ describe('reader-typography helper', () => {
     expect(parseReaderParagraphFocus(null)).toBe(false);
     expect(parseReaderParagraphFocus(undefined)).toBe(false);
     expect(DEFAULT_READER_TYPOGRAPHY.paragraphFocus).toBe(false);
+    expect(parseReaderProgressIndicator('time-left')).toBe('time-left');
+    expect(parseReaderProgressIndicator('percent')).toBe('percent');
+    expect(parseReaderProgressIndicator('hidden')).toBe('hidden');
+    expect(parseReaderProgressIndicator('compact')).toBe('time-left');
+    expect(parseReaderProgressIndicator(null)).toBe('time-left');
+    expect(parseReaderProgressIndicator(undefined)).toBe('time-left');
+    expect(DEFAULT_READER_TYPOGRAPHY.progressIndicator).toBe('time-left');
+    expect(cycleReaderProgressIndicator('time-left')).toBe('percent');
+    expect(cycleReaderProgressIndicator('percent')).toBe('hidden');
+    expect(cycleReaderProgressIndicator('hidden')).toBe('time-left');
+    expect(
+      READER_PROGRESS_INDICATOR_OPTIONS.map((option) => option.value),
+    ).toEqual(['time-left', 'percent', 'hidden']);
     expect(READER_SURFACE_THEME_OPTIONS.map((option) => option.value)).toEqual([
       'dark',
       'light',
@@ -113,6 +129,7 @@ describe('reader-typography helper', () => {
       surfaceTheme: 'sepia',
       hideImages: false,
       paragraphFocus: false,
+      progressIndicator: 'time-left',
     });
 
     expect(vars['--reader-font-scale']).toBe('1.2');
@@ -134,6 +151,7 @@ describe('reader-typography helper', () => {
       surfaceTheme: 'dark',
       hideImages: false,
       paragraphFocus: false,
+      progressIndicator: 'time-left',
     });
 
     // Out-of-range legacy scale is clamped cleanly
@@ -167,6 +185,7 @@ describe('reader-typography helper', () => {
       surfaceTheme: 'dark',
       hideImages: false,
       paragraphFocus: false,
+      progressIndicator: 'time-left',
     });
 
     storage.setItem(
@@ -179,6 +198,7 @@ describe('reader-typography helper', () => {
         surfaceTheme: 'invalid-theme',
         hideImages: 'yes',
         paragraphFocus: 'yes',
+        progressIndicator: 'unknown-mode',
       }),
     );
     expect(readReaderTypography()).toEqual(DEFAULT_READER_TYPOGRAPHY);
@@ -198,6 +218,7 @@ describe('reader-typography helper', () => {
       surfaceTheme: 'sepia',
       hideImages: true,
       paragraphFocus: true,
+      progressIndicator: 'percent',
     });
 
     expect(written).toEqual({
@@ -208,6 +229,7 @@ describe('reader-typography helper', () => {
       surfaceTheme: 'sepia',
       hideImages: true,
       paragraphFocus: true,
+      progressIndicator: 'percent',
     });
     expect(isDefaultReaderTypography(written)).toBe(false);
     expect(
@@ -228,6 +250,12 @@ describe('reader-typography helper', () => {
         paragraphFocus: true,
       }),
     ).toBe(false);
+    expect(
+      isDefaultReaderTypography({
+        ...DEFAULT_READER_TYPOGRAPHY,
+        progressIndicator: 'hidden',
+      }),
+    ).toBe(false);
     expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('1.3');
     expect(
       JSON.parse(storage.getItem(READER_TYPOGRAPHY_STORAGE_KEY) ?? '{}'),
@@ -240,6 +268,7 @@ describe('reader-typography helper', () => {
     expect(reset.surfaceTheme).toBe('dark');
     expect(reset.hideImages).toBe(false);
     expect(reset.paragraphFocus).toBe(false);
+    expect(reset.progressIndicator).toBe('time-left');
     expect(isDefaultReaderTypography(reset)).toBe(true);
     expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('1');
   });
@@ -264,6 +293,7 @@ describe('reader-typography helper', () => {
         surfaceTheme: 'high-contrast',
         hideImages: true,
         paragraphFocus: true,
+        progressIndicator: 'hidden',
       }),
     ).toEqual({
       fontScale: 1.1,
@@ -273,6 +303,7 @@ describe('reader-typography helper', () => {
       surfaceTheme: 'high-contrast',
       hideImages: true,
       paragraphFocus: true,
+      progressIndicator: 'hidden',
     });
   });
 
