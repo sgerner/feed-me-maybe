@@ -138,6 +138,7 @@
     poll_suspended_reason?: string | null;
     last_http_status?: number | null;
     redirected_from_url?: string | null;
+    article_count?: number;
     saved_count?: number;
     last_fetch_status?: string | null;
     last_fetch_at?: number | null;
@@ -264,6 +265,12 @@
         title: string;
         url: string;
       } | null;
+      mergeTargetFeeds?: Array<{
+        id: string;
+        title: string;
+        url: string;
+        category: string | null;
+      }>;
       offlineFallback?: boolean;
     };
   } = $props();
@@ -378,12 +385,18 @@
   let savingSelectorRules = $state(false);
   let deleting = $state(false);
   let clearing = $state(false);
+  let merging = $state(false);
   let saveSuccess = $state(false);
-  let confirmingAction = $state<'delete' | 'clear' | null>(null);
+  let confirmingAction = $state<'delete' | 'clear' | 'merge' | null>(null);
+  let confirmingBannerMerge = $state(false);
+  let selectedMergeTargetId = $state('');
   let confirmDialogEl = $state<HTMLDivElement | null>(null);
+  let bannerConfirmDialogEl = $state<HTMLDivElement | null>(null);
   let saveButtonEl = $state<HTMLButtonElement | null>(null);
   let deleteButtonEl = $state<HTMLButtonElement | null>(null);
   let clearButtonEl = $state<HTMLButtonElement | null>(null);
+  let mergeButtonEl = $state<HTMLButtonElement | null>(null);
+  let bannerMergeButtonEl = $state<HTMLButtonElement | null>(null);
   let toolbarRef = $state<{ triggerMarkAllRead: () => void } | null>(null);
   let lastMarkReadArticles: FeedArticle[] = [];
   let lastRemovedMarkReadEntries: Array<{
@@ -1436,6 +1449,39 @@
   const savedBookmarkCount = $derived(
     Math.max(0, Math.floor(Number(feed.saved_count || 0))),
   );
+  const feedArticleCount = $derived(
+    Math.max(0, Math.floor(Number(feed.article_count ?? articles.length ?? 0))),
+  );
+  const mergeTargetOptions = $derived.by(() => {
+    if (Array.isArray(pageData.mergeTargetFeeds)) {
+      return pageData.mergeTargetFeeds.filter(
+        (item) => item.id !== pageData.feedId,
+      );
+    }
+    const shellFeeds = shellFeedState?.getFeeds() ?? [];
+    return shellFeeds
+      .filter((item) => item.id !== pageData.feedId)
+      .map((item) => ({
+        id: item.id,
+        title: item.title?.trim() || item.url || item.id,
+        url: item.url || '',
+        category: item.category ?? null,
+      }))
+      .sort((left, right) => left.title.localeCompare(right.title));
+  });
+  const selectedMergeTarget = $derived(
+    mergeTargetOptions.find((item) => item.id === selectedMergeTargetId) ??
+      null,
+  );
+  const mergeCountSummary = $derived.by(() => {
+    const articleLabel = feedArticleCount === 1 ? 'article' : 'articles';
+    const savedLabel =
+      savedBookmarkCount === 1 ? 'saved bookmark' : 'saved bookmarks';
+    if (savedBookmarkCount > 0) {
+      return `${feedArticleCount} ${articleLabel} (${savedBookmarkCount} ${savedLabel}) will be transferred and deduplicated.`;
+    }
+    return `${feedArticleCount} ${articleLabel} (0 saved bookmarks) will be transferred and deduplicated.`;
+  });
   const availableCategories = $derived.by(() => {
     const shellCats = shellFeedState?.getFeedCategories();
     const raw: unknown[] = Array.isArray(pageData.feedCategories)
@@ -1762,6 +1808,8 @@
       submittedDiscoveryUrl = '';
       candidateFallbackAuth = null;
       bannerError = '';
+      confirmingBannerMerge = false;
+      selectedMergeTargetId = '';
       pendingCredentialRedirectConfirm = false;
       blogrollFollowOverride = null;
       blogrollFollowNotice = '';
@@ -1772,6 +1820,7 @@
       incomingFeed.poll_suspended_reason !== 'duplicate_redirect'
     ) {
       bannerError = '';
+      confirmingBannerMerge = false;
       pendingCredentialRedirectConfirm = false;
     }
     feed = incomingFeed;
@@ -3677,17 +3726,52 @@
   });
 
   function requestDeleteFeed() {
-    if (deleting || clearing) return;
+    if (deleting || clearing || merging) return;
     confirmingAction = 'delete';
   }
 
   function requestClearFeedItems() {
-    if (deleting || clearing) return;
+    if (deleting || clearing || merging) return;
     confirmingAction = 'clear';
   }
 
+  function requestMergeFeed() {
+    if (deleting || clearing || merging || mergeTargetOptions.length === 0) {
+      return;
+    }
+    const preferredTarget =
+      pageData.collidingFeed &&
+      mergeTargetOptions.some((item) => item.id === pageData.collidingFeed?.id)
+        ? pageData.collidingFeed.id
+        : mergeTargetOptions.some((item) => item.id === selectedMergeTargetId)
+          ? selectedMergeTargetId
+          : (mergeTargetOptions[0]?.id ?? '');
+    selectedMergeTargetId = preferredTarget;
+    confirmingBannerMerge = false;
+    confirmingAction = 'merge';
+  }
+
+  function requestBannerMerge() {
+    if (bannerBusy || saving || merging || deleting || clearing) return;
+    if (!pageData.collidingFeed) return;
+    bannerError = '';
+    confirmingAction = null;
+    confirmingBannerMerge = true;
+  }
+
+  async function cancelBannerMerge() {
+    if (merging) return;
+    confirmingBannerMerge = false;
+    try {
+      await tick();
+      bannerMergeButtonEl?.focus();
+    } catch {
+      // Ignore focus restoration errors.
+    }
+  }
+
   async function cancelConfirmDialog() {
-    if (deleting || clearing) return;
+    if (deleting || clearing || merging) return;
     const previous = confirmingAction;
     confirmingAction = null;
     if (!previous) return;
@@ -3695,11 +3779,143 @@
       await tick();
       if (previous === 'delete') {
         deleteButtonEl?.focus();
+      } else if (previous === 'merge') {
+        mergeButtonEl?.focus();
       } else {
         clearButtonEl?.focus();
       }
     } catch {
       // Ignore focus restoration errors.
+    }
+  }
+
+  async function performFeedMerge(
+    targetFeedId: string,
+    source: 'banner' | 'settings',
+    triggerEl?: HTMLButtonElement | null,
+  ) {
+    if (merging || deleting || clearing) return;
+    const trimmedTargetId = targetFeedId.trim();
+    if (!trimmedTargetId) {
+      addToast('Select a target feed to merge into.', 'error');
+      return;
+    }
+    const fallbackEl =
+      source === 'banner' ? bannerMergeButtonEl : mergeButtonEl;
+    const dialogEl =
+      source === 'banner' ? bannerConfirmDialogEl : confirmDialogEl;
+    const focusGuard = createFocusGuard(dialogEl ?? triggerEl ?? fallbackEl);
+    confirmingAction = null;
+    confirmingBannerMerge = false;
+    bannerError = '';
+    merging = true;
+    let merged = false;
+    let mergeFailed = false;
+    let mergeMutationId: number | undefined;
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}/merge`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetFeedId: trimmedTargetId }),
+      });
+      const result =
+        typeof res.json === 'function'
+          ? ((await res.json().catch(() => null)) as {
+              error?: string;
+              movedArticles?: unknown;
+              mergedArticles?: unknown;
+              deletedArticleIds?: unknown;
+            } | null)
+          : null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        mergeFailed = true;
+        const msg = 'Session expired — sign in to manage feeds.';
+        if (source === 'banner') bannerError = msg;
+        addToast(msg, 'error');
+      } else if (res.ok) {
+        clearSessionExpired();
+        sessionExpired = false;
+        const deletedArticleIds = Array.isArray(result?.deletedArticleIds)
+          ? result.deletedArticleIds.filter(
+              (id): id is string => typeof id === 'string',
+            )
+          : undefined;
+        const movedCount = Math.max(0, Number(result?.movedArticles || 0));
+        const mergedCount = Math.max(0, Number(result?.mergedArticles || 0));
+        cancelActiveClientSync();
+        mergeMutationId = emitFeedStateMutation({
+          type: 'delete_feeds',
+          feedIds: [pageData.feedId],
+        });
+        await syncOfflineFeedAction(offlineScope, [pageData.feedId], {
+          type: 'delete',
+          ...(deletedArticleIds ? { articleIds: deletedArticleIds } : {}),
+        }).catch(() => undefined);
+        const parts: string[] = [];
+        if (movedCount > 0) {
+          parts.push(
+            `${movedCount} ${movedCount === 1 ? 'article' : 'articles'} moved`,
+          );
+        }
+        if (mergedCount > 0) {
+          parts.push(
+            `${mergedCount} ${mergedCount === 1 ? 'duplicate' : 'duplicates'} merged`,
+          );
+        }
+        addToast(
+          parts.length > 0
+            ? `Feed merged (${parts.join(', ')})`
+            : 'Feed merged',
+          'success',
+        );
+        merged = true;
+      } else {
+        const errorMsg = result?.error || 'Failed to merge feed';
+        if (source === 'banner') bannerError = errorMsg;
+        throw new Error(errorMsg);
+      }
+    } catch (err) {
+      mergeFailed = true;
+      const errorMsg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Failed to merge feed';
+      if (source === 'banner' && !bannerError) bannerError = errorMsg;
+      addToast(errorMsg, 'error');
+    } finally {
+      merging = false;
+      if (!merged && focusGuard.shouldRestore()) {
+        await tick();
+        focusGuard.retain(() =>
+          source === 'banner' ? bannerMergeButtonEl : mergeButtonEl,
+        );
+      }
+    }
+
+    if (merged) {
+      let refreshSucceeded = false;
+      try {
+        await goto(`/feeds/${trimmedTargetId}`);
+        await refreshAll();
+        refreshSucceeded = true;
+      } catch {
+        // Isolate post-merge navigation/refresh errors.
+      } finally {
+        if (mergeMutationId !== undefined) {
+          completeFeedStateMutation(mergeMutationId, { refreshSucceeded });
+        }
+      }
+    } else if (mergeFailed) {
+      try {
+        await tick();
+        focusGuard.restore([
+          () => (source === 'banner' ? bannerMergeButtonEl : mergeButtonEl),
+        ]);
+      } catch {
+        // Ignore focus restoration errors.
+      }
     }
   }
 
@@ -4397,7 +4613,10 @@
       class="mb-6 rounded-none border border-amber-500/30 bg-amber-950/25 px-5 py-4 shadow-sm"
     >
       <div
-        class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"
+        class={pageData.collidingFeed &&
+        feed.poll_suspended_reason === 'duplicate_redirect'
+          ? 'flex flex-col gap-4'
+          : 'flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between'}
       >
         <div class="max-w-3xl space-y-1.5">
           <div class="flex items-center gap-2">
@@ -4475,8 +4694,34 @@
           {/if}
         </div>
 
-        <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <div
+          class={pageData.collidingFeed &&
+          feed.poll_suspended_reason === 'duplicate_redirect'
+            ? 'flex flex-wrap items-center gap-2'
+            : 'flex shrink-0 flex-wrap items-center gap-2'}
+        >
           {#if pageData.collidingFeed && feed.poll_suspended_reason === 'duplicate_redirect'}
+            <button
+              bind:this={bannerMergeButtonEl}
+              type="button"
+              class="rounded-none bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving || merging}
+              aria-busy={merging || undefined}
+              onclick={(event) => {
+                if (
+                  guardAriaDisabledClick(event, bannerBusy || saving || merging)
+                )
+                  return;
+                requestBannerMerge();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(
+                  event,
+                  bannerBusy || saving || merging,
+                )}
+            >
+              {merging ? 'Merging…' : 'Merge into existing feed'}
+            </button>
             <a
               class="rounded-none border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 no-underline transition-colors hover:bg-amber-900/60"
               href="/feeds/{pageData.collidingFeed.id}"
@@ -4487,15 +4732,21 @@
           <button
             bind:this={authorizeRedirectBtnEl}
             type="button"
-            class="rounded-none bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
-            aria-disabled={bannerBusy || saving}
+            class={pageData.collidingFeed &&
+            feed.poll_suspended_reason === 'duplicate_redirect'
+              ? 'rounded-none border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60'
+              : 'rounded-none bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60'}
+            aria-disabled={bannerBusy || saving || merging}
             aria-busy={bannerAction === 'authorize' || undefined}
             onclick={(event) => {
-              if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+              if (
+                guardAriaDisabledClick(event, bannerBusy || saving || merging)
+              )
+                return;
               void authorizeRedirectFromBanner();
             }}
             onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, bannerBusy || saving)}
+              guardAriaDisabledKeydown(event, bannerBusy || saving || merging)}
           >
             {bannerAction === 'authorize'
               ? 'Authorizing…'
@@ -4504,13 +4755,16 @@
           <button
             type="button"
             class="rounded-none border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
-            aria-disabled={bannerBusy || saving}
+            aria-disabled={bannerBusy || saving || merging}
             onclick={(event) => {
-              if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+              if (
+                guardAriaDisabledClick(event, bannerBusy || saving || merging)
+              )
+                return;
               void openUpdateCredentialsFromBanner();
             }}
             onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, bannerBusy || saving)}
+              guardAriaDisabledKeydown(event, bannerBusy || saving || merging)}
           >
             Update credentials
           </button>
@@ -4518,19 +4772,40 @@
             bind:this={pauseRedirectBtnEl}
             type="button"
             class="rounded-none px-3 py-2 text-xs font-medium text-amber-300/80 transition-colors hover:bg-amber-950/40 hover:text-amber-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
-            aria-disabled={bannerBusy || saving}
+            aria-disabled={bannerBusy || saving || merging}
             aria-busy={bannerAction === 'pause' || undefined}
             onclick={(event) => {
-              if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+              if (
+                guardAriaDisabledClick(event, bannerBusy || saving || merging)
+              )
+                return;
               void pauseFeedFromBanner();
             }}
             onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, bannerBusy || saving)}
+              guardAriaDisabledKeydown(event, bannerBusy || saving || merging)}
           >
             {bannerAction === 'pause' ? 'Pausing…' : 'Pause feed'}
           </button>
         </div>
       </div>
+
+      {#if confirmingBannerMerge && pageData.collidingFeed}
+        <FeedConfirmDialog
+          bind:element={bannerConfirmDialogEl}
+          idPrefix="confirm-banner-feed-merge"
+          tone="warning"
+          class="mt-4 mb-0"
+          heading="Confirm feed merge"
+          description={`Merge this feed into "${pageData.collidingFeed.title}"? All articles, bookmarks, highlights, tags, notes, and reading state will be preserved, and this redundant feed will be removed.`}
+          warning={mergeCountSummary}
+          confirmLabel="Confirm merge"
+          busyLabel="Merging..."
+          busy={merging}
+          onConfirm={(triggerEl) =>
+            performFeedMerge(pageData.collidingFeed!.id, 'banner', triggerEl)}
+          onCancel={cancelBannerMerge}
+        />
+      {/if}
     </section>
   {/if}
 
@@ -6837,18 +7112,54 @@
         </div>
         <div class="flex flex-wrap items-center gap-3">
           <button
+            bind:this={mergeButtonEl}
+            type="button"
+            class="btn action-btn"
+            aria-disabled={merging ||
+              clearing ||
+              deleting ||
+              mergeTargetOptions.length === 0}
+            aria-busy={merging}
+            onclick={(event) => {
+              if (
+                guardAriaDisabledClick(
+                  event,
+                  merging ||
+                    clearing ||
+                    deleting ||
+                    mergeTargetOptions.length === 0,
+                )
+              )
+                return;
+              requestMergeFeed();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(
+                event,
+                merging ||
+                  clearing ||
+                  deleting ||
+                  mergeTargetOptions.length === 0,
+              )}
+          >
+            {merging ? 'Merging...' : 'Merge Feed'}
+          </button>
+          <button
             bind:this={clearButtonEl}
             type="button"
             class="btn action-btn"
             style="border-color: color-mix(in oklch, var(--color-warning-500) 20%, transparent); background: color-mix(in oklch, var(--color-warning-500) 10%, transparent); color: var(--fmm-warning-fg);"
-            aria-disabled={clearing || deleting}
+            aria-disabled={clearing || deleting || merging}
             aria-busy={clearing}
             onclick={(event) => {
-              if (guardAriaDisabledClick(event, clearing || deleting)) return;
+              if (
+                guardAriaDisabledClick(event, clearing || deleting || merging)
+              )
+                return;
               requestClearFeedItems();
             }}
             onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, clearing || deleting)}
+              guardAriaDisabledKeydown(event, clearing || deleting || merging)}
           >
             {clearing ? 'Clearing...' : 'Clear Items'}
           </button>
@@ -6856,21 +7167,67 @@
             bind:this={deleteButtonEl}
             type="button"
             class="btn preset-tonal-error"
-            aria-disabled={deleting || clearing}
+            aria-disabled={deleting || clearing || merging}
             aria-busy={deleting}
             onclick={(event) => {
-              if (guardAriaDisabledClick(event, deleting || clearing)) return;
+              if (
+                guardAriaDisabledClick(event, deleting || clearing || merging)
+              )
+                return;
               requestDeleteFeed();
             }}
             onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, deleting || clearing)}
+              guardAriaDisabledKeydown(event, deleting || clearing || merging)}
           >
             {deleting ? 'Deleting...' : 'Delete Feed'}
           </button>
         </div>
       </div>
 
-      {#if confirmingAction === 'delete'}
+      {#if confirmingAction === 'merge'}
+        <FeedConfirmDialog
+          bind:element={confirmDialogEl}
+          idPrefix="confirm-feed-merge"
+          tone="warning"
+          class="mt-6 mb-0"
+          heading="Merge feed into another subscription"
+          description={selectedMergeTarget
+            ? `Move all articles, saved bookmarks, highlights, tags, notes, and reading history from this feed into "${selectedMergeTarget.title}", then remove this feed.`
+            : 'Choose a destination feed to receive all articles, saved bookmarks, highlights, tags, notes, and reading history from this feed.'}
+          warning={mergeCountSummary}
+          confirmLabel="Confirm merge"
+          busyLabel="Merging..."
+          busy={merging}
+          onConfirm={(triggerEl) =>
+            performFeedMerge(selectedMergeTargetId, 'settings', triggerEl)}
+          onCancel={cancelConfirmDialog}
+        >
+          {#snippet details()}
+            <div class="flex flex-col gap-1.5">
+              <label
+                for="merge-target-feed-select"
+                class="text-xs font-medium text-[var(--fmm-ink)]"
+              >
+                Target feed
+              </label>
+              <select
+                id="merge-target-feed-select"
+                bind:value={selectedMergeTargetId}
+                disabled={merging}
+                class="select max-w-md text-xs"
+              >
+                {#each mergeTargetOptions as option (option.id)}
+                  <option value={option.id}>
+                    {option.title}{option.category
+                      ? ` (${option.category})`
+                      : ''}
+                  </option>
+                {/each}
+              </select>
+            </div>
+          {/snippet}
+        </FeedConfirmDialog>
+      {:else if confirmingAction === 'delete'}
         <FeedConfirmDialog
           bind:element={confirmDialogEl}
           idPrefix="confirm-feed-delete"

@@ -5475,4 +5475,174 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     );
     expect(findBackfillButton()).toBeNull();
   });
+
+  it('merges a duplicate_redirect feed from the banner confirmation dialog and navigates to the surviving feed', async () => {
+    const target = mountFeedDetail({
+      feedId: 'feed-dup-src',
+      collidingFeed: {
+        id: 'feed-surviving',
+        title: 'Surviving Dispatch',
+        url: 'https://new.example/feed.xml',
+      },
+      feed: {
+        id: 'feed-dup-src',
+        title: 'Old Dispatch',
+        url: 'https://old.example/feed.xml',
+        category: 'News',
+        enabled: 1,
+        error_count: 1,
+        article_count: 12,
+        saved_count: 3,
+        poll_suspended_reason: 'duplicate_redirect',
+        source_metadata: JSON.stringify({
+          pendingRedirectUrl: 'https://new.example/feed.xml',
+        }),
+      },
+    });
+
+    const banner = target.querySelector(
+      'section[aria-labelledby="feed-redirect-banner-heading"]',
+    );
+    expect(banner).not.toBeNull();
+    const mergeBtn = Array.from(
+      banner?.querySelectorAll<HTMLButtonElement>('button') ?? [],
+    ).find((btn) => btn.textContent?.trim() === 'Merge into existing feed');
+    expect(mergeBtn).toBeDefined();
+
+    mergeBtn!.click();
+    await flushUi();
+
+    const dialog = target.querySelector(
+      '[role="alertdialog"][aria-labelledby="confirm-banner-feed-merge-heading"]',
+    );
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('Surviving Dispatch');
+    expect(dialog?.textContent).toContain('12 articles (3 saved bookmarks)');
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        sourceFeedId: 'feed-dup-src',
+        targetFeedId: 'feed-surviving',
+        movedArticles: 9,
+        mergedArticles: 3,
+        preservedHighlights: 2,
+        preservedTags: 4,
+        deletedArticleIds: ['art-dup-1', 'art-dup-2', 'art-dup-3'],
+      }),
+    );
+
+    const confirmBtn = Array.from(
+      dialog?.querySelectorAll<HTMLButtonElement>('button') ?? [],
+    ).find((btn) => btn.textContent?.trim() === 'Confirm merge');
+    expect(confirmBtn).toBeDefined();
+
+    confirmBtn!.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-dup-src/merge',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ targetFeedId: 'feed-surviving' }),
+      }),
+    );
+    expect(mocks.goto).toHaveBeenCalledWith('/feeds/feed-surviving');
+    expect(mocks.refreshAll).toHaveBeenCalled();
+  });
+
+  it('merges a feed from the feed settings maintenance selector and confirmation dialog', async () => {
+    const target = mountFeedDetail({
+      feedId: 'feed-manual-src',
+      mergeTargetFeeds: [
+        {
+          id: 'feed-target-a',
+          title: 'Alpha News',
+          url: 'https://alpha.example/rss.xml',
+          category: 'Tech',
+        },
+        {
+          id: 'feed-target-b',
+          title: 'Beta News',
+          url: 'https://beta.example/rss.xml',
+          category: 'News',
+        },
+      ],
+      feed: {
+        id: 'feed-manual-src',
+        title: 'Redundant News',
+        url: 'https://redundant.example/rss.xml',
+        category: 'News',
+        enabled: 1,
+        error_count: 0,
+        article_count: 5,
+        saved_count: 1,
+      },
+    });
+
+    // Open Feed Settings panel
+    findButtonByText(target, 'Settings').click();
+    await flushUi();
+
+    const mergeFeedBtn = findButtonByText(target, 'Merge Feed');
+    mergeFeedBtn.click();
+    await flushUi();
+
+    const dialog = target.querySelector(
+      '[role="alertdialog"][aria-labelledby="confirm-feed-merge-heading"]',
+    );
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('5 articles (1 saved bookmark)');
+
+    const select = dialog?.querySelector<HTMLSelectElement>(
+      '#merge-target-feed-select',
+    );
+    expect(select).not.toBeNull();
+    expect(select?.value).toBe('feed-target-a');
+
+    // Select Beta News
+    for (const opt of Array.from(select!.querySelectorAll('option'))) {
+      const match = opt.getAttribute('value') === 'feed-target-b';
+      (opt as HTMLOptionElement).selected = match;
+      if (match) {
+        opt.setAttribute('selected', '');
+      } else {
+        opt.removeAttribute('selected');
+      }
+    }
+    select!.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+    expect(dialog?.textContent).toContain('Beta News');
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        sourceFeedId: 'feed-manual-src',
+        targetFeedId: 'feed-target-b',
+        movedArticles: 4,
+        mergedArticles: 1,
+        preservedHighlights: 0,
+        preservedTags: 1,
+        deletedArticleIds: ['art-dup-b'],
+      }),
+    );
+
+    const confirmBtn = Array.from(
+      dialog?.querySelectorAll<HTMLButtonElement>('button') ?? [],
+    ).find((btn) => btn.textContent?.trim() === 'Confirm merge');
+    expect(confirmBtn).toBeDefined();
+
+    confirmBtn!.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-manual-src/merge',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ targetFeedId: 'feed-target-b' }),
+      }),
+    );
+    expect(mocks.goto).toHaveBeenCalledWith('/feeds/feed-target-b');
+    expect(mocks.refreshAll).toHaveBeenCalled();
+  });
 });
