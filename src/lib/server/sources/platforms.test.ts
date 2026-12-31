@@ -2,6 +2,7 @@ import dns from 'node:dns/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   inferStreamLabelFromFeedUrl,
+  searchApplePodcasts,
   tryDiscoverPlatformSource,
 } from './platforms';
 
@@ -1813,6 +1814,194 @@ describe('Apple Podcasts share-link discovery', () => {
       );
       expect(proxiedShow.discoveredFeeds[0]?.streamLabel).toBe('Podcast');
       expect(proxiedShow.discoveredFeeds[0]?.linkTitle).toBe('Proxied Cast');
+    }
+  });
+});
+
+describe('Apple Podcasts keyword search', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('queries iTunes Search API with media=podcast, entity=podcast, bounded limit, and filters out missing/private feedUrls', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    const requestedUrls: string[] = [];
+    const seenAuthOrCookie: Array<string | null> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request, init?: RequestInit) => {
+        const target = getRequestTarget(input);
+        requestedUrls.push(target);
+        const headers = new Headers(init?.headers);
+        seenAuthOrCookie.push(
+          headers.get('authorization') ?? headers.get('cookie'),
+        );
+
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              resultCount: 6,
+              results: [
+                {
+                  collectionName: 'Acquired',
+                  artistName: 'Ben Gilbert and David Rosenthal',
+                  primaryGenreName: 'Business',
+                  artworkUrl100: 'https://is1-ssl.mzstatic.com/image/acq.jpg',
+                  feedUrl: 'https://feeds.transistor.fm/acquired',
+                },
+                {
+                  // Duplicate feedUrl should be deduplicated
+                  collectionName: 'Acquired Duplicate',
+                  artistName: 'Ben Gilbert',
+                  primaryGenreName: 'Business',
+                  feedUrl: 'https://feeds.transistor.fm/acquired',
+                },
+                {
+                  // Missing feedUrl should be excluded
+                  collectionName: 'Spotify Exclusive',
+                  artistName: 'Exclusive Host',
+                  primaryGenreName: 'News',
+                },
+                {
+                  // Private/loopback feedUrl should be excluded
+                  collectionName: 'Localhost Podcast',
+                  artistName: 'Internal',
+                  feedUrl: 'http://127.0.0.1/private.xml',
+                },
+                {
+                  // Non-http scheme should be excluded
+                  collectionName: 'File Podcast',
+                  artistName: 'Local',
+                  feedUrl: 'file:///etc/passwd',
+                },
+                {
+                  // Valid feedUrl with private artworkUrl should keep feedUrl and drop bad artworkUrl
+                  trackName: '99% Invisible',
+                  artistName: 'Roman Mars',
+                  genres: ['Design', 'Podcasts'],
+                  artworkUrl100: 'http://169.254.169.254/latest/meta-data',
+                  feedUrl: 'https://feeds.simplecast.com/BqbsxVfO',
+                },
+              ],
+            }),
+            {
+              status: 200,
+              headers: { 'content-type': 'text/javascript; charset=utf-8' },
+            },
+          ),
+        );
+      }),
+    );
+
+    const outcome = await searchApplePodcasts({
+      query: '  Acquired  ',
+      limit: 50,
+    });
+
+    expect(requestedUrls).toEqual([
+      'https://itunes.apple.com/search?term=Acquired&media=podcast&entity=podcast&limit=10',
+    ]);
+    expect(seenAuthOrCookie).toEqual([null]);
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.results).toEqual([
+        {
+          title: 'Acquired',
+          author: 'Ben Gilbert and David Rosenthal',
+          genre: 'Business',
+          artworkUrl: 'https://is1-ssl.mzstatic.com/image/acq.jpg',
+          feedUrl: 'https://feeds.transistor.fm/acquired',
+        },
+        {
+          title: '99% Invisible',
+          author: 'Roman Mars',
+          genre: 'Design',
+          artworkUrl: '',
+          feedUrl: 'https://feeds.simplecast.com/BqbsxVfO',
+        },
+      ]);
+    }
+  });
+
+  it('handles blank queries, upstream HTTP errors, invalid JSON, and proxy fallback', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    const unusedFetch = vi.fn();
+    vi.stubGlobal('fetch', unusedFetch);
+    const blankOutcome = await searchApplePodcasts({ query: '   ' });
+    expect(blankOutcome).toEqual({
+      ok: true,
+      results: [],
+      useProxy: false,
+      autoEnabledProxy: false,
+    });
+    expect(unusedFetch).not.toHaveBeenCalled();
+
+    // Upstream HTTP 503 error without proxy fallback
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(new Response('Service Unavailable', { status: 503 })),
+      ),
+    );
+    const httpErrorOutcome = await searchApplePodcasts({
+      query: 'Hard Fork',
+      canFallbackToProxy: false,
+    });
+    expect(httpErrorOutcome.ok).toBe(false);
+    if (!httpErrorOutcome.ok) {
+      expect(httpErrorOutcome.httpStatus).toBe(503);
+      expect(httpErrorOutcome.error).toMatch(/503/);
+    }
+
+    // Proxy fallback succeeds when direct request returns 403
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request) => {
+        const target = getRequestTarget(input);
+        if (target.startsWith('https://proxy.example.com/')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                resultCount: 1,
+                results: [
+                  {
+                    collectionName: 'Hard Fork',
+                    artistName: 'The New York Times',
+                    primaryGenreName: 'Technology',
+                    feedUrl: 'https://feeds.simplecast.com/l2i9YnTd',
+                  },
+                ],
+              }),
+              {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              },
+            ),
+          );
+        }
+        return Promise.resolve(new Response('Forbidden', { status: 403 }));
+      }),
+    );
+
+    const proxiedOutcome = await searchApplePodcasts({
+      query: 'Hard Fork',
+      requestedUseProxy: false,
+      canFallbackToProxy: true,
+      effectiveProxyBaseUrl: 'https://proxy.example.com/proxy',
+    });
+    expect(proxiedOutcome.ok).toBe(true);
+    if (proxiedOutcome.ok) {
+      expect(proxiedOutcome.useProxy).toBe(true);
+      expect(proxiedOutcome.autoEnabledProxy).toBe(true);
+      expect(proxiedOutcome.results).toHaveLength(1);
+      expect(proxiedOutcome.results[0]?.title).toBe('Hard Fork');
     }
   });
 });

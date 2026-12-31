@@ -32,6 +32,8 @@
     type FeedPreviewCandidate,
     type FeedPreviewFormat,
     type FeedPreviewResponse,
+    type PodcastSearchResponse,
+    type PodcastSearchResult,
   } from '#lib/feed-preview.ts';
   import type { WebScrapeSelectorField } from '#lib/web-scrape.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
@@ -156,6 +158,12 @@
   let cssSelector = $state('');
   let removeSelector = $state('');
   let webScrapeMode = $state(false);
+  let podcastSearchMode = $state(false);
+  let podcastQuery = $state('');
+  let podcastQueryInvalid = $state(false);
+  let podcastSearchResults = $state<PodcastSearchResult[]>([]);
+  let podcastSearchSubmittedQuery = $state('');
+  let previewingPodcastFeedUrl = $state<string | null>(null);
   let offerWebScrapeFallback = $state(false);
   let itemSelector = $state('');
   let titleSelector = $state('');
@@ -188,6 +196,8 @@
   let sessionAddedCount = $state(0);
   let formEl = $state<HTMLFormElement | null>(null);
   let urlInputEl = $state<HTMLInputElement | null>(null);
+  let podcastSearchInputEl = $state<HTMLInputElement | null>(null);
+  let podcastResultsContainerEl = $state<HTMLElement | null>(null);
   let cssSelectorInputEl = $state<HTMLInputElement | null>(null);
   let removeSelectorInputEl = $state<HTMLInputElement | null>(null);
   let itemSelectorInputEl = $state<HTMLInputElement | null>(null);
@@ -480,7 +490,9 @@
   );
 
   const confirmButtonLabel = $derived.by(() => {
-    if (!isPreviewing) return previewLabel;
+    if (!isPreviewing) {
+      return podcastSearchMode ? 'Search podcasts' : previewLabel;
+    }
     if (!isMultiStream && singleCandidate?.alreadySubscribed) {
       return 'Already subscribed';
     }
@@ -599,19 +611,64 @@
     offerWebScrapeFallback = false;
     cssSelectorInvalid = false;
     removeSelectorInvalid = false;
-    await handoffFocus([() => urlInputEl, () => submitButtonEl], {
-      flush: tick,
-    });
+    await handoffFocus(
+      [
+        () => (podcastSearchMode ? podcastSearchInputEl : urlInputEl),
+        () => urlInputEl,
+        () => submitButtonEl,
+      ],
+      {
+        flush: tick,
+      },
+    );
   }
 
   async function enableWebScrapeMode() {
     if (formDisabled) return;
     webScrapeMode = true;
+    podcastSearchMode = false;
     offerWebScrapeFallback = false;
     feedError = '';
     feedUrlInvalid = false;
+    podcastQueryInvalid = false;
     webScrapeInvalidField = null;
     await handoffFocus([() => itemSelectorInputEl, () => urlInputEl], {
+      flush: tick,
+    });
+  }
+
+  async function togglePodcastSearchMode() {
+    if (formDisabled) return;
+    const nextMode = !podcastSearchMode;
+    podcastSearchMode = nextMode;
+    if (nextMode) {
+      webScrapeMode = false;
+    }
+    offerWebScrapeFallback = false;
+    feedError = '';
+    postSaveError = '';
+    feedUrlInvalid = false;
+    podcastQueryInvalid = false;
+    webScrapeInvalidField = null;
+    await handoffFocus(
+      [
+        () => (nextMode ? podcastSearchInputEl : urlInputEl),
+        () => submitButtonEl,
+      ],
+      { flush: tick },
+    );
+  }
+
+  async function switchToDirectUrlEntry() {
+    if (formDisabled) return;
+    podcastSearchMode = false;
+    webScrapeMode = false;
+    offerWebScrapeFallback = false;
+    feedError = '';
+    postSaveError = '';
+    feedUrlInvalid = false;
+    podcastQueryInvalid = false;
+    await handoffFocus([() => urlInputEl, () => submitButtonEl], {
       flush: tick,
     });
   }
@@ -643,6 +700,12 @@
     cssSelector = '';
     removeSelector = '';
     webScrapeMode = false;
+    podcastSearchMode = false;
+    podcastQuery = '';
+    podcastQueryInvalid = false;
+    podcastSearchResults = [];
+    podcastSearchSubmittedQuery = '';
+    previewingPodcastFeedUrl = null;
     offerWebScrapeFallback = false;
     itemSelector = '';
     titleSelector = '';
@@ -734,6 +797,121 @@
       ],
       focusGuard,
     );
+  }
+
+  async function requestPodcastSearch(query: string) {
+    const focusGuard = captureFormFocusGuard();
+    activePreviewController?.abort();
+    const controller = new AbortController();
+    activePreviewController = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, FEED_DISCOVERY_TIMEOUT_MS);
+    setBusy(true);
+    feedError = '';
+    postSaveError = '';
+    podcastQueryInvalid = false;
+
+    try {
+      const searchRequestBody: Record<string, unknown> = { query };
+      if (useProxy) {
+        searchRequestBody.use_proxy = true;
+      }
+
+      const response = await fetchWithCsrf('/api/feeds/podcast-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(searchRequestBody),
+        signal: controller.signal,
+        timeoutMs: FEED_DISCOVERY_TIMEOUT_MS,
+      });
+
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
+
+      const payload = (await response.json().catch(() => null)) as
+        | (Partial<PodcastSearchResponse> & {
+            error?: string;
+            field?: string;
+          })
+        | null;
+
+      if (!response.ok) {
+        if (unmounted) return;
+        feedError =
+          payload?.error ||
+          'Could not search Apple Podcasts right now. You can try again or enter a feed URL directly.';
+        podcastQueryInvalid =
+          payload?.field === 'query' || response.status === 400;
+        setBusy(false);
+        await handoffFormFocus(
+          [() => podcastSearchInputEl, () => submitButtonEl],
+          focusGuard,
+        );
+        return;
+      }
+
+      if (unmounted) return;
+      const results = Array.isArray(payload?.results) ? payload.results : [];
+      podcastSearchResults = results;
+      podcastSearchSubmittedQuery = query;
+      setBusy(false);
+      await handoffFormFocus(
+        [
+          () =>
+            results.length > 0
+              ? (podcastResultsContainerEl?.querySelector<HTMLElement>(
+                  'button:not(:disabled), a[href]',
+                ) ?? null)
+              : null,
+          () => podcastSearchInputEl,
+          () => submitButtonEl,
+        ],
+        focusGuard,
+      );
+    } catch {
+      if (unmounted) return;
+      let shouldRefocus = false;
+      if (timedOut) {
+        feedError =
+          'Podcast directory search timed out. Try again or enter a feed URL directly.';
+        shouldRefocus = true;
+      } else if (!controller.signal.aborted) {
+        feedError =
+          'Could not reach the podcast directory. Check your connection or enter a feed URL directly.';
+        shouldRefocus = true;
+      }
+      setBusy(false);
+      if (shouldRefocus) {
+        await handoffFormFocus(
+          [() => podcastSearchInputEl, () => submitButtonEl],
+          focusGuard,
+        );
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      if (activePreviewController === controller) {
+        activePreviewController = null;
+      }
+      if (!unmounted && loading) setBusy(false);
+    }
+  }
+
+  async function selectPodcastSearchResult(result: PodcastSearchResult) {
+    if (formDisabled || result.alreadySubscribed) return;
+    feedUrl = result.feedUrl;
+    previewingPodcastFeedUrl = result.feedUrl;
+    try {
+      await requestFeedPreview(result.feedUrl);
+    } finally {
+      if (!unmounted) {
+        previewingPodcastFeedUrl = null;
+      }
+    }
   }
 
   async function requestFeedPreview(targetUrl: string) {
@@ -836,7 +1014,12 @@
           feedUrlInvalid =
             payload?.field === 'url' ||
             [400, 409, 422].includes(response.status);
-          if (!webScrapeMode && response.status === 422 && !isAuthChallenge) {
+          if (
+            !webScrapeMode &&
+            !podcastSearchMode &&
+            response.status === 422 &&
+            !isAuthChallenge
+          ) {
             offerWebScrapeFallback = true;
           }
         }
@@ -846,6 +1029,7 @@
             () => getWebScrapeFieldFocusTarget(webScrapeInvalidField),
             () => getAuthFieldFocusTarget(authInvalidField),
             () => urlInputEl,
+            () => podcastSearchInputEl,
             () => submitButtonEl,
           ],
           focusGuard,
@@ -862,7 +1046,7 @@
         feedUrlInvalid = true;
         setBusy(false);
         await handoffFormFocus(
-          [() => urlInputEl, () => submitButtonEl],
+          [() => urlInputEl, () => podcastSearchInputEl, () => submitButtonEl],
           focusGuard,
         );
         return;
@@ -900,7 +1084,7 @@
       setBusy(false);
       if (shouldRefocus) {
         await handoffFormFocus(
-          [() => urlInputEl, () => submitButtonEl],
+          [() => urlInputEl, () => podcastSearchInputEl, () => submitButtonEl],
           focusGuard,
         );
       }
@@ -1177,6 +1361,12 @@
         cssSelector = '';
         removeSelector = '';
         webScrapeMode = false;
+        podcastSearchMode = false;
+        podcastQuery = '';
+        podcastQueryInvalid = false;
+        podcastSearchResults = [];
+        podcastSearchSubmittedQuery = '';
+        previewingPodcastFeedUrl = null;
         offerWebScrapeFallback = false;
         itemSelector = '';
         titleSelector = '';
@@ -1248,6 +1438,20 @@
     if (formDisabled) return;
 
     if (!isPreviewing) {
+      if (podcastSearchMode) {
+        const trimmedQuery = podcastQuery.trim();
+        if (!trimmedQuery) {
+          feedError = 'Podcast search query is required';
+          podcastQueryInvalid = true;
+          await handoffFocus(
+            [() => podcastSearchInputEl, () => submitButtonEl],
+            { flush: tick },
+          );
+          return;
+        }
+        await requestPodcastSearch(trimmedQuery);
+        return;
+      }
       const targetUrl = feedUrl.trim();
       if (!targetUrl) {
         feedError = 'Feed URL is required';
@@ -1284,7 +1488,10 @@
     await confirmSubscription();
   }
 
-  async function resumeSubscribedFeed(candidate: FeedPreviewCandidate) {
+  async function resumeSubscribedFeed(candidate: {
+    feedId?: string;
+    title: string;
+  }) {
     if (!candidate.feedId || formDisabled || resumingFeedId !== null) return;
     const focusGuard = captureFormFocusGuard();
     resumingFeedId = candidate.feedId;
@@ -1312,6 +1519,11 @@
       }
       if (!unmounted) {
         candidates = candidates.map((entry) =>
+          entry.feedId === candidate.feedId
+            ? { ...entry, enabled: true, pollSuspendedReason: null }
+            : entry,
+        );
+        podcastSearchResults = podcastSearchResults.map((entry) =>
           entry.feedId === candidate.feedId
             ? { ...entry, enabled: true, pollSuspendedReason: null }
             : entry,
@@ -1354,7 +1566,13 @@
   }
 </script>
 
-{#snippet subscribedCandidateActions(candidate: FeedPreviewCandidate)}
+{#snippet subscribedCandidateActions(candidate: {
+  alreadySubscribed?: boolean;
+  feedId?: string;
+  enabled?: boolean;
+  pollSuspendedReason?: string | null;
+  title: string;
+})}
   {#if candidate.alreadySubscribed && candidate.feedId}
     {@const isPaused = candidate.enabled === false}
     {@const isSuspended = Boolean(candidate.pollSuspendedReason)}
@@ -1627,7 +1845,7 @@
           }}
           onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
         >
-          Change URL
+          {podcastSearchMode ? 'Back to search' : 'Change URL'}
         </button>
       </div>
 
@@ -1874,64 +2092,107 @@
       {/if}
     </section>
   {:else}
-    <label class="label block">
-      <span
-        class="mb-1 block text-sm font-medium text-[var(--fmm-ink-secondary)]"
-      >
-        Feed URL
-      </span>
-      <input
-        bind:this={urlInputEl}
-        id="{idPrefix}-url"
-        name="feedUrl"
-        type="text"
-        inputmode="url"
-        autocapitalize="none"
-        spellcheck="false"
-        bind:value={feedUrl}
-        oninput={() => {
-          feedError = '';
-          postSaveError = '';
-          feedUrlInvalid = false;
-          offerWebScrapeFallback = false;
-        }}
-        placeholder={webScrapeMode
-          ? 'https://example.com/changelog'
-          : 'https://example.com/feed.xml'}
-        autocomplete="url"
-        class="input glass-input w-full"
-        aria-invalid={feedUrlInvalid ? 'true' : undefined}
-        aria-describedby={feedUrlInvalid && feedError
-          ? `${idPrefix}-url-help ${idPrefix}-error`
-          : `${idPrefix}-url-help`}
-        required
-        readonly={formDisabled}
-        aria-disabled={formDisabled ? 'true' : undefined}
-        onkeydown={(event) =>
-          guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
-      />
-      <span
-        id="{idPrefix}-url-help"
-        class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
-      >
-        {#if webScrapeMode}
-          Enter the public web page URL and CSS selectors below to build a feed
-          from plain HTML.
-        {:else if compact}
-          Works with RSS, Atom, JSON Feed, websites, YouTube, Reddit, Mastodon,
-          or Bluesky.
-        {:else}
-          RSS, Atom, JSON Feed, website, GitHub, YouTube, Reddit (<code>
-            r/topic
-          </code>), Mastodon (<code>@user@domain</code>), Bluesky (<code>
-            @handle.bsky.social
-          </code>), <code>feed://</code>, or
-          <code>https://user:pass@host/feed.xml</code> URLs work too.
-        {/if}
-      </span>
-    </label>
+    {#if podcastSearchMode}
+      <label class="label block">
+        <span
+          class="mb-1 block text-sm font-medium text-[var(--fmm-ink-secondary)]"
+        >
+          Podcast search
+        </span>
+        <input
+          bind:this={podcastSearchInputEl}
+          id="{idPrefix}-podcast-query"
+          name="podcastQuery"
+          type="search"
+          maxlength={200}
+          bind:value={podcastQuery}
+          oninput={() => {
+            feedError = '';
+            postSaveError = '';
+            podcastQueryInvalid = false;
+            podcastSearchSubmittedQuery = '';
+          }}
+          placeholder="e.g., Acquired, Hard Fork, 99% Invisible"
+          autocomplete="off"
+          class="input glass-input w-full"
+          aria-invalid={podcastQueryInvalid ? 'true' : undefined}
+          aria-describedby={podcastQueryInvalid && feedError
+            ? `${idPrefix}-podcast-help ${idPrefix}-error`
+            : `${idPrefix}-podcast-help`}
+          required
+          readonly={formDisabled}
+          aria-disabled={formDisabled ? 'true' : undefined}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
+        />
+        <span
+          id="{idPrefix}-podcast-help"
+          class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
+        >
+          Search Apple Podcasts by show title or host, then pick a show to
+          preview its RSS feed.
+        </span>
+      </label>
+    {:else}
+      <label class="label block">
+        <span
+          class="mb-1 block text-sm font-medium text-[var(--fmm-ink-secondary)]"
+        >
+          Feed URL
+        </span>
+        <input
+          bind:this={urlInputEl}
+          id="{idPrefix}-url"
+          name="feedUrl"
+          type="text"
+          inputmode="url"
+          autocapitalize="none"
+          spellcheck="false"
+          bind:value={feedUrl}
+          oninput={() => {
+            feedError = '';
+            postSaveError = '';
+            feedUrlInvalid = false;
+            offerWebScrapeFallback = false;
+          }}
+          placeholder={webScrapeMode
+            ? 'https://example.com/changelog'
+            : 'https://example.com/feed.xml'}
+          autocomplete="url"
+          class="input glass-input w-full"
+          aria-invalid={feedUrlInvalid ? 'true' : undefined}
+          aria-describedby={feedUrlInvalid && feedError
+            ? `${idPrefix}-url-help ${idPrefix}-error`
+            : `${idPrefix}-url-help`}
+          required
+          readonly={formDisabled}
+          aria-disabled={formDisabled ? 'true' : undefined}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
+        />
+        <span
+          id="{idPrefix}-url-help"
+          class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
+        >
+          {#if webScrapeMode}
+            Enter the public web page URL and CSS selectors below to build a
+            feed from plain HTML.
+          {:else if compact}
+            Works with RSS, Atom, JSON Feed, websites, YouTube, Reddit,
+            Mastodon, or Bluesky.
+          {:else}
+            RSS, Atom, JSON Feed, website, GitHub, YouTube, Reddit (<code>
+              r/topic
+            </code>), Mastodon (<code>@user@domain</code>), Bluesky (<code>
+              @handle.bsky.social
+            </code>), <code>feed://</code>, or
+            <code>https://user:pass@host/feed.xml</code> URLs work too.
+          {/if}
+        </span>
+      </label>
+    {/if}
 
-    <div class="flex items-center justify-between gap-2">
+    <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
       <button
         id="{idPrefix}-web-scrape-toggle"
         type="button"
@@ -1941,8 +2202,12 @@
         onclick={(event) => {
           if (guardAriaDisabledClick(event, formDisabled)) return;
           webScrapeMode = !webScrapeMode;
+          if (webScrapeMode) {
+            podcastSearchMode = false;
+          }
           offerWebScrapeFallback = false;
           feedError = '';
+          podcastQueryInvalid = false;
           webScrapeInvalidField = null;
         }}
         onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
@@ -1951,7 +2216,157 @@
           ? 'Use standard feed discovery instead'
           : 'No RSS feed? Create a feed from a web page'}
       </button>
+
+      <button
+        id="{idPrefix}-podcast-search-toggle"
+        type="button"
+        class="text-xs font-medium text-[var(--fmm-accent-fg)] underline underline-offset-2 transition hover:text-primary-200"
+        aria-pressed={podcastSearchMode}
+        aria-disabled={formDisabled}
+        onclick={(event) => {
+          if (guardAriaDisabledClick(event, formDisabled)) return;
+          void togglePodcastSearchMode();
+        }}
+        onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
+      >
+        {podcastSearchMode
+          ? 'Enter a feed URL instead'
+          : 'Search podcasts by title'}
+      </button>
     </div>
+
+    {#if podcastSearchMode && (podcastSearchResults.length > 0 || podcastSearchSubmittedQuery)}
+      <section
+        bind:this={podcastResultsContainerEl}
+        aria-labelledby="{idPrefix}-podcast-results-heading"
+        class="space-y-2.5"
+      >
+        {#if podcastSearchResults.length > 0}
+          <div class="flex items-center justify-between gap-2">
+            <h2
+              id="{idPrefix}-podcast-results-heading"
+              class="text-xs font-semibold text-[var(--fmm-ink)]"
+            >
+              Podcast results ({podcastSearchResults.length})
+            </h2>
+            <span class="text-[11px] text-[var(--fmm-ink-muted)]">
+              Apple Podcasts directory
+            </span>
+          </div>
+          <ul
+            class="max-h-72 space-y-2 overflow-y-auto pr-1"
+            aria-label="Podcast search results"
+          >
+            {#each podcastSearchResults as result (result.feedUrl)}
+              {@const isPreviewingThis =
+                previewingPodcastFeedUrl === result.feedUrl}
+              <li
+                class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-2.5 transition hover:border-[var(--fmm-accent-border)]"
+              >
+                <div class="flex items-start gap-3">
+                  {#if result.artworkUrl}
+                    <img
+                      src={result.artworkUrl}
+                      alt=""
+                      aria-hidden="true"
+                      loading="lazy"
+                      decoding="async"
+                      class="h-12 w-12 shrink-0 rounded-none border border-[var(--fmm-rule)] object-cover"
+                    />
+                  {:else}
+                    <div
+                      aria-hidden="true"
+                      class="flex h-12 w-12 shrink-0 items-center justify-center rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface-hover)] text-xs font-semibold text-[var(--fmm-ink-muted)]"
+                    >
+                      RSS
+                    </div>
+                  {/if}
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span
+                        class="truncate text-sm font-semibold text-[var(--fmm-ink)]"
+                        title={result.title}
+                      >
+                        {result.title}
+                      </span>
+                      {#if result.genre}
+                        <span
+                          class="rounded-none bg-[var(--fmm-surface-hover)] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[var(--fmm-ink-secondary)]"
+                        >
+                          {result.genre}
+                        </span>
+                      {/if}
+                      {#if result.alreadySubscribed}
+                        <span
+                          class="rounded-none bg-[var(--fmm-warning-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--fmm-warning-fg)]"
+                        >
+                          Subscribed
+                        </span>
+                      {/if}
+                    </div>
+                    {#if result.author}
+                      <p
+                        class="mt-0.5 truncate text-xs text-[var(--fmm-ink-secondary)]"
+                        title={result.author}
+                      >
+                        {result.author}
+                      </p>
+                    {/if}
+                    {#if result.alreadySubscribed}
+                      {@render subscribedCandidateActions(result)}
+                    {:else}
+                      <div class="mt-2">
+                        <SpinnerButton
+                          baseClass="btn preset-tonal min-h-8 px-2.5 py-1 text-xs"
+                          spinnerClass="h-3 w-3 animate-spin"
+                          busy={isPreviewingThis}
+                          ariaDisabled={formDisabled}
+                          label="Preview feed"
+                          busyLabel="Checking…"
+                          onclick={() => void selectPodcastSearchResult(result)}
+                        />
+                      </div>
+                    {/if}
+                  </div>
+                </div>
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <div
+            role="status"
+            class="space-y-2 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2.5 text-xs text-[var(--fmm-ink-secondary)]"
+          >
+            <h2
+              id="{idPrefix}-podcast-results-heading"
+              class="font-semibold text-[var(--fmm-ink)]"
+            >
+              No podcasts found for "{podcastSearchSubmittedQuery}"
+            </h2>
+            <p class="text-[var(--fmm-ink-muted)]">
+              Try a different show title or host name, or paste the podcast's
+              RSS feed URL directly.
+            </p>
+            <div>
+              <button
+                id="{idPrefix}-podcast-empty-url-fallback"
+                type="button"
+                class="btn preset-tonal min-h-8 px-2.5 py-1 text-xs"
+                aria-disabled={formDisabled}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, formDisabled)) return;
+                  void switchToDirectUrlEntry();
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(event, formDisabled)}
+              >
+                Enter a feed URL instead
+              </button>
+            </div>
+          </div>
+        {/if}
+      </section>
+    {/if}
 
     {#if webScrapeMode}
       <div
@@ -2597,7 +3012,7 @@
     </div>
   {/snippet}
 
-  {#if !allPreviewCandidatesSubscribed}
+  {#if !allPreviewCandidatesSubscribed && (!podcastSearchMode || isPreviewing)}
     {#if compact}
       <div
         class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)]"
@@ -2722,6 +3137,22 @@
             Scrape this web page with CSS selectors
           </button>
         </div>
+      {:else if podcastSearchMode && !isPreviewing}
+        <div>
+          <button
+            id="{idPrefix}-podcast-error-url-fallback"
+            type="button"
+            class="btn preset-tonal min-h-8 px-2.5 py-1 text-xs"
+            aria-disabled={formDisabled}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, formDisabled)) return;
+              void switchToDirectUrlEntry();
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
+          >
+            Enter a feed URL instead
+          </button>
+        </div>
       {/if}
     </div>
   {/if}
@@ -2753,9 +3184,17 @@
         class={onCancel || isPreviewing ? '' : 'w-full'}
         busy={loading}
         disabled={formDisabled ||
-          (isPreviewing ? selectedCount === 0 : !feedUrl.trim())}
+          (isPreviewing
+            ? selectedCount === 0
+            : podcastSearchMode
+              ? !podcastQuery.trim()
+              : !feedUrl.trim())}
         label={confirmButtonLabel}
-        busyLabel={isPreviewing ? submittingLabel : previewingLabel}
+        busyLabel={isPreviewing
+          ? submittingLabel
+          : podcastSearchMode
+            ? 'Searching podcasts...'
+            : previewingLabel}
       />
     {/if}
   </div>

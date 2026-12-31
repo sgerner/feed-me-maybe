@@ -40,6 +40,23 @@ export type FeedPreviewResponse = {
   candidates: FeedPreviewCandidate[];
 };
 
+export type PodcastSearchResult = {
+  title: string;
+  author: string;
+  genre: string;
+  artworkUrl: string;
+  feedUrl: string;
+  alreadySubscribed: boolean;
+  feedId?: string;
+  enabled?: boolean;
+  pollSuspendedReason?: string | null;
+};
+
+export type PodcastSearchResponse = {
+  query: string;
+  results: PodcastSearchResult[];
+};
+
 export function formatWeeklyPostRate(candidate: {
   totalItems: number;
   postsPerWeek: number;
