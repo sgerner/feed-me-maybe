@@ -445,4 +445,50 @@ describe('disclosureMenu Svelte action and helpers', () => {
 
     action.destroy();
   });
+
+  it('skips summary focus on Escape when onEscapeClose returns true, and still notifies onOpenChange(false)', () => {
+    const onOpenChange = vi.fn();
+    let handled = true;
+    const onEscapeClose = vi.fn(() => handled);
+    const { document, openMenu, dispatchKeyDown } = setupDom(`
+      <details id="menu-1" data-article-overflow>
+        <summary id="summary-1">More actions</summary>
+        <div role="group">
+          <button id="share-1" type="button">Share</button>
+        </div>
+      </details>
+    `);
+
+    const menu1 = document.getElementById('menu-1') as HTMLDetailsElement;
+    const summary1 = document.getElementById('summary-1') as HTMLElement;
+    const share1 = document.getElementById('share-1') as HTMLElement;
+
+    const action = disclosureMenu(menu1, {
+      onOpenChange,
+      onEscapeClose,
+      doc: document,
+    });
+
+    // Programmatic open without toggle event still closes and notifies on Escape
+    menu1.open = true;
+    menu1.setAttribute('open', '');
+    share1.focus();
+
+    const event = dispatchKeyDown(share1, 'Escape');
+    expect(event.defaultPrevented).toBe(true);
+    expect(isDisclosureOpen(menu1)).toBe(false);
+    expect(onEscapeClose).toHaveBeenCalledOnce();
+    expect(onOpenChange).toHaveBeenLastCalledWith(false);
+    expect(summary1.focus).not.toHaveBeenCalled();
+
+    // When onEscapeClose returns false, summary focus fallback runs
+    handled = false;
+    openMenu(menu1);
+    share1.focus();
+    dispatchKeyDown(share1, 'Escape');
+    expect(isDisclosureOpen(menu1)).toBe(false);
+    expect(summary1.focus).toHaveBeenCalledOnce();
+
+    action.destroy();
+  });
 });

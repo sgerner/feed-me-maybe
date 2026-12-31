@@ -3544,10 +3544,58 @@
     }
   }
 
+  function focusArticleCardLink(articleId: string): void {
+    if (typeof document === 'undefined') return;
+    document
+      .getElementById(`article-${articleId}`)
+      ?.querySelector<HTMLElement>('a.article-card-link')
+      ?.focus({ preventScroll: true });
+  }
+
+  async function openFocusedCardSnoozeMenu(article: Article): Promise<boolean> {
+    if (typeof document === 'undefined') return false;
+    const card = document.getElementById(`article-${article.id}`);
+    const details = card?.querySelector<HTMLDetailsElement>(
+      '[data-article-overflow]',
+    );
+    if (!details) return false;
+
+    armOverflowFocusScrollGuard();
+    closeOpenOverflowMenus(document, {
+      except: details,
+      restoreFocusSummary: false,
+    });
+    document
+      .querySelectorAll<HTMLDetailsElement>('[data-article-overflow][open]')
+      .forEach((other) => {
+        if (other !== details) {
+          closeDisclosureMenu(other, { focusSummary: false });
+        }
+      });
+
+    overflowRestoreCardFocusId = article.id;
+    details.open = true;
+    details.setAttribute('open', '');
+    openOverflowArticleId = article.id;
+    applyOverflowMenuLayout(
+      article.id,
+      computeOverflowLayoutForDetails(details, article),
+    );
+
+    await tick();
+    details
+      .querySelector<HTMLButtonElement>(
+        '[data-article-snooze-menu] button:not(:disabled)',
+      )
+      ?.focus({ preventScroll: true });
+    return true;
+  }
+
   function handleCloseMenu(menu: unknown): void {
     if (!(menu instanceof Element) || typeof document === 'undefined') return;
     const active = document.activeElement;
     const focusWasInside = Boolean(active && menu.contains(active));
+    overflowRestoreCardFocusId = null;
     closeDisclosureMenu(menu, { focusSummary: false });
     overflowDismissalGuard.reset();
     lastOverflowFocusGuardAt = null;
@@ -3672,6 +3720,33 @@
       if (!targetDiscussionHref) return false;
       e.preventDefault();
       window.open(targetDiscussionHref, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+    if (e.key === 't') {
+      if (
+        !enableTagging ||
+        isSyntheticFallback ||
+        browserOffline ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false)
+      ) {
+        return false;
+      }
+      const editor = tagEditorsByArticleId[focusedArticle.id];
+      if (!editor) return false;
+      e.preventDefault();
+      void editor.openEditor({ scrollIntoView: true });
+      return true;
+    }
+    if (e.key === 'z') {
+      const card =
+        typeof document !== 'undefined'
+          ? document.getElementById(`article-${focusedArticle.id}`)
+          : null;
+      if (!card?.querySelector('[data-article-overflow]')) {
+        return false;
+      }
+      e.preventDefault();
+      void openFocusedCardSnoozeMenu(focusedArticle);
       return true;
     }
     if (e.key === 'h') {
@@ -3905,6 +3980,11 @@
 
   const brokenThumbnails = new SvelteSet<string>();
   let rankingArticle = $state<Pick<Article, 'id' | 'title'> | null>(null);
+  const tagEditorsByArticleId: Record<
+    string,
+    ReturnType<typeof ArticleTagEditor> | undefined
+  > = Object.create(null);
+  let overflowRestoreCardFocusId: string | null = null;
   let openOverflowArticleId = $state<string | null>(null);
   let overflowMenuPlacements = $state<Record<string, OverflowMenuPlacement>>(
     {},
@@ -6679,6 +6759,7 @@
                   </div>
                   {#if enableTagging || (article.user_tags && article.user_tags.length > 0)}
                     <ArticleTagEditor
+                      bind:this={tagEditorsByArticleId[article.id]}
                       articleId={article.id}
                       tags={article.user_tags ?? []}
                       suggestions={tagSuggestions}
@@ -6687,6 +6768,7 @@
                         isSyntheticFallback ||
                         browserOffline}
                       {onTagClick}
+                      onClose={() => focusArticleCardLink(article.id)}
                       onTagsChange={(id, nextTags) => {
                         articles = articles.map((entry) =>
                           entry.id === id
@@ -6957,6 +7039,7 @@
                 class="relative z-30 px-[var(--fmm-mobile-gutter)] pt-2 md:px-5"
               >
                 <ArticleTagEditor
+                  bind:this={tagEditorsByArticleId[article.id]}
                   articleId={article.id}
                   tags={article.user_tags ?? []}
                   suggestions={tagSuggestions}
@@ -6965,6 +7048,7 @@
                     isSyntheticFallback ||
                     browserOffline}
                   {onTagClick}
+                  onClose={() => focusArticleCardLink(article.id)}
                   onTagsChange={(id, nextTags) => {
                     articles = articles.map((entry) =>
                       entry.id === id
@@ -7408,7 +7492,18 @@
                       onOpenChange: (open) => {
                         if (!open) {
                           clearClosedOverflowMenuState(article.id);
+                          if (overflowRestoreCardFocusId === article.id) {
+                            overflowRestoreCardFocusId = null;
+                          }
                         }
+                      },
+                      onEscapeClose: () => {
+                        if (overflowRestoreCardFocusId !== article.id) {
+                          return false;
+                        }
+                        overflowRestoreCardFocusId = null;
+                        focusArticleCardLink(article.id);
+                        return true;
                       },
                     }}
                   >
@@ -7604,7 +7699,15 @@
                             aria-label="Unsnooze {article.title}"
                             disabled={isPending}
                             onclick={(e) => {
-                              closeDisclosureMenu(e.currentTarget);
+                              const restoreCardFocus =
+                                overflowRestoreCardFocusId === article.id;
+                              overflowRestoreCardFocusId = null;
+                              closeDisclosureMenu(e.currentTarget, {
+                                focusSummary: !restoreCardFocus,
+                              });
+                              if (restoreCardFocus) {
+                                focusArticleCardLink(article.id);
+                              }
                               unsnoozeArticle(article.id);
                             }}
                           >
@@ -7642,7 +7745,15 @@
                             )} — Snooze {article.title}"
                             disabled={isPending}
                             onclick={(e) => {
-                              closeDisclosureMenu(e.currentTarget);
+                              const restoreCardFocus =
+                                overflowRestoreCardFocusId === article.id;
+                              overflowRestoreCardFocusId = null;
+                              closeDisclosureMenu(e.currentTarget, {
+                                focusSummary: !restoreCardFocus,
+                              });
+                              if (restoreCardFocus) {
+                                focusArticleCardLink(article.id);
+                              }
                               snoozeArticle(article.id, preset);
                             }}
                           >

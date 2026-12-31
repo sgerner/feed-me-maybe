@@ -15,6 +15,12 @@ export interface DisclosureMenuOptions {
    */
   onOpenChange?: (open: boolean) => void;
   /**
+   * Optional callback invoked after Escape closes the disclosure menu.
+   * Return `true` to indicate focus was restored by the caller and skip
+   * focusing the `<summary>` trigger.
+   */
+  onEscapeClose?: () => boolean | void;
+  /**
    * Optional document override for unit tests.
    */
   doc?: Document | null;
@@ -208,10 +214,23 @@ function notifyOpenChange(instance: DisclosureInstance, open: boolean): void {
 function closeDetailsAndNotify(details: HTMLDetailsElement): boolean {
   const wasOpen = setDisclosureElementClosed(details);
   const instance = instanceByElement.get(details);
-  if (instance) {
-    notifyOpenChange(instance, false);
+  if (instance && (wasOpen || instance.lastNotifiedOpen)) {
+    instance.lastNotifiedOpen = false;
+    instance.options.onOpenChange?.(false);
   }
   return wasOpen;
+}
+
+function closeDetailsOnEscape(instance: DisclosureInstance): void {
+  const wasOpen = setDisclosureElementClosed(instance.node);
+  const focusHandled = Boolean(instance.options.onEscapeClose?.());
+  if (wasOpen || instance.lastNotifiedOpen) {
+    instance.lastNotifiedOpen = false;
+    instance.options.onOpenChange?.(false);
+  }
+  if (!focusHandled) {
+    focusDisclosureSummary(instance.node);
+  }
 }
 
 export function closeDisclosureMenu(
@@ -330,8 +349,7 @@ function attachInstanceToDocument(
 
       event.preventDefault();
       event.stopPropagation();
-      closeDetailsAndNotify(targetInstance.node);
-      focusDisclosureSummary(targetInstance.node);
+      closeDetailsOnEscape(targetInstance);
     };
 
     registry = {
@@ -407,8 +425,7 @@ export function disclosureMenu(
 
     event.preventDefault();
     event.stopPropagation();
-    closeDetailsAndNotify(node);
-    focusDisclosureSummary(node);
+    closeDetailsOnEscape(instance);
   };
 
   const onNodeFocusOut = (event: FocusEvent) => {

@@ -64,6 +64,8 @@
       { key: 'c', description: 'Open discussion link in new tab' },
       { key: 'h', description: 'Hide focused article' },
       { key: 's', description: 'Save focused article' },
+      { key: 't', description: 'Add or edit tags on focused article' },
+      { key: 'z', description: 'Snooze focused article' },
       {
         key: 'Shift + S',
         description: 'Send focused article to external service',
@@ -171,6 +173,9 @@
         : []),
       { key: 'h', description: 'Hide or restore this article' },
       { key: 's', description: 'Toggle saved for this article' },
+      { key: 't', description: 'Add or edit tags for this article' },
+      { key: 'z', description: 'Snooze this article' },
+      { key: 'e', description: 'Add or edit note for this article' },
       {
         key: 'Shift + S',
         description: 'Send this article to external service',

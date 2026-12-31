@@ -61,6 +61,7 @@
     audioDurationSeconds = null,
     onSeekAudio = undefined,
     onNoteChange = undefined,
+    onEscape = undefined,
   }: {
     articleId: string;
     /** `undefined` means the stored note is unknown (offline snapshot). */
@@ -76,6 +77,7 @@
       note: string,
       noteUpdatedAt: string | null,
     ) => void;
+    onEscape?: () => void;
   } = $props();
 
   let known = $state(false);
@@ -127,6 +129,22 @@
   /** The note as the user currently sees it, saved or not. */
   export function currentNote(): string {
     return normalizedDraft;
+  }
+
+  /** Expand the note editor if needed and focus the textarea. */
+  export async function openEditor(options?: {
+    scrollIntoView?: boolean;
+  }): Promise<boolean> {
+    if (isDisabled || checkOffline()) return false;
+    if (!expanded) {
+      expanded = true;
+    }
+    await tick();
+    if (options?.scrollIntoView) {
+      containerEl?.scrollIntoView?.({ block: 'nearest' });
+    }
+    textareaEl?.focus();
+    return true;
   }
 
   /** Expand the note editor if needed, insert a formatted audio timestamp, and focus the textarea. */
@@ -394,6 +412,21 @@
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && canSave) {
       event.preventDefault();
       saveDraft(draft);
+      return;
+    }
+    if (
+      event.key === 'Escape' &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey
+    ) {
+      event.preventDefault();
+      if (canSave) {
+        saveDraft(draft);
+      }
+      textareaEl?.blur();
+      onEscape?.();
     }
   }
 
