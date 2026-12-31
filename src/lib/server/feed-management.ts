@@ -1418,6 +1418,7 @@ export async function discoverAndValidateFeedSource(input: {
   cookie?: string;
   userAgent?: string;
   customHeaders?: Record<string, string>;
+  overallTimeoutMs?: number;
 }): Promise<DiscoveredFeedSource> {
   const {
     url,
@@ -1433,6 +1434,7 @@ export async function discoverAndValidateFeedSource(input: {
     cookie,
     userAgent,
     customHeaders,
+    overallTimeoutMs = DISCOVERY_OVERALL_TIMEOUT_MS,
   } = input;
   const hasCustomHeaders = Boolean(
     customHeaders && Object.keys(customHeaders).length > 0,
@@ -1449,12 +1451,13 @@ export async function discoverAndValidateFeedSource(input: {
     ...(userAgent ? { userAgent } : {}),
     ...(hasCustomHeaders && customHeaders ? { customHeaders } : {}),
   };
-  const overallDeadline = AbortSignal.timeout(DISCOVERY_OVERALL_TIMEOUT_MS);
+  const overallDeadline = AbortSignal.timeout(overallTimeoutMs);
+  const attemptTimeoutMs = Math.min(
+    DISCOVERY_ATTEMPT_TIMEOUT_MS,
+    overallTimeoutMs,
+  );
   const nextAttemptDeadline = () =>
-    AbortSignal.any([
-      overallDeadline,
-      AbortSignal.timeout(DISCOVERY_ATTEMPT_TIMEOUT_MS),
-    ]);
+    AbortSignal.any([overallDeadline, AbortSignal.timeout(attemptTimeoutMs)]);
 
   if (requestedSourceType === 'web_scrape') {
     if (!webScrapeSelectors) {

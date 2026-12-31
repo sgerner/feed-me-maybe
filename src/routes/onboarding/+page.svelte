@@ -275,7 +275,7 @@
         preview: OpmlImportPreviewState['preview'],
         confirmImport: OpmlImportPreviewState['confirm'],
         cancelImport: OpmlImportPreviewState['cancel'],
-        source: { kind: 'file' | 'url'; label: string },
+        source: { kind: 'file' | 'url' | 'list' | 'blogroll'; label: string },
       ) => {
         opmlPreview = {
           preview,

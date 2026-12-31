@@ -24,6 +24,7 @@
   } from '#lib/share-target.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
+  import BatchUrlImportPanel from '#lib/components/BatchUrlImportPanel.svelte';
   import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
@@ -2298,6 +2299,8 @@
 
   let opmlPreview = $state<OpmlImportPreviewState | null>(null);
   let opmlPreviewBusy = $state(false);
+  let urlListImportOpen = $state(false);
+  let importUrlListButtonEl = $state<HTMLButtonElement | null>(null);
 
   const opmlImport = createOpmlImportController({
     getUserScope: () => offlineScope,
@@ -2977,6 +2980,20 @@
           {importingOpml ? 'Importing…' : 'Import OPML'}
         </span>
       </button>
+      <button
+        bind:this={importUrlListButtonEl}
+        type="button"
+        class="btn preset-tonal {importingOpml ? 'cursor-not-allowed' : ''}"
+        aria-expanded={urlListImportOpen}
+        aria-disabled={importingOpml}
+        onclick={(event) => {
+          if (guardAriaDisabledClick(event, importingOpml)) return;
+          urlListImportOpen = !urlListImportOpen;
+        }}
+        onkeydown={(event) => guardAriaDisabledKeydown(event, importingOpml)}
+      >
+        Import URL list
+      </button>
       <form
         class="flex items-center gap-1.5"
         onsubmit={(event) => void opmlImport.importRemoteUrl(event)}
@@ -3399,6 +3416,23 @@
         </form>
       {/if}
     </section>
+  {/if}
+
+  {#if urlListImportOpen}
+    <BatchUrlImportPanel
+      idPrefix="feeds"
+      busy={importingOpml}
+      class="glass-card mb-6"
+      onPreview={async (text, opts) => {
+        await opmlImport.importUrlList(text, {
+          label: opts?.label,
+          trigger: () => opts?.trigger ?? importUrlListButtonEl,
+        });
+      }}
+      onClose={() => {
+        urlListImportOpen = false;
+      }}
+    />
   {/if}
 
   <OpmlImportSummary
@@ -4549,6 +4583,11 @@
     preview={opmlPreview?.preview ?? null}
     busy={opmlPreviewBusy}
     sourceLabel={opmlPreview?.sourceLabel ?? ''}
+    title={opmlPreview?.title}
+    allExistingMessage={opmlPreview?.allExistingMessage}
+    invalidHeading={opmlPreview?.invalidHeading}
+    duplicateBadgeLabel={opmlPreview?.duplicateBadgeLabel}
+    emptyMessage={opmlPreview?.emptyMessage}
     onConfirm={async (selectedFeedUrls) => {
       await opmlPreview?.confirm(selectedFeedUrls);
     }}

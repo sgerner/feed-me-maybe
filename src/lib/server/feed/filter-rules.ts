@@ -12,12 +12,21 @@ import {
 import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { isArticleExemptFromAutoHide } from '#lib/server/preferences.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
+import { bumpServerStateRevision } from '#lib/server/state-revision.ts';
 import {
   FILTER_RULE_PREVIEW_ARTICLE_LIMIT,
   FILTER_RULE_PREVIEW_SAMPLE_LIMIT,
+  FILTER_RULE_RETROACTIVE_APPLY_LIMIT,
+  FILTER_RULE_STATS_WINDOW_DAYS,
   type FilterRulePreviewCounts,
   type FilterRulePreviewResponse,
   type FilterRulePreviewSample,
+  type FilterRuleRetroactiveApplyResponse,
+  type FilterRuleRetroactiveUndoResponse,
+  type FilterRuleStatEntry,
+  type FilterRuleStatsByCategory,
+  type FilterRuleUnreadPreview,
 } from '#lib/filter-rule-preview.ts';
 import {
   sanitizeMuteRuleValue,
@@ -1172,10 +1181,20 @@ export function getGlobalFilterRules(db: Database.Database): {
   return { blockRules, keepRules, markReadRules, autoSaveRules, autoTagRules };
 }
 
+export type FilterRuleMetadataType =
+  FilterRuleType | FilterRuleActionType | 'auto_tag';
+
 function serializeFilterRuleMetadata(
-  ruleType: FilterRuleType | FilterRuleActionType,
+  ruleType: FilterRuleMetadataType,
   matchedRule: string,
   ruleScope: FilterRuleScope,
+  extra?: {
+    runId?: string;
+    retroactive?: boolean;
+    tag?: string;
+    normalizedTag?: string;
+    matchedRules?: readonly string[];
+  },
 ): string {
   return JSON.stringify({
     auto: true,
@@ -1183,6 +1202,13 @@ function serializeFilterRuleMetadata(
     rule_type: ruleType,
     rule_scope: ruleScope,
     matched_rule: matchedRule,
+    ...(extra?.runId ? { run_id: extra.runId } : {}),
+    ...(extra?.retroactive ? { retroactive: true } : {}),
+    ...(extra?.tag ? { tag: extra.tag } : {}),
+    ...(extra?.normalizedTag ? { normalized_tag: extra.normalizedTag } : {}),
+    ...(extra?.matchedRules?.length
+      ? { matched_rules: extra.matchedRules }
+      : {}),
   });
 }
 
@@ -1311,6 +1337,14 @@ export function applyFeedFilterRulesToArticles(
               hideDecision.ruleType,
               hideDecision.matchedRule,
               hideDecision.ruleScope,
+              hideDecision.ruleType === 'keep'
+                ? {
+                    matchedRules: (hideDecision.ruleScope === 'feed'
+                      ? feedKeepRules
+                      : globalKeepRules
+                    ).map((rule) => rule.raw),
+                  }
+                : undefined,
             ),
           );
           hiddenIds.add(article.id);
@@ -1377,9 +1411,32 @@ export function applyFeedFilterRulesToArticles(
         globalAutoTagRules,
       });
       let appliedAnyTag = false;
+      const hasExistingTagStmt = db.prepare(
+        'SELECT 1 FROM article_tags WHERE article_id = ? AND normalized_tag = ?',
+      );
       for (let i = 0; i < matchedAutoTags.length; i += 1) {
+        const entry = matchedAutoTags[i];
+        const alreadyTagged = Boolean(
+          hasExistingTagStmt.get(article.id, entry.normalizedTag),
+        );
+        if (alreadyTagged) continue;
         try {
-          addArticleTag(article.id, matchedAutoTags[i].tag, db, now + i);
+          addArticleTag(article.id, entry.tag, db, now + i);
+          getInsertInteractionStmt().run(
+            crypto.randomUUID(),
+            article.id,
+            'auto_tag',
+            now + i,
+            serializeFilterRuleMetadata(
+              'auto_tag',
+              entry.matchedRule,
+              entry.ruleScope,
+              {
+                tag: entry.tag,
+                normalizedTag: entry.normalizedTag,
+              },
+            ),
+          );
           appliedAnyTag = true;
         } catch (err) {
           if (err instanceof ArticleTagValidationError) {
@@ -1463,4 +1520,920 @@ export function applyFeedMuteRuleToArticles(
   }
 
   return hiddenIds;
+}
+
+const STATS_WINDOW_MS = FILTER_RULE_STATS_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+const SAFE_USER_INTERACTION_META_SQL =
+  "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+
+function splitNormalizedRuleLines(raw: string | null | undefined): string[] {
+  const normalized = normalizeFeedFilterRulesText(raw);
+  return normalized ? normalized.split('\n') : [];
+}
+
+/**
+ * Aggregate 30-day match counts and most recent match timestamps per saved
+ * rule and scope (`global` or `feed`) from active, non-undone `filter_rule`
+ * interaction rows.
+ */
+export function getFilterRuleStats(
+  db: Database.Database,
+  options: { scope: 'global' } | { scope: 'feed'; feedId: string },
+  now: number = Date.now(),
+): FilterRuleStatsByCategory {
+  let rawRules: {
+    blockRules: string;
+    keepRules: string;
+    markReadRules: string;
+    autoSaveRules: string;
+    autoTagRules: string;
+  };
+
+  if (options.scope === 'global') {
+    rawRules = getGlobalFilterRules(db);
+  } else {
+    const feedRow = db
+      .prepare(
+        'SELECT block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules FROM feeds WHERE id = ?',
+      )
+      .get(options.feedId) as
+      | {
+          block_rules: string | null;
+          keep_rules: string | null;
+          mark_read_rules: string | null;
+          auto_save_rules: string | null;
+          auto_tag_rules: string | null;
+        }
+      | undefined;
+    rawRules = {
+      blockRules: normalizeFeedFilterRulesText(feedRow?.block_rules),
+      keepRules: normalizeFeedFilterRulesText(feedRow?.keep_rules),
+      markReadRules: normalizeFeedFilterRulesText(feedRow?.mark_read_rules),
+      autoSaveRules: normalizeFeedFilterRulesText(feedRow?.auto_save_rules),
+      autoTagRules: normalizeFeedFilterRulesText(feedRow?.auto_tag_rules),
+    };
+  }
+
+  const cutoff = now - STATS_WINDOW_MS;
+  const aggRows = (
+    options.scope === 'global'
+      ? db
+          .prepare(
+            `SELECT
+               json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.rule_type') AS rule_type,
+               json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.matched_rule') AS matched_rule,
+               json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.matched_rules') AS matched_rules,
+               COUNT(*) AS hits,
+               MAX(ui.timestamp) AS last_matched_at
+             FROM user_interactions ui
+             WHERE ui.timestamp >= ?
+               AND json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.reason') = 'filter_rule'
+               AND json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.rule_scope') = 'global'
+               AND COALESCE(json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.undone_at'), 0) = 0
+             GROUP BY rule_type, matched_rule, matched_rules`,
+          )
+          .all(cutoff)
+      : db
+          .prepare(
+            `SELECT
+               json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.rule_type') AS rule_type,
+               json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.matched_rule') AS matched_rule,
+               json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.matched_rules') AS matched_rules,
+               COUNT(*) AS hits,
+               MAX(ui.timestamp) AS last_matched_at
+             FROM user_interactions ui
+             INNER JOIN articles a ON a.id = ui.article_id
+             WHERE a.feed_id = ?
+               AND ui.timestamp >= ?
+               AND json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.reason') = 'filter_rule'
+               AND json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.rule_scope') = 'feed'
+               AND COALESCE(json_extract(${SAFE_USER_INTERACTION_META_SQL}, '$.undone_at'), 0) = 0
+             GROUP BY rule_type, matched_rule, matched_rules`,
+          )
+          .all(options.feedId, cutoff)
+  ) as Array<{
+    rule_type: string | null;
+    matched_rule: string | null;
+    matched_rules: string | null;
+    hits: number;
+    last_matched_at: number | null;
+  }>;
+
+  const statsMap = new Map<
+    string,
+    { hits: number; lastMatchedAt: number | null }
+  >();
+  const addAggregate = (
+    ruleType: string,
+    ruleKey: string,
+    hits: number,
+    lastMatchedAt: number | null,
+  ) => {
+    const mapKey = `${ruleType}\0${ruleKey}`;
+    const existing = statsMap.get(mapKey);
+    if (existing) {
+      existing.hits += hits;
+      if (
+        lastMatchedAt !== null &&
+        (existing.lastMatchedAt === null ||
+          lastMatchedAt > existing.lastMatchedAt)
+      ) {
+        existing.lastMatchedAt = lastMatchedAt;
+      }
+    } else {
+      statsMap.set(mapKey, { hits, lastMatchedAt });
+    }
+  };
+
+  for (const row of aggRows) {
+    if (
+      typeof row.rule_type !== 'string' ||
+      typeof row.matched_rule !== 'string'
+    ) {
+      continue;
+    }
+    const trimmedRule = row.matched_rule.trim();
+    if (!trimmedRule) continue;
+    const hits = Number(row.hits || 0);
+    const lastMatchedAt =
+      row.last_matched_at !== null && row.last_matched_at !== undefined
+        ? Number(row.last_matched_at)
+        : null;
+
+    if (row.rule_type === 'keep') {
+      let matchedRules: string[] | null = null;
+      if (typeof row.matched_rules === 'string') {
+        try {
+          const parsed = JSON.parse(row.matched_rules) as unknown;
+          if (Array.isArray(parsed)) {
+            matchedRules = parsed.filter(
+              (rule): rule is string =>
+                typeof rule === 'string' && rule.trim().length > 0,
+            );
+          }
+        } catch {
+          matchedRules = null;
+        }
+      }
+      if (matchedRules === null) {
+        // Old rows only have the comma-joined display value. Prefer an exact
+        // current rule match so commas inside one rule are not split apart.
+        const currentExactRule = splitNormalizedRuleLines(
+          rawRules.keepRules,
+        ).find(
+          (rule) => rule.trim().toLowerCase() === trimmedRule.toLowerCase(),
+        );
+        matchedRules = currentExactRule
+          ? [currentExactRule]
+          : trimmedRule.split(',').map((rule) => rule.trim());
+      }
+      for (const rule of new Set(
+        matchedRules
+          .map((matched) => matched.trim().toLowerCase())
+          .filter(Boolean),
+      )) {
+        addAggregate('keep', rule, hits, lastMatchedAt);
+      }
+    } else {
+      addAggregate(
+        row.rule_type,
+        trimmedRule.toLowerCase(),
+        hits,
+        lastMatchedAt,
+      );
+    }
+  }
+
+  const buildCategoryStats = (
+    ruleType: FilterRuleMetadataType,
+    rawText: string,
+  ): FilterRuleStatEntry[] => {
+    const lines = splitNormalizedRuleLines(rawText);
+    const seen = new Set<string>();
+    const entries: FilterRuleStatEntry[] = [];
+    for (const line of lines) {
+      const normalizedKey = line.trim().toLowerCase();
+      if (!normalizedKey || seen.has(normalizedKey)) continue;
+      seen.add(normalizedKey);
+      const stat = statsMap.get(`${ruleType}\0${normalizedKey}`);
+      entries.push({
+        rule: line,
+        hits: stat?.hits ?? 0,
+        lastMatchedAt: stat?.lastMatchedAt ?? null,
+      });
+    }
+    return entries;
+  };
+
+  return {
+    windowDays: FILTER_RULE_STATS_WINDOW_DAYS,
+    block: buildCategoryStats('block', rawRules.blockRules),
+    keep: buildCategoryStats('keep', rawRules.keepRules),
+    markRead: buildCategoryStats('mark_read', rawRules.markReadRules),
+    autoSave: buildCategoryStats('auto_save', rawRules.autoSaveRules),
+    autoTag: buildCategoryStats('auto_tag', rawRules.autoTagRules),
+  };
+}
+
+export type UnreadFilterRuleCandidate = FilterRulePreviewCandidate & {
+  saved?: number | null;
+};
+
+/**
+ * Pure read-only dry-run evaluator against unread visible articles that
+ * mirrors retroactive execution semantics (including auto-hide exemptions,
+ * already-saved articles, and existing article tags).
+ */
+export function previewFilterRulesOnUnreadArticles(
+  db: Database.Database,
+  articles: readonly UnreadFilterRuleCandidate[],
+  globalRules: ParsedFilterRuleSet,
+  options: { articleLimit?: number } = {},
+): FilterRuleUnreadPreview {
+  const articleLimit =
+    options.articleLimit ?? FILTER_RULE_RETROACTIVE_APPLY_LIMIT;
+  const counts: FilterRulePreviewCounts = {
+    hiddenByBlock: 0,
+    hiddenByKeep: 0,
+    autoSaved: 0,
+    markedRead: 0,
+    autoTagged: 0,
+    unchanged: 0,
+  };
+  let matchedCount = 0;
+
+  const existingTagsStmt = db.prepare(
+    'SELECT normalized_tag FROM article_tags WHERE article_id = ?',
+  );
+
+  for (const article of articles) {
+    const fields = extractArticleFilterFields(article);
+    const hideDecision = evaluateCombinedHideRulesAgainstFields(fields, {
+      feedBlockRules: article.feedRules.blockRules,
+      feedKeepRules: article.feedRules.keepRules,
+      globalBlockRules: globalRules.blockRules,
+      globalKeepRules: globalRules.keepRules,
+    });
+
+    if (hideDecision.hide) {
+      if (isArticleExemptFromAutoHide(article.id, db)) {
+        counts.unchanged += 1;
+        continue;
+      }
+      if (hideDecision.ruleType === 'block') {
+        counts.hiddenByBlock += 1;
+      } else {
+        counts.hiddenByKeep += 1;
+      }
+      matchedCount += 1;
+      continue;
+    }
+
+    let articleMatched = false;
+    const isAlreadySaved = Number(article.saved ?? 0) === 1;
+    const actionDecision = evaluateActionRulesAgainstFields(fields, {
+      feedAutoSaveRules: article.feedRules.autoSaveRules,
+      globalAutoSaveRules: globalRules.autoSaveRules,
+      feedMarkReadRules: article.feedRules.markReadRules,
+      globalMarkReadRules: globalRules.markReadRules,
+    });
+    if (actionDecision.action === 'auto_save' && !isAlreadySaved) {
+      counts.autoSaved += 1;
+      articleMatched = true;
+    } else if (actionDecision.action === 'mark_read' && !isAlreadySaved) {
+      counts.markedRead += 1;
+      articleMatched = true;
+    }
+
+    const matchedAutoTags = evaluateAutoTagRulesAgainstFields(fields, {
+      feedAutoTagRules: article.feedRules.autoTagRules,
+      globalAutoTagRules: globalRules.autoTagRules,
+    });
+    if (matchedAutoTags.length > 0) {
+      const existingRows = existingTagsStmt.all(article.id) as Array<{
+        normalized_tag: string;
+      }>;
+      const existingSet = new Set(
+        existingRows.map((row) => row.normalized_tag),
+      );
+      let remainingSlots = Math.max(
+        0,
+        MAX_ARTICLE_TAGS_PER_ARTICLE - existingSet.size,
+      );
+      let wouldAddTag = false;
+      for (const entry of matchedAutoTags) {
+        if (remainingSlots <= 0) break;
+        if (existingSet.has(entry.normalizedTag)) continue;
+        existingSet.add(entry.normalizedTag);
+        remainingSlots -= 1;
+        wouldAddTag = true;
+      }
+      if (wouldAddTag) {
+        counts.autoTagged += 1;
+        articleMatched = true;
+      }
+    }
+
+    if (articleMatched) {
+      matchedCount += 1;
+    } else {
+      counts.unchanged += 1;
+    }
+  }
+
+  return {
+    evaluatedCount: articles.length,
+    articleLimit,
+    matchedCount,
+    counts,
+  };
+}
+
+type RetroactiveArticleRow = {
+  id: string;
+  title: string | null;
+  author: string | null;
+  summary: string | null;
+  url: string | null;
+  categories: string | null;
+  saved: number | null;
+  feed_id: string;
+  block_rules: string | null;
+  keep_rules: string | null;
+  mark_read_rules: string | null;
+  auto_save_rules: string | null;
+  auto_tag_rules: string | null;
+};
+
+/**
+ * Retroactively execute saved filter rules against up to 1,000 recent unread
+ * visible articles inside a single SQLite transaction, tagging all created
+ * `user_interactions` rows with a `run_id` so the full run can be atomically
+ * undone.
+ */
+export function applyFilterRulesRetroactively(
+  db: Database.Database,
+  options:
+    | { scope: 'feed'; feedId: string; articleLimit?: number }
+    | { scope: 'global'; articleLimit?: number },
+  now: number = Date.now(),
+): FilterRuleRetroactiveApplyResponse {
+  const articleLimit =
+    options.articleLimit ?? FILTER_RULE_RETROACTIVE_APPLY_LIMIT;
+  const runId = crypto.randomUUID();
+
+  const txResult = db
+    .transaction(() => {
+      const globalRules = parseFilterRuleSet(getGlobalFilterRules(db));
+      const rows = (
+        options.scope === 'feed'
+          ? db
+              .prepare(
+                `SELECT
+                   a.id,
+                   a.title,
+                   a.author,
+                   a.summary,
+                   a.url,
+                   a.categories,
+                   a.saved,
+                   f.id AS feed_id,
+                   f.block_rules,
+                   f.keep_rules,
+                   f.mark_read_rules,
+                   f.auto_save_rules,
+                   f.auto_tag_rules
+                 FROM articles a
+                 INNER JOIN feeds f ON f.id = a.feed_id
+                 WHERE a.feed_id = ?
+                   AND a.hidden = 0
+                   AND a.read = 0
+                   AND a.rejected = 0
+                   AND a.thumbs_down = 0
+                   AND a.cleared_at IS NULL
+                 ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.fetched_at DESC, a.id DESC
+                 LIMIT ?`,
+              )
+              .all(options.feedId, articleLimit)
+          : db
+              .prepare(
+                `SELECT
+                   a.id,
+                   a.title,
+                   a.author,
+                   a.summary,
+                   a.url,
+                   a.categories,
+                   a.saved,
+                   f.id AS feed_id,
+                   f.block_rules,
+                   f.keep_rules,
+                   f.mark_read_rules,
+                   f.auto_save_rules,
+                   f.auto_tag_rules
+                 FROM articles a
+                 INNER JOIN feeds f ON f.id = a.feed_id
+                 WHERE f.enabled = 1
+                   AND ${excludeSavedPagesFeedSql('f', db)}
+                   AND a.hidden = 0
+                   AND a.read = 0
+                   AND a.rejected = 0
+                   AND a.thumbs_down = 0
+                   AND a.cleared_at IS NULL
+                 ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.fetched_at DESC, a.id DESC
+                 LIMIT ?`,
+              )
+              .all(articleLimit)
+      ) as RetroactiveArticleRow[];
+
+      const parsedFeedRulesByFeedId = new Map<string, ParsedFilterRuleSet>();
+      const getParsedFeedRules = (row: RetroactiveArticleRow) => {
+        const cached = parsedFeedRulesByFeedId.get(row.feed_id);
+        if (cached) return cached;
+        const parsed = parseFilterRuleSet({
+          blockRules: row.block_rules,
+          keepRules: row.keep_rules,
+          markReadRules: row.mark_read_rules,
+          autoSaveRules: row.auto_save_rules,
+          autoTagRules: row.auto_tag_rules,
+        });
+        parsedFeedRulesByFeedId.set(row.feed_id, parsed);
+        return parsed;
+      };
+
+      const hideArticleStmt = db.prepare(
+        'UPDATE articles SET hidden = 1, hidden_at = ?, state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0',
+      );
+      const autoSaveArticleStmt = db.prepare(
+        'UPDATE articles SET saved = 1, saved_at = ?, state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0 AND saved = 0',
+      );
+      const markReadArticleStmt = db.prepare(
+        'UPDATE articles SET read = 1, read_at = ?, state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0 AND saved = 0 AND read = 0',
+      );
+      const insertInteractionStmt = db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      );
+      const hasExistingTagStmt = db.prepare(
+        'SELECT 1 FROM article_tags WHERE article_id = ? AND normalized_tag = ?',
+      );
+
+      const counts: FilterRulePreviewCounts = {
+        hiddenByBlock: 0,
+        hiddenByKeep: 0,
+        autoSaved: 0,
+        markedRead: 0,
+        autoTagged: 0,
+        unchanged: 0,
+      };
+      const affectedIds = new Set<string>();
+      const hiddenIds: string[] = [];
+
+      for (const row of rows) {
+        const feedRules = getParsedFeedRules(row);
+        const fields = extractArticleFilterFields(row);
+
+        const hideDecision = evaluateCombinedHideRulesAgainstFields(fields, {
+          feedBlockRules: feedRules.blockRules,
+          feedKeepRules: feedRules.keepRules,
+          globalBlockRules: globalRules.blockRules,
+          globalKeepRules: globalRules.keepRules,
+        });
+        if (hideDecision.hide) {
+          if (isArticleExemptFromAutoHide(row.id, db)) {
+            counts.unchanged += 1;
+            continue;
+          }
+          const updated = hideArticleStmt.run(now, now, row.id);
+          if (updated.changes > 0) {
+            insertInteractionStmt.run(
+              crypto.randomUUID(),
+              row.id,
+              'hide',
+              now,
+              serializeFilterRuleMetadata(
+                hideDecision.ruleType,
+                hideDecision.matchedRule,
+                hideDecision.ruleScope,
+                {
+                  runId,
+                  retroactive: true,
+                  ...(hideDecision.ruleType === 'keep'
+                    ? {
+                        matchedRules: (hideDecision.ruleScope === 'feed'
+                          ? feedRules.keepRules
+                          : globalRules.keepRules
+                        ).map((rule) => rule.raw),
+                      }
+                    : {}),
+                },
+              ),
+            );
+            if (hideDecision.ruleType === 'block') {
+              counts.hiddenByBlock += 1;
+            } else {
+              counts.hiddenByKeep += 1;
+            }
+            affectedIds.add(row.id);
+            hiddenIds.push(row.id);
+          } else {
+            counts.unchanged += 1;
+          }
+          continue;
+        }
+
+        let articleChanged = false;
+        const actionDecision = evaluateActionRulesAgainstFields(fields, {
+          feedAutoSaveRules: feedRules.autoSaveRules,
+          globalAutoSaveRules: globalRules.autoSaveRules,
+          feedMarkReadRules: feedRules.markReadRules,
+          globalMarkReadRules: globalRules.markReadRules,
+        });
+        if (actionDecision.action === 'auto_save') {
+          const updated = autoSaveArticleStmt.run(now, now, row.id);
+          if (updated.changes > 0) {
+            insertInteractionStmt.run(
+              crypto.randomUUID(),
+              row.id,
+              'save',
+              now,
+              serializeFilterRuleMetadata(
+                'auto_save',
+                actionDecision.matchedRule,
+                actionDecision.ruleScope,
+                { runId, retroactive: true },
+              ),
+            );
+            counts.autoSaved += 1;
+            articleChanged = true;
+          }
+        } else if (actionDecision.action === 'mark_read') {
+          const updated = markReadArticleStmt.run(now, now, row.id);
+          if (updated.changes > 0) {
+            insertInteractionStmt.run(
+              crypto.randomUUID(),
+              row.id,
+              'read',
+              now,
+              serializeFilterRuleMetadata(
+                'mark_read',
+                actionDecision.matchedRule,
+                actionDecision.ruleScope,
+                { runId, retroactive: true },
+              ),
+            );
+            counts.markedRead += 1;
+            articleChanged = true;
+          }
+        }
+
+        const matchedAutoTags = evaluateAutoTagRulesAgainstFields(fields, {
+          feedAutoTagRules: feedRules.autoTagRules,
+          globalAutoTagRules: globalRules.autoTagRules,
+        });
+        if (matchedAutoTags.length > 0) {
+          let appliedAnyTag = false;
+          for (let i = 0; i < matchedAutoTags.length; i += 1) {
+            const entry = matchedAutoTags[i];
+            const alreadyTagged = Boolean(
+              hasExistingTagStmt.get(row.id, entry.normalizedTag),
+            );
+            if (alreadyTagged) continue;
+            try {
+              const tagTs = now + i;
+              addArticleTag(row.id, entry.tag, db, tagTs);
+              insertInteractionStmt.run(
+                crypto.randomUUID(),
+                row.id,
+                'auto_tag',
+                tagTs,
+                serializeFilterRuleMetadata(
+                  'auto_tag',
+                  entry.matchedRule,
+                  entry.ruleScope,
+                  {
+                    runId,
+                    retroactive: true,
+                    tag: entry.tag,
+                    normalizedTag: entry.normalizedTag,
+                  },
+                ),
+              );
+              appliedAnyTag = true;
+            } catch (err) {
+              if (err instanceof ArticleTagValidationError) {
+                break;
+              }
+              throw err;
+            }
+          }
+          if (appliedAnyTag) {
+            counts.autoTagged += 1;
+            articleChanged = true;
+          }
+        }
+
+        if (articleChanged) {
+          affectedIds.add(row.id);
+        } else {
+          counts.unchanged += 1;
+        }
+      }
+
+      if (hiddenIds.length > 0) {
+        settlePendingAiMetadataIfIneligibleForArticles(hiddenIds, now, db);
+      }
+
+      if (affectedIds.size > 0) {
+        bumpServerStateRevision(db, now);
+      }
+
+      const stats = getFilterRuleStats(
+        db,
+        options.scope === 'feed'
+          ? { scope: 'feed', feedId: options.feedId }
+          : { scope: 'global' },
+        now,
+      );
+
+      return {
+        runId,
+        scope: options.scope,
+        evaluatedCount: rows.length,
+        articleLimit,
+        affectedCount: affectedIds.size,
+        counts,
+        affectedArticleIds: [...affectedIds],
+        stats,
+      };
+    })
+    .immediate();
+
+  return txResult;
+}
+
+/**
+ * Atomically undo a retroactive filter-rule apply run, guarding every state
+ * domain (hide, save, read, auto_tag) so manual changes made after the run
+ * completed are never overwritten.
+ */
+export function undoRetroactiveFilterRuleRun(
+  db: Database.Database,
+  options:
+    | { runId: string; scope: 'feed'; feedId: string }
+    | { runId: string; scope: 'global' },
+  now: number = Date.now(),
+): FilterRuleRetroactiveUndoResponse {
+  const undoOpId = crypto.randomUUID();
+
+  return db
+    .transaction(() => {
+      const runRows = (
+        options.scope === 'feed'
+          ? db
+              .prepare(
+                `SELECT ui.id, ui.article_id, ui.interaction_type, ui.timestamp, ui.metadata
+                 FROM user_interactions ui
+                 INNER JOIN articles a ON a.id = ui.article_id
+                 WHERE a.feed_id = ?
+                   AND json_valid(ui.metadata) = 1
+                   AND json_extract(ui.metadata, '$.reason') = 'filter_rule'
+                   AND json_extract(ui.metadata, '$.run_id') = ?
+                   AND COALESCE(json_extract(ui.metadata, '$.undone_at'), 0) = 0
+                 ORDER BY ui.timestamp ASC, ui.rowid ASC`,
+              )
+              .all(options.feedId, options.runId)
+          : db
+              .prepare(
+                `SELECT ui.id, ui.article_id, ui.interaction_type, ui.timestamp, ui.metadata
+                 FROM user_interactions ui
+                 WHERE json_valid(ui.metadata) = 1
+                   AND json_extract(ui.metadata, '$.reason') = 'filter_rule'
+                   AND json_extract(ui.metadata, '$.run_id') = ?
+                   AND COALESCE(json_extract(ui.metadata, '$.undone_at'), 0) = 0
+                 ORDER BY ui.timestamp ASC, ui.rowid ASC`,
+              )
+              .all(options.runId)
+      ) as Array<{
+        id: string;
+        article_id: string;
+        interaction_type: string;
+        timestamp: number;
+        metadata: string;
+      }>;
+
+      const selectArticleStmt = db.prepare(
+        `SELECT id, hidden, hidden_at, rejected, thumbs_down, saved, saved_at, read, read_at
+         FROM articles
+         WHERE id = ?`,
+      );
+      const latestHideDomainStmt = db.prepare(
+        `SELECT id, interaction_type, timestamp
+         FROM user_interactions
+         WHERE article_id = ?
+           AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'thumbs_down', 'boost')
+           AND COALESCE(json_extract(
+             CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+             '$.undone_at'
+           ), 0) = 0
+         ORDER BY timestamp DESC, rowid DESC
+         LIMIT 1`,
+      );
+      const latestSaveDomainStmt = db.prepare(
+        `SELECT id, interaction_type, timestamp
+         FROM user_interactions
+         WHERE article_id = ?
+           AND interaction_type IN ('save', 'unsave')
+           AND COALESCE(json_extract(
+             CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+             '$.undone_at'
+           ), 0) = 0
+         ORDER BY timestamp DESC, rowid DESC
+         LIMIT 1`,
+      );
+      const latestReadDomainStmt = db.prepare(
+        `SELECT id, interaction_type, timestamp
+         FROM user_interactions
+         WHERE article_id = ?
+           AND interaction_type IN ('read', 'unread', 'open')
+           AND COALESCE(json_extract(
+             CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+             '$.undone_at'
+           ), 0) = 0
+         ORDER BY timestamp DESC, rowid DESC
+         LIMIT 1`,
+      );
+
+      const unhideStmt = db.prepare(
+        'UPDATE articles SET hidden = 0, hidden_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 1 AND hidden_at = ?',
+      );
+      const unsaveStmt = db.prepare(
+        'UPDATE articles SET saved = 0, saved_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND saved = 1 AND saved_at = ?',
+      );
+      const unreadStmt = db.prepare(
+        'UPDATE articles SET read = 0, read_at = NULL, state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 1 AND read_at = ?',
+      );
+      const removeExactTagStmt = db.prepare(
+        'DELETE FROM article_tags WHERE article_id = ? AND normalized_tag = ? AND tag = ? AND created_at = ?',
+      );
+      const markInteractionUndoneStmt = db.prepare(
+        `UPDATE user_interactions
+         SET metadata = json_set(metadata, '$.undone_at', ?, '$.undo_operation_id', ?)
+         WHERE id = ?`,
+      );
+
+      const reverted = {
+        unhidden: 0,
+        unsaved: 0,
+        unread: 0,
+        untagged: 0,
+      };
+      const revertedArticleIds = new Set<string>();
+      const skippedArticleIds = new Set<string>();
+
+      for (const row of runRows) {
+        const article = selectArticleStmt.get(row.article_id) as
+          | {
+              id: string;
+              hidden: number;
+              hidden_at: number | null;
+              rejected: number;
+              thumbs_down: number;
+              saved: number;
+              saved_at: number | null;
+              read: number;
+              read_at: number | null;
+            }
+          | undefined;
+        if (!article) {
+          skippedArticleIds.add(row.article_id);
+          continue;
+        }
+
+        if (row.interaction_type === 'hide') {
+          const latest = latestHideDomainStmt.get(row.article_id) as
+            | { id: string; interaction_type: string; timestamp: number }
+            | undefined;
+          if (
+            article.hidden === 1 &&
+            article.rejected === 0 &&
+            article.thumbs_down === 0 &&
+            article.hidden_at === row.timestamp &&
+            latest?.id === row.id
+          ) {
+            const res = unhideStmt.run(now, row.article_id, row.timestamp);
+            if (res.changes > 0) {
+              markInteractionUndoneStmt.run(now, undoOpId, row.id);
+              reverted.unhidden += 1;
+              revertedArticleIds.add(row.article_id);
+            } else {
+              skippedArticleIds.add(row.article_id);
+            }
+          } else {
+            skippedArticleIds.add(row.article_id);
+          }
+        } else if (row.interaction_type === 'save') {
+          const latest = latestSaveDomainStmt.get(row.article_id) as
+            | { id: string; interaction_type: string; timestamp: number }
+            | undefined;
+          if (
+            article.saved === 1 &&
+            article.saved_at === row.timestamp &&
+            latest?.id === row.id
+          ) {
+            const res = unsaveStmt.run(now, row.article_id, row.timestamp);
+            if (res.changes > 0) {
+              markInteractionUndoneStmt.run(now, undoOpId, row.id);
+              reverted.unsaved += 1;
+              revertedArticleIds.add(row.article_id);
+            } else {
+              skippedArticleIds.add(row.article_id);
+            }
+          } else {
+            skippedArticleIds.add(row.article_id);
+          }
+        } else if (row.interaction_type === 'read') {
+          const latest = latestReadDomainStmt.get(row.article_id) as
+            | { id: string; interaction_type: string; timestamp: number }
+            | undefined;
+          if (
+            article.read === 1 &&
+            article.read_at === row.timestamp &&
+            latest?.id === row.id
+          ) {
+            const res = unreadStmt.run(now, row.article_id, row.timestamp);
+            if (res.changes > 0) {
+              markInteractionUndoneStmt.run(now, undoOpId, row.id);
+              reverted.unread += 1;
+              revertedArticleIds.add(row.article_id);
+            } else {
+              skippedArticleIds.add(row.article_id);
+            }
+          } else {
+            skippedArticleIds.add(row.article_id);
+          }
+        } else if (row.interaction_type === 'auto_tag') {
+          let normalizedTag: string | null = null;
+          let tag: string | null = null;
+          try {
+            const parsed = JSON.parse(row.metadata) as Record<string, unknown>;
+            if (typeof parsed.tag === 'string' && parsed.tag.trim()) {
+              tag = parsed.tag;
+            }
+            if (
+              typeof parsed.normalized_tag === 'string' &&
+              parsed.normalized_tag.trim()
+            ) {
+              normalizedTag = parsed.normalized_tag.trim();
+            } else if (tag) {
+              normalizedTag = normalizeArticleTagKey(tag);
+            }
+          } catch {
+            normalizedTag = null;
+            tag = null;
+          }
+          if (normalizedTag && tag) {
+            const res = removeExactTagStmt.run(
+              row.article_id,
+              normalizedTag,
+              tag,
+              row.timestamp,
+            );
+            if (res.changes > 0) {
+              markInteractionUndoneStmt.run(now, undoOpId, row.id);
+              reverted.untagged += 1;
+              revertedArticleIds.add(row.article_id);
+            } else {
+              skippedArticleIds.add(row.article_id);
+            }
+          } else {
+            skippedArticleIds.add(row.article_id);
+          }
+        }
+      }
+
+      if (revertedArticleIds.size > 0) {
+        bumpServerStateRevision(db, now);
+      }
+
+      for (const id of revertedArticleIds) {
+        skippedArticleIds.delete(id);
+      }
+
+      const stats = getFilterRuleStats(
+        db,
+        options.scope === 'feed'
+          ? { scope: 'feed', feedId: options.feedId }
+          : { scope: 'global' },
+        now,
+      );
+
+      return {
+        runId: options.runId,
+        revertedCount: revertedArticleIds.size,
+        skippedCount: skippedArticleIds.size,
+        reverted,
+        stats,
+      };
+    })
+    .immediate();
 }

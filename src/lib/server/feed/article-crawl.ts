@@ -36,6 +36,7 @@ import {
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import { SafeFetchError } from '#lib/server/network.ts';
+import { SAVED_PAGES_FEED_URL } from '#lib/server/saved-pages.ts';
 import { applyUrlRewriteRule } from '#lib/server/feed/url-rewrite.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import {
@@ -569,8 +570,10 @@ function getCrawlSkipOutcome(
     return { status: 'skipped', upgraded: false, reason: 'article_saved' };
   }
   if (!options.interactive) {
+    const forceDisabledSavedPages =
+      Boolean(options.force) && row.feed_url === SAVED_PAGES_FEED_URL;
     if (
-      !row.feed_enabled ||
+      (!row.feed_enabled && !forceDisabledSavedPages) ||
       (!row.feed_fetch_full_text && !options.forceOverwrite && !options.force)
     ) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };

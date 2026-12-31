@@ -21,6 +21,7 @@ import {
 import { coerceText, stripHtml } from '#lib/server/normalization.ts';
 import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
+import { getFilterRuleStats } from '#lib/server/feed/filter-rules.ts';
 import { redactUrlCredentials } from '#lib/server/opml.ts';
 import { getOpmlSubscriptionByUrl } from '#lib/server/opml-subscriptions.ts';
 import { parseArticleSort } from '#lib/server/ranking.ts';
@@ -44,6 +45,13 @@ type CollidingFeedLink = {
   url: string;
 };
 
+type MergeTargetFeedOption = {
+  id: string;
+  title: string;
+  url: string;
+  category: string | null;
+};
+
 export const load: PageServerLoad = async ({ locals, params, url }) => {
   if (!locals.sessionId) {
     throw error(401, 'Unauthorized');
@@ -61,10 +69,11 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   );
   const snapshotAt = Date.now();
 
-  // Verify feed exists and load saved bookmark count for delete/clear confirmations
+  // Verify feed exists and load article/saved counts for delete/clear/merge confirmations
   const rawFeed = db
     .prepare(
       `SELECT f.*,
+              (SELECT COUNT(*) FROM articles WHERE feed_id = f.id) AS article_count,
               (SELECT COUNT(*) FROM articles INDEXED BY idx_articles_saved_order
                WHERE saved = 1 AND feed_id = f.id) AS saved_count
        FROM feeds f
@@ -176,6 +185,28 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     }
   }
 
+  const mergeTargetFeeds: MergeTargetFeedOption[] = (
+    db
+      .prepare(
+        `SELECT id, title, url, category
+         FROM feeds
+         WHERE id != ?
+           AND ${excludeSavedPagesFeedSql(undefined, db)}
+         ORDER BY LOWER(COALESCE(NULLIF(TRIM(title), ''), url)) ASC, id ASC`,
+      )
+      .all(feedId) as Array<{
+      id: string;
+      title: string | null;
+      url: string;
+      category: string | null;
+    }>
+  ).map((row) => ({
+    id: row.id,
+    title: row.title?.trim() || redactUrlCredentials(row.url),
+    url: redactUrlCredentials(row.url),
+    category: row.category || null,
+  }));
+
   const articlePage = getFeedArticles({
     feedId,
     page,
@@ -184,9 +215,15 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     sort,
     snapshotAt,
   });
+  const feedFilterRuleStats = getFilterRuleStats(
+    db,
+    { scope: 'feed', feedId },
+    snapshotAt,
+  );
 
   return {
     feed,
+    feedFilterRuleStats,
     blogrollSubscription,
     feedHealth,
     fetchLogs: getRecentFeedFetchLogs(feedId, 15),
@@ -194,6 +231,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     previewArticles,
     redirectTargetUrl,
     collidingFeed,
+    mergeTargetFeeds,
     page: articlePage.page,
     totalPages: articlePage.totalPages,
     ...(showHiddenContent ? { totalArticles: articlePage.totalArticles } : {}),

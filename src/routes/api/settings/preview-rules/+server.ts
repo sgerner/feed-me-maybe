@@ -2,6 +2,7 @@ import type { RequestHandler } from './$types';
 import {
   FILTER_RULE_PREVIEW_ARTICLE_LIMIT,
   FILTER_RULE_PREVIEW_SAMPLE_LIMIT,
+  FILTER_RULE_RETROACTIVE_APPLY_LIMIT,
 } from '#lib/filter-rule-preview.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -9,6 +10,7 @@ import {
   parseFeedFilterRulesFields,
   parseFilterRuleSet,
   previewFilterRulesOnArticles,
+  previewFilterRulesOnUnreadArticles,
   type FilterRuleFieldName,
   type ParsedFilterRuleSet,
 } from '#lib/server/feed/filter-rules.ts';
@@ -22,6 +24,7 @@ type GlobalPreviewArticleRow = {
   summary: string | null;
   url: string | null;
   categories: string | null;
+  saved?: number | null;
   feed_id: string;
   feed_title: string | null;
   block_rules: string | null;
@@ -164,5 +167,59 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     },
   );
 
-  return Response.json(preview);
+  const unreadRows = db
+    .prepare(
+      `SELECT
+         a.id,
+         a.title,
+         a.author,
+         a.summary,
+         a.url,
+         a.categories,
+         a.saved,
+         f.id AS feed_id,
+         COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS feed_title,
+         f.block_rules,
+         f.keep_rules,
+         f.mark_read_rules,
+         f.auto_save_rules,
+         f.auto_tag_rules
+       FROM articles a
+       INNER JOIN feeds f ON f.id = a.feed_id
+       WHERE f.enabled = 1
+         AND ${excludeSavedPagesFeedSql('f', db)}
+         AND a.hidden = 0
+         AND a.read = 0
+         AND a.rejected = 0
+         AND a.thumbs_down = 0
+         AND a.cleared_at IS NULL
+       ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.fetched_at DESC, a.id DESC
+       LIMIT ?`,
+    )
+    .all(FILTER_RULE_RETROACTIVE_APPLY_LIMIT) as GlobalPreviewArticleRow[];
+
+  const unreadPreview = previewFilterRulesOnUnreadArticles(
+    db,
+    unreadRows.map((row) => ({
+      id: row.id,
+      title: row.title,
+      author: row.author,
+      summary: row.summary,
+      url: row.url,
+      categories: row.categories,
+      saved: row.saved,
+      feedId: row.feed_id,
+      feedTitle: row.feed_title || '',
+      feedRules: getParsedFeedRules(row),
+    })),
+    draftGlobalRules,
+    {
+      articleLimit: FILTER_RULE_RETROACTIVE_APPLY_LIMIT,
+    },
+  );
+
+  return Response.json({
+    ...preview,
+    unreadPreview,
+  });
 };

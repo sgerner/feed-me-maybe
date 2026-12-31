@@ -2053,4 +2053,152 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
     expect(urlInput.focus).not.toHaveBeenCalled();
     expect(activeEl).toBe(mainContent);
   });
+
+  it('falls back to /api/feeds/discover-batch when remote OPML preview rejects an HTML blogroll page', async () => {
+    const { importOpmlUrl } = await import('./feeds.ts');
+
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error:
+              'This file is an HTML web page, not an OPML subscription list.',
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            new: [
+              {
+                status: 'new',
+                url: 'https://friend.example/rss.xml',
+                displayUrl: 'https://friend.example/rss.xml',
+                title: 'Friend Blog',
+                category: '',
+                duplicateCount: 0,
+              },
+            ],
+            existing: [],
+            invalid: [],
+            summary: {
+              total: 1,
+              newCount: 1,
+              existingCount: 0,
+              invalidCount: 0,
+              duplicateCount: 0,
+            },
+            resolvedUrl: 'https://indie.example/blogroll',
+            discoveredFromUrl: 'https://indie.example/blogroll',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            feeds: [{ id: 'feed-1', url: 'https://friend.example/rss.xml' }],
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+
+    let receivedSourceKind = '';
+    let confirmFn:
+      ((selectedFeedUrls: ReadonlyArray<string>) => Promise<void>) | null =
+      null;
+    const onSuccess = vi.fn();
+
+    await importOpmlUrl('https://indie.example/blogroll', {
+      onPreview: (_preview, confirm, _cancel, source) => {
+        receivedSourceKind = source.kind;
+        confirmFn = confirm;
+      },
+      onSuccess,
+    });
+
+    expect(receivedSourceKind).toBe('blogroll');
+    expect(mocks.fetchWithCsrf).toHaveBeenNthCalledWith(
+      2,
+      '/api/feeds/discover-batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ url: 'https://indie.example/blogroll' }),
+      }),
+    );
+
+    expect(confirmFn).toBeTruthy();
+    await confirmFn!(['https://friend.example/rss.xml']);
+
+    expect(mocks.fetchWithCsrf).toHaveBeenNthCalledWith(
+      3,
+      '/api/feeds',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          urls: ['https://friend.example/rss.xml'],
+          discover: false,
+        }),
+      }),
+    );
+    expect(onSuccess).toHaveBeenCalledWith(
+      expect.objectContaining({ added: 1, imported: 1, errors: [] }),
+    );
+  });
+
+  it('previews a pasted URL list via /api/feeds/discover-batch and preserves truncatedCount', async () => {
+    const { previewBatchFeedsWithToasts } = await import('./feeds.ts');
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          new: [
+            {
+              status: 'new',
+              url: 'https://one.example/feed.xml',
+              displayUrl: 'https://one.example/feed.xml',
+              title: 'One',
+              category: '',
+              duplicateCount: 0,
+            },
+          ],
+          existing: [
+            {
+              status: 'existing',
+              url: 'https://two.example/feed.xml',
+              displayUrl: 'https://two.example/feed.xml',
+              title: 'Two',
+              category: '',
+              duplicateCount: 0,
+            },
+          ],
+          invalid: [],
+          summary: {
+            total: 2,
+            newCount: 1,
+            existingCount: 1,
+            invalidCount: 0,
+            duplicateCount: 0,
+            truncatedCount: 5,
+          },
+          truncatedCount: 5,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+
+    let capturedTruncated: number | undefined;
+    await previewBatchFeedsWithToasts(
+      { text: 'https://one.example/feed.xml\nhttps://two.example/feed.xml' },
+      { kind: 'list', label: 'Pasted URL list' },
+      {
+        onPreview: (preview) => {
+          capturedTruncated = preview.truncatedCount;
+        },
+      },
+    );
+
+    expect(capturedTruncated).toBe(5);
+  });
 });

@@ -4,7 +4,10 @@ import { getDb } from '#lib/server/db/index.ts';
 import { fail } from '@sveltejs/kit';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { isArticleSort, isFeedFilter } from '#lib/constants/article-sort.ts';
-import { getGlobalFilterRules } from '#lib/server/feed/filter-rules.ts';
+import {
+  getFilterRuleStats,
+  getGlobalFilterRules,
+} from '#lib/server/feed/filter-rules.ts';
 import {
   getGlobalAutoMarkReadDays,
   getGlobalStreamDefaults,
@@ -31,6 +34,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     .get() as { value: string } | undefined;
   const streamDefaults = getGlobalStreamDefaults(db);
   const globalFilterRules = getGlobalFilterRules(db);
+  const globalFilterRuleStats = getFilterRuleStats(db, { scope: 'global' });
   const autoMarkReadDays = getGlobalAutoMarkReadDays(db);
 
   return {
@@ -46,6 +50,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     globalMarkReadRules: globalFilterRules.markReadRules,
     globalAutoSaveRules: globalFilterRules.autoSaveRules,
     globalAutoTagRules: globalFilterRules.autoTagRules,
+    globalFilterRuleStats,
     speechConfig: getPublicSpeechConfig(),
   };
 };

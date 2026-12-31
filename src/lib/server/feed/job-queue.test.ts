@@ -14469,4 +14469,41 @@ describe('feed job queue', () => {
       ingest.mockRestore();
     }
   });
+
+  it('allows forced crawls for the disabled internal Saved Pages feed only', async () => {
+    const { enqueueArticleCrawlBatch } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, enabled, fetch_full_text, source_type, created_at, updated_at
+       ) VALUES
+         ('disabled-regular-feed', 'https://disabled.example/rss', 'Disabled', 0, 1, 'rss', ?, ?),
+         ('internal-saved-pages', 'internal://saved-pages', 'Saved Pages', 0, 0, 'saved_pages', ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, summary, content, body_origin,
+         read, saved, hidden, published_at, fetched_at, created_at, updated_at
+       ) VALUES
+         ('disabled-regular-article', 'disabled-regular-feed', 'regular-guid', 'https://disabled.example/1', 'Regular', 'Teaser', '', 'summary', 0, 0, 0, ?, ?, ?, ?),
+         ('internal-saved-page-article', 'internal-saved-pages', 'saved-guid', 'https://saved.example/1', 'Saved Page', 'Teaser', '', 'summary', 0, 1, 0, ?, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+
+    expect(
+      enqueueArticleCrawlBatch(
+        ['disabled-regular-article', 'internal-saved-page-article'],
+        { force: true, now },
+      ),
+    ).toBe(1);
+    const queuedArticleIds = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs WHERE type = 'article_crawl' AND status = 'queued'`,
+      )
+      .pluck()
+      .all();
+    expect(queuedArticleIds).toEqual(['internal-saved-page-article']);
+  });
 });

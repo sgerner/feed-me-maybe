@@ -1694,4 +1694,127 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
       env.container.querySelector('[data-saved-export-menu]'),
     ).toBeTruthy();
   });
+
+  it('opens the bulk import modal from StreamHeader actions, uploads a file, displays summary counts, and refreshes /saved', async () => {
+    const mainEl = env.document.createElement('main');
+    mainEl.id = 'main-content';
+    env.container.appendChild(mainEl);
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          format: 'csv',
+          totalParsed: 4,
+          imported: 2,
+          alreadySaved: 1,
+          skipped: 1,
+          queuedCrawls: 2,
+          skippedItems: [
+            {
+              url: 'http://127.0.0.1/private',
+              reason: 'Private or local network URL blocked',
+            },
+          ],
+          serverRevision: 7,
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    );
+
+    mounted = mount(SavedPage, {
+      target: mainEl,
+      props: {
+        data: {
+          articles: [],
+          savedArticleIds: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: Date.now(),
+        },
+      },
+    });
+    flushSync();
+
+    const importTrigger = env.container.querySelector(
+      '[data-saved-import-trigger]',
+    ) as HTMLButtonElement | null;
+    expect(importTrigger).toBeTruthy();
+    expect(importTrigger?.closest('[data-stream-sort-row]')).toBeNull();
+
+    importTrigger?.click();
+    flushSync();
+
+    const modal = env.container.querySelector('[data-saved-import-modal]');
+    expect(modal).toBeTruthy();
+
+    const fileInput = env.container.querySelector(
+      '[data-saved-import-file-input]',
+    ) as HTMLInputElement | null;
+    expect(fileInput).toBeTruthy();
+
+    const mockFile = new File(
+      ['url,title\nhttps://example.com/a,Example A\n'],
+      'pocket.csv',
+      { type: 'text/csv' },
+    );
+    Object.defineProperty(fileInput!, 'files', {
+      configurable: true,
+      value: [mockFile],
+    });
+    fileInput!.dispatchEvent(new env.window.Event('change', { bubbles: true }));
+    flushSync();
+
+    const form = env.container.querySelector(
+      '[data-saved-import-form]',
+    ) as HTMLFormElement | null;
+    form!.dispatchEvent(
+      new env.window.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/saved/import',
+      expect.objectContaining({
+        method: 'POST',
+      }),
+    );
+    expect(
+      env.container.querySelector('[data-saved-import-count="imported"]')
+        ?.textContent,
+    ).toContain('2 imported');
+    expect(
+      env.container.querySelector('[data-saved-import-count="already-saved"]')
+        ?.textContent,
+    ).toContain('1 already saved');
+    expect(
+      env.container.querySelector('[data-saved-import-count="skipped"]')
+        ?.textContent,
+    ).toContain('1 skipped');
+    expect(
+      env.container
+        .querySelector('[data-saved-import-queued]')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim(),
+    ).toContain('Queued 2 articles');
+    expect(
+      env.container.querySelector('[data-saved-import-skipped-list]')
+        ?.textContent,
+    ).toContain('Private or local network URL blocked');
+    expect(navMocks.refreshAll).toHaveBeenCalled();
+
+    const closeBtn = env.container.querySelector(
+      '[data-saved-import-close]',
+    ) as HTMLButtonElement | null;
+    closeBtn?.click();
+    flushSync();
+    expect(env.container.querySelector('[data-saved-import-modal]')).toBeNull();
+  });
 });

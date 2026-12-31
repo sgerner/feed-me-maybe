@@ -68,7 +68,7 @@ import {
 } from '#lib/server/webhook-ingest.ts';
 import crypto from 'node:crypto';
 
-const MAX_MULTI_SUBSCRIBE_URLS = 20;
+const MAX_MULTI_SUBSCRIBE_URLS = 25;
 
 type ResolvedStreamToPersist = {
   requestedUrl: string;

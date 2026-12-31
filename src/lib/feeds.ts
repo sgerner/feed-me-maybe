@@ -82,6 +82,7 @@ export type OpmlPreviewSummary = {
   existingCount: number;
   invalidCount: number;
   duplicateCount: number;
+  truncatedCount?: number;
 };
 
 export type OpmlPreviewResult = {
@@ -91,10 +92,11 @@ export type OpmlPreviewResult = {
   summary: OpmlPreviewSummary;
   resolvedUrl?: string;
   discoveredFromUrl?: string;
+  truncatedCount?: number;
 };
 
 export type OpmlImportSource = {
-  kind: 'file' | 'url';
+  kind: 'file' | 'url' | 'list' | 'blogroll';
   label: string;
 };
 
@@ -367,6 +369,9 @@ function parseOpmlPreviewResponse(raw: unknown): OpmlPreviewResult | null {
     typeof obj.discoveredFromUrl === 'string' && obj.discoveredFromUrl.trim()
       ? redactClientUrlCredentials(obj.discoveredFromUrl.trim())
       : undefined;
+  const truncatedCount = toNonNegativeInt(
+    obj.truncatedCount ?? rawSummary?.truncatedCount,
+  );
 
   return {
     new: newEntries,
@@ -390,7 +395,9 @@ function parseOpmlPreviewResponse(raw: unknown): OpmlPreviewResult | null {
           ? toNonNegativeInt(rawSummary.invalidCount)
           : invalidEntries.length,
       duplicateCount: toNonNegativeInt(rawSummary?.duplicateCount),
+      ...(truncatedCount > 0 ? { truncatedCount } : {}),
     },
+    ...(truncatedCount > 0 ? { truncatedCount } : {}),
     ...(resolvedUrl ? { resolvedUrl } : {}),
     ...(discoveredFromUrl ? { discoveredFromUrl } : {}),
   };
@@ -514,6 +521,253 @@ async function submitOpmlImportPayload(
   }
 }
 
+type BatchDiscoverRequestPayload =
+  { text: string } | { urls: ReadonlyArray<string> } | { url: string };
+
+async function submitBatchFeedSubscriptions(
+  selectedFeedUrls: ReadonlyArray<string>,
+  preview: OpmlPreviewResult,
+  options: OpmlImportOptions,
+  capturedOrigin: FocusableElement | undefined,
+  focusGuard: ReturnType<typeof createFocusGuard>,
+): Promise<void> {
+  let redirectedUnauthorized = false;
+  options.setBusy?.(true);
+  options.onStart?.();
+
+  try {
+    const newUrlSet = new Set(preview.new.map((entry) => entry.url));
+    const existingUrlSet = new Set(preview.existing.map((entry) => entry.url));
+    const selectedNewUrls: string[] = [];
+    let unchanged = 0;
+
+    for (const url of selectedFeedUrls) {
+      if (newUrlSet.has(url)) {
+        selectedNewUrls.push(url);
+      } else if (existingUrlSet.has(url)) {
+        unchanged += 1;
+      }
+    }
+
+    if (selectedNewUrls.length === 0) {
+      await options.onSuccess?.({
+        imported: 0,
+        added: 0,
+        updated: 0,
+        unchanged,
+        errors: [],
+      });
+      return;
+    }
+
+    const batchResponse = await fetchWithCsrf('/api/feeds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ urls: selectedNewUrls, discover: false }),
+    });
+
+    if (batchResponse.status === 401) {
+      redirectedUnauthorized = true;
+      await redirectToLoginOnUnauthorized();
+      return;
+    }
+
+    if (batchResponse.ok) {
+      const payload = (await batchResponse.json().catch(() => null)) as {
+        feeds?: unknown;
+      } | null;
+      const added = Array.isArray(payload?.feeds)
+        ? payload.feeds.length
+        : selectedNewUrls.length;
+      await options.onSuccess?.({
+        imported: added,
+        added,
+        updated: 0,
+        unchanged,
+        errors: [],
+      });
+      return;
+    }
+
+    if (
+      selectedNewUrls.length === 1 ||
+      (batchResponse.status !== 409 && batchResponse.status !== 422)
+    ) {
+      const errorBody = (await batchResponse.json().catch(() => null)) as {
+        error?: unknown;
+      } | null;
+      const errorMessage =
+        typeof errorBody?.error === 'string' && errorBody.error
+          ? errorBody.error
+          : 'Could not subscribe to selected feeds.';
+      if (batchResponse.status === 409 && selectedNewUrls.length === 1) {
+        await options.onSuccess?.({
+          imported: 0,
+          added: 0,
+          updated: 0,
+          unchanged: unchanged + 1,
+          errors: [],
+        });
+        return;
+      }
+      await options.onSuccess?.({
+        imported: 0,
+        added: 0,
+        updated: 0,
+        unchanged,
+        errors: [`${selectedNewUrls[0]}: ${errorMessage}`],
+      });
+      return;
+    }
+
+    // Fall back to individual subscription calls so partial failures do not block valid feeds.
+    let added = 0;
+    const errors: string[] = [];
+    for (const feedUrl of selectedNewUrls) {
+      const singleRes = await fetchWithCsrf('/api/feeds', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: feedUrl, discover: false }),
+      });
+      if (singleRes.status === 401) {
+        redirectedUnauthorized = true;
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
+      if (singleRes.ok) {
+        added += 1;
+      } else if (singleRes.status === 409) {
+        unchanged += 1;
+      } else {
+        const errorBody = (await singleRes.json().catch(() => null)) as {
+          error?: unknown;
+        } | null;
+        const msg =
+          typeof errorBody?.error === 'string' && errorBody.error
+            ? errorBody.error
+            : 'Could not subscribe to feed';
+        errors.push(`${feedUrl}: ${msg}`);
+      }
+    }
+
+    await options.onSuccess?.({
+      imported: added,
+      added,
+      updated: 0,
+      unchanged,
+      errors,
+    });
+  } catch (error) {
+    await options.onNetworkError?.(error);
+  } finally {
+    options.setBusy?.(false);
+    if (!redirectedUnauthorized) {
+      await restoreOpmlImportFocus(capturedOrigin, options, focusGuard);
+    }
+  }
+}
+
+async function submitBatchDiscoveryPreview(
+  payload: BatchDiscoverRequestPayload,
+  source: OpmlImportSource,
+  options: OpmlImportOptions,
+  capturedOrigin: FocusableElement | undefined,
+  focusGuard: ReturnType<typeof createFocusGuard>,
+  manageLifecycle = true,
+): Promise<{ opened: boolean; redirectedUnauthorized: boolean }> {
+  const onPreview = options.onPreview;
+  if (!onPreview) {
+    return { opened: false, redirectedUnauthorized: false };
+  }
+
+  let redirectedUnauthorized = false;
+  let previewOpened = false;
+  if (manageLifecycle) {
+    options.setBusy?.(true);
+    options.onStart?.();
+  }
+
+  try {
+    const response = await fetchWithCsrf('/api/feeds/discover-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    if (response.status === 401) {
+      redirectedUnauthorized = true;
+      await redirectToLoginOnUnauthorized();
+      return { opened: false, redirectedUnauthorized: true };
+    }
+
+    if (!response.ok) {
+      const errorBody = (await response.json().catch(() => null)) as {
+        error?: unknown;
+      } | null;
+      const errorMessage =
+        typeof errorBody?.error === 'string' && errorBody.error
+          ? errorBody.error
+          : undefined;
+      await options.onHttpError?.(errorMessage);
+      return { opened: false, redirectedUnauthorized: false };
+    }
+
+    const preview = parseOpmlPreviewResponse(await response.json());
+    if (!preview) {
+      throw new Error('Invalid feed discovery preview response');
+    }
+
+    previewOpened = true;
+    options.setBusy?.(false);
+
+    const effectiveSource: OpmlImportSource =
+      source.kind === 'blogroll' && preview.resolvedUrl
+        ? { ...source, label: preview.resolvedUrl }
+        : source;
+
+    const confirm: OpmlPreviewConfirm = async (selectedFeedUrls) => {
+      await submitBatchFeedSubscriptions(
+        selectedFeedUrls,
+        preview,
+        options,
+        capturedOrigin,
+        focusGuard,
+      );
+    };
+
+    const cancel: OpmlPreviewCancel = () => {
+      void restoreOpmlImportFocus(
+        capturedOrigin,
+        options,
+        focusGuard,
+        source.kind === 'url' || source.kind === 'blogroll',
+      );
+    };
+
+    await onPreview(preview, confirm, cancel, effectiveSource);
+    return { opened: true, redirectedUnauthorized: false };
+  } catch (error) {
+    previewOpened = false;
+    await options.onNetworkError?.(error);
+    return { opened: false, redirectedUnauthorized: false };
+  } finally {
+    if (manageLifecycle && !previewOpened) {
+      options.setBusy?.(false);
+      if (!redirectedUnauthorized) {
+        await restoreOpmlImportFocus(capturedOrigin, options, focusGuard);
+      }
+    }
+  }
+}
+
+function shouldFallbackToHtmlBlogroll(
+  status: number,
+  errorMessage: string | undefined,
+): boolean {
+  if (status !== 400 || !errorMessage) return false;
+  return errorMessage.toLowerCase().includes('html web page');
+}
+
 async function submitOpmlPreviewPayload(
   payload: { opml: string } | { url: string },
   source: OpmlImportSource,
@@ -553,6 +807,22 @@ async function submitOpmlPreviewPayload(
         typeof errorBody?.error === 'string' && errorBody.error
           ? errorBody.error
           : undefined;
+      if (
+        'url' in payload &&
+        shouldFallbackToHtmlBlogroll(response.status, errorMessage)
+      ) {
+        const fallback = await submitBatchDiscoveryPreview(
+          { url: payload.url },
+          { kind: 'blogroll', label: source.label },
+          options,
+          capturedOrigin,
+          focusGuard,
+          false,
+        );
+        previewOpened = fallback.opened;
+        redirectedUnauthorized = fallback.redirectedUnauthorized;
+        return;
+      }
       await options.onHttpError?.(errorMessage);
       return;
     }
@@ -745,6 +1015,27 @@ export async function importOpmlUrlWithToasts(
   options: OpmlToastImportOptions = {},
 ): Promise<void> {
   await importOpmlUrl(url, buildToastImportCallbacks(options));
+}
+
+export async function previewBatchFeedsWithToasts(
+  payload: BatchDiscoverRequestPayload,
+  source: OpmlImportSource,
+  options: OpmlToastImportOptions = {},
+): Promise<void> {
+  if (options.isBusy?.()) return;
+  const capturedOrigin =
+    typeof document !== 'undefined'
+      ? resolveOpmlFocusOrigin(options.trigger)
+      : undefined;
+  const focusGuard = createFocusGuard(capturedOrigin);
+  await submitBatchDiscoveryPreview(
+    payload,
+    source,
+    buildToastImportCallbacks(options),
+    capturedOrigin,
+    focusGuard,
+    true,
+  );
 }
 
 export function buildOpmlExportHref(

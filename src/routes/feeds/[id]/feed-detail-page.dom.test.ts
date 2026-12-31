@@ -5475,4 +5475,389 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     );
     expect(findBackfillButton()).toBeNull();
   });
+
+  it('merges a duplicate_redirect feed from the banner confirmation dialog and navigates to the surviving feed', async () => {
+    const target = mountFeedDetail({
+      feedId: 'feed-dup-src',
+      collidingFeed: {
+        id: 'feed-surviving',
+        title: 'Surviving Dispatch',
+        url: 'https://new.example/feed.xml',
+      },
+      feed: {
+        id: 'feed-dup-src',
+        title: 'Old Dispatch',
+        url: 'https://old.example/feed.xml',
+        category: 'News',
+        enabled: 1,
+        error_count: 1,
+        article_count: 12,
+        saved_count: 3,
+        poll_suspended_reason: 'duplicate_redirect',
+        source_metadata: JSON.stringify({
+          pendingRedirectUrl: 'https://new.example/feed.xml',
+        }),
+      },
+    });
+
+    const banner = target.querySelector(
+      'section[aria-labelledby="feed-redirect-banner-heading"]',
+    );
+    expect(banner).not.toBeNull();
+    const mergeBtn = Array.from(
+      banner?.querySelectorAll<HTMLButtonElement>('button') ?? [],
+    ).find((btn) => btn.textContent?.trim() === 'Merge into existing feed');
+    expect(mergeBtn).toBeDefined();
+
+    mergeBtn!.click();
+    await flushUi();
+
+    const dialog = target.querySelector(
+      '[role="alertdialog"][aria-labelledby="confirm-banner-feed-merge-heading"]',
+    );
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('Surviving Dispatch');
+    expect(dialog?.textContent).toContain('12 articles (3 saved bookmarks)');
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        sourceFeedId: 'feed-dup-src',
+        targetFeedId: 'feed-surviving',
+        movedArticles: 9,
+        mergedArticles: 3,
+        preservedHighlights: 2,
+        preservedTags: 4,
+        deletedArticleIds: ['art-dup-1', 'art-dup-2', 'art-dup-3'],
+      }),
+    );
+
+    const confirmBtn = Array.from(
+      dialog?.querySelectorAll<HTMLButtonElement>('button') ?? [],
+    ).find((btn) => btn.textContent?.trim() === 'Confirm merge');
+    expect(confirmBtn).toBeDefined();
+
+    confirmBtn!.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-dup-src/merge',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ targetFeedId: 'feed-surviving' }),
+      }),
+    );
+    expect(mocks.goto).toHaveBeenCalledWith('/feeds/feed-surviving');
+    expect(mocks.refreshAll).toHaveBeenCalled();
+  });
+
+  it('merges a feed from the feed settings maintenance selector and confirmation dialog', async () => {
+    const target = mountFeedDetail({
+      feedId: 'feed-manual-src',
+      mergeTargetFeeds: [
+        {
+          id: 'feed-target-a',
+          title: 'Alpha News',
+          url: 'https://alpha.example/rss.xml',
+          category: 'Tech',
+        },
+        {
+          id: 'feed-target-b',
+          title: 'Beta News',
+          url: 'https://beta.example/rss.xml',
+          category: 'News',
+        },
+      ],
+      feed: {
+        id: 'feed-manual-src',
+        title: 'Redundant News',
+        url: 'https://redundant.example/rss.xml',
+        category: 'News',
+        enabled: 1,
+        error_count: 0,
+        article_count: 5,
+        saved_count: 1,
+      },
+    });
+
+    // Open Feed Settings panel
+    findButtonByText(target, 'Settings').click();
+    await flushUi();
+
+    const mergeFeedBtn = findButtonByText(target, 'Merge Feed');
+    mergeFeedBtn.click();
+    await flushUi();
+
+    const dialog = target.querySelector(
+      '[role="alertdialog"][aria-labelledby="confirm-feed-merge-heading"]',
+    );
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('5 articles (1 saved bookmark)');
+
+    const select = dialog?.querySelector<HTMLSelectElement>(
+      '#merge-target-feed-select',
+    );
+    expect(select).not.toBeNull();
+    expect(select?.value).toBe('feed-target-a');
+
+    // Select Beta News
+    for (const opt of Array.from(select!.querySelectorAll('option'))) {
+      const match = opt.getAttribute('value') === 'feed-target-b';
+      (opt as HTMLOptionElement).selected = match;
+      if (match) {
+        opt.setAttribute('selected', '');
+      } else {
+        opt.removeAttribute('selected');
+      }
+    }
+    select!.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+    expect(dialog?.textContent).toContain('Beta News');
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        sourceFeedId: 'feed-manual-src',
+        targetFeedId: 'feed-target-b',
+        movedArticles: 4,
+        mergedArticles: 1,
+        preservedHighlights: 0,
+        preservedTags: 1,
+        deletedArticleIds: ['art-dup-b'],
+      }),
+    );
+
+    const confirmBtn = Array.from(
+      dialog?.querySelectorAll<HTMLButtonElement>('button') ?? [],
+    ).find((btn) => btn.textContent?.trim() === 'Confirm merge');
+    expect(confirmBtn).toBeDefined();
+
+    confirmBtn!.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-manual-src/merge',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ targetFeedId: 'feed-target-b' }),
+      }),
+    );
+    expect(mocks.goto).toHaveBeenCalledWith('/feeds/feed-target-b');
+    expect(mocks.refreshAll).toHaveBeenCalled();
+  });
+
+  it('displays 30-day per-feed rule hit counts, enforces save-before-apply guard, confirms retroactive apply, and supports inline Undo', async () => {
+    const lastMatchedTs = Date.UTC(2026, 11, 21, 9, 0, 0);
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        title: 'Alpha Feed',
+        url: 'https://alpha.example.com/rss.xml',
+        category: 'Engineering',
+        enabled: 1,
+        hide_globally: 0,
+        snoozed_until: null,
+        error_count: 0,
+        block_rules: 'title:Sponsored',
+        auto_tag_rules: 'security <= tag:cve',
+      },
+      feedFilterRuleStats: {
+        windowDays: 30,
+        block: [
+          {
+            rule: 'title:Sponsored',
+            hits: 2,
+            lastMatchedAt: lastMatchedTs,
+          },
+        ],
+        keep: [],
+        markRead: [],
+        autoSave: [],
+        autoTag: [
+          {
+            rule: 'security <= tag:cve',
+            hits: 0,
+            lastMatchedAt: null,
+          },
+        ],
+      },
+    } as never);
+
+    // Open feed settings panel
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    // Verify 30-day hit counts render inline
+    expect(
+      target.querySelector('[data-rule-stat-item="title:Sponsored"]')
+        ?.textContent,
+    ).toContain('2 hits');
+    expect(
+      target.querySelector('[data-rule-stat-item="security <= tag:cve"]')
+        ?.textContent,
+    ).toContain('0 hits');
+
+    // Run Test rules with unreadPreview
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        evaluatedCount: 6,
+        articleLimit: 200,
+        sampleLimit: 20,
+        totalMatched: 2,
+        counts: {
+          hiddenByBlock: 1,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 1,
+          unchanged: 4,
+        },
+        samples: [],
+        unreadPreview: {
+          evaluatedCount: 5,
+          articleLimit: 1000,
+          matchedCount: 2,
+          counts: {
+            hiddenByBlock: 1,
+            hiddenByKeep: 0,
+            autoSaved: 0,
+            markedRead: 0,
+            autoTagged: 1,
+            unchanged: 3,
+          },
+        },
+      }),
+    );
+
+    const testBtn = target.querySelector<HTMLButtonElement>(
+      '#feed-test-filter-rules-trigger',
+    )!;
+    testBtn.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(
+        target.querySelector('[data-apply-filter-rules-trigger]'),
+      ).not.toBeNull();
+    });
+
+    const applyBtn = target.querySelector<HTMLButtonElement>(
+      '[data-apply-filter-rules-trigger]',
+    )!;
+    expect(applyBtn.disabled).toBe(false);
+
+    // Click Apply -> confirmation box shows scope 'this feed' and count 2
+    applyBtn.click();
+    await flushUi();
+    const confirmBox = target.querySelector('[data-apply-confirm-box]');
+    expect(confirmBox?.textContent).toContain('this feed');
+    expect(confirmBox?.textContent).toContain('2');
+
+    // Confirm apply -> POST /api/feeds/feed-1/apply-rules
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-feed-1',
+        scope: 'feed',
+        evaluatedCount: 5,
+        articleLimit: 1000,
+        affectedCount: 2,
+        counts: {
+          hiddenByBlock: 1,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 1,
+          unchanged: 3,
+        },
+        affectedArticleIds: ['a1', 'a2'],
+        stats: {
+          windowDays: 30,
+          block: [
+            {
+              rule: 'title:Sponsored',
+              hits: 3,
+              lastMatchedAt: lastMatchedTs + 2000,
+            },
+          ],
+          keep: [],
+          markRead: [],
+          autoSave: [],
+          autoTag: [
+            {
+              rule: 'security <= tag:cve',
+              hits: 1,
+              lastMatchedAt: lastMatchedTs + 2000,
+            },
+          ],
+        },
+      }),
+    );
+
+    target
+      .querySelector<HTMLButtonElement>('[data-confirm-apply-filter-rules]')!
+      .click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(target.querySelector('[data-apply-result-banner]')).not.toBeNull();
+    });
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1/apply-rules',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(
+      target.querySelector('[data-rule-stat-item="title:Sponsored"]')
+        ?.textContent,
+    ).toContain('3 hits');
+
+    // Click Undo -> DELETE /api/feeds/feed-1/apply-rules
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-feed-1',
+        revertedCount: 2,
+        skippedCount: 0,
+        reverted: { unhidden: 1, unsaved: 0, unread: 0, untagged: 1 },
+        stats: {
+          windowDays: 30,
+          block: [
+            {
+              rule: 'title:Sponsored',
+              hits: 2,
+              lastMatchedAt: lastMatchedTs,
+            },
+          ],
+          keep: [],
+          markRead: [],
+          autoSave: [],
+          autoTag: [
+            {
+              rule: 'security <= tag:cve',
+              hits: 0,
+              lastMatchedAt: null,
+            },
+          ],
+        },
+      }),
+    );
+
+    target
+      .querySelector<HTMLButtonElement>('[data-undo-apply-filter-rules]')!
+      .click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(target.querySelector('[data-undo-result-banner]')).not.toBeNull();
+    });
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1/apply-rules',
+      expect.objectContaining({
+        method: 'DELETE',
+        body: JSON.stringify({ runId: 'run-feed-1' }),
+      }),
+    );
+    expect(
+      target.querySelector('[data-rule-stat-item="title:Sponsored"]')
+        ?.textContent,
+    ).toContain('2 hits');
+  });
 });
