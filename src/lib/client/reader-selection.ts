@@ -3,6 +3,11 @@ import {
   type ArticleLinkRecord,
 } from '#lib/utils/article-links.ts';
 import { MAX_HIGHLIGHT_CONTEXT_LENGTH } from '#lib/utils/article-highlights.ts';
+import {
+  FOOTNOTE_BACKLINK_TEXT_RE,
+  FOOTNOTE_BACKREF_HREF_RE,
+  type ScrollViewportLike,
+} from '#lib/utils/reader-tts.ts';
 import type { FootnotePopoverRectLike } from '#lib/client/reader-scroll.ts';
 
 const INTERACTIVE_INPUT_SELECTOR =
@@ -72,6 +77,13 @@ export type ResolvedReaderSelection = {
   anchorRect: FootnotePopoverRectLike;
   startNode: Node;
   isInsideTtsIgnore: boolean;
+};
+
+export type BlockHighlightAnchor = {
+  text: string;
+  quoteText: string;
+  prefixText: string;
+  suffixText: string;
 };
 
 export interface HighlightAnchorTarget {
@@ -447,6 +459,22 @@ function resolveNormalizedStartIndex(
   return -1;
 }
 
+function sliceAnchorContext(
+  indexText: string,
+  startIndex: number,
+  quoteLength: number,
+): { prefixText: string; suffixText: string } {
+  const prefixStart = Math.max(0, startIndex - MAX_HIGHLIGHT_CONTEXT_LENGTH);
+  const suffixEnd = Math.min(
+    indexText.length,
+    startIndex + quoteLength + MAX_HIGHLIGHT_CONTEXT_LENGTH,
+  );
+  return {
+    prefixText: indexText.slice(prefixStart, startIndex),
+    suffixText: indexText.slice(startIndex + quoteLength, suffixEnd),
+  };
+}
+
 function extractSelectionAnchorContext(
   root: Element,
   range: SelectionRangeLike,
@@ -486,19 +514,277 @@ function extractSelectionAnchorContext(
       return { prefixText: '', suffixText: '' };
     }
 
-    const prefixStart = Math.max(0, bestIdx - MAX_HIGHLIGHT_CONTEXT_LENGTH);
-    const suffixEnd = Math.min(
-      index.text.length,
-      bestIdx + quoteText.length + MAX_HIGHLIGHT_CONTEXT_LENGTH,
-    );
-
-    return {
-      prefixText: index.text.slice(prefixStart, bestIdx),
-      suffixText: index.text.slice(bestIdx + quoteText.length, suffixEnd),
-    };
+    return sliceAnchorContext(index.text, bestIdx, quoteText.length);
   } catch {
     return { prefixText: '', suffixText: '' };
   }
+}
+
+export function extractBlockHighlightAnchor(
+  root: Element | null | undefined,
+  block: Element | null | undefined,
+): BlockHighlightAnchor | null {
+  if (!root || !block || !isNodeInsideRoot(block, root)) {
+    return null;
+  }
+
+  try {
+    const index = buildNormalizedTextIndex(root);
+    if (!index.text || index.positions.length === 0) {
+      return null;
+    }
+
+    let firstIdx = -1;
+    let lastIdx = -1;
+    for (let i = 0; i < index.positions.length; i++) {
+      const pos = index.positions[i]!;
+      if (!pos.node) continue;
+      if (isNodeInsideRoot(pos.node, block)) {
+        if (firstIdx === -1) {
+          firstIdx = i;
+        }
+        lastIdx = i;
+      }
+    }
+
+    if (firstIdx < 0 || lastIdx < firstIdx) {
+      return null;
+    }
+
+    while (firstIdx <= lastIdx && index.text[firstIdx] === ' ') {
+      firstIdx++;
+    }
+    while (lastIdx >= firstIdx && index.text[lastIdx] === ' ') {
+      lastIdx--;
+    }
+
+    if (firstIdx > lastIdx) {
+      return null;
+    }
+
+    const quoteText = index.text.slice(firstIdx, lastIdx + 1);
+    if (!quoteText) {
+      return null;
+    }
+
+    const { prefixText, suffixText } = sliceAnchorContext(
+      index.text,
+      firstIdx,
+      quoteText.length,
+    );
+
+    return {
+      text: quoteText,
+      quoteText,
+      prefixText,
+      suffixText,
+    };
+  } catch {
+    return null;
+  }
+}
+
+const PARAGRAPH_FOCUS_SKIPPED_TAGS = new Set([
+  'audio',
+  'button',
+  'canvas',
+  'embed',
+  'hr',
+  'iframe',
+  'img',
+  'input',
+  'math',
+  'noscript',
+  'object',
+  'picture',
+  'pre',
+  'script',
+  'select',
+  'source',
+  'style',
+  'svg',
+  'table',
+  'template',
+  'textarea',
+  'video',
+]);
+
+function isFootnoteBacklinkElement(el: Element): boolean {
+  if (el.tagName.toLowerCase() !== 'a') return false;
+  if (
+    el.hasAttribute('data-footnote-backref') ||
+    el.getAttribute('role') === 'doc-backlink'
+  ) {
+    return true;
+  }
+  const href = el.getAttribute('href')?.trim() ?? '';
+  const rawText = (el.textContent ?? '').replace(/\s+/g, '').trim();
+  if (rawText && FOOTNOTE_BACKLINK_TEXT_RE.test(rawText)) {
+    return true;
+  }
+  if (
+    href &&
+    FOOTNOTE_BACKREF_HREF_RE.test(href) &&
+    (!rawText || FOOTNOTE_BACKLINK_TEXT_RE.test(rawText))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isSkippedParagraphElement(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (PARAGRAPH_FOCUS_SKIPPED_TAGS.has(tag)) return true;
+  if (el.hasAttribute('hidden') || el.hasAttribute('data-tts-ignore')) {
+    return true;
+  }
+  if (el.getAttribute('aria-hidden') === 'true') {
+    return true;
+  }
+  if (typeof el.matches === 'function' && el.matches('.reader-code-header')) {
+    return true;
+  }
+  const style = (el as HTMLElement).style;
+  if (style && (style.display === 'none' || style.visibility === 'hidden')) {
+    return true;
+  }
+  if (isFootnoteBacklinkElement(el)) {
+    return true;
+  }
+  return false;
+}
+
+function hasReadableInlineText(node: Node): boolean {
+  if (node.nodeType === 3) {
+    return Boolean((node.nodeValue ?? '').trim());
+  }
+  if (!isElementNode(node) || isSkippedParagraphElement(node)) {
+    return false;
+  }
+  for (const child of Array.from(node.childNodes)) {
+    if (hasReadableInlineText(child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractReadableParagraphBlocks(
+  contentRoot: Element | null | undefined,
+): HTMLElement[] {
+  if (!contentRoot) {
+    return [];
+  }
+
+  const blocks: HTMLElement[] = [];
+  const seen = new Set<HTMLElement>();
+
+  const walkContainer = (
+    parent: Element,
+    fallbackElement: HTMLElement | null,
+  ) => {
+    let inlineRun: ChildNode[] = [];
+
+    const flushInlineRun = () => {
+      if (inlineRun.length === 0) return;
+      const runNodes = inlineRun;
+      inlineRun = [];
+      if (!runNodes.some((node) => hasReadableInlineText(node))) {
+        return;
+      }
+
+      let targetEl = fallbackElement;
+      if (!targetEl || targetEl === contentRoot) {
+        const firstElement = runNodes.find(
+          (node): node is Element =>
+            isElementNode(node) && !isSkippedParagraphElement(node),
+        );
+        targetEl = firstElement ? (firstElement as HTMLElement) : null;
+      }
+
+      if (targetEl && targetEl !== contentRoot && !seen.has(targetEl)) {
+        seen.add(targetEl);
+        blocks.push(targetEl);
+      }
+    };
+
+    for (const child of Array.from(parent.childNodes)) {
+      if (isElementNode(child)) {
+        if (isSkippedParagraphElement(child)) {
+          const skippedTag = child.tagName.toLowerCase();
+          if (
+            skippedTag === 'pre' ||
+            skippedTag === 'table' ||
+            skippedTag === 'hr' ||
+            BLOCK_ELEMENT_TAGS.has(skippedTag)
+          ) {
+            flushInlineRun();
+          }
+          continue;
+        }
+
+        const tag = child.tagName.toLowerCase();
+        if (BLOCK_ELEMENT_TAGS.has(tag) || tag === 'summary') {
+          flushInlineRun();
+          walkContainer(child, child as HTMLElement);
+          continue;
+        }
+      }
+
+      inlineRun.push(child);
+    }
+
+    flushInlineRun();
+  };
+
+  walkContainer(contentRoot, null);
+  return blocks;
+}
+
+export function findFirstVisibleParagraphIndex(
+  blocks: readonly HTMLElement[],
+  scrollContainer?: ScrollViewportLike | null,
+): number {
+  if (blocks.length === 0) return -1;
+  if (
+    !scrollContainer ||
+    typeof scrollContainer.getBoundingClientRect !== 'function'
+  ) {
+    return 0;
+  }
+
+  const containerRect = scrollContainer.getBoundingClientRect();
+  const viewportTop = containerRect.top;
+  const viewportHeight =
+    containerRect.height || scrollContainer.clientHeight || 0;
+  if (viewportHeight <= 0) {
+    return 0;
+  }
+  const viewportBottom = containerRect.bottom ?? viewportTop + viewportHeight;
+  const topReadingMargin = Math.min(40, Math.round(viewportHeight * 0.1));
+  const readingTop = viewportTop + topReadingMargin;
+
+  let nearestIndex = -1;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const el = blocks[i];
+    if (!el || typeof el.getBoundingClientRect !== 'function') continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.height <= 0 && rect.width <= 0) continue;
+
+    if (rect.bottom > readingTop && rect.top < viewportBottom) {
+      return i;
+    }
+
+    const distance = Math.abs(rect.top - readingTop);
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearestIndex = i;
+    }
+  }
+
+  return nearestIndex >= 0 ? nearestIndex : 0;
 }
 
 function scoreContextMatch(

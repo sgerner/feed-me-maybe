@@ -268,7 +268,11 @@
   } from '#lib/client/reader-scroll.ts';
   import {
     applyArticleHighlights,
+    extractBlockHighlightAnchor,
+    extractReadableParagraphBlocks,
+    findFirstVisibleParagraphIndex,
     formatReaderQuoteMarkdown,
+    normalizeHighlightText,
     resolveReaderSelection,
   } from '#lib/client/reader-selection.ts';
   import {
@@ -669,6 +673,8 @@
   let failedLightboxPrimary = $state<Record<number, string>>({});
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
+  let focusedParagraphIndex = $state(-1);
+  let activeFocusedParagraphEl: HTMLElement | null = null;
   let readerAuthorEl = $state<HTMLSpanElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
   let readerMoreActionsEl = $state<HTMLDivElement | null>(null);
@@ -3081,6 +3087,7 @@
       footnotePopoverStyle = '';
       // Untracked: selecting text must not re-run this article sync.
       untrack(() => closeSelectionPopover({ clearSelection: true }));
+      untrack(() => clearFocusedParagraph());
       clearProgrammaticScroll();
       clearOutlineHeadingLock();
       readerMoreOpen = false;
@@ -3887,17 +3894,40 @@
     }
 
     typography = readReaderTypography();
+    if (typography.paragraphFocus && isReaderMode) {
+      void tick().then(() => {
+        if (
+          !isReaderDestroyed &&
+          typography.paragraphFocus &&
+          isReaderMode &&
+          articleContentEl &&
+          focusedParagraphIndex < 0
+        ) {
+          focusFirstVisibleParagraph({ scroll: false });
+        }
+      });
+    }
 
     const syncTypographyPreferencesFromStorage = (event?: Event) => {
       if (!isReaderTypographyStorageEvent(event)) {
         return;
       }
       const prevHideImages = typography.hideImages;
+      const prevParagraphFocus = typography.paragraphFocus;
       typography = readReaderTypography();
       if (!prevHideImages && typography.hideImages) {
         revealedHiddenImageKeys = {};
         heroImageRevealed = false;
         pendingRevealFocusKey = null;
+      }
+      if (prevParagraphFocus && !typography.paragraphFocus) {
+        clearFocusedParagraph();
+      } else if (
+        !prevParagraphFocus &&
+        typography.paragraphFocus &&
+        isReaderMode
+      ) {
+        focusFirstVisibleParagraph({ scroll: false });
       }
     };
 
@@ -4090,6 +4120,11 @@
       },
       onEscape: (event) => {
         if (lightboxOpen) return false;
+        if (focusedParagraphIndex >= 0 || activeFocusedParagraphEl) {
+          event.preventDefault();
+          clearFocusedParagraph();
+          return true;
+        }
         if (selectionPopover) {
           event.preventDefault();
           closeSelectionPopover({ clearSelection: true, restoreFocus: true });
@@ -4397,10 +4432,25 @@
     });
   }
 
+  function setParagraphFocus(paragraphFocus: boolean) {
+    typography = writeReaderTypography({
+      ...typography,
+      paragraphFocus,
+    });
+    if (paragraphFocus) {
+      if (isReaderMode) {
+        focusFirstVisibleParagraph({ scroll: true });
+      }
+    } else {
+      clearFocusedParagraph();
+    }
+  }
+
   function resetTypography() {
     revealedHiddenImageKeys = {};
     heroImageRevealed = false;
     pendingRevealFocusKey = null;
+    clearFocusedParagraph();
     typography = resetReaderTypography();
   }
 
@@ -4497,6 +4547,121 @@
         scrollSpeechElementIntoView(nextEl, Boolean(options.forceScroll));
       }
     }
+  }
+
+  function clearFocusedParagraph(): void {
+    if (activeFocusedParagraphEl) {
+      activeFocusedParagraphEl.removeAttribute('data-paragraph-focus');
+      activeFocusedParagraphEl = null;
+    }
+    if (articleContentEl) {
+      for (const el of articleContentEl.querySelectorAll(
+        '[data-paragraph-focus]',
+      )) {
+        el.removeAttribute('data-paragraph-focus');
+      }
+    }
+    focusedParagraphIndex = -1;
+  }
+
+  function getReadableParagraphBlocks(): HTMLElement[] {
+    if (!isReaderMode || !articleContentEl) return [];
+    return extractReadableParagraphBlocks(articleContentEl);
+  }
+
+  function getActiveFocusedParagraphElement(): HTMLElement | null {
+    if (!isReaderMode || !articleContentEl) return null;
+    if (
+      activeFocusedParagraphEl &&
+      activeFocusedParagraphEl.isConnected !== false &&
+      articleContentEl.contains(activeFocusedParagraphEl)
+    ) {
+      return activeFocusedParagraphEl;
+    }
+    if (focusedParagraphIndex >= 0) {
+      const blocks = getReadableParagraphBlocks();
+      const candidate = blocks[focusedParagraphIndex] ?? null;
+      if (candidate && candidate.isConnected !== false) {
+        activeFocusedParagraphEl = candidate;
+        candidate.setAttribute('data-paragraph-focus', 'true');
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  function focusParagraphAtIndex(
+    blocks: readonly HTMLElement[],
+    index: number,
+    options: { scroll?: boolean } = {},
+  ): boolean {
+    if (blocks.length === 0) {
+      clearFocusedParagraph();
+      return false;
+    }
+    const clampedIndex = Math.max(0, Math.min(blocks.length - 1, index));
+    const nextEl = blocks[clampedIndex] ?? null;
+    if (!nextEl || nextEl.isConnected === false) {
+      clearFocusedParagraph();
+      return false;
+    }
+    if (activeFocusedParagraphEl && activeFocusedParagraphEl !== nextEl) {
+      activeFocusedParagraphEl.removeAttribute('data-paragraph-focus');
+    }
+    activeFocusedParagraphEl = nextEl;
+    focusedParagraphIndex = clampedIndex;
+    nextEl.setAttribute('data-paragraph-focus', 'true');
+    if (options.scroll !== false) {
+      scrollSpeechElementIntoView(nextEl, false);
+    }
+    return true;
+  }
+
+  function focusFirstVisibleParagraph(
+    options: { scroll?: boolean } = {},
+  ): boolean {
+    const blocks = getReadableParagraphBlocks();
+    if (blocks.length === 0) {
+      clearFocusedParagraph();
+      return false;
+    }
+    const index = findFirstVisibleParagraphIndex(
+      blocks,
+      getMainScrollContainer(),
+    );
+    return focusParagraphAtIndex(blocks, index >= 0 ? index : 0, options);
+  }
+
+  function stepFocusedParagraph(
+    delta: 1 | -1,
+    options: { activateIfUnfocused?: boolean } = {},
+  ): boolean {
+    const blocks = getReadableParagraphBlocks();
+    if (blocks.length === 0) {
+      clearFocusedParagraph();
+      return false;
+    }
+    const currentEl = getActiveFocusedParagraphElement();
+    const currentIndex = currentEl ? blocks.indexOf(currentEl) : -1;
+    if (currentIndex < 0) {
+      if (!options.activateIfUnfocused) {
+        return false;
+      }
+      const initialIndex = findFirstVisibleParagraphIndex(
+        blocks,
+        getMainScrollContainer(),
+      );
+      return focusParagraphAtIndex(
+        blocks,
+        initialIndex >= 0 ? initialIndex : 0,
+        { scroll: true },
+      );
+    }
+    const nextIndex = Math.max(
+      0,
+      Math.min(blocks.length - 1, currentIndex + delta),
+    );
+    return focusParagraphAtIndex(blocks, nextIndex, { scroll: true });
   }
 
   function isReaderMoreCurrentlyOpen(): boolean {
@@ -6641,6 +6806,74 @@
     }
   }
 
+  async function createHighlightFromFocusedParagraph(): Promise<void> {
+    if (!isReaderMode || !articleContentEl) return;
+    const focusedEl = getActiveFocusedParagraphElement();
+    if (!focusedEl) return;
+    if (isShowingTranslation) {
+      addToast('Show the original to highlight', 'info');
+      return;
+    }
+    if (isOfflineReader) {
+      addToast('Highlights are unavailable while offline', 'info');
+      return;
+    }
+    if (highlightSaving) return;
+
+    const anchor = extractBlockHighlightAnchor(articleContentEl, focusedEl);
+    if (!anchor?.quoteText) return;
+
+    const requestedArticleId = article.id;
+    const requestToken = ++highlightMutationSeq;
+    highlightSaving = true;
+    try {
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(requestedArticleId)}/highlights`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            quoteText: anchor.quoteText,
+            prefixText: anchor.prefixText,
+            suffixText: anchor.suffixText,
+            bodyOrigin: activeExportContentSource,
+          }),
+        },
+      );
+      if (response.status === 401) {
+        markSessionExpired();
+      }
+      const data = (await response.json().catch(() => null)) as {
+        highlight?: ArticleHighlight;
+        error?: string;
+      } | null;
+      if (
+        article.id !== requestedArticleId ||
+        highlightMutationSeq !== requestToken
+      ) {
+        return;
+      }
+      if (!response.ok || !data?.highlight) {
+        addToast(data?.error || 'Unable to save highlight', 'error');
+        return;
+      }
+      clearSessionExpired();
+      articleHighlights = [...articleHighlights, data.highlight];
+      addToast('Passage highlighted', 'success');
+    } catch {
+      if (
+        article.id === requestedArticleId &&
+        highlightMutationSeq === requestToken
+      ) {
+        addToast('Unable to save highlight', 'error');
+      }
+    } finally {
+      if (highlightMutationSeq === requestToken) {
+        highlightSaving = false;
+      }
+    }
+  }
+
   async function saveHighlightNote(
     highlightId: string,
     noteText: string,
@@ -6841,6 +7074,29 @@
     if (copied) {
       addToast('Quote copied to clipboard', 'success');
       closeSelectionPopover({ clearSelection: true, restoreFocus: true });
+    } else {
+      addToast('Unable to copy quote', 'error');
+    }
+  }
+
+  async function copyFocusedParagraphQuote(): Promise<void> {
+    if (!isReaderMode || !articleContentEl) return;
+    const focusedEl = getActiveFocusedParagraphElement();
+    if (!focusedEl) return;
+    const anchor = extractBlockHighlightAnchor(articleContentEl, focusedEl);
+    const quoteSource =
+      anchor?.text || normalizeHighlightText(focusedEl.textContent ?? '');
+    if (!quoteSource) return;
+    const markdown = formatReaderQuoteMarkdown({
+      text: quoteSource,
+      title: displayArticleTitle,
+      article,
+      url: primaryExternalHref,
+    });
+    if (!markdown) return;
+    const copied = await copyReaderCodeText(markdown);
+    if (copied) {
+      addToast('Quote copied to clipboard', 'success');
     } else {
       addToast('Unable to copy quote', 'error');
     }
@@ -7091,6 +7347,22 @@
     if (shouldLinkifyTimestamps) {
       linkifyAudioTimestamps(panel, { maxDurationSeconds });
     }
+  });
+
+  $effect(() => {
+    const _panel = articleContentEl;
+    const _reader = isReaderMode;
+    const _rendered = renderedArticleContent;
+    const _summary = renderedSummaryFallback;
+    const _translated = isShowingTranslation;
+    const _diff = isShowingArticleChanges;
+    void _panel;
+    void _reader;
+    void _rendered;
+    void _summary;
+    void _translated;
+    void _diff;
+    untrack(() => clearFocusedParagraph());
   });
 
   $effect(() => {
@@ -7945,6 +8217,68 @@
       return true;
     }
 
+    const keyCode = (event as { code?: string }).code;
+    if (
+      event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      (event.key.toLowerCase() === 'j' ||
+        event.key.toLowerCase() === 'k' ||
+        keyCode === 'KeyJ' ||
+        keyCode === 'KeyK')
+    ) {
+      if (
+        !isReaderMode ||
+        lightboxOpen ||
+        !canTriggerSingleKeyShortcut(
+          { ...event, altKey: false },
+          { allowRepeat: true },
+        )
+      ) {
+        return false;
+      }
+      const delta =
+        event.key.toLowerCase() === 'j' || keyCode === 'KeyJ' ? 1 : -1;
+      if (stepFocusedParagraph(delta, { activateIfUnfocused: true })) {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    }
+
+    if (
+      (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey
+    ) {
+      if (
+        !isReaderMode ||
+        lightboxOpen ||
+        !typography.paragraphFocus ||
+        selectionPopover ||
+        footnotePopover ||
+        !canTriggerSingleKeyShortcut(event, { allowRepeat: true })
+      ) {
+        return false;
+      }
+      if (
+        isInteractiveTarget(event.target) ||
+        (typeof document !== 'undefined' &&
+          isInteractiveTarget(document.activeElement))
+      ) {
+        return false;
+      }
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      if (stepFocusedParagraph(delta, { activateIfUnfocused: true })) {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    }
+
     if (!canTriggerSingleKeyShortcut(event)) return false;
 
     if (
@@ -8063,9 +8397,46 @@
       return true;
     }
 
+    if (
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === 'h'
+    ) {
+      if (
+        !isReaderMode ||
+        lightboxOpen ||
+        !getActiveFocusedParagraphElement()
+      ) {
+        return false;
+      }
+      event.preventDefault();
+      void createHighlightFromFocusedParagraph();
+      return true;
+    }
+
     if (event.shiftKey) return false;
 
     const key = event.key;
+    if (key === 'f') {
+      if (!isReaderMode || lightboxOpen) return false;
+      event.preventDefault();
+      setParagraphFocus(!typography.paragraphFocus);
+      return true;
+    }
+    if (key === 'y') {
+      if (
+        !isReaderMode ||
+        lightboxOpen ||
+        !getActiveFocusedParagraphElement()
+      ) {
+        return false;
+      }
+      event.preventDefault();
+      void copyFocusedParagraphQuote();
+      return true;
+    }
     if (key === 'n') {
       if (
         !isReaderMode ||
@@ -13703,6 +14074,24 @@
                   class="text-[10px] font-semibold tracking-wider uppercase"
                 >
                   {typography.hideImages ? 'On' : 'Off'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="action-btn min-h-9 w-full justify-between gap-2 rounded-none px-2.5 text-xs {typography.paragraphFocus
+                  ? '!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]'
+                  : ''}"
+                aria-pressed={typography.paragraphFocus}
+                data-reader-paragraph-focus-toggle
+                onclick={() => setParagraphFocus(!typography.paragraphFocus)}
+              >
+                <span>Paragraph focus</span>
+                <span
+                  aria-hidden="true"
+                  class="text-[10px] font-semibold tracking-wider uppercase"
+                >
+                  {typography.paragraphFocus ? 'On' : 'Off'}
                 </span>
               </button>
             </div>

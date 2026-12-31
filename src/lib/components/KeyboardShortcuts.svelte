@@ -139,6 +139,17 @@
                     : 'Fetch full or archived text',
             },
             { key: '[', description: 'Toggle table of contents' },
+            { key: 'f', description: 'Toggle paragraph focus guide' },
+            {
+              key: '↑ / ↓',
+              description: 'Previous / next paragraph (when focus guide is on)',
+            },
+            {
+              key: 'Alt+j / Alt+k',
+              description: 'Focus next / previous paragraph',
+            },
+            { key: 'Shift+H', description: 'Highlight focused paragraph' },
+            { key: 'y', description: 'Copy focused paragraph as quote' },
             { key: 'n', description: 'Next search match' },
             { key: 'Shift+N', description: 'Previous search match' },
             {
