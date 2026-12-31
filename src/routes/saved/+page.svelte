@@ -16,7 +16,9 @@
   import { readSessionFeedToken } from '#lib/client/feed-token-session.ts';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import SavedImportModal from '#lib/components/SavedImportModal.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
+  import type { SavedImportResult } from '#lib/saved-import.ts';
   import {
     hasNormalizedArticleTag,
     normalizeArticleTagKey,
@@ -62,6 +64,8 @@
     createFocusGuard,
     findArticleCardAnchor,
     findElementById,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     runWithFocusHandoff,
   } from '#lib/utils/focus.ts';
   import {
@@ -554,6 +558,7 @@
       feedTokenCalloutDismissed = false;
       saveUrlInput = '';
       saveUrlFeedback = null;
+      importModalOpen = false;
       clearFeedTokenCalloutDismissed();
     }),
   );
@@ -569,6 +574,8 @@
   let dismissFeedTokenButtonEl = $state<HTMLButtonElement | null>(null);
   let allFilterButtonEl = $state<HTMLButtonElement | null>(null);
   let getFeedUrlLinkEl = $state<HTMLAnchorElement | null>(null);
+  let importTriggerEl = $state<HTMLButtonElement | null>(null);
+  let importModalOpen = $state(false);
   let saveUrlInput = $state('');
   let saveUrlSubmitting = $state(false);
   let saveUrlFeedback = $state<{
@@ -577,6 +584,24 @@
     articleId?: string;
     articleTitle?: string;
   } | null>(null);
+
+  function handleOpenImportModal(
+    event: MouseEvent & { currentTarget: HTMLButtonElement },
+  ): void {
+    if (guardAriaDisabledClick(event, isOffline)) return;
+    importModalOpen = true;
+  }
+
+  async function handleSavedImported(result: SavedImportResult): Promise<void> {
+    clearSessionExpired();
+    if (result.imported > 0 || result.alreadySaved > 0) {
+      await refreshAll().catch(() => undefined);
+      void refreshTagLists();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(OFFLINE_ARTICLES_CHANGED_EVENT));
+      }
+    }
+  }
 
   async function handleSaveUrlSubmit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
@@ -1100,6 +1125,33 @@
           {copiedSavedFeed ? 'Copied feed URL' : 'Copy feed URL'}
         </button>
       {/if}
+      <button
+        bind:this={importTriggerEl}
+        type="button"
+        data-saved-import-trigger
+        aria-disabled={isOffline ? 'true' : undefined}
+        class={`btn preset-tonal inline-flex h-9 items-center gap-1.5 px-3 text-xs ${isOffline ? 'opacity-65' : ''}`}
+        onclick={handleOpenImportModal}
+        onkeydown={(event) => guardAriaDisabledKeydown(event, isOffline)}
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="17 8 12 3 7 8" />
+          <line x1="12" x2="12" y1="3" y2="15" />
+        </svg>
+        <span>Import</span>
+      </button>
       {#if canExportSaved}
         <details
           data-saved-export-menu
@@ -1478,6 +1530,17 @@
       emptyCtaHref={null}
     />
   {/key}
+  <SavedImportModal
+    open={importModalOpen}
+    previouslyFocused={importTriggerEl}
+    fallbackFocus={importTriggerEl}
+    restoreFocus={true}
+    onClose={() => {
+      importModalOpen = false;
+    }}
+    onImported={handleSavedImported}
+    onSessionExpired={() => markSessionExpired()}
+  />
 </div>
 
 <style>

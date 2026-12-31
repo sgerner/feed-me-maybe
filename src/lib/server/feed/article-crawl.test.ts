@@ -1040,4 +1040,52 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
     }
     expect(fetchPublisherArticle).not.toHaveBeenCalled();
   });
+
+  it('lets forced crawls bypass the disabled-feed guard only for internal Saved Pages', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { crawlAndSaveArticleFullText } = await import('./article-crawl');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, enabled, fetch_full_text, source_type, created_at, updated_at
+       ) VALUES
+         ('disabled-regular-crawl', 'https://disabled-crawl.example/rss', 'Disabled', 0, 1, 'rss', ?, ?),
+         ('internal-saved-pages-crawl', 'internal://saved-pages', 'Saved Pages', 0, 0, 'saved_pages', ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, summary, content, published_at,
+         fetched_at, created_at, updated_at
+       ) VALUES
+         ('disabled-regular-crawl-article', 'disabled-regular-crawl', 'regular-guid', 'https://disabled-crawl.example/1', 'Regular', 'Teaser', '', ?, ?, ?, ?),
+         ('internal-saved-pages-crawl-article', 'internal-saved-pages-crawl', 'saved-guid', 'https://saved-crawl.example/1', 'Saved Page', 'Teaser', '', ?, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+    vi.mocked(fetchPublisherArticle).mockResolvedValue({
+      title: 'Saved Page',
+      content: `<p>${'Extracted saved page article content. '.repeat(20)}</p>`,
+    });
+
+    const regularOutcome = await crawlAndSaveArticleFullText(
+      'disabled-regular-crawl-article',
+      { force: true },
+    );
+    const savedPageOutcome = await crawlAndSaveArticleFullText(
+      'internal-saved-pages-crawl-article',
+      { force: true },
+    );
+
+    expect(regularOutcome).toMatchObject({
+      status: 'skipped',
+      reason: 'feed_inactive',
+    });
+    expect(savedPageOutcome.status).toBe('upgraded');
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
+    expect(fetchPublisherArticle).toHaveBeenCalledWith(
+      'https://saved-crawl.example/1',
+      undefined,
+      undefined,
+    );
+  });
 });

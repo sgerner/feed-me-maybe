@@ -52,6 +52,7 @@ import { coerceText } from '#lib/server/normalization.ts';
 import { parseCssSelectorFields } from '#lib/server/archive.ts';
 import { parseUrlRewriteRuleField } from '#lib/server/feed/url-rewrite.ts';
 import {
+  getFilterRuleStats,
   normalizeFeedFilterRulesText,
   parseFeedFilterRulesFields,
 } from '#lib/server/feed/filter-rules.ts';
@@ -2031,6 +2032,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     feed,
     health: getFeedHealth(params.id),
     queuedCrawls,
+    filterRuleStats: getFilterRuleStats(
+      db,
+      { scope: 'feed', feedId: params.id },
+      now,
+    ),
   });
 };
 

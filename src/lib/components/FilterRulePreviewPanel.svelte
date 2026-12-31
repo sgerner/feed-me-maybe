@@ -1,7 +1,11 @@
 <script lang="ts">
-  import type {
-    FilterRulePreviewOutcome,
-    FilterRulePreviewResponse,
+  import {
+    FILTER_RULE_RETROACTIVE_APPLY_LIMIT,
+    type FilterRulePreviewCounts,
+    type FilterRulePreviewOutcome,
+    type FilterRulePreviewResponse,
+    type FilterRuleRetroactiveApplyResponse,
+    type FilterRuleRetroactiveUndoResponse,
   } from '#lib/filter-rule-preview.ts';
 
   type Props = {
@@ -13,6 +17,16 @@
     stale: boolean;
     showFeedTitle?: boolean;
     emptyMessage?: string;
+    applyScopeLabel?: string;
+    hasUnsavedChanges?: boolean;
+    applying?: boolean;
+    applyError?: string;
+    applyResult?: FilterRuleRetroactiveApplyResponse | null;
+    undoing?: boolean;
+    undoError?: string;
+    undoResult?: FilterRuleRetroactiveUndoResponse | null;
+    onApply?: () => void;
+    onUndo?: (runId: string) => void;
     onClose?: () => void;
   };
 
@@ -25,8 +39,73 @@
     stale,
     showFeedTitle = false,
     emptyMessage = 'No recent stored articles available to test against.',
+    applyScopeLabel = 'this scope',
+    hasUnsavedChanges = false,
+    applying = false,
+    applyError = '',
+    applyResult = null,
+    undoing = false,
+    undoError = '',
+    undoResult = null,
+    onApply,
+    onUndo,
     onClose,
   }: Props = $props();
+
+  let confirmingApply = $state(false);
+
+  $effect(() => {
+    if (hasUnsavedChanges || stale || !result || applying || applyResult) {
+      confirmingApply = false;
+    }
+  });
+
+  const unreadPreview = $derived(result?.unreadPreview ?? null);
+  const unreadMatchedCount = $derived(unreadPreview?.matchedCount ?? 0);
+  const unreadArticleLimit = $derived(
+    unreadPreview?.articleLimit ?? FILTER_RULE_RETROACTIVE_APPLY_LIMIT,
+  );
+  const canApply = $derived(
+    Boolean(onApply) &&
+      !hasUnsavedChanges &&
+      !stale &&
+      !loading &&
+      !applying &&
+      !undoing &&
+      unreadPreview !== null &&
+      unreadMatchedCount > 0,
+  );
+
+  function formatActionBreakdown(counts: FilterRulePreviewCounts): string {
+    const parts: string[] = [];
+    if (counts.hiddenByBlock > 0) {
+      parts.push(`${counts.hiddenByBlock} hidden (block)`);
+    }
+    if (counts.hiddenByKeep > 0) {
+      parts.push(`${counts.hiddenByKeep} hidden (keep)`);
+    }
+    if (counts.autoSaved > 0) {
+      parts.push(`${counts.autoSaved} auto-saved`);
+    }
+    if (counts.markedRead > 0) {
+      parts.push(`${counts.markedRead} marked read`);
+    }
+    if (counts.autoTagged > 0) {
+      parts.push(`${counts.autoTagged} auto-tagged`);
+    }
+    return parts.join(', ');
+  }
+
+  function formatUndoBreakdown(
+    reverted: FilterRuleRetroactiveUndoResponse['reverted'],
+  ): string {
+    const parts: string[] = [];
+    if (reverted.unhidden > 0) parts.push(`${reverted.unhidden} unhidden`);
+    if (reverted.unsaved > 0) parts.push(`${reverted.unsaved} unsaved`);
+    if (reverted.unread > 0) parts.push(`${reverted.unread} marked unread`);
+    if (reverted.untagged > 0) parts.push(`${reverted.untagged} untagged`);
+    return parts.join(', ');
+  }
 
   function outcomeLabel(outcome: FilterRulePreviewOutcome): string {
     switch (outcome) {
@@ -253,6 +332,185 @@
           </div>
         {/if}
       {/if}
+
+      {#if onApply && unreadPreview}
+        <div
+          class="space-y-2 rounded-none border p-3"
+          style="border-color: var(--fmm-rule); background: var(--fmm-canvas);"
+          data-retroactive-apply-section
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="space-y-0.5">
+              <p class="text-xs font-medium text-[var(--fmm-ink)]">
+                Apply saved rules to existing unread articles
+              </p>
+              <p class="text-[11px] text-[var(--fmm-ink-muted)]">
+                {unreadMatchedCount} matching unread
+                {unreadMatchedCount === 1 ? 'article' : 'articles'} of
+                {unreadPreview.evaluatedCount} checked (cap:
+                {unreadArticleLimit.toLocaleString()}).
+              </p>
+            </div>
+            {#if !confirmingApply}
+              <button
+                type="button"
+                class="btn btn-sm preset-filled-primary-500 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!canApply}
+                data-apply-filter-rules-trigger
+                onclick={() => {
+                  if (!canApply) return;
+                  confirmingApply = true;
+                }}
+              >
+                {applying ? 'Applying…' : 'Apply to existing unread'}
+              </button>
+            {/if}
+          </div>
+
+          {#if hasUnsavedChanges}
+            <p class="text-[11px] text-[var(--fmm-ink-muted)]">
+              Save your rule changes first before applying to existing unread
+              articles.
+            </p>
+          {:else if stale}
+            <p class="text-[11px] text-[var(--fmm-ink-muted)]">
+              Preview is outdated — re-run Test rules before applying to
+              existing unread articles.
+            </p>
+          {:else if unreadMatchedCount === 0}
+            <p class="text-[11px] text-[var(--fmm-ink-muted)]">
+              No existing unread visible articles match the saved rules.
+            </p>
+          {/if}
+
+          {#if confirmingApply && canApply}
+            <div
+              class="space-y-2 rounded-none border p-3"
+              style="border-color: var(--fmm-warning-border, var(--fmm-rule)); background: var(--fmm-warning-bg, var(--fmm-surface));"
+              role="region"
+              aria-label="Confirm retroactive rule apply"
+              data-apply-confirm-box
+            >
+              <p class="text-xs font-medium text-[var(--fmm-ink)]">
+                Apply saved rules to
+                <strong>{unreadMatchedCount}</strong>
+                matching unread
+                {unreadMatchedCount === 1 ? 'article' : 'articles'} in
+                <strong>{applyScopeLabel}</strong>
+                (cap: {unreadArticleLimit.toLocaleString()})?
+              </p>
+              {#if formatActionBreakdown(unreadPreview.counts)}
+                <p class="text-[11px] text-[var(--fmm-ink-muted)]">
+                  Expected actions: {formatActionBreakdown(
+                    unreadPreview.counts,
+                  )}.
+                </p>
+              {/if}
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn btn-sm preset-filled-primary-500"
+                  disabled={applying}
+                  data-confirm-apply-filter-rules
+                  onclick={() => {
+                    confirmingApply = false;
+                    onApply();
+                  }}
+                >
+                  {applying ? 'Applying…' : 'Confirm apply'}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm preset-tonal"
+                  disabled={applying}
+                  data-cancel-apply-filter-rules
+                  onclick={() => {
+                    confirmingApply = false;
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    {/if}
+
+    {#if applyError}
+      <p class="text-xs text-[var(--fmm-error-fg)]" role="alert">
+        {applyError}
+      </p>
+    {/if}
+
+    {#if applyResult}
+      <div
+        class="flex flex-wrap items-center justify-between gap-2 rounded-none border px-3 py-2 text-xs"
+        style="border-color: var(--fmm-success-border); background: var(--fmm-success-bg); color: var(--fmm-success-fg);"
+        role="status"
+        aria-live="polite"
+        data-apply-result-banner
+      >
+        <div>
+          <p class="font-medium">
+            Applied saved rules to {applyResult.affectedCount} unread
+            {applyResult.affectedCount === 1 ? 'article' : 'articles'}
+            ({applyResult.evaluatedCount} checked).
+          </p>
+          {#if formatActionBreakdown(applyResult.counts)}
+            <p class="mt-0.5 text-[11px] opacity-90">
+              {formatActionBreakdown(applyResult.counts)}
+            </p>
+          {/if}
+        </div>
+        {#if onUndo && applyResult.affectedCount > 0 && (!undoResult || undoResult.runId !== applyResult.runId)}
+          <button
+            type="button"
+            class="btn btn-sm preset-tonal"
+            disabled={undoing}
+            data-undo-apply-filter-rules
+            onclick={() => onUndo(applyResult.runId)}
+          >
+            {undoing ? 'Undoing…' : 'Undo'}
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    {#if undoError}
+      <p class="text-xs text-[var(--fmm-error-fg)]" role="alert">
+        {undoError}
+      </p>
+    {/if}
+
+    {#if undoResult}
+      <div
+        class="rounded-none border px-3 py-2 text-xs"
+        style="border-color: var(--fmm-rule); background: var(--fmm-canvas); color: var(--fmm-ink);"
+        role="status"
+        aria-live="polite"
+        data-undo-result-banner
+      >
+        <p class="font-medium">
+          Undid retroactive apply for {undoResult.revertedCount}
+          {undoResult.revertedCount === 1 ? 'article' : 'articles'}.
+        </p>
+        {#if formatUndoBreakdown(undoResult.reverted)}
+          <p class="mt-0.5 text-[11px] text-[var(--fmm-ink-muted)]">
+            {formatUndoBreakdown(
+              undoResult.reverted,
+            )}{#if undoResult.skippedCount > 0}
+              ({undoResult.skippedCount} skipped due to later manual changes)
+            {/if}
+          </p>
+        {:else if undoResult.skippedCount > 0}
+          <p class="mt-0.5 text-[11px] text-[var(--fmm-ink-muted)]">
+            {undoResult.skippedCount}
+            {undoResult.skippedCount === 1 ? 'article' : 'articles'} skipped due to
+            later manual changes.
+          </p>
+        {/if}
+      </div>
     {/if}
   </div>
 {/if}

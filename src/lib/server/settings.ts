@@ -8,6 +8,7 @@ import {
   type ArticleSort,
   type FeedFilter,
 } from '#lib/constants/article-sort.ts';
+import type { FilterRuleStatsByCategory } from '#lib/filter-rule-preview.ts';
 import {
   getReadingInterestMode,
   READING_INTEREST_MODE,
@@ -38,6 +39,7 @@ import {
   GLOBAL_BLOCK_RULES_SETTING_KEY,
   GLOBAL_KEEP_RULES_SETTING_KEY,
   GLOBAL_MARK_READ_RULES_SETTING_KEY,
+  getFilterRuleStats,
   getGlobalFilterRules,
   parseFeedFilterRulesFields,
   type FilterRuleFieldName,
@@ -951,6 +953,7 @@ export function applySettingsMutation(
   globalMarkReadRules?: string;
   globalAutoSaveRules?: string;
   globalAutoTagRules?: string;
+  globalFilterRuleStats?: FilterRuleStatsByCategory;
   restoredCount?: number;
 } {
   const db = getDb();
@@ -1181,6 +1184,7 @@ export function applySettingsMutation(
       globalMarkReadRules: parsed.markReadRules,
       globalAutoSaveRules: parsed.autoSaveRules,
       globalAutoTagRules: parsed.autoTagRules,
+      globalFilterRuleStats: getFilterRuleStats(db, { scope: 'global' }, now),
       message: 'Global filter rules saved.',
     };
   }

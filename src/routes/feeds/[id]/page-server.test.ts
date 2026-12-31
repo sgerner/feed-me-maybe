@@ -6,6 +6,7 @@ import {
   type TestDbHandle,
 } from '#lib/server/db/test-db.ts';
 import { applySettingsMutation } from '#lib/server/settings.ts';
+import { getOrCreateSavedPagesFeed } from '#lib/server/saved-pages.ts';
 import { load } from './+page.server.ts';
 
 describe('/feeds/[id] server loader default_sort precedence', () => {
@@ -154,5 +155,43 @@ describe('/feeds/[id] server loader default_sort precedence', () => {
 
     const unsafeData = await callLoad(unsafeFeedId);
     expect(unsafeData.feed.next_page_url).toBeNull();
+  });
+
+  it('loads article_count and mergeTargetFeeds excluding self and saved-pages feed', async () => {
+    const feedA = insertTestFeed(testDb.db, {
+      id: 'feed-merge-a',
+      title: 'Feed Alpha',
+      url: 'https://alpha.example/rss.xml',
+    });
+    const feedB = insertTestFeed(testDb.db, {
+      id: 'feed-merge-b',
+      title: 'Feed Beta',
+      url: 'https://beta.example/rss.xml',
+    });
+    const savedPagesId = getOrCreateSavedPagesFeed(testDb.db).id;
+
+    insertTestArticle(testDb.db, {
+      id: 'art-a-1',
+      feedId: feedA,
+      title: 'Article 1',
+      saved: 1,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-a-2',
+      feedId: feedA,
+      title: 'Article 2',
+      saved: 0,
+    });
+
+    const data = (await callLoad(feedA)) as unknown as {
+      feed: { article_count: number; saved_count: number };
+      mergeTargetFeeds: Array<{ id: string; title: string }>;
+    };
+
+    expect(data.feed.article_count).toBe(2);
+    expect(data.feed.saved_count).toBe(1);
+    expect(data.mergeTargetFeeds.map((f) => f.id)).toEqual([feedB]);
+    expect(data.mergeTargetFeeds.map((f) => f.id)).not.toContain(feedA);
+    expect(data.mergeTargetFeeds.map((f) => f.id)).not.toContain(savedPagesId);
   });
 });
