@@ -1282,6 +1282,12 @@ function hasCachedArticleChanged(
     (previous.feed_language ?? null) !== (next.feed_language ?? null) ||
     (previous.feed_open_mode ?? null) !== (next.feed_open_mode ?? null) ||
     (previous.feed_default_sort ?? null) !== (next.feed_default_sort ?? null) ||
+    (previous.feed_audio_playback_rate ?? null) !==
+      (next.feed_audio_playback_rate ?? null) ||
+    (previous.feed_audio_skip_intro_secs ?? null) !==
+      (next.feed_audio_skip_intro_secs ?? null) ||
+    (previous.feed_audio_skip_outro_secs ?? null) !==
+      (next.feed_audio_skip_outro_secs ?? null) ||
     (previous.feed_enabled ?? null) !== (next.feed_enabled ?? null) ||
     (previous.feed_hide_globally ?? null) !==
       (next.feed_hide_globally ?? null) ||
@@ -6136,6 +6142,9 @@ export type ReconcileCachedFeedAction =
       category?: string | null;
       openMode?: string | null;
       defaultSort?: OfflineArticleSort | null;
+      audioPlaybackRate?: number | null;
+      audioSkipIntroSecs?: number | null;
+      audioSkipOutroSecs?: number | null;
     };
 
 export type ReconcileCachedFeedUpdateEntry = {
@@ -6148,6 +6157,22 @@ export type ReconcileCachedFeedUpdateEntry = {
   openMode?: string | null;
   defaultSort?: OfflineArticleSort | null;
 };
+
+// Only provided preferences are patched; an explicit null clears the override.
+function feedAudioPatch(action: ReconcileCachedFeedAction) {
+  if (action.type !== 'update') return {};
+  return {
+    ...(action.audioPlaybackRate !== undefined
+      ? { feed_audio_playback_rate: action.audioPlaybackRate }
+      : {}),
+    ...(action.audioSkipIntroSecs !== undefined
+      ? { feed_audio_skip_intro_secs: action.audioSkipIntroSecs }
+      : {}),
+    ...(action.audioSkipOutroSecs !== undefined
+      ? { feed_audio_skip_outro_secs: action.audioSkipOutroSecs }
+      : {}),
+  };
+}
 
 function isFlagTrue(value: unknown): boolean {
   return value === true || value === 1;
@@ -6406,10 +6431,12 @@ function reconcileDigestPayloadForFeed(
         : art.feed_category;
     const nextOpenMode =
       action.openMode !== undefined ? action.openMode : art.feed_open_mode;
+    const audioPatch = feedAudioPatch(action);
     if (
       nextTitle !== art.feed_title ||
       nextCategory !== art.feed_category ||
-      nextOpenMode !== art.feed_open_mode
+      nextOpenMode !== art.feed_open_mode ||
+      Object.entries(audioPatch).some(([key, value]) => art[key] !== value)
     ) {
       changed = true;
       return {
@@ -6423,6 +6450,7 @@ function reconcileDigestPayloadForFeed(
           ...(action.openMode !== undefined
             ? { feed_open_mode: action.openMode }
             : {}),
+          ...audioPatch,
         },
       };
     }
@@ -7115,6 +7143,7 @@ async function reconcileCachedFeedMap(
             ...(action.category !== undefined
               ? { feed_category: action.category || null }
               : {}),
+            ...feedAudioPatch(action),
           },
           article,
           timestamp,

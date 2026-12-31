@@ -1844,4 +1844,299 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     const toasts = getToasts();
     expect(toasts.some((t) => t.message === 'Unauthorized')).toBe(false);
   });
+
+  it('supports podcast search mode, subscribed actions, preview handoff, and switching back to URL entry', async () => {
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      (url: string, init?: { body?: string; method?: string }) => {
+        const parsedBody = init?.body
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+        requests.push({ url, body: parsedBody });
+
+        if (url === '/api/feeds/podcast-search') {
+          if (parsedBody.query === 'Obscure Show') {
+            return Promise.resolve(
+              Response.json({ query: 'Obscure Show', results: [] }),
+            );
+          }
+          if (parsedBody.query === 'Broken Search') {
+            return Promise.resolve(
+              Response.json(
+                { error: 'Apple Podcasts search failed with HTTP error 503' },
+                { status: 502 },
+              ),
+            );
+          }
+          return Promise.resolve(
+            Response.json({
+              query: 'Tech Cast',
+              results: [
+                {
+                  title: 'Subscribed Cast',
+                  author: 'Host One',
+                  genre: 'Technology',
+                  artworkUrl: 'https://is1-ssl.mzstatic.com/image/sub.jpg',
+                  feedUrl: 'https://feeds.example.com/subscribed.xml',
+                  alreadySubscribed: true,
+                  feedId: 'feed-sub-1',
+                  enabled: false,
+                  pollSuspendedReason: null,
+                },
+                {
+                  title: 'New Tech Cast',
+                  author: 'Host Two',
+                  genre: 'Business',
+                  artworkUrl: 'https://is1-ssl.mzstatic.com/image/new.jpg',
+                  feedUrl: 'https://feeds.example.com/new-tech.xml',
+                  alreadySubscribed: false,
+                },
+              ],
+            }),
+          );
+        }
+
+        if (url === '/api/feeds/feed-sub-1') {
+          return Promise.resolve(Response.json({ id: 'feed-sub-1' }));
+        }
+
+        if (url === '/api/feeds/preview') {
+          return Promise.resolve(
+            Response.json({
+              requestedUrl: 'https://feeds.example.com/new-tech.xml',
+              sourceType: 'rss',
+              candidates: [
+                makePreviewCandidate({
+                  url: 'https://feeds.example.com/new-tech.xml',
+                  title: 'New Tech Cast',
+                  description: 'Weekly tech deep dives.',
+                }),
+              ],
+            }),
+          );
+        }
+
+        return Promise.resolve(Response.json({}, { status: 404 }));
+      },
+    );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'podcast-form',
+      },
+    });
+    flushSync();
+
+    const podcastToggle = env.document.getElementById(
+      'podcast-form-podcast-search-toggle',
+    ) as HTMLButtonElement;
+    expect(podcastToggle).not.toBeNull();
+    expect(podcastToggle.getAttribute('aria-pressed')).toBe('false');
+
+    // Toggle into podcast search mode
+    podcastToggle.click();
+    await tick();
+    flushSync();
+
+    expect(podcastToggle.getAttribute('aria-pressed')).toBe('true');
+    const searchInput = env.document.getElementById(
+      'podcast-form-podcast-query',
+    ) as HTMLInputElement;
+    expect(searchInput).not.toBeNull();
+    expect(env.document.getElementById('podcast-form-url')).toBeNull();
+
+    // Search for matching podcasts
+    setInputValue(searchInput, 'Tech Cast');
+    flushSync();
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Podcast results (2)');
+    });
+
+    expect(requests[0]).toEqual({
+      url: '/api/feeds/podcast-search',
+      body: { query: 'Tech Cast' },
+    });
+    expect(env.container.textContent).toContain('Subscribed Cast');
+    expect(env.container.textContent).toContain('New Tech Cast');
+    expect(
+      env.container.querySelector('a[href="/feeds/feed-sub-1"]'),
+    ).not.toBeNull();
+
+    // Resume the paused subscribed show directly from search results
+    const resumeBtn = Array.from(env.container.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Resume',
+    );
+    expect(resumeBtn).toBeTruthy();
+    resumeBtn?.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(requests.some((r) => r.url === '/api/feeds/feed-sub-1')).toBe(
+        true,
+      );
+    });
+
+    // Click "Preview feed" on the unsubscribed result -> loads standard feed preview
+    const previewBtn = Array.from(
+      env.container.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Preview feed');
+    expect(previewBtn).toBeTruthy();
+    previewBtn?.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.document.getElementById('podcast-form-preview-heading'),
+      ).not.toBeNull();
+    });
+
+    expect(
+      requests.some(
+        (r) =>
+          r.url === '/api/feeds/preview' &&
+          r.body.url === 'https://feeds.example.com/new-tech.xml',
+      ),
+    ).toBe(true);
+    expect(env.container.textContent).toContain('Weekly tech deep dives.');
+
+    // Click "Back to search" -> returns to podcast search results
+    const backBtn = env.document.getElementById(
+      'podcast-form-change-url',
+    ) as HTMLButtonElement;
+    expect(backBtn.textContent?.trim()).toBe('Back to search');
+    backBtn.click();
+    await tick();
+    flushSync();
+    expect(
+      env.document.getElementById('podcast-form-podcast-query'),
+    ).not.toBeNull();
+
+    // Empty search result shows clear inline message and URL fallback button
+    const searchInputAgain = env.document.getElementById(
+      'podcast-form-podcast-query',
+    ) as HTMLInputElement;
+    setInputValue(searchInputAgain, 'Obscure Show');
+    flushSync();
+    expect(env.container.textContent).not.toContain('New Tech Cast');
+    expect(env.container.textContent).not.toContain('Subscribed Cast');
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain(
+        'No podcasts found for "Obscure Show"',
+      );
+    });
+
+    // Upstream failure shows inline error and URL fallback button
+    setInputValue(searchInputAgain, 'Broken Search');
+    flushSync();
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain(
+        'Apple Podcasts search failed with HTTP error 503',
+      );
+    });
+
+    const fallbackBtn = env.document.getElementById(
+      'podcast-form-podcast-error-url-fallback',
+    ) as HTMLButtonElement;
+    expect(fallbackBtn).not.toBeNull();
+    fallbackBtn.click();
+    await tick();
+    flushSync();
+
+    expect(env.document.getElementById('podcast-form-url')).not.toBeNull();
+    expect(
+      env.document
+        .getElementById('podcast-form-podcast-search-toggle')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('false');
+  });
+
+  it('does not send credentials typed for another site to a podcast search result', async () => {
+    const previewBodies: Array<Record<string, unknown>> = [];
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      (url: string, init?: { body?: string }) => {
+        if (url === '/api/feeds/podcast-search') {
+          return Promise.resolve(
+            Response.json({
+              query: 'Cast',
+              results: [
+                {
+                  title: 'Directory Cast',
+                  author: '',
+                  genre: '',
+                  artworkUrl: '',
+                  feedUrl: 'https://feeds.example.com/cast.xml',
+                  alreadySubscribed: false,
+                },
+              ],
+            }),
+          );
+        }
+        previewBodies.push(JSON.parse(init?.body ?? '{}'));
+        return Promise.resolve(
+          Response.json({ error: 'nope' }, { status: 502 }),
+        );
+      },
+    );
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: { idPrefix: 'leak' },
+    });
+    flushSync();
+
+    env.container
+      .querySelector<HTMLButtonElement>(
+        'button[aria-controls="leak-auth-options"]',
+      )
+      ?.click();
+    flushSync();
+    for (const [field, value] of [
+      ['auth-username', 'member'],
+      ['auth-password', 'member-secret'],
+      ['cookie-header', 'sid=tok123'],
+    ]) {
+      setInputValue(
+        env.document.getElementById(`leak-${field}`) as HTMLInputElement,
+        value,
+      );
+    }
+    flushSync();
+
+    env.document.getElementById('leak-podcast-search-toggle')?.click();
+    await tick();
+    flushSync();
+    setInputValue(
+      env.document.getElementById('leak-podcast-query') as HTMLInputElement,
+      'Cast',
+    );
+    flushSync();
+    env.container
+      .querySelector('form')
+      ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Podcast results (1)');
+    });
+    Array.from(env.container.querySelectorAll('button'))
+      .find((button) => button.textContent?.trim() === 'Preview feed')
+      ?.click();
+    await vi.waitFor(() => expect(previewBodies).toHaveLength(1));
+
+    expect(previewBodies[0]).toEqual({
+      url: 'https://feeds.example.com/cast.xml',
+    });
+  });
 });

@@ -1914,8 +1914,35 @@ function extractApplePodcastId(parsed: URL): string | null {
   return match ? match[1] : null;
 }
 
-async function fetchApplePodcastLookup(input: {
-  podcastId: string;
+const DEFAULT_APPLE_PODCAST_SEARCH_LIMIT = 10;
+const MAX_APPLE_PODCAST_SEARCH_LIMIT = 10;
+
+export type ApplePodcastSearchItem = {
+  title: string;
+  author: string;
+  genre: string;
+  artworkUrl: string;
+  feedUrl: string;
+};
+
+export type ApplePodcastSearchOutcome =
+  | {
+      ok: true;
+      results: ApplePodcastSearchItem[];
+      useProxy: boolean;
+      autoEnabledProxy: boolean;
+    }
+  | {
+      ok: false;
+      useProxy: boolean;
+      httpStatus?: number;
+      error: string;
+      errorCode?: SafeFetchError['code'];
+    };
+
+async function fetchAppleItunesJson(input: {
+  url: string;
+  operationLabel: string;
   overallDeadline: AbortSignal;
   requestedUseProxy: boolean;
   canFallbackToProxy: boolean;
@@ -1924,8 +1951,7 @@ async function fetchApplePodcastLookup(input: {
 }): Promise<
   | {
       ok: true;
-      feedUrl: string;
-      collectionName: string;
+      payload: unknown;
       useProxy: boolean;
       autoEnabledProxy: boolean;
     }
@@ -1938,7 +1964,8 @@ async function fetchApplePodcastLookup(input: {
     }
 > {
   const {
-    podcastId,
+    url,
+    operationLabel,
     overallDeadline,
     requestedUseProxy,
     canFallbackToProxy,
@@ -1946,9 +1973,7 @@ async function fetchApplePodcastLookup(input: {
     userAgent,
   } = input;
 
-  const lookupUrl = validatePublicUrl(
-    `https://itunes.apple.com/lookup?id=${encodeURIComponent(podcastId)}&entity=podcast`,
-  ).href;
+  const validatedUrl = validatePublicUrl(url).href;
 
   // Never forward user Authorization or Cookie headers to itunes.apple.com
   const headers: Record<string, string> = {
@@ -1967,7 +1992,7 @@ async function fetchApplePodcastLookup(input: {
       AbortSignal.timeout(PLATFORM_ATTEMPT_TIMEOUT_MS),
     ]);
     const { response } = await fetchSafe(
-      lookupUrl,
+      validatedUrl,
       { headers, signal },
       {
         proxyBaseUrl: proxyUrl,
@@ -1980,7 +2005,7 @@ async function fetchApplePodcastLookup(input: {
       return {
         ok: false as const,
         httpStatus: response.status,
-        error: `Apple Podcasts lookup failed with HTTP error ${response.status}`,
+        error: `${operationLabel} failed with HTTP error ${response.status}`,
       };
     }
     const text = await readResponseText(response, MAX_JSON_RESPONSE_BYTES);
@@ -1991,7 +2016,7 @@ async function fetchApplePodcastLookup(input: {
   let autoEnabledProxy = false;
   let bodyText: string | null = null;
   let failureHttpStatus: number | undefined;
-  let failureError = 'Failed to look up Apple Podcasts show';
+  let failureError = `Failed to complete ${operationLabel.toLowerCase()}`;
   let failureErrorCode: SafeFetchError['code'] | undefined;
 
   try {
@@ -2025,7 +2050,7 @@ async function fetchApplePodcastLookup(input: {
     failureError =
       err instanceof Error
         ? err.message
-        : 'Failed to look up Apple Podcasts show';
+        : `Failed to complete ${operationLabel.toLowerCase()}`;
     if (err instanceof SafeFetchError) {
       failureErrorCode = err.code;
     }
@@ -2067,9 +2092,192 @@ async function fetchApplePodcastLookup(input: {
     return {
       ok: false,
       useProxy,
-      error: 'Apple Podcasts lookup returned invalid JSON.',
+      error: `${operationLabel} returned invalid JSON.`,
     };
   }
+
+  return {
+    ok: true,
+    payload,
+    useProxy,
+    autoEnabledProxy,
+  };
+}
+
+function tryValidatePublicHttpUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = validatePublicUrl(trimmed);
+    if (parsed.username || parsed.password) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+export async function searchApplePodcasts(input: {
+  query: string;
+  limit?: number;
+  overallDeadline?: AbortSignal;
+  requestedUseProxy?: boolean;
+  canFallbackToProxy?: boolean;
+  effectiveProxyBaseUrl?: string;
+  userAgent?: string;
+}): Promise<ApplePodcastSearchOutcome> {
+  const trimmedQuery = input.query.trim();
+  if (!trimmedQuery) {
+    return {
+      ok: true,
+      results: [],
+      useProxy: false,
+      autoEnabledProxy: false,
+    };
+  }
+
+  const rawLimit =
+    typeof input.limit === 'number' && Number.isFinite(input.limit)
+      ? Math.floor(input.limit)
+      : DEFAULT_APPLE_PODCAST_SEARCH_LIMIT;
+  const boundedLimit = Math.min(
+    MAX_APPLE_PODCAST_SEARCH_LIMIT,
+    Math.max(1, rawLimit),
+  );
+
+  const searchUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(trimmedQuery)}&media=podcast&entity=podcast&limit=${boundedLimit}`;
+  const fetched = await fetchAppleItunesJson({
+    url: searchUrl,
+    operationLabel: 'Apple Podcasts search',
+    overallDeadline:
+      input.overallDeadline ?? AbortSignal.timeout(PLATFORM_ATTEMPT_TIMEOUT_MS),
+    requestedUseProxy: Boolean(input.requestedUseProxy),
+    canFallbackToProxy: Boolean(input.canFallbackToProxy),
+    effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+    userAgent: input.userAgent,
+  });
+
+  if (!fetched.ok) {
+    return fetched;
+  }
+
+  const rawResults =
+    fetched.payload &&
+    typeof fetched.payload === 'object' &&
+    Array.isArray((fetched.payload as { results?: unknown }).results)
+      ? ((fetched.payload as { results: unknown[] }).results as Record<
+          string,
+          unknown
+        >[])
+      : [];
+
+  const results: ApplePodcastSearchItem[] = [];
+  const seenFeedUrls = new Set<string>();
+
+  for (const entry of rawResults) {
+    if (!entry || typeof entry !== 'object') continue;
+    const validatedFeedUrl = tryValidatePublicHttpUrl(entry.feedUrl);
+    if (!validatedFeedUrl) continue;
+    if (seenFeedUrls.has(validatedFeedUrl)) continue;
+    seenFeedUrls.add(validatedFeedUrl);
+
+    const rawTitle =
+      typeof entry.collectionName === 'string' && entry.collectionName.trim()
+        ? entry.collectionName
+        : typeof entry.trackName === 'string'
+          ? entry.trackName
+          : '';
+    const title = coerceText(rawTitle) || validatedFeedUrl;
+
+    const author = coerceText(
+      typeof entry.artistName === 'string' ? entry.artistName : '',
+    );
+
+    const firstGenre = Array.isArray(entry.genres)
+      ? entry.genres.find(
+          (genre): genre is string =>
+            typeof genre === 'string' && genre.trim().length > 0,
+        )
+      : undefined;
+    const genre = coerceText(
+      typeof entry.primaryGenreName === 'string' &&
+        entry.primaryGenreName.trim()
+        ? entry.primaryGenreName
+        : (firstGenre ?? ''),
+    );
+
+    const artworkUrl =
+      tryValidatePublicHttpUrl(entry.artworkUrl100) ??
+      tryValidatePublicHttpUrl(entry.artworkUrl60) ??
+      tryValidatePublicHttpUrl(entry.artworkUrl600) ??
+      '';
+
+    results.push({
+      title,
+      author,
+      genre,
+      artworkUrl,
+      feedUrl: validatedFeedUrl,
+    });
+
+    if (results.length >= boundedLimit) break;
+  }
+
+  return {
+    ok: true,
+    results,
+    useProxy: fetched.useProxy,
+    autoEnabledProxy: fetched.autoEnabledProxy,
+  };
+}
+
+async function fetchApplePodcastLookup(input: {
+  podcastId: string;
+  overallDeadline: AbortSignal;
+  requestedUseProxy: boolean;
+  canFallbackToProxy: boolean;
+  effectiveProxyBaseUrl?: string;
+  userAgent?: string;
+}): Promise<
+  | {
+      ok: true;
+      feedUrl: string;
+      collectionName: string;
+      useProxy: boolean;
+      autoEnabledProxy: boolean;
+    }
+  | {
+      ok: false;
+      useProxy: boolean;
+      httpStatus?: number;
+      error: string;
+      errorCode?: SafeFetchError['code'];
+    }
+> {
+  const {
+    podcastId,
+    overallDeadline,
+    requestedUseProxy,
+    canFallbackToProxy,
+    effectiveProxyBaseUrl,
+    userAgent,
+  } = input;
+
+  const fetched = await fetchAppleItunesJson({
+    url: `https://itunes.apple.com/lookup?id=${encodeURIComponent(podcastId)}&entity=podcast`,
+    operationLabel: 'Apple Podcasts lookup',
+    overallDeadline,
+    requestedUseProxy,
+    canFallbackToProxy,
+    effectiveProxyBaseUrl,
+    userAgent,
+  });
+
+  if (!fetched.ok) {
+    return fetched;
+  }
+
+  const { payload, useProxy, autoEnabledProxy } = fetched;
 
   const results =
     payload &&

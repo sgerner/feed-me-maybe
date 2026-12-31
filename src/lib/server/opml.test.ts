@@ -11359,5 +11359,99 @@ describe('previewOpml and selective importOpml', () => {
         db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
       }
     });
+
+    it('round-trips fmmIgnoreEntryUpdates and Miniflux ignore_entry_updates without overwriting when omitted', () => {
+      const db = getDb();
+      const now = Date.now();
+      const frozenUrl = 'https://frozen-opml.example/rss.xml';
+      const normalUrl = 'https://normal-opml.example/rss.xml';
+      const minifluxUrl = 'https://miniflux-opml.example/rss.xml';
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, category, enabled, ignore_entry_updates, created_at, updated_at)
+         VALUES ('feed-opml-frozen', ?, 'Frozen Feed', 'News', 1, 1, ?, ?)`,
+      ).run(frozenUrl, now, now);
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, category, enabled, ignore_entry_updates, created_at, updated_at)
+         VALUES ('feed-opml-normal', ?, 'Normal Feed', 'News', 1, 0, ?, ?)`,
+      ).run(normalUrl, now, now);
+
+      const exported = exportOpml({
+        feedIds: ['feed-opml-frozen', 'feed-opml-normal'],
+      });
+      expect(exported).toContain(
+        'fmmIgnoreEntryUpdates="true" ignore_entry_updates="true"',
+      );
+      expect(exported).toContain('fmmIgnoreEntryUpdates="false"');
+
+      const parsed = parseOpml(exported);
+      const parsedFrozen = parsed.find((o) => o.xmlUrl === frozenUrl);
+      const parsedNormal = parsed.find((o) => o.xmlUrl === normalUrl);
+      expect(parsedFrozen?.fmmIgnoreEntryUpdates).toBe('true');
+      expect(parsedFrozen?.ignoreEntryUpdates).toBe('true');
+      expect(parsedNormal?.fmmIgnoreEntryUpdates).toBe('false');
+      expect(parsedNormal?.ignoreEntryUpdates).toBeUndefined();
+
+      // Delete and re-import exported OPML
+      db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+        frozenUrl,
+        normalUrl,
+      );
+      const reimported = importOpml(exported);
+      expect(reimported.added).toBe(2);
+      expect(
+        db
+          .prepare('SELECT ignore_entry_updates FROM feeds WHERE url = ?')
+          .get(frozenUrl),
+      ).toEqual({ ignore_entry_updates: 1 });
+      expect(
+        db
+          .prepare('SELECT ignore_entry_updates FROM feeds WHERE url = ?')
+          .get(normalUrl),
+      ).toEqual({ ignore_entry_updates: 0 });
+
+      // Import Miniflux-style OPML with ignore_entry_updates="true" and re-import plain outline without attribute
+      const minifluxOpml = `<?xml version="1.0" encoding="UTF-8"?>
+        <opml version="2.0">
+          <body>
+            <outline text="Miniflux Frozen" type="rss" xmlUrl="${minifluxUrl}" ignore_entry_updates="true"/>
+            <outline text="Frozen Feed" type="rss" xmlUrl="${frozenUrl}"/>
+          </body>
+        </opml>`;
+      const mfResult = importOpml(minifluxOpml);
+      expect(mfResult.added).toBe(1);
+      expect(
+        db
+          .prepare('SELECT ignore_entry_updates FROM feeds WHERE url = ?')
+          .get(minifluxUrl),
+      ).toEqual({ ignore_entry_updates: 1 });
+      // Omitting the attribute on an existing feed preserves ignore_entry_updates = 1
+      expect(
+        db
+          .prepare('SELECT ignore_entry_updates FROM feeds WHERE url = ?')
+          .get(frozenUrl),
+      ).toEqual({ ignore_entry_updates: 1 });
+
+      // Updating via Miniflux ignore_entry_updates="false" clears the flag
+      const mfClearOpml = `<?xml version="1.0" encoding="UTF-8"?>
+        <opml version="2.0">
+          <body>
+            <outline text="Miniflux Frozen" type="rss" xmlUrl="${minifluxUrl}" ignore_entry_updates="false"/>
+          </body>
+        </opml>`;
+      const clearResult = importOpml(mfClearOpml);
+      expect(clearResult.updated).toBe(1);
+      expect(
+        db
+          .prepare('SELECT ignore_entry_updates FROM feeds WHERE url = ?')
+          .get(minifluxUrl),
+      ).toEqual({ ignore_entry_updates: 0 });
+
+      db.prepare('DELETE FROM feeds WHERE url IN (?, ?, ?)').run(
+        frozenUrl,
+        normalUrl,
+        minifluxUrl,
+      );
+    });
   });
 });

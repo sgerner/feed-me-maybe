@@ -118,7 +118,10 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
            ${savedTimestampExpression('a')} AS _cursor_ts,
            f.title as feed_title, f.url as feed_url,
            f.site_url as feed_site_url, f.category as feed_category,
-           f.open_mode as feed_open_mode, f.enabled as feed_enabled
+           f.open_mode as feed_open_mode, f.enabled as feed_enabled,
+           f.audio_playback_rate as feed_audio_playback_rate,
+           f.audio_skip_intro_secs as feed_audio_skip_intro_secs,
+           f.audio_skip_outro_secs as feed_audio_skip_outro_secs
     FROM articles a CROSS JOIN feeds f ON f.id = a.feed_id
     WHERE ${whereClause}
     ORDER BY ${savedOrderByClause('a', sort, snapshotAt)}
@@ -161,6 +164,15 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   const allTags = listUserTags(db);
   const totalArticles = totalResult.count;
   const totalPages = Math.max(1, Math.ceil(totalArticles / limit));
+  // Export covers the whole library, so a filtered count of zero is not enough.
+  const hasSavedArticles =
+    totalArticles > 0 ||
+    (whereParts.length > 1 &&
+      db
+        .prepare(
+          'SELECT 1 FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.saved = 1 LIMIT 1',
+        )
+        .get() !== undefined);
 
   return {
     articles,
@@ -168,6 +180,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     page,
     totalPages,
     totalArticles,
+    hasSavedArticles,
     initialHasMore,
     nextCursor,
     unreadOnly,

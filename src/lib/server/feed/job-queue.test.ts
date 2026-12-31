@@ -14212,4 +14212,261 @@ describe('feed job queue', () => {
       .get() as { count: number };
     expect(skippedCount.count).toBe(0);
   });
+
+  it('honors typed feed_fetch and webhook_deliver wakeups joining an empty run', async () => {
+    const {
+      FEED_FETCH_JOB_TYPE,
+      WEBHOOK_DELIVER_JOB_TYPE,
+      enqueueFeedFetch,
+      enqueueWebhookDelivery,
+      getJob,
+      runDueJobs,
+    } = await import('./job-queue');
+    const ingester = await import('./ingester');
+    const ingest = vi.spyOn(ingester, 'ingestFeed').mockResolvedValue({
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+    });
+    const now = Date.now();
+
+    try {
+      const emptyFeedRun = runDueJobs({ now, maxJobs: 4 });
+      const feedJob = enqueueFeedFetch('feed-empty-wake', { now });
+      const coalescedFeedRun = runDueJobs({
+        now,
+        maxJobs: 4,
+        types: [FEED_FETCH_JOB_TYPE],
+      });
+      expect(coalescedFeedRun).toBe(emptyFeedRun);
+
+      const feedResult = await coalescedFeedRun;
+      expect(feedResult.processed).toBe(1);
+      expect(feedResult.completed).toBe(1);
+      expect(ingest).toHaveBeenCalledTimes(1);
+      expect(getJob(feedJob.id)?.status).toBe('completed');
+
+      const emptyWebhookRun = runDueJobs({ now: now + 10, maxJobs: 4 });
+      const webhookJob = enqueueWebhookDelivery(
+        'delivery-empty-wake',
+        'webhook-empty-wake',
+        { now: now + 10 },
+      );
+      const coalescedWebhookRun = runDueJobs({
+        now: now + 10,
+        maxJobs: 4,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      expect(coalescedWebhookRun).toBe(emptyWebhookRun);
+
+      const webhookResult = await coalescedWebhookRun;
+      expect(webhookResult.processed).toBe(1);
+      expect(webhookResult.completed).toBe(1);
+      expect(getJob(webhookJob.id)?.status).toBe('completed');
+    } finally {
+      ingest.mockRestore();
+    }
+  });
+
+  it('does not join an empty worker after its last claim check', async () => {
+    const {
+      WEBHOOK_DELIVER_JOB_TYPE,
+      enqueueWebhookDelivery,
+      getJob,
+      runDueJobs,
+    } = await import('./job-queue');
+    const options = { now: Date.now(), types: [WEBHOOK_DELIVER_JOB_TYPE] };
+    const empty = runDueJobs(options);
+    // Let the claim loop exit, before the promise cleanup callback has run.
+    await Promise.resolve();
+    const job = enqueueWebhookDelivery(
+      'late-delivery',
+      'late-webhook',
+      options,
+    );
+    const next = runDueJobs(options);
+    await empty;
+    expect((await next).completed).toBe(1);
+    expect(getJob(job.id)?.status).toBe('completed');
+  });
+
+  it('honors a typed webhook_deliver wakeup arriving after the last job settles', async () => {
+    const {
+      FEED_FETCH_JOB_TYPE,
+      WEBHOOK_DELIVER_JOB_TYPE,
+      enqueueFeedFetch,
+      enqueueWebhookDelivery,
+      getJob,
+      runDueJobs,
+      setFeedFetchSettledHandler,
+    } = await import('./job-queue');
+    const ingester = await import('./ingester');
+    const ingest = vi.spyOn(ingester, 'ingestFeed').mockResolvedValue({
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+    });
+    const now = Date.now();
+
+    const feedJob = enqueueFeedFetch('feed-post-settle', { now });
+    let webhookJobId = '';
+    let coalescedWebhookRun: ReturnType<typeof runDueJobs> | null = null;
+    let triggered = false;
+
+    setFeedFetchSettledHandler(() => {
+      if (triggered) return;
+      triggered = true;
+      void Promise.resolve()
+        .then(() => Promise.resolve())
+        .then(() => {
+          const webhookJob = enqueueWebhookDelivery(
+            'delivery-post-settle',
+            'webhook-post-settle',
+            { now: now + 5 },
+          );
+          webhookJobId = webhookJob.id;
+          coalescedWebhookRun = runDueJobs({
+            now: now + 5,
+            maxJobs: 4,
+            types: [WEBHOOK_DELIVER_JOB_TYPE],
+          });
+        });
+    });
+
+    try {
+      const workerPromise = runDueJobs({
+        now,
+        maxJobs: 4,
+        types: [FEED_FETCH_JOB_TYPE],
+      });
+      const result = await workerPromise;
+      expect(triggered).toBe(true);
+      expect(coalescedWebhookRun).toBe(workerPromise);
+      expect(result.processed).toBe(2);
+      expect(result.completed).toBe(2);
+      expect(getJob(feedJob.id)?.status).toBe('completed');
+      expect(getJob(webhookJobId)?.status).toBe('completed');
+    } finally {
+      setFeedFetchSettledHandler(null);
+      ingest.mockRestore();
+    }
+  });
+
+  it('exits immediately when draining even after an accepted typed wakeup during the empty-exit yield', async () => {
+    const {
+      WEBHOOK_DELIVER_JOB_TYPE,
+      drainActiveWorker,
+      enqueueWebhookDelivery,
+      getJob,
+      runDueJobs,
+      wakeActiveWorker,
+    } = await import('./job-queue');
+    const now = Date.now();
+
+    const emptyRun = runDueJobs({ now, maxJobs: 4 });
+    const webhookJob = enqueueWebhookDelivery(
+      'delivery-draining-exit',
+      'webhook-draining-exit',
+      { now },
+    );
+    expect(
+      wakeActiveWorker({
+        now,
+        maxJobs: 4,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      }),
+    ).toBe(true);
+    drainActiveWorker();
+
+    const result = await emptyRun;
+    expect(result.processed).toBe(0);
+    expect(result.completed).toBe(0);
+    expect(getJob(webhookJob.id)?.status).toBe('queued');
+  });
+
+  it('does not trigger crawl or AI backfill on typed feed_fetch or webhook_deliver wakeups', async () => {
+    const {
+      AI_PROCESS_JOB_TYPE,
+      ARTICLE_CRAWL_JOB_TYPE,
+      WEBHOOK_DELIVER_JOB_TYPE,
+      enqueueWebhookDelivery,
+      getJob,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Start an untyped run while the database has no eligible articles so startup
+    // backfill completes cleanly with dirtyBackfill=false and allowedTypes=null.
+    const emptyRun = runDueJobs({ now, maxJobs: 4 });
+
+    // Insert a crawl- and AI-eligible article during the empty-exit yield, then
+    // wake only with a typed webhook_deliver request.
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-no-backfill', 'https://no-backfill.example/rss', 'No Backfill Feed', 1, 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-no-backfill', 'feed-no-backfill', 'https://no-backfill.example/1', 'No Backfill Article', 'Teaser summary', '<p>Short teaser.</p>', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const webhookJob = enqueueWebhookDelivery(
+      'delivery-no-backfill',
+      'webhook-no-backfill',
+      { now },
+    );
+    const coalescedRun = runDueJobs({
+      now,
+      maxJobs: 4,
+      types: [WEBHOOK_DELIVER_JOB_TYPE],
+    });
+    expect(coalescedRun).toBe(emptyRun);
+
+    const result = await coalescedRun;
+    expect(result.processed).toBe(1);
+    expect(result.completed).toBe(1);
+    expect(getJob(webhookJob.id)?.status).toBe('completed');
+
+    const backfillJobs = db
+      .prepare(`SELECT type FROM jobs WHERE type IN (?, ?)`)
+      .all(ARTICLE_CRAWL_JOB_TYPE, AI_PROCESS_JOB_TYPE) as Array<{
+      type: string;
+    }>;
+    expect(backfillJobs).toEqual([]);
+    expect(aiMocks.processArticle).not.toHaveBeenCalled();
+  });
+
+  it('wakes a retiring worker when registerPendingFeedFollowUpJobs registers non-empty job IDs', async () => {
+    const {
+      enqueueFeedFetch,
+      getJob,
+      registerPendingFeedFollowUpJobs,
+      runDueJobs,
+    } = await import('./job-queue');
+    const ingester = await import('./ingester');
+    const ingest = vi.spyOn(ingester, 'ingestFeed').mockResolvedValue({
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+    });
+    const now = Date.now();
+
+    try {
+      const emptyRun = runDueJobs({ now, maxJobs: 4 });
+      const followUpJob = enqueueFeedFetch('feed-followup-wake', { now });
+      registerPendingFeedFollowUpJobs([followUpJob.id]);
+
+      const result = await emptyRun;
+      expect(result.processed).toBe(1);
+      expect(result.completed).toBe(1);
+      expect(ingest).toHaveBeenCalledTimes(1);
+      expect(getJob(followUpJob.id)?.status).toBe('completed');
+    } finally {
+      ingest.mockRestore();
+    }
+  });
 });

@@ -1029,6 +1029,54 @@ export function buildDiscoveredCandidateOptions(
   });
 }
 
+export function annotateFeedSubscriptionStatus<T extends { feedUrl: string }>(
+  entries: ReadonlyArray<T>,
+  options: {
+    db?: ReturnType<typeof getDb>;
+    excludeFeedId?: string;
+  } = {},
+): Array<
+  T & {
+    alreadySubscribed: boolean;
+    feedId?: string;
+    enabled?: boolean;
+    pollSuspendedReason?: string | null;
+  }
+> {
+  if (entries.length === 0) return [];
+  const db = options.db ?? getDb();
+  const excludeFeedId = options.excludeFeedId?.trim() || null;
+  const lookupUrls = entries.map((entry) =>
+    redactUrlCredentials(entry.feedUrl),
+  );
+  const existingNonRedditFeeds = collectExistingNonRedditFeeds(
+    lookupUrls,
+    db,
+    excludeFeedId,
+  );
+
+  return entries.map((entry) => {
+    const cleanUrl = redactUrlCredentials(entry.feedUrl);
+    const matchedFeed = findMatchedSubscribedFeed(
+      cleanUrl,
+      existingNonRedditFeeds,
+      db,
+      excludeFeedId,
+    );
+    return {
+      ...entry,
+      alreadySubscribed: Boolean(matchedFeed),
+      ...(matchedFeed
+        ? {
+            feedId: matchedFeed.feedId,
+            enabled: matchedFeed.enabled,
+            pollSuspendedReason: matchedFeed.pollSuspendedReason,
+          }
+        : {}),
+    };
+  });
+}
+
 function buildFallbackRedditDescription(sourceMetadataJson: string): string {
   try {
     const meta = JSON.parse(sourceMetadataJson) as {

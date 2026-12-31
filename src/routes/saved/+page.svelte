@@ -55,6 +55,10 @@
     buildTokensSettingsHref,
   } from '#lib/syndication.ts';
   import {
+    closeDisclosureMenu,
+    disclosureMenu,
+  } from '#lib/utils/disclosure-menu.ts';
+  import {
     createFocusGuard,
     findArticleCardAnchor,
     findElementById,
@@ -79,6 +83,7 @@
       unreadOnly?: boolean;
       inProgressOnly?: boolean;
       activeTag?: string;
+      hasSavedArticles?: boolean;
       savedTags?: UserTagSummary[];
       allTags?: UserTagSummary[];
       sort?: ArticleSort;
@@ -278,6 +283,53 @@
   const userId = $derived(String(page.data.userId || 'admin'));
   const hasLiveSavedSnapshot = $derived(
     savedSnapshotAt !== null && savedSnapshotAt > 0,
+  );
+  let browserOffline = $state(
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const syncOnlineState = () => {
+      browserOffline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+    };
+    const handleOffline = () => {
+      browserOffline = true;
+    };
+    const handleOnline = () => {
+      browserOffline = false;
+    };
+    syncOnlineState();
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  });
+
+  const isOffline = $derived(
+    (isFallbackPageData && !hasLiveSavedSnapshot) || browserOffline,
+  );
+  const effectiveSavedCount = $derived(
+    hasLiveSavedSnapshot
+      ? Math.max(0, baseSavedCount + _snapshotCountDelta, articles.length)
+      : Math.max(
+          0,
+          data.totalArticles ?? data.articles.length,
+          articles.length,
+        ),
+  );
+  // Export always covers the whole library, but the count only covers the
+  // filtered view, so zero matches falls back to the server's library check.
+  const canExportSaved = $derived(
+    !isOffline &&
+      (effectiveSavedCount > 0 ||
+        ((currentUnreadOnly ||
+          currentInProgressOnly ||
+          Boolean(currentTagKey)) &&
+          data.hasSavedArticles === true)),
   );
 
   const effectiveSnapshotAt = $derived(
@@ -1048,6 +1100,117 @@
           {copiedSavedFeed ? 'Copied feed URL' : 'Copy feed URL'}
         </button>
       {/if}
+      {#if canExportSaved}
+        <details
+          data-saved-export-menu
+          class="relative"
+          use:disclosureMenu={{ groupSelector: '[data-saved-export-menu]' }}
+        >
+          <summary
+            data-saved-export-trigger
+            class="btn preset-tonal inline-flex h-9 list-none items-center gap-1.5 px-3 text-xs"
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" x2="12" y1="15" y2="3" />
+            </svg>
+            <span>Export</span>
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </summary>
+          <div
+            data-saved-export-options
+            role="group"
+            aria-label="Export saved articles"
+            class="absolute left-0 top-full z-40 mt-1 flex min-w-44 flex-col gap-0.5 border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] p-1 whitespace-nowrap shadow-md sm:left-auto sm:right-0"
+          >
+            <a
+              href="/api/saved/export?format=markdown"
+              download="saved-articles.md"
+              data-saved-export-link="markdown"
+              class="flex w-full items-center rounded-none px-3 py-2 text-left text-xs font-medium text-[var(--fmm-ink)] no-underline transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-[var(--fmm-focus-ring)]"
+              onclick={(event) =>
+                closeDisclosureMenu(event.currentTarget, {
+                  focusSummary: false,
+                })}
+            >
+              Markdown (.md)
+            </a>
+            <a
+              href="/api/saved/export?format=json"
+              download="saved-articles.json"
+              data-saved-export-link="json"
+              class="flex w-full items-center rounded-none px-3 py-2 text-left text-xs font-medium text-[var(--fmm-ink)] no-underline transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-[var(--fmm-focus-ring)]"
+              onclick={(event) =>
+                closeDisclosureMenu(event.currentTarget, {
+                  focusSummary: false,
+                })}
+            >
+              JSON (.json)
+            </a>
+            <a
+              href="/api/saved/export?format=html"
+              download="saved-articles.html"
+              data-saved-export-link="html"
+              class="flex w-full items-center rounded-none px-3 py-2 text-left text-xs font-medium text-[var(--fmm-ink)] no-underline transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-[var(--fmm-focus-ring)]"
+              onclick={(event) =>
+                closeDisclosureMenu(event.currentTarget, {
+                  focusSummary: false,
+                })}
+            >
+              Netscape HTML (.html)
+            </a>
+          </div>
+        </details>
+      {:else}
+        <span
+          data-saved-export-trigger
+          aria-disabled="true"
+          class="btn preset-tonal inline-flex h-9 items-center gap-1.5 px-3 text-xs opacity-65"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="7 10 12 15 17 10" />
+            <line x1="12" x2="12" y1="15" y2="3" />
+          </svg>
+          <span>Export</span>
+        </span>
+      {/if}
       <a
         href="/search?q=is%3Asaved"
         class="btn preset-tonal inline-flex h-9 items-center px-3 text-xs no-underline"
@@ -1316,3 +1479,9 @@
     />
   {/key}
 </div>
+
+<style>
+  [data-saved-export-menu] > summary::-webkit-details-marker {
+    display: none;
+  }
+</style>

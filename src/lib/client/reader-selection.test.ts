@@ -3,6 +3,9 @@ import { describe, expect, it } from 'vitest';
 import {
   applyArticleHighlights,
   clearArticleHighlights,
+  extractBlockHighlightAnchor,
+  extractReadableParagraphBlocks,
+  findFirstVisibleParagraphIndex,
   findHighlightMatch,
   formatReaderQuoteMarkdown,
   isSelectionNodeInInteractiveInput,
@@ -373,5 +376,157 @@ describe('applyArticleHighlights and findHighlightMatch', () => {
     expect(document.getElementById('p2')?.textContent).toBe(
       'Second section mentions repeated quote before beta.',
     );
+  });
+});
+
+describe('extractReadableParagraphBlocks', () => {
+  it('extracts readable blocks while excluding hidden, empty, skipped, and data-tts-ignore elements', () => {
+    const { document } = parseHTML(`
+      <div id="reader-article-panel">
+        <h2 id="h2">Section Heading</h2>
+        <p id="p1">First readable paragraph.</p>
+        <p id="p-empty">   </p>
+        <p id="p-hidden" hidden>Hidden paragraph.</p>
+        <p id="p-aria-hidden" aria-hidden="true">Screen reader hidden.</p>
+        <p id="p-tts-ignore" data-tts-ignore>Ignored metadata.</p>
+        <div class="reader-code-block">
+          <div class="reader-code-header">TypeScript</div>
+          <pre><code>const x = 1;</code></pre>
+        </div>
+        <blockquote>
+          <p id="bq-p">Quoted insight inside blockquote.</p>
+        </blockquote>
+        <ul>
+          <li id="li1">First list item</li>
+          <li id="li2">Second list item</li>
+        </ul>
+        <p id="p-inline-ignore">Visible text <span data-tts-ignore>skip me</span> end.</p>
+      </div>
+    `);
+    const panel = document.getElementById('reader-article-panel')!;
+    const blocks = extractReadableParagraphBlocks(panel);
+
+    expect(blocks.map((el) => el.id)).toEqual([
+      'h2',
+      'p1',
+      'bq-p',
+      'li1',
+      'li2',
+      'p-inline-ignore',
+    ]);
+  });
+});
+
+describe('extractReadableParagraphBlocks with bare root text', () => {
+  it('never targets a link or line break that holds only part of the text', () => {
+    const { document } = parseHTML(`
+      <div id="panel">Bare intro with <a href="#x">a link</a><br>and more.<p id="p">A paragraph.</p><em id="whole">Whole run.</em></div>
+    `);
+    const blocks = extractReadableParagraphBlocks(
+      document.getElementById('panel')!,
+    );
+
+    expect(blocks.map((el) => el.id)).toEqual(['p', 'whole']);
+  });
+});
+
+describe('extractBlockHighlightAnchor', () => {
+  it('extracts normalized quoteText, prefixText, and suffixText that re-anchor cleanly on duplicate paragraphs', () => {
+    const { document } = parseHTML(`
+      <div id="reader-article-panel">
+        <p id="intro">Opening context before the first repeated block.</p>
+        <p id="dup1">Identical   <em>repeated</em> paragraph.</p>
+        <p id="middle">Unique middle bridge separating both copies.</p>
+        <p id="dup2">Identical <strong>repeated</strong> paragraph.</p>
+        <p id="outro">Closing context after the second repeated block.</p>
+      </div>
+    `);
+    const panel = document.getElementById('reader-article-panel')!;
+    const dup1 = document.getElementById('dup1')!;
+    const dup2 = document.getElementById('dup2')!;
+
+    const anchor1 = extractBlockHighlightAnchor(panel, dup1);
+    const anchor2 = extractBlockHighlightAnchor(panel, dup2);
+
+    expect(anchor1).not.toBeNull();
+    expect(anchor2).not.toBeNull();
+    expect(anchor1!.quoteText).toBe('Identical repeated paragraph.');
+    expect(anchor2!.quoteText).toBe('Identical repeated paragraph.');
+    expect(anchor1!.prefixText).toContain(
+      'Opening context before the first repeated block.',
+    );
+    expect(anchor1!.suffixText).toContain(
+      'Unique middle bridge separating both copies.',
+    );
+    expect(anchor2!.prefixText).toContain(
+      'Unique middle bridge separating both copies.',
+    );
+    expect(anchor2!.suffixText).toContain(
+      'Closing context after the second repeated block.',
+    );
+
+    const applied = applyArticleHighlights(panel, [
+      {
+        id: 'hl-dup-2',
+        quoteText: anchor2!.quoteText,
+        prefixText: anchor2!.prefixText,
+        suffixText: anchor2!.suffixText,
+      },
+    ]);
+    expect(applied.anchoredIds).toEqual(['hl-dup-2']);
+    expect(dup1.querySelectorAll('mark[data-highlight-id]')).toHaveLength(0);
+    expect(
+      Array.from(dup2.querySelectorAll('mark[data-highlight-id="hl-dup-2"]'))
+        .map((el) => el.textContent)
+        .join(''),
+    ).toBe('Identical repeated paragraph.');
+  });
+
+  it('returns null for blocks outside root or blocks with only ignored text', () => {
+    const { document } = parseHTML(`
+      <div id="reader-article-panel">
+        <p id="ignored"><span data-tts-ignore>Only ignored</span></p>
+      </div>
+      <p id="outside">Outside panel</p>
+    `);
+    const panel = document.getElementById('reader-article-panel')!;
+    expect(
+      extractBlockHighlightAnchor(panel, document.getElementById('ignored')),
+    ).toBeNull();
+    expect(
+      extractBlockHighlightAnchor(panel, document.getElementById('outside')),
+    ).toBeNull();
+  });
+});
+
+describe('findFirstVisibleParagraphIndex', () => {
+  it('picks the first paragraph visible below the top reading margin', () => {
+    const { document } = parseHTML(`
+      <div id="panel">
+        <p id="p1">Above viewport</p>
+        <p id="p2">Visible first</p>
+        <p id="p3">Visible second</p>
+      </div>
+    `);
+    const p1 = document.getElementById('p1')!;
+    const p2 = document.getElementById('p2')!;
+    const p3 = document.getElementById('p3')!;
+
+    p1.getBoundingClientRect = () =>
+      makeRect({ top: -100, bottom: -20, height: 80 }) as DOMRect;
+    p2.getBoundingClientRect = () =>
+      makeRect({ top: 80, bottom: 140, height: 60 }) as DOMRect;
+    p3.getBoundingClientRect = () =>
+      makeRect({ top: 160, bottom: 220, height: 60 }) as DOMRect;
+
+    const scrollContainer = {
+      clientHeight: 600,
+      getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }),
+    };
+
+    expect(findFirstVisibleParagraphIndex([p1, p2, p3], scrollContainer)).toBe(
+      1,
+    );
+    expect(findFirstVisibleParagraphIndex([], scrollContainer)).toBe(-1);
   });
 });

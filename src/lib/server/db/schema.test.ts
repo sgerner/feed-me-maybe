@@ -1052,4 +1052,84 @@ describe('Drizzle schema parity with runtime migrations', () => {
       runtimeHandle.cleanup();
     }
   });
+
+  it('adds nullable feeds audio preference columns in migration 271 without altering existing rows and stays idempotent', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-271-');
+    try {
+      const db = runtimeHandle.db;
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('f-271', 'https://example.com/271.xml', 'Mig 271 Feed', 1, ?, ?)`,
+      ).run(now, now);
+
+      // Start at 270 with the independent update policy already configured.
+      db.exec(`
+        UPDATE feeds SET ignore_entry_updates = 1 WHERE id = 'f-271';
+        ALTER TABLE feeds DROP COLUMN audio_playback_rate;
+        ALTER TABLE feeds DROP COLUMN audio_skip_intro_secs;
+        ALTER TABLE feeds DROP COLUMN audio_skip_outro_secs;
+        DELETE FROM schema_migrations WHERE version = 271;
+      `);
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+
+      const columns = db.prepare('PRAGMA table_info(feeds)').all() as Array<{
+        name: string;
+        type: string;
+        notnull: number;
+      }>;
+      const rateCol = columns.find((col) => col.name === 'audio_playback_rate');
+      const introCol = columns.find(
+        (col) => col.name === 'audio_skip_intro_secs',
+      );
+      const outroCol = columns.find(
+        (col) => col.name === 'audio_skip_outro_secs',
+      );
+      expect(rateCol).toBeDefined();
+      expect(rateCol?.type.toUpperCase()).toBe('REAL');
+      expect(rateCol?.notnull).toBe(0);
+      expect(introCol).toBeDefined();
+      expect(introCol?.type.toUpperCase()).toBe('INTEGER');
+      expect(introCol?.notnull).toBe(0);
+      expect(outroCol).toBeDefined();
+      expect(outroCol?.type.toUpperCase()).toBe('INTEGER');
+      expect(outroCol?.notnull).toBe(0);
+
+      const readSettings = () =>
+        db
+          .prepare(
+            `SELECT ignore_entry_updates, audio_playback_rate, audio_skip_intro_secs, audio_skip_outro_secs
+           FROM feeds WHERE id = ?`,
+          )
+          .get('f-271');
+      expect(readSettings()).toEqual({
+        ignore_entry_updates: 1,
+        audio_playback_rate: null,
+        audio_skip_intro_secs: null,
+        audio_skip_outro_secs: null,
+      });
+
+      db.exec(`
+        UPDATE feeds SET audio_playback_rate = 1.5, audio_skip_intro_secs = 30,
+          audio_skip_outro_secs = 0 WHERE id = 'f-271';
+        DELETE FROM schema_migrations WHERE version IN (270, 271);
+      `);
+      initializeDatabase();
+      initializeDatabase();
+      expect(readSettings()).toEqual({
+        ignore_entry_updates: 1,
+        audio_playback_rate: 1.5,
+        audio_skip_intro_secs: 30,
+        audio_skip_outro_secs: 0,
+      });
+
+      const recorded = db
+        .prepare('SELECT name FROM schema_migrations WHERE version = 271')
+        .get() as { name: string } | undefined;
+      expect(recorded?.name).toBe('feed_audio_preferences');
+    } finally {
+      runtimeHandle.cleanup();
+    }
+  });
 });

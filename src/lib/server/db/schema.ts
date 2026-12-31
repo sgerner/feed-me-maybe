@@ -67,6 +67,9 @@ export const feeds = sqliteTable(
     hideGlobally: integer('hide_globally', { mode: 'boolean' })
       .notNull()
       .default(false),
+    ignoreEntryUpdates: integer('ignore_entry_updates', { mode: 'boolean' })
+      .notNull()
+      .default(false),
     snoozedUntil: integer('snoozed_until'),
     useProxy: integer('use_proxy', { mode: 'boolean' })
       .notNull()
@@ -103,6 +106,9 @@ export const feeds = sqliteTable(
     defaultSort: text('default_sort'), // null = use global, 'ranked', 'newest', 'oldest'
     dedupStrategy: text('dedup_strategy').notNull().default('default'),
     autoMarkReadDays: integer('auto_mark_read_days'), // null = use global, 0 = never, 1..365 = days
+    audioPlaybackRate: real('audio_playback_rate'), // null = use global, 1..2
+    audioSkipIntroSecs: integer('audio_skip_intro_secs'), // null = use global (0), 0..600
+    audioSkipOutroSecs: integer('audio_skip_outro_secs'), // null = use global (0), 0..600
     sourceType: text('source_type').default('rss'),
     sourceMetadata: text('source_metadata').default('{}'),
     webhookTokenPrefix: text('webhook_token_prefix'),

@@ -58,6 +58,7 @@
       { key: 'j', description: 'Focus next article' },
       { key: 'k', description: 'Focus previous article' },
       { key: 'o', description: 'Open focused article' },
+      { key: 'e', description: 'Expand or collapse focused article inline' },
       { key: 'v', description: 'Open original link in new tab' },
       { key: 'b', description: 'Open original link in background tab' },
       { key: 'c', description: 'Open discussion link in new tab' },
@@ -139,6 +140,17 @@
                     : 'Fetch full or archived text',
             },
             { key: '[', description: 'Toggle table of contents' },
+            { key: 'f', description: 'Toggle paragraph focus guide' },
+            {
+              key: '↑ / ↓',
+              description: 'Previous / next paragraph (when focus guide is on)',
+            },
+            {
+              key: 'Alt+j / Alt+k',
+              description: 'Focus next / previous paragraph',
+            },
+            { key: 'Shift+H', description: 'Highlight focused paragraph' },
+            { key: 'y', description: 'Copy focused paragraph as quote' },
             { key: 'n', description: 'Next search match' },
             { key: 'Shift+N', description: 'Previous search match' },
             {

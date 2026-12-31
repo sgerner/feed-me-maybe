@@ -9,6 +9,13 @@ import {
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { isArticleSort } from '#lib/constants/article-sort.ts';
+import {
+  AUDIO_SKIP_MAX_SECS,
+  AUDIO_SKIP_MIN_SECS,
+  ENCLOSURE_PLAYBACK_RATES,
+  isEnclosurePlaybackRate,
+  normalizeAudioSkipSeconds,
+} from '#lib/constants/audio-playback.ts';
 import { isDedupStrategy } from '#lib/constants/dedup-strategies.ts';
 import {
   cancelActiveFetchLogsForFeeds,
@@ -145,7 +152,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, hide_globally, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, url_rewrite_rules, block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules, auth_username, auth_password, cookie_header, custom_headers, user_agent, dedup_strategy, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, hide_globally, ignore_entry_updates, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, url_rewrite_rules, block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules, auth_username, auth_password, cookie_header, custom_headers, user_agent, dedup_strategy, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -156,6 +163,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         source_metadata?: string | null;
         enabled: number;
         hide_globally: number;
+        ignore_entry_updates: number;
         snoozed_until: number | null;
         use_proxy: number;
         fetch_full_text: number;
@@ -302,6 +310,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     updates.push('hide_globally = ?');
     values.push(body.hide_globally ? 1 : 0);
+  }
+
+  if (body.ignore_entry_updates !== undefined) {
+    if (typeof body.ignore_entry_updates !== 'boolean') {
+      return Response.json(
+        { error: 'ignore_entry_updates must be a boolean' },
+        { status: 400 },
+      );
+    }
+    updates.push('ignore_entry_updates = ?');
+    values.push(body.ignore_entry_updates ? 1 : 0);
   }
 
   if (body.snoozed_until !== undefined) {
@@ -920,6 +939,44 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       updates.push('auto_mark_read_days = ?');
       values.push(body.auto_mark_read_days);
     }
+  }
+
+  if (body.audio_playback_rate !== undefined) {
+    if (body.audio_playback_rate === null || body.audio_playback_rate === '') {
+      updates.push('audio_playback_rate = ?');
+      values.push(null);
+    } else if (!isEnclosurePlaybackRate(body.audio_playback_rate)) {
+      return Response.json(
+        {
+          error: `audio_playback_rate must be one of ${ENCLOSURE_PLAYBACK_RATES.join(', ')}`,
+          field: 'audio_playback_rate',
+        },
+        { status: 400 },
+      );
+    } else {
+      updates.push('audio_playback_rate = ?');
+      values.push(body.audio_playback_rate);
+    }
+  }
+
+  for (const field of [
+    'audio_skip_intro_secs',
+    'audio_skip_outro_secs',
+  ] as const) {
+    const value = body[field];
+    if (value === undefined) continue;
+    const seconds = normalizeAudioSkipSeconds(value);
+    if (seconds === null && value !== null && value !== '') {
+      return Response.json(
+        {
+          error: `${field} must be an integer between ${AUDIO_SKIP_MIN_SECS} and ${AUDIO_SKIP_MAX_SECS}`,
+          field,
+        },
+        { status: 400 },
+      );
+    }
+    updates.push(`${field} = ?`);
+    values.push(seconds);
   }
 
   let urlChanged = false;

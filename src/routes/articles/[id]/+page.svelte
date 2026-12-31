@@ -59,6 +59,10 @@
     linkifyAudioTimestamps,
   } from '#lib/utils/podcast-timestamps.ts';
   import {
+    normalizeAudioPlaybackRate,
+    normalizeAudioSkipSeconds,
+  } from '#lib/constants/audio-playback.ts';
+  import {
     clearEnclosureResumePosition,
     ENCLOSURE_PLAYBACK_RATES,
     ENCLOSURE_RESUME_SAVE_INTERVAL_MS,
@@ -268,7 +272,11 @@
   } from '#lib/client/reader-scroll.ts';
   import {
     applyArticleHighlights,
+    extractBlockHighlightAnchor,
+    extractReadableParagraphBlocks,
+    findFirstVisibleParagraphIndex,
     formatReaderQuoteMarkdown,
+    normalizeHighlightText,
     resolveReaderSelection,
   } from '#lib/client/reader-selection.ts';
   import {
@@ -420,6 +428,9 @@
     feed_enabled?: boolean | number | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
+    feed_audio_playback_rate?: number | null;
+    feed_audio_skip_intro_secs?: number | null;
+    feed_audio_skip_outro_secs?: number | null;
     feed_css_selector?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
@@ -669,6 +680,8 @@
   let failedLightboxPrimary = $state<Record<number, string>>({});
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
+  let focusedParagraphIndex = $state(-1);
+  let activeFocusedParagraphEl: HTMLElement | null = null;
   let readerAuthorEl = $state<HTMLSpanElement | null>(null);
   let readerArticleEl = $state<HTMLElement | null>(null);
   let readerMoreActionsEl = $state<HTMLDivElement | null>(null);
@@ -1529,54 +1542,48 @@
     }
   }
 
+  function buildCurrentAudioTrack(enclosureUrl: string) {
+    return {
+      articleId: article.id,
+      articleTitle: article.title,
+      feedId: article.feed_id ?? null,
+      feedTitle: article.feed_title ?? null,
+      enclosureUrl,
+      durationSeconds: parseEnclosureDuration(
+        article.enclosure_duration_seconds,
+      ),
+      audioPlaybackRate: normalizeAudioPlaybackRate(
+        article.feed_audio_playback_rate,
+      ),
+      audioSkipIntroSecs: normalizeAudioSkipSeconds(
+        article.feed_audio_skip_intro_secs,
+      ),
+      audioSkipOutroSecs: normalizeAudioSkipSeconds(
+        article.feed_audio_skip_outro_secs,
+      ),
+    };
+  }
+
   function handleAudioPlayToggle() {
     if (!resolvedEnclosure || resolvedEnclosure.kind !== 'audio') return;
     if (isCurrentAudioActive) {
       void toggleAudioPlayPause();
       return;
     }
-    void loadAndPlayAudio({
-      articleId: article.id,
-      articleTitle: article.title,
-      feedTitle: article.feed_title ?? null,
-      enclosureUrl: resolvedEnclosure.url,
-      durationSeconds: parseEnclosureDuration(
-        article.enclosure_duration_seconds,
-      ),
-    });
+    void loadAndPlayAudio(buildCurrentAudioTrack(resolvedEnclosure.url));
   }
 
   function handleAudioEnqueue(position: 'next' | 'last') {
     if (!resolvedEnclosure || resolvedEnclosure.kind !== 'audio') return;
-    enqueueAudioTrack(
-      {
-        articleId: article.id,
-        articleTitle: article.title,
-        feedTitle: article.feed_title ?? null,
-        enclosureUrl: resolvedEnclosure.url,
-        durationSeconds: parseEnclosureDuration(
-          article.enclosure_duration_seconds,
-        ),
-      },
-      position,
-    );
+    enqueueAudioTrack(buildCurrentAudioTrack(resolvedEnclosure.url), position);
   }
 
   function handleAudioSeekTo(seconds: number) {
     if (!resolvedEnclosure || resolvedEnclosure.kind !== 'audio') return;
     if (!Number.isFinite(seconds) || seconds < 0) return;
-    void loadAndPlayAudio(
-      {
-        articleId: article.id,
-        articleTitle: article.title,
-        feedTitle: article.feed_title ?? null,
-        enclosureUrl: resolvedEnclosure.url,
-        durationSeconds: parseEnclosureDuration(
-          article.enclosure_duration_seconds,
-        ),
-      },
-      { startSeconds: seconds },
-    );
+    void loadAndPlayAudio(buildCurrentAudioTrack(resolvedEnclosure.url), {
+      startSeconds: seconds,
+    });
   }
 
   async function handleBookmarkAudioTimestamp() {
@@ -2689,6 +2696,18 @@
       feed_enabled: source.feed_enabled ?? fallback?.feed_enabled ?? true,
       feed_open_mode:
         source.feed_open_mode ?? fallback?.feed_open_mode ?? 'app',
+      feed_audio_playback_rate:
+        source.feed_audio_playback_rate !== undefined
+          ? source.feed_audio_playback_rate
+          : (fallback?.feed_audio_playback_rate ?? null),
+      feed_audio_skip_intro_secs:
+        source.feed_audio_skip_intro_secs !== undefined
+          ? source.feed_audio_skip_intro_secs
+          : (fallback?.feed_audio_skip_intro_secs ?? null),
+      feed_audio_skip_outro_secs:
+        source.feed_audio_skip_outro_secs !== undefined
+          ? source.feed_audio_skip_outro_secs
+          : (fallback?.feed_audio_skip_outro_secs ?? null),
       published_at: source.published_at ?? fallback?.published_at ?? null,
       fetched_at: source.fetched_at ?? fallback?.fetched_at ?? null,
       read: Boolean(source.read),
@@ -2827,6 +2846,12 @@
           feed_category: incomingArticle.feed_category ?? null,
           feed_language: incomingArticle.feed_language ?? null,
           feed_open_mode: incomingArticle.feed_open_mode ?? null,
+          feed_audio_playback_rate:
+            incomingArticle.feed_audio_playback_rate ?? null,
+          feed_audio_skip_intro_secs:
+            incomingArticle.feed_audio_skip_intro_secs ?? null,
+          feed_audio_skip_outro_secs:
+            incomingArticle.feed_audio_skip_outro_secs ?? null,
           feed_enabled: incomingArticle.feed_enabled ?? true,
           read: Boolean(incomingArticle.read),
           read_at: incomingArticle.read_at ?? null,
@@ -3081,6 +3106,7 @@
       footnotePopoverStyle = '';
       // Untracked: selecting text must not re-run this article sync.
       untrack(() => closeSelectionPopover({ clearSelection: true }));
+      untrack(() => clearFocusedParagraph());
       clearProgrammaticScroll();
       clearOutlineHeadingLock();
       readerMoreOpen = false;
@@ -3324,17 +3350,19 @@
   );
   const renderedSummaryFallback = $derived(
     !activeBodyContent && article.summary
-      ? formatContent(
+      ? renderContent(
           article.summary,
           primaryExternalHref,
           article.archive_url ?? undefined,
+          { hideImages: untrack(() => typography.hideImages) },
         )
       : '',
   );
   const exportableArticleHtml = $derived(
-    activeBodyContent || isShowingTranslation
-      ? renderedArticleContent.replace(/\bdata-deferred-(srcset|src)=/gi, '$1=')
-      : renderedSummaryFallback,
+    (activeBodyContent || isShowingTranslation
+      ? renderedArticleContent
+      : renderedSummaryFallback
+    ).replace(/\bdata-deferred-(srcset|src)=/gi, '$1='),
   );
   const activeExportContentSource = $derived<ArticleMarkdownContentSource>(
     activeBodyContent ? activeContentSource : 'summary',
@@ -3349,14 +3377,14 @@
     shouldShowArticleHero({
       articleUrl: primaryExternalHref,
       heroUrl: heroImageBroken ? null : heroImageUrl,
-      content: activeBodyContent,
+      content: activeBodyContent || article.summary,
     }),
   );
   const extractedArticleImages = $derived(
     extractArticleImages({
       articleUrl: primaryExternalHref,
       heroUrl: showHero ? heroImageUrl : null,
-      content: activeBodyContent,
+      content: activeBodyContent || article.summary,
     }),
   );
   const articleImages = $derived(
@@ -3477,6 +3505,9 @@
       feed_category: article.feed_category,
       feed_language: article.feed_language ?? null,
       feed_open_mode: article.feed_open_mode,
+      feed_audio_playback_rate: article.feed_audio_playback_rate ?? null,
+      feed_audio_skip_intro_secs: article.feed_audio_skip_intro_secs ?? null,
+      feed_audio_skip_outro_secs: article.feed_audio_skip_outro_secs ?? null,
       ...(article.feed_enabled !== undefined
         ? { feed_enabled: article.feed_enabled }
         : {}),
@@ -3887,17 +3918,40 @@
     }
 
     typography = readReaderTypography();
+    if (typography.paragraphFocus && isReaderMode) {
+      void tick().then(() => {
+        if (
+          !isReaderDestroyed &&
+          typography.paragraphFocus &&
+          isReaderMode &&
+          articleContentEl &&
+          focusedParagraphIndex < 0
+        ) {
+          focusFirstVisibleParagraph({ scroll: false });
+        }
+      });
+    }
 
     const syncTypographyPreferencesFromStorage = (event?: Event) => {
       if (!isReaderTypographyStorageEvent(event)) {
         return;
       }
       const prevHideImages = typography.hideImages;
+      const prevParagraphFocus = typography.paragraphFocus;
       typography = readReaderTypography();
       if (!prevHideImages && typography.hideImages) {
         revealedHiddenImageKeys = {};
         heroImageRevealed = false;
         pendingRevealFocusKey = null;
+      }
+      if (prevParagraphFocus && !typography.paragraphFocus) {
+        clearFocusedParagraph();
+      } else if (
+        !prevParagraphFocus &&
+        typography.paragraphFocus &&
+        isReaderMode
+      ) {
+        focusFirstVisibleParagraph({ scroll: false });
       }
     };
 
@@ -4098,6 +4152,11 @@
         if (footnotePopover) {
           event.preventDefault();
           closeFootnotePopover({ restoreFocus: true });
+          return true;
+        }
+        if (focusedParagraphIndex >= 0 || activeFocusedParagraphEl) {
+          event.preventDefault();
+          clearFocusedParagraph();
           return true;
         }
         event.preventDefault();
@@ -4397,10 +4456,25 @@
     });
   }
 
+  function setParagraphFocus(paragraphFocus: boolean) {
+    typography = writeReaderTypography({
+      ...typography,
+      paragraphFocus,
+    });
+    if (paragraphFocus) {
+      if (isReaderMode) {
+        focusFirstVisibleParagraph({ scroll: true });
+      }
+    } else {
+      clearFocusedParagraph();
+    }
+  }
+
   function resetTypography() {
     revealedHiddenImageKeys = {};
     heroImageRevealed = false;
     pendingRevealFocusKey = null;
+    clearFocusedParagraph();
     typography = resetReaderTypography();
   }
 
@@ -4497,6 +4571,121 @@
         scrollSpeechElementIntoView(nextEl, Boolean(options.forceScroll));
       }
     }
+  }
+
+  function clearFocusedParagraph(): void {
+    if (activeFocusedParagraphEl) {
+      activeFocusedParagraphEl.removeAttribute('data-paragraph-focus');
+      activeFocusedParagraphEl = null;
+    }
+    if (articleContentEl) {
+      for (const el of articleContentEl.querySelectorAll(
+        '[data-paragraph-focus]',
+      )) {
+        el.removeAttribute('data-paragraph-focus');
+      }
+    }
+    focusedParagraphIndex = -1;
+  }
+
+  function getReadableParagraphBlocks(): HTMLElement[] {
+    if (!isReaderMode || !articleContentEl) return [];
+    return extractReadableParagraphBlocks(articleContentEl);
+  }
+
+  function getActiveFocusedParagraphElement(): HTMLElement | null {
+    if (!isReaderMode || !articleContentEl) return null;
+    if (
+      activeFocusedParagraphEl &&
+      activeFocusedParagraphEl.isConnected !== false &&
+      articleContentEl.contains(activeFocusedParagraphEl)
+    ) {
+      return activeFocusedParagraphEl;
+    }
+    if (focusedParagraphIndex >= 0) {
+      const blocks = getReadableParagraphBlocks();
+      const candidate = blocks[focusedParagraphIndex] ?? null;
+      if (candidate && candidate.isConnected !== false) {
+        activeFocusedParagraphEl = candidate;
+        candidate.setAttribute('data-paragraph-focus', 'true');
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  function focusParagraphAtIndex(
+    blocks: readonly HTMLElement[],
+    index: number,
+    options: { scroll?: boolean } = {},
+  ): boolean {
+    if (blocks.length === 0) {
+      clearFocusedParagraph();
+      return false;
+    }
+    const clampedIndex = Math.max(0, Math.min(blocks.length - 1, index));
+    const nextEl = blocks[clampedIndex] ?? null;
+    if (!nextEl || nextEl.isConnected === false) {
+      clearFocusedParagraph();
+      return false;
+    }
+    if (activeFocusedParagraphEl && activeFocusedParagraphEl !== nextEl) {
+      activeFocusedParagraphEl.removeAttribute('data-paragraph-focus');
+    }
+    activeFocusedParagraphEl = nextEl;
+    focusedParagraphIndex = clampedIndex;
+    nextEl.setAttribute('data-paragraph-focus', 'true');
+    if (options.scroll !== false) {
+      scrollSpeechElementIntoView(nextEl, false);
+    }
+    return true;
+  }
+
+  function focusFirstVisibleParagraph(
+    options: { scroll?: boolean } = {},
+  ): boolean {
+    const blocks = getReadableParagraphBlocks();
+    if (blocks.length === 0) {
+      clearFocusedParagraph();
+      return false;
+    }
+    const index = findFirstVisibleParagraphIndex(
+      blocks,
+      getMainScrollContainer(),
+    );
+    return focusParagraphAtIndex(blocks, index >= 0 ? index : 0, options);
+  }
+
+  function stepFocusedParagraph(
+    delta: 1 | -1,
+    options: { activateIfUnfocused?: boolean } = {},
+  ): boolean {
+    const blocks = getReadableParagraphBlocks();
+    if (blocks.length === 0) {
+      clearFocusedParagraph();
+      return false;
+    }
+    const currentEl = getActiveFocusedParagraphElement();
+    const currentIndex = currentEl ? blocks.indexOf(currentEl) : -1;
+    if (currentIndex < 0) {
+      if (!options.activateIfUnfocused) {
+        return false;
+      }
+      const initialIndex = findFirstVisibleParagraphIndex(
+        blocks,
+        getMainScrollContainer(),
+      );
+      return focusParagraphAtIndex(
+        blocks,
+        initialIndex >= 0 ? initialIndex : 0,
+        { scroll: true },
+      );
+    }
+    const nextIndex = Math.max(
+      0,
+      Math.min(blocks.length - 1, currentIndex + delta),
+    );
+    return focusParagraphAtIndex(blocks, nextIndex, { scroll: true });
   }
 
   function isReaderMoreCurrentlyOpen(): boolean {
@@ -5221,7 +5410,7 @@
     const hideImages = typography.hideImages;
     const revealedKeys = revealedHiddenImageKeys;
     // Rebuild controls when Svelte replaces the rendered article HTML.
-    if (!content || !renderedArticleContent) {
+    if (!content || (!renderedArticleContent && !renderedSummaryFallback)) {
       mediaPictureSources = {};
       inlineImageFallbacks = {};
       failedLightboxPrimary = {};
@@ -6641,6 +6830,89 @@
     }
   }
 
+  async function createHighlightFromFocusedParagraph(): Promise<void> {
+    if (!isReaderMode || !articleContentEl) return;
+    const focusedEl = getActiveFocusedParagraphElement();
+    if (!focusedEl) return;
+    if (isShowingTranslation) {
+      addToast('Show the original to highlight', 'info');
+      return;
+    }
+    if (isShowingArticleChanges) {
+      // The diff view mixes removed words into the text, so it cannot anchor.
+      addToast('Hide changes to highlight', 'info');
+      return;
+    }
+    if (isOfflineReader) {
+      addToast('Highlights are unavailable while offline', 'info');
+      return;
+    }
+    if (highlightSaving) return;
+
+    const anchor = extractBlockHighlightAnchor(articleContentEl, focusedEl);
+    if (!anchor?.quoteText) return;
+    const alreadySaved = articleHighlights.some(
+      (highlight) =>
+        highlight.quoteText === anchor.quoteText &&
+        highlight.prefixText === anchor.prefixText &&
+        highlight.suffixText === anchor.suffixText,
+    );
+    if (alreadySaved) {
+      addToast('Passage already highlighted', 'info');
+      return;
+    }
+
+    const requestedArticleId = article.id;
+    const requestToken = ++highlightMutationSeq;
+    highlightSaving = true;
+    try {
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(requestedArticleId)}/highlights`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            quoteText: anchor.quoteText,
+            prefixText: anchor.prefixText,
+            suffixText: anchor.suffixText,
+            bodyOrigin: activeExportContentSource,
+          }),
+        },
+      );
+      if (response.status === 401) {
+        markSessionExpired();
+      }
+      const data = (await response.json().catch(() => null)) as {
+        highlight?: ArticleHighlight;
+        error?: string;
+      } | null;
+      if (
+        article.id !== requestedArticleId ||
+        highlightMutationSeq !== requestToken
+      ) {
+        return;
+      }
+      if (!response.ok || !data?.highlight) {
+        addToast(data?.error || 'Unable to save highlight', 'error');
+        return;
+      }
+      clearSessionExpired();
+      articleHighlights = [...articleHighlights, data.highlight];
+      addToast('Passage highlighted', 'success');
+    } catch {
+      if (
+        article.id === requestedArticleId &&
+        highlightMutationSeq === requestToken
+      ) {
+        addToast('Unable to save highlight', 'error');
+      }
+    } finally {
+      if (highlightMutationSeq === requestToken) {
+        highlightSaving = false;
+      }
+    }
+  }
+
   async function saveHighlightNote(
     highlightId: string,
     noteText: string,
@@ -6841,6 +7113,29 @@
     if (copied) {
       addToast('Quote copied to clipboard', 'success');
       closeSelectionPopover({ clearSelection: true, restoreFocus: true });
+    } else {
+      addToast('Unable to copy quote', 'error');
+    }
+  }
+
+  async function copyFocusedParagraphQuote(): Promise<void> {
+    if (!isReaderMode || !articleContentEl) return;
+    const focusedEl = getActiveFocusedParagraphElement();
+    if (!focusedEl) return;
+    const anchor = extractBlockHighlightAnchor(articleContentEl, focusedEl);
+    const quoteSource =
+      anchor?.text || normalizeHighlightText(focusedEl.textContent ?? '');
+    if (!quoteSource) return;
+    const markdown = formatReaderQuoteMarkdown({
+      text: quoteSource,
+      title: displayArticleTitle,
+      article,
+      url: primaryExternalHref,
+    });
+    if (!markdown) return;
+    const copied = await copyReaderCodeText(markdown);
+    if (copied) {
+      addToast('Quote copied to clipboard', 'success');
     } else {
       addToast('Unable to copy quote', 'error');
     }
@@ -7091,6 +7386,22 @@
     if (shouldLinkifyTimestamps) {
       linkifyAudioTimestamps(panel, { maxDurationSeconds });
     }
+  });
+
+  $effect(() => {
+    const _panel = articleContentEl;
+    const _reader = isReaderMode;
+    const _rendered = renderedArticleContent;
+    const _summary = renderedSummaryFallback;
+    const _translated = isShowingTranslation;
+    const _diff = isShowingArticleChanges;
+    void _panel;
+    void _reader;
+    void _rendered;
+    void _summary;
+    void _translated;
+    void _diff;
+    untrack(() => clearFocusedParagraph());
   });
 
   $effect(() => {
@@ -7945,6 +8256,68 @@
       return true;
     }
 
+    const keyCode = (event as { code?: string }).code;
+    if (
+      event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      (event.key.toLowerCase() === 'j' ||
+        event.key.toLowerCase() === 'k' ||
+        keyCode === 'KeyJ' ||
+        keyCode === 'KeyK')
+    ) {
+      if (
+        !isReaderMode ||
+        lightboxOpen ||
+        !canTriggerSingleKeyShortcut(
+          { ...event, altKey: false },
+          { allowRepeat: true },
+        )
+      ) {
+        return false;
+      }
+      const delta =
+        event.key.toLowerCase() === 'j' || keyCode === 'KeyJ' ? 1 : -1;
+      if (stepFocusedParagraph(delta, { activateIfUnfocused: true })) {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    }
+
+    if (
+      (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey
+    ) {
+      if (
+        !isReaderMode ||
+        lightboxOpen ||
+        !typography.paragraphFocus ||
+        selectionPopover ||
+        footnotePopover ||
+        !canTriggerSingleKeyShortcut(event, { allowRepeat: true })
+      ) {
+        return false;
+      }
+      if (
+        isInteractiveTarget(event.target) ||
+        (typeof document !== 'undefined' &&
+          isInteractiveTarget(document.activeElement))
+      ) {
+        return false;
+      }
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      if (stepFocusedParagraph(delta, { activateIfUnfocused: true })) {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    }
+
     if (!canTriggerSingleKeyShortcut(event)) return false;
 
     if (
@@ -8063,9 +8436,46 @@
       return true;
     }
 
+    if (
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === 'h'
+    ) {
+      if (
+        !isReaderMode ||
+        lightboxOpen ||
+        !getActiveFocusedParagraphElement()
+      ) {
+        return false;
+      }
+      event.preventDefault();
+      void createHighlightFromFocusedParagraph();
+      return true;
+    }
+
     if (event.shiftKey) return false;
 
     const key = event.key;
+    if (key === 'f') {
+      if (!isReaderMode || lightboxOpen) return false;
+      event.preventDefault();
+      setParagraphFocus(!typography.paragraphFocus);
+      return true;
+    }
+    if (key === 'y') {
+      if (
+        !isReaderMode ||
+        lightboxOpen ||
+        !getActiveFocusedParagraphElement()
+      ) {
+        return false;
+      }
+      event.preventDefault();
+      void copyFocusedParagraphQuote();
+      return true;
+    }
     if (key === 'n') {
       if (
         !isReaderMode ||
@@ -12029,11 +12439,7 @@
           {:else if article.summary}
             <div class="leading-relaxed">
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html formatContent(
-                article.summary,
-                primaryExternalHref,
-                article.archive_url ?? undefined,
-              )}
+              {@html renderedSummaryFallback}
             </div>
           {:else}
             <p
@@ -13703,6 +14109,24 @@
                   class="text-[10px] font-semibold tracking-wider uppercase"
                 >
                   {typography.hideImages ? 'On' : 'Off'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="action-btn min-h-9 w-full justify-between gap-2 rounded-none px-2.5 text-xs {typography.paragraphFocus
+                  ? '!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]'
+                  : ''}"
+                aria-pressed={typography.paragraphFocus}
+                data-reader-paragraph-focus-toggle
+                onclick={() => setParagraphFocus(!typography.paragraphFocus)}
+              >
+                <span>Paragraph focus</span>
+                <span
+                  aria-hidden="true"
+                  class="text-[10px] font-semibold tracking-wider uppercase"
+                >
+                  {typography.paragraphFocus ? 'On' : 'Off'}
                 </span>
               </button>
             </div>

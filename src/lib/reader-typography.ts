@@ -20,6 +20,7 @@ export interface ReaderTypographyPreferences {
   columnWidth: ReaderColumnWidth;
   surfaceTheme: ReaderSurfaceTheme;
   hideImages: boolean;
+  paragraphFocus: boolean;
 }
 
 export interface ReaderTypographyCssVars {
@@ -118,6 +119,7 @@ export const DEFAULT_READER_TYPOGRAPHY: Readonly<ReaderTypographyPreferences> =
     columnWidth: 'wide',
     surfaceTheme: 'dark',
     hideImages: false,
+    paragraphFocus: false,
   };
 
 const FONT_FAMILY_STACKS: Record<ReaderFontFamily, string> = {
@@ -192,6 +194,13 @@ export function parseReaderHideImages(value: unknown): boolean {
   return DEFAULT_READER_TYPOGRAPHY.hideImages;
 }
 
+export function parseReaderParagraphFocus(value: unknown): boolean {
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  return DEFAULT_READER_TYPOGRAPHY.paragraphFocus;
+}
+
 export function normalizeReaderTypography(
   candidate?: Partial<
     Record<keyof ReaderTypographyPreferences, unknown>
@@ -207,6 +216,7 @@ export function normalizeReaderTypography(
     columnWidth: parseReaderColumnWidth(candidate.columnWidth),
     surfaceTheme: parseReaderSurfaceTheme(candidate.surfaceTheme),
     hideImages: parseReaderHideImages(candidate.hideImages),
+    paragraphFocus: parseReaderParagraphFocus(candidate.paragraphFocus),
   };
 }
 
@@ -219,7 +229,8 @@ export function isDefaultReaderTypography(
     prefs.lineSpacing === DEFAULT_READER_TYPOGRAPHY.lineSpacing &&
     prefs.columnWidth === DEFAULT_READER_TYPOGRAPHY.columnWidth &&
     prefs.surfaceTheme === DEFAULT_READER_TYPOGRAPHY.surfaceTheme &&
-    prefs.hideImages === DEFAULT_READER_TYPOGRAPHY.hideImages
+    prefs.hideImages === DEFAULT_READER_TYPOGRAPHY.hideImages &&
+    prefs.paragraphFocus === DEFAULT_READER_TYPOGRAPHY.paragraphFocus
   );
 }
 

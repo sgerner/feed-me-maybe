@@ -2313,6 +2313,7 @@ type JobRunControl = {
   nowFloor: number;
   startedAtWallClock: number;
   dirtyBackfill: boolean;
+  wakePending: boolean;
   draining: boolean;
   onParkCallbacks: Set<() => void>;
   wake?: () => void;
@@ -2323,10 +2324,16 @@ export function registerPendingFeedFollowUpJobs(
   jobIds: Iterable<string>,
 ): void {
   if (!runControl) return;
+  let added = false;
   for (const jobId of jobIds) {
     if (jobId) {
       runControl.pendingFollowUpJobIds.add(jobId);
+      added = true;
     }
+  }
+  if (added && !runControl.draining) {
+    runControl.wakePending = true;
+    runControl.wake?.();
   }
 }
 
@@ -10944,6 +10951,7 @@ export function wakeActiveWorker(
   ) {
     runControl.dirtyBackfill = true;
   }
+  runControl.wakePending = true;
   runControl.wake?.();
   return true;
 }
@@ -11247,6 +11255,7 @@ async function runDueJobsInternal(
       if (control.draining) {
         break;
       }
+      control.wakePending = false;
       if (activeTasks.size > 0) {
         const checkNow = getNow();
         let anyLeaseExpired = false;
@@ -11360,10 +11369,15 @@ async function runDueJobsInternal(
       }
       if (!job) {
         if (!pending.size) {
-          // A synchronous refresh can join an empty run before its promise settles.
-          // Honor that wake before retiring the worker.
+          // A synchronous refresh or typed wakeup can join an empty run before
+          // its promise settles. Honor that wake before retiring the worker.
           await Promise.resolve();
-          if (control.dirtyBackfill && !control.draining) continue;
+          if (
+            (control.wakePending || control.dirtyBackfill) &&
+            !control.draining
+          ) {
+            continue;
+          }
           break;
         }
         let woken = false;
@@ -11475,7 +11489,9 @@ async function runDueJobsInternal(
       activeTasks.set(work, task);
     }
   } finally {
-    await Promise.allSettled(pending);
+    if (pending.size > 0) {
+      await Promise.allSettled(pending);
+    }
   }
   if (workerFailure) throw workerFailure.error;
   if (control.draining) {
@@ -11504,7 +11520,16 @@ async function runDueJobsInternal(
     }
   }
 
+  // Stop accepting work before resolving. A caller can run in the microtask
+  // between this return and the promise's finally handler.
+  releaseActiveRun(control);
   return result;
+}
+
+function releaseActiveRun(control: JobRunControl): void {
+  if (runControl !== control) return;
+  activeRun = null;
+  runControl = null;
 }
 
 /**
@@ -11555,13 +11580,14 @@ export function runDueJobs(
     nowFloor: initialNow,
     startedAtWallClock,
     dirtyBackfill: false,
+    wakePending: false,
     draining: false,
     onParkCallbacks: new Set(options.onPark ? [options.onPark] : []),
   };
   const currentControl = runControl;
   activeRun = runDueJobsInternal(options, currentControl).finally(() => {
-    activeRun = null;
-    runControl = null;
+    // Also release a failed or drained run without clearing a newer worker.
+    releaseActiveRun(currentControl);
     if (currentControl.onParkCallbacks.size > 0) {
       const callbacks = [...currentControl.onParkCallbacks];
       currentControl.onParkCallbacks.clear();

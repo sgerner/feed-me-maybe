@@ -1,4 +1,10 @@
 import {
+  AUDIO_SKIP_SAFETY_MARGIN_SECS,
+  isEnclosurePlaybackRate,
+  normalizeAudioPlaybackRate,
+  normalizeAudioSkipSeconds,
+} from '#lib/constants/audio-playback.ts';
+import {
   clearEnclosureResumePosition,
   ENCLOSURE_QUEUE_STORAGE_KEY,
   ENCLOSURE_PLAYBACK_RATES,
@@ -24,9 +30,13 @@ import {
 export interface AudioTrack {
   articleId: string;
   articleTitle: string;
+  feedId?: string | null;
   feedTitle: string | null;
   enclosureUrl: string;
   durationSeconds: number | null;
+  audioPlaybackRate?: EnclosurePlaybackRate | null;
+  audioSkipIntroSecs?: number | null;
+  audioSkipOutroSecs?: number | null;
 }
 
 export type AudioSleepTimerMode = 'off' | 'duration' | 'end_of_episode';
@@ -41,6 +51,7 @@ export interface AudioPlayerState {
   currentTime: number;
   duration: number | null;
   playbackRate: EnclosurePlaybackRate;
+  isFeedPlaybackRateOverride: boolean;
   metadataReady: boolean;
   error: string | null;
   resumeVersion: number;
@@ -60,6 +71,7 @@ const state = $state<AudioPlayerState>({
   currentTime: 0,
   duration: null,
   playbackRate: 1,
+  isFeedPlaybackRateOverride: false,
   metadataReady: false,
   error: null,
   resumeVersion: 0,
@@ -74,14 +86,73 @@ let assignedAudioResolvedSrc: string | null = null;
 let resumeRestoredTrackKey: string | null = null;
 let pendingStartTimeSeconds: number | null = null;
 let lastResumeSavedAt = 0;
+let globalPlaybackRate: EnclosurePlaybackRate = 1;
+let outroSkipSuppressedTrackKey: string | null = null;
+let outroAutoEndedTrackKey: string | null = null;
 let sleepTimerInterval: ReturnType<typeof setInterval> | null = null;
 let storageOverride: Storage | null | undefined = undefined;
 let mediaSessionOverride: MediaSession | null | undefined = undefined;
 let offlineOverride: boolean | undefined = undefined;
 
+function resolveTrackPlaybackRate(track: AudioTrack | null): {
+  rate: EnclosurePlaybackRate;
+  isOverride: boolean;
+} {
+  if (track && isEnclosurePlaybackRate(track.audioPlaybackRate)) {
+    return { rate: track.audioPlaybackRate, isOverride: true };
+  }
+  return { rate: globalPlaybackRate, isOverride: false };
+}
+
+function applyResolvedPlaybackRate(track: AudioTrack | null): void {
+  const { rate, isOverride } = resolveTrackPlaybackRate(track);
+  state.playbackRate = rate;
+  state.isFeedPlaybackRateOverride = isOverride;
+  if (audioEl) {
+    audioEl.playbackRate = rate;
+  }
+}
+
+function resolveSafeSkipWindow(
+  track: AudioTrack | null,
+  durationSeconds: number | null,
+): { introSecs: number; outroSecs: number } {
+  const rawIntro = normalizeAudioSkipSeconds(track?.audioSkipIntroSecs) ?? 0;
+  const rawOutro = normalizeAudioSkipSeconds(track?.audioSkipOutroSecs) ?? 0;
+  if (rawIntro === 0 && rawOutro === 0) {
+    return { introSecs: 0, outroSecs: 0 };
+  }
+  if (
+    durationSeconds === null ||
+    !Number.isFinite(durationSeconds) ||
+    durationSeconds <= 0
+  ) {
+    return { introSecs: 0, outroSecs: 0 };
+  }
+  if (durationSeconds < rawIntro + rawOutro + AUDIO_SKIP_SAFETY_MARGIN_SECS) {
+    return { introSecs: 0, outroSecs: 0 };
+  }
+  return { introSecs: rawIntro, outroSecs: rawOutro };
+}
+
 function getTrackKey(track: AudioTrack | null): string | null {
   if (!track || !track.articleId || !track.enclosureUrl) return null;
   return `${track.articleId}:${track.enclosureUrl}`;
+}
+
+// A position deliberately chosen (or restored) inside the outro must play through.
+function syncOutroSkipSuppression(
+  track: AudioTrack,
+  positionSeconds: number,
+  durationSeconds: number | null,
+): void {
+  const { outroSecs } = resolveSafeSkipWindow(track, durationSeconds);
+  outroSkipSuppressedTrackKey =
+    durationSeconds !== null &&
+    outroSecs > 0 &&
+    positionSeconds >= durationSeconds - outroSecs
+      ? getTrackKey(track)
+      : null;
 }
 
 function isBrowserOffline(): boolean {
@@ -233,6 +304,8 @@ function persistResumePosition(force: boolean): void {
   if (!track || !activeKey || resumeRestoredTrackKey !== activeKey) {
     return;
   }
+  // An outro-skipped episode is finished; late flushes must not save it again.
+  if (outroAutoEndedTrackKey === activeKey) return;
   const current =
     audioEl && Number.isFinite(audioEl.currentTime)
       ? audioEl.currentTime
@@ -424,6 +497,12 @@ export async function playAudio(): Promise<void> {
   }
   // A playing episode must not also wait in Up Next.
   removeQueuedAudioTrack(state.track.articleId, state.track.enclosureUrl);
+  // Replaying an outro-skipped episode starts over, like a naturally ended one.
+  if (outroAutoEndedTrackKey === getTrackKey(state.track)) {
+    seekAudioTo(
+      resolveSafeSkipWindow(state.track, getEffectiveDuration()).introSecs,
+    );
+  }
   if (!audioEl) {
     notifyPlaybackStarted('audio');
     state.isPlaying = true;
@@ -491,7 +570,16 @@ export async function loadAndPlayAudio(
       syncAudioMediaSession();
       return;
     }
+    const previousFeedRate = normalizeAudioPlaybackRate(
+      state.track?.audioPlaybackRate,
+    );
     state.track = { ...track };
+    // Keep a manual speed change unless the feed preference itself changed.
+    if (
+      normalizeAudioPlaybackRate(track.audioPlaybackRate) !== previousFeedRate
+    ) {
+      applyResolvedPlaybackRate(state.track);
+    }
     if (requestedStartSeconds !== null) {
       seekAudioTo(requestedStartSeconds);
     }
@@ -534,6 +622,7 @@ export async function loadAndPlayAudio(
   }
 
   state.track = { ...track };
+  applyResolvedPlaybackRate(state.track);
   state.isPlaying = false;
   state.currentTime =
     requestedStartSeconds !== null
@@ -546,6 +635,11 @@ export async function loadAndPlayAudio(
   state.error = null;
   resumeRestoredTrackKey = null;
   lastResumeSavedAt = 0;
+  outroSkipSuppressedTrackKey = null;
+  outroAutoEndedTrackKey = null;
+  if (requestedStartSeconds !== null) {
+    syncOutroSkipSuppression(state.track, initialPosition, parsedDuration);
+  }
 
   if (isBrowserOffline()) {
     clearAudioElement();
@@ -591,8 +685,11 @@ export function seekAudioTo(seconds: number): void {
     audioEl.currentTime = clamped;
   }
   state.currentTime = clamped;
+  const activeKey = getTrackKey(state.track);
+  outroAutoEndedTrackKey = null;
+  syncOutroSkipSuppression(state.track, clamped, effectiveDuration);
   // Before metadata arrives, this target must win over the earlier start/resume position.
-  if (resumeRestoredTrackKey !== getTrackKey(state.track)) {
+  if (resumeRestoredTrackKey !== activeKey) {
     pendingStartTimeSeconds = clamped;
   }
   persistResumePosition(true);
@@ -610,6 +707,15 @@ export function seekAudioBy(deltaSeconds: number): void {
 
 export function setAudioPlaybackRate(rate: EnclosurePlaybackRate): void {
   if (!ENCLOSURE_PLAYBACK_RATES.includes(rate)) return;
+  const trackFeedRate = normalizeAudioPlaybackRate(
+    state.track?.audioPlaybackRate,
+  );
+  if (trackFeedRate === null) {
+    globalPlaybackRate = rate;
+    state.isFeedPlaybackRateOverride = false;
+  } else {
+    state.isFeedPlaybackRateOverride = rate === trackFeedRate;
+  }
   state.playbackRate = rate;
   if (audioEl) {
     audioEl.playbackRate = rate;
@@ -727,13 +833,29 @@ export function extendAudioSleepTimer(extraSeconds: number): void {
 
 function normalizeQueuedTrack(track: AudioTrack): AudioTrack | null {
   if (!getTrackKey(track)) return null;
-  return {
+  const normalized: AudioTrack = {
     articleId: track.articleId,
     articleTitle: track.articleTitle,
     feedTitle: track.feedTitle ?? null,
     enclosureUrl: track.enclosureUrl,
     durationSeconds: parseEnclosureDuration(track.durationSeconds),
   };
+  if (typeof track.feedId === 'string' && track.feedId.trim()) {
+    normalized.feedId = track.feedId.trim();
+  }
+  const playbackRate = normalizeAudioPlaybackRate(track.audioPlaybackRate);
+  if (playbackRate !== null) {
+    normalized.audioPlaybackRate = playbackRate;
+  }
+  const skipIntro = normalizeAudioSkipSeconds(track.audioSkipIntroSecs);
+  if (skipIntro !== null) {
+    normalized.audioSkipIntroSecs = skipIntro;
+  }
+  const skipOutro = normalizeAudioSkipSeconds(track.audioSkipOutroSecs);
+  if (skipOutro !== null) {
+    normalized.audioSkipOutroSecs = skipOutro;
+  }
+  return normalized;
 }
 
 function persistAudioQueue(): void {
@@ -748,7 +870,13 @@ export function enqueueAudioTrack(
   if (!normalized) return;
   const targetKey = getTrackKey(normalized);
   // The loaded episode is only worth queueing (to replay) once it has ended.
-  if (targetKey === getTrackKey(state.track) && !audioEl?.ended) return;
+  if (
+    targetKey === getTrackKey(state.track) &&
+    !audioEl?.ended &&
+    targetKey !== outroAutoEndedTrackKey
+  ) {
+    return;
+  }
   const filtered = state.queue.filter(
     (item) => getTrackKey(item) !== targetKey,
   );
@@ -840,11 +968,15 @@ export function stopAndDismissAudio(): void {
   state.isPlaying = false;
   state.currentTime = 0;
   state.duration = null;
+  state.playbackRate = globalPlaybackRate;
+  state.isFeedPlaybackRateOverride = false;
   state.metadataReady = false;
   state.error = null;
   resumeRestoredTrackKey = null;
   pendingStartTimeSeconds = null;
   lastResumeSavedAt = 0;
+  outroSkipSuppressedTrackKey = null;
+  outroAutoEndedTrackKey = null;
   clearAudioMediaSession();
 }
 
@@ -867,10 +999,10 @@ export function handleAudioLoadedMetadata(): void {
 
   if (resumeRestoredTrackKey !== activeKey) {
     resumeRestoredTrackKey = activeKey;
+    const effectiveDuration = getEffectiveDuration();
     if (pendingStartTimeSeconds !== null) {
       const targetSeconds = pendingStartTimeSeconds;
       pendingStartTimeSeconds = null;
-      const effectiveDuration = getEffectiveDuration();
       const clamped =
         effectiveDuration !== null && effectiveDuration > 0
           ? Math.min(effectiveDuration, Math.max(0, targetSeconds))
@@ -879,14 +1011,15 @@ export function handleAudioLoadedMetadata(): void {
         audioEl.currentTime = clamped;
       }
       state.currentTime = clamped;
+      syncOutroSkipSuppression(track, clamped, effectiveDuration);
       persistResumePosition(true);
     } else {
       const savedPosition = readEnclosureResumePosition(
         track.articleId,
         storageOverride,
       );
+      let restoredPosition = false;
       if (savedPosition !== null) {
-        const effectiveDuration = getEffectiveDuration();
         if (isNearEnclosureCompletion(savedPosition, effectiveDuration)) {
           clearEnclosureResumePosition(track.articleId, storageOverride);
           state.resumeVersion += 1;
@@ -900,7 +1033,18 @@ export function handleAudioLoadedMetadata(): void {
               audioEl.currentTime = clamped;
             }
             state.currentTime = clamped;
+            restoredPosition = true;
+            syncOutroSkipSuppression(track, clamped, effectiveDuration);
           }
+        }
+      }
+      if (!restoredPosition) {
+        const { introSecs } = resolveSafeSkipWindow(track, effectiveDuration);
+        if (introSecs > 0) {
+          if (audioEl) {
+            audioEl.currentTime = introSecs;
+          }
+          state.currentTime = introSecs;
         }
       }
     }
@@ -935,12 +1079,35 @@ export function handleAudioPauseEvent(): void {
 }
 
 export function handleAudioTimeUpdateEvent(): void {
-  if (!state.track) return;
-  if (audioEl && !isAudioElementSourceSynced(audioEl, state.track)) {
+  const track = state.track;
+  if (!track) return;
+  if (audioEl && !isAudioElementSourceSynced(audioEl, track)) {
     return;
   }
   if (audioEl && Number.isFinite(audioEl.currentTime)) {
     state.currentTime = audioEl.currentTime;
+  }
+  const activeKey = getTrackKey(track);
+  const effectiveDuration = getEffectiveDuration();
+  const { outroSecs } = resolveSafeSkipWindow(track, effectiveDuration);
+  if (
+    outroSecs > 0 &&
+    activeKey &&
+    effectiveDuration !== null &&
+    outroSkipSuppressedTrackKey !== activeKey &&
+    outroAutoEndedTrackKey !== activeKey &&
+    state.currentTime >= effectiveDuration - outroSecs
+  ) {
+    outroAutoEndedTrackKey = activeKey;
+    if (audioEl && typeof audioEl.pause === 'function') {
+      try {
+        audioEl.pause();
+      } catch {
+        // Ignore synthetic element pause failures.
+      }
+    }
+    handleAudioEndedEvent();
+    return;
   }
   persistResumePosition(false);
 }
@@ -1008,7 +1175,11 @@ export function configureAudioPlayerForTests(options: {
 export function resetAudioPlayerForTests(): void {
   stopAndDismissAudio();
   state.queue = [];
+  globalPlaybackRate = 1;
   state.playbackRate = 1;
+  state.isFeedPlaybackRateOverride = false;
+  outroSkipSuppressedTrackKey = null;
+  outroAutoEndedTrackKey = null;
   audioEl = null;
   storageOverride = undefined;
   mediaSessionOverride = undefined;
