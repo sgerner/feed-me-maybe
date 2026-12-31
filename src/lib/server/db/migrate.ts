@@ -2849,6 +2849,18 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 270,
+    name: 'feed_ignore_entry_updates',
+    apply: (db) => {
+      ensureColumn(
+        db,
+        'feeds',
+        'ignore_entry_updates',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2928,6 +2940,12 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'custom_title', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'source_type', "TEXT DEFAULT 'rss'");
   ensureColumn(db, 'feeds', 'hide_globally', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(
+    db,
+    'feeds',
+    'ignore_entry_updates',
+    'INTEGER NOT NULL DEFAULT 0',
+  );
   ensureColumn(db, 'feeds', 'snoozed_until', 'INTEGER');
   ensureColumn(db, 'feeds', 'use_proxy', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'fetch_full_text', 'INTEGER NOT NULL DEFAULT 0');

@@ -145,7 +145,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, hide_globally, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, url_rewrite_rules, block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules, auth_username, auth_password, cookie_header, custom_headers, user_agent, dedup_strategy, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, hide_globally, ignore_entry_updates, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, url_rewrite_rules, block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules, auth_username, auth_password, cookie_header, custom_headers, user_agent, dedup_strategy, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -156,6 +156,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         source_metadata?: string | null;
         enabled: number;
         hide_globally: number;
+        ignore_entry_updates: number;
         snoozed_until: number | null;
         use_proxy: number;
         fetch_full_text: number;
@@ -302,6 +303,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     updates.push('hide_globally = ?');
     values.push(body.hide_globally ? 1 : 0);
+  }
+
+  if (body.ignore_entry_updates !== undefined) {
+    if (typeof body.ignore_entry_updates !== 'boolean') {
+      return Response.json(
+        { error: 'ignore_entry_updates must be a boolean' },
+        { status: 400 },
+      );
+    }
+    updates.push('ignore_entry_updates = ?');
+    values.push(body.ignore_entry_updates ? 1 : 0);
   }
 
   if (body.snoozed_until !== undefined) {

@@ -113,6 +113,7 @@ export type InsertTestFeedOptions = {
   title?: string | null;
   category?: string;
   enabled?: boolean | number;
+  ignoreEntryUpdates?: boolean | number;
   useProxy?: boolean | number;
   pollIntervalMins?: number;
   openMode?: string | null;
@@ -141,17 +142,18 @@ export function insertTestFeed(
   const url = options.url ?? `https://example.com/${id}.xml`;
   db.prepare(
     `INSERT INTO feeds (
-      id, url, title, category, enabled, use_proxy, poll_interval_mins,
+      id, url, title, category, enabled, ignore_entry_updates, use_proxy, poll_interval_mins,
       open_mode, default_sort, dedup_strategy, auto_mark_read_days, source_type, etag, last_modified_header,
       error_count, language, block_rules, keep_rules, mark_read_rules,
       auto_save_rules, auto_tag_rules, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     url,
     options.title ?? '',
     options.category ?? '',
     options.enabled === undefined ? 1 : Number(Boolean(options.enabled)),
+    options.ignoreEntryUpdates ? 1 : 0,
     options.useProxy ? 1 : 0,
     options.pollIntervalMins ?? 15,
     options.openMode ?? null,

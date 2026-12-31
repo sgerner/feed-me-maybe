@@ -142,6 +142,7 @@
     poll_interval_mins?: number | null;
     auto_mark_read_days?: number | null;
     hide_globally?: boolean | number | null;
+    ignore_entry_updates?: boolean | number | null;
     snoozed_until?: number | null;
     use_proxy?: boolean | number | null;
     fetch_full_text?: boolean | number | null;
@@ -264,6 +265,7 @@
     category: string;
     enabled: boolean;
     hideGlobally: boolean;
+    ignoreEntryUpdates: boolean;
     openMode: string;
     defaultSort: string;
     dedupStrategy: DedupStrategy;
@@ -300,6 +302,7 @@
       category: String(sourceFeed?.category ?? ''),
       enabled: Boolean(sourceFeed?.enabled),
       hideGlobally: Boolean(sourceFeed?.hide_globally),
+      ignoreEntryUpdates: Boolean(sourceFeed?.ignore_entry_updates),
       openMode: sourceFeed?.open_mode ?? '',
       defaultSort: isArticleSort(sourceFeed?.default_sort)
         ? sourceFeed.default_sort
@@ -551,6 +554,7 @@
   let category = $state(initialBaseline.category);
   let enabled = $state(initialBaseline.enabled);
   let hideGlobally = $state(initialBaseline.hideGlobally);
+  let ignoreEntryUpdates = $state(initialBaseline.ignoreEntryUpdates);
   let snoozeBusy = $state(false);
   let snoozeActionsEl: HTMLDivElement | null = $state(null);
   const snoozedUntil = $derived(
@@ -732,6 +736,9 @@
   );
   const enabledDirty = $derived(enabled !== baseline.enabled);
   const hideGloballyDirty = $derived(hideGlobally !== baseline.hideGlobally);
+  const ignoreEntryUpdatesDirty = $derived(
+    ignoreEntryUpdates !== baseline.ignoreEntryUpdates,
+  );
   const useProxyDirty = $derived(useProxy !== baseline.useProxy);
   const fetchFullTextDirty = $derived(fetchFullText !== baseline.fetchFullText);
   const cssSelectorDirty = $derived(
@@ -806,6 +813,7 @@
       autoMarkReadDaysDirty,
       enabledDirty,
       hideGloballyDirty,
+      ignoreEntryUpdatesDirty,
       useProxyDirty,
       fetchFullTextDirty,
       cssSelectorDirty,
@@ -1705,6 +1713,7 @@
       category = nextBaseline.category;
       enabled = nextBaseline.enabled;
       hideGlobally = nextBaseline.hideGlobally;
+      ignoreEntryUpdates = nextBaseline.ignoreEntryUpdates;
       openMode = nextBaseline.openMode;
       defaultSort = nextBaseline.defaultSort;
       dedupStrategy = nextBaseline.dedupStrategy;
@@ -1747,6 +1756,9 @@
         if (!categoryDirty) category = nextBaseline.category;
         if (!enabledDirty) enabled = nextBaseline.enabled;
         if (!hideGloballyDirty) hideGlobally = nextBaseline.hideGlobally;
+        if (!ignoreEntryUpdatesDirty) {
+          ignoreEntryUpdates = nextBaseline.ignoreEntryUpdates;
+        }
         if (!openModeDirty) openMode = nextBaseline.openMode;
         if (!defaultSortDirty) defaultSort = nextBaseline.defaultSort;
         if (!dedupStrategyDirty) dedupStrategy = nextBaseline.dedupStrategy;
@@ -1889,6 +1901,7 @@
     category = nextBaseline.category;
     enabled = nextBaseline.enabled;
     hideGlobally = nextBaseline.hideGlobally;
+    ignoreEntryUpdates = nextBaseline.ignoreEntryUpdates;
     openMode = nextBaseline.openMode;
     defaultSort = nextBaseline.defaultSort;
     dedupStrategy = nextBaseline.dedupStrategy;
@@ -2550,6 +2563,7 @@
       const existingCategory = normalizeCategory(feed.category);
       const existingEnabled = Boolean(feed.enabled);
       const existingHideGlobally = Boolean(feed.hide_globally);
+      const existingIgnoreEntryUpdates = Boolean(feed.ignore_entry_updates);
       const existingOpenMode = feed.open_mode ?? null;
       const existingDefaultSort = isArticleSort(feed.default_sort)
         ? feed.default_sort
@@ -2634,6 +2648,9 @@
       }
       if (hideGlobally !== existingHideGlobally) {
         payload.hide_globally = hideGlobally;
+      }
+      if (ignoreEntryUpdates !== existingIgnoreEntryUpdates) {
+        payload.ignore_entry_updates = ignoreEntryUpdates;
       }
       if ((openMode || null) !== existingOpenMode) {
         payload.open_mode = openMode || null;
@@ -5172,6 +5189,27 @@
           <p class="text-xs" style="color: var(--fmm-ink-muted);">
             Keep polling in the background, but omit articles from unscoped
             global views, unread totals, and digests.
+          </p>
+        </div>
+        <div class="flex flex-col gap-2 pt-5">
+          <label class="flex items-center gap-3">
+            <input
+              type="checkbox"
+              bind:checked={ignoreEntryUpdates}
+              class="checkbox"
+              aria-disabled={saving ? 'true' : undefined}
+              onclick={(event) => guardAriaDisabledClick(event, saving)}
+              onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+            />
+            <span class="text-sm">
+              Ignore entry updates{@render dirtyBadge(ignoreEntryUpdatesDirty)}
+            </span>
+          </label>
+          <p class="text-xs" style="color: var(--fmm-ink-muted);">
+            Keep already-ingested articles frozen on subsequent polls so
+            upstream edits do not overwrite content, record revisions, or
+            re-trigger AI processing. New articles and manual full-text fetches
+            continue to work.
           </p>
         </div>
         <div class="flex flex-col gap-2 pt-5 md:col-span-2">

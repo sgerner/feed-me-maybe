@@ -1521,4 +1521,141 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
       'No saved articles tagged #rust',
     );
   });
+
+  it('renders an enabled Export menu with Markdown, JSON, and Netscape HTML download links when online with saved articles', async () => {
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: true,
+    });
+    const article = makeSavedArticle('saved-export-ui-1', {
+      title: 'Exportable Article',
+    });
+
+    mounted = mount(SavedPage, {
+      target: mainEl,
+      props: {
+        data: {
+          articles: [article],
+          savedArticleIds: [article.id],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 1,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: Date.now(),
+        },
+      },
+    });
+    flushSync();
+
+    const menu = env.container.querySelector<HTMLDetailsElement>(
+      '[data-saved-export-menu]',
+    );
+    expect(menu).toBeTruthy();
+
+    const mdLink = env.container.querySelector<HTMLAnchorElement>(
+      '[data-saved-export-link="markdown"]',
+    );
+    const jsonLink = env.container.querySelector<HTMLAnchorElement>(
+      '[data-saved-export-link="json"]',
+    );
+    const htmlLink = env.container.querySelector<HTMLAnchorElement>(
+      '[data-saved-export-link="html"]',
+    );
+
+    expect(mdLink?.getAttribute('href')).toBe(
+      '/api/saved/export?format=markdown',
+    );
+    expect(mdLink?.getAttribute('download')).toBe('saved-articles.md');
+    expect(jsonLink?.getAttribute('href')).toBe(
+      '/api/saved/export?format=json',
+    );
+    expect(jsonLink?.getAttribute('download')).toBe('saved-articles.json');
+    expect(htmlLink?.getAttribute('href')).toBe(
+      '/api/saved/export?format=html',
+    );
+    expect(htmlLink?.getAttribute('download')).toBe('saved-articles.html');
+  });
+
+  it('disables the Export control when the saved library is empty or when offline', async () => {
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: true,
+    });
+
+    mounted = mount(SavedPage, {
+      target: mainEl,
+      props: {
+        data: {
+          articles: [],
+          savedArticleIds: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: Date.now(),
+        },
+      },
+    });
+    flushSync();
+
+    expect(env.container.querySelector('[data-saved-export-menu]')).toBeNull();
+    const disabledEmpty = env.container.querySelector(
+      '[data-saved-export-trigger]',
+    );
+    expect(disabledEmpty?.getAttribute('aria-disabled')).toBe('true');
+
+    await unmount(mounted);
+    mounted = null;
+
+    const article = makeSavedArticle('saved-export-offline-1', {
+      title: 'Cached Offline Saved Item',
+    });
+    mounted = mount(SavedPage, {
+      target: mainEl,
+      props: {
+        data: {
+          articles: [article],
+          savedArticleIds: [article.id],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 1,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: Date.now(),
+        },
+      },
+    });
+    flushSync();
+
+    expect(
+      env.container.querySelector('[data-saved-export-menu]'),
+    ).toBeTruthy();
+
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+    env.window.dispatchEvent(new env.window.Event('offline'));
+    flushSync();
+
+    expect(env.container.querySelector('[data-saved-export-menu]')).toBeNull();
+    expect(
+      env.container
+        .querySelector('[data-saved-export-trigger]')
+        ?.getAttribute('aria-disabled'),
+    ).toBe('true');
+
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: true,
+    });
+    env.window.dispatchEvent(new env.window.Event('online'));
+    flushSync();
+
+    expect(
+      env.container.querySelector('[data-saved-export-menu]'),
+    ).toBeTruthy();
+  });
 });

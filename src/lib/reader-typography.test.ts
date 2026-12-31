@@ -11,6 +11,7 @@ import {
   parseReaderFontFamily,
   parseReaderHideImages,
   parseReaderLineSpacing,
+  parseReaderParagraphFocus,
   parseReaderSurfaceTheme,
   READER_SURFACE_THEME_OPTIONS,
   READER_TYPOGRAPHY_CHANGED_EVENT,
@@ -88,6 +89,13 @@ describe('reader-typography helper', () => {
     expect(parseReaderHideImages(1)).toBe(false);
     expect(parseReaderHideImages(null)).toBe(false);
     expect(parseReaderHideImages(undefined)).toBe(false);
+    expect(parseReaderParagraphFocus(true)).toBe(true);
+    expect(parseReaderParagraphFocus(false)).toBe(false);
+    expect(parseReaderParagraphFocus('true')).toBe(false);
+    expect(parseReaderParagraphFocus(1)).toBe(false);
+    expect(parseReaderParagraphFocus(null)).toBe(false);
+    expect(parseReaderParagraphFocus(undefined)).toBe(false);
+    expect(DEFAULT_READER_TYPOGRAPHY.paragraphFocus).toBe(false);
     expect(READER_SURFACE_THEME_OPTIONS.map((option) => option.value)).toEqual([
       'dark',
       'light',
@@ -104,6 +112,7 @@ describe('reader-typography helper', () => {
       columnWidth: 'narrow',
       surfaceTheme: 'sepia',
       hideImages: false,
+      paragraphFocus: false,
     });
 
     expect(vars['--reader-font-scale']).toBe('1.2');
@@ -124,6 +133,7 @@ describe('reader-typography helper', () => {
       columnWidth: 'wide',
       surfaceTheme: 'dark',
       hideImages: false,
+      paragraphFocus: false,
     });
 
     // Out-of-range legacy scale is clamped cleanly
@@ -156,6 +166,7 @@ describe('reader-typography helper', () => {
       columnWidth: 'medium',
       surfaceTheme: 'dark',
       hideImages: false,
+      paragraphFocus: false,
     });
 
     storage.setItem(
@@ -167,6 +178,7 @@ describe('reader-typography helper', () => {
         columnWidth: 'wide',
         surfaceTheme: 'invalid-theme',
         hideImages: 'yes',
+        paragraphFocus: 'yes',
       }),
     );
     expect(readReaderTypography()).toEqual(DEFAULT_READER_TYPOGRAPHY);
@@ -185,6 +197,7 @@ describe('reader-typography helper', () => {
       columnWidth: 'narrow',
       surfaceTheme: 'sepia',
       hideImages: true,
+      paragraphFocus: true,
     });
 
     expect(written).toEqual({
@@ -194,6 +207,7 @@ describe('reader-typography helper', () => {
       columnWidth: 'narrow',
       surfaceTheme: 'sepia',
       hideImages: true,
+      paragraphFocus: true,
     });
     expect(isDefaultReaderTypography(written)).toBe(false);
     expect(
@@ -208,6 +222,12 @@ describe('reader-typography helper', () => {
         hideImages: true,
       }),
     ).toBe(false);
+    expect(
+      isDefaultReaderTypography({
+        ...DEFAULT_READER_TYPOGRAPHY,
+        paragraphFocus: true,
+      }),
+    ).toBe(false);
     expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('1.3');
     expect(
       JSON.parse(storage.getItem(READER_TYPOGRAPHY_STORAGE_KEY) ?? '{}'),
@@ -219,6 +239,7 @@ describe('reader-typography helper', () => {
     expect(reset).toEqual(DEFAULT_READER_TYPOGRAPHY);
     expect(reset.surfaceTheme).toBe('dark');
     expect(reset.hideImages).toBe(false);
+    expect(reset.paragraphFocus).toBe(false);
     expect(isDefaultReaderTypography(reset)).toBe(true);
     expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('1');
   });
@@ -242,6 +263,7 @@ describe('reader-typography helper', () => {
         columnWidth: 'medium',
         surfaceTheme: 'high-contrast',
         hideImages: true,
+        paragraphFocus: true,
       }),
     ).toEqual({
       fontScale: 1.1,
@@ -250,6 +272,7 @@ describe('reader-typography helper', () => {
       columnWidth: 'medium',
       surfaceTheme: 'high-contrast',
       hideImages: true,
+      paragraphFocus: true,
     });
   });
 

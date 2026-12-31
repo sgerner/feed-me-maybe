@@ -263,6 +263,7 @@ function isFetchLogStillActive(
   expectedUrl?: string,
   columnOptions?: {
     includeFetchFullText?: boolean;
+    includeIgnoreEntryUpdates?: boolean;
     includeCssSelector?: boolean;
     includeRemoveSelector?: boolean;
     includeUrlRewriteRules?: boolean;
@@ -276,6 +277,7 @@ function isFetchLogStillActive(
       active: true;
       url: string;
       fetchFullText: boolean;
+      ignoreEntryUpdates: boolean;
       cssSelector: string | null;
       removeSelector: string | null;
       urlRewriteRules: string | null;
@@ -291,6 +293,7 @@ function isFetchLogStillActive(
         SELECT f.url,
                f.enabled,
                ${columnOptions?.includeFetchFullText ? 'f.fetch_full_text' : '0'} AS fetch_full_text,
+               ${columnOptions?.includeIgnoreEntryUpdates ? 'f.ignore_entry_updates' : '0'} AS ignore_entry_updates,
                ${columnOptions?.includeCssSelector ? 'f.css_selector' : "''"} AS css_selector,
                ${columnOptions?.includeRemoveSelector ? 'f.remove_selector' : "''"} AS remove_selector,
                ${columnOptions?.includeUrlRewriteRules ? 'f.url_rewrite_rules' : "''"} AS url_rewrite_rules,
@@ -316,6 +319,7 @@ function isFetchLogStillActive(
         url: string;
         enabled: number | null;
         fetch_full_text: number | null;
+        ignore_entry_updates: number | null;
         css_selector: string | null;
         remove_selector: string | null;
         url_rewrite_rules: string | null;
@@ -346,6 +350,7 @@ function isFetchLogStillActive(
     active: true,
     url: row.url,
     fetchFullText: Boolean(row.fetch_full_text),
+    ignoreEntryUpdates: Boolean(row.ignore_entry_updates),
     cssSelector: row.css_selector ?? null,
     removeSelector: row.remove_selector ?? null,
     urlRewriteRules: row.url_rewrite_rules ?? null,
@@ -1685,6 +1690,7 @@ export function commitFetchedFeedResult(options: {
   const supportsArticleRevisions =
     supportsContentUpdatedAt && supportsRevisionCount;
   const supportsFetchFullText = hasFeedColumn('fetch_full_text');
+  const supportsIgnoreEntryUpdates = hasFeedColumn('ignore_entry_updates');
   let commitTimestamp = startedAt;
   let aiPromptMutated = false;
 
@@ -1693,6 +1699,7 @@ export function commitFetchedFeedResult(options: {
     commitTimestamp = batchFetchedAt;
     return withBatchedPromptSnapshotWrites(db, batchFetchedAt, () => {
       let queueFullTextCrawl = false;
+      let ignoreEntryUpdates = false;
       let isRedditFeed = false;
       let dedupStrategy: DedupStrategy = 'default';
       let crawlSettings = normalizeCrawlSettings({});
@@ -1707,6 +1714,7 @@ export function commitFetchedFeedResult(options: {
           options.expectedUrl,
           {
             includeFetchFullText: supportsFetchFullText,
+            includeIgnoreEntryUpdates: supportsIgnoreEntryUpdates,
             includeCssSelector: supportsCssSelector,
             includeRemoveSelector: supportsRemoveSelector,
             includeUrlRewriteRules: supportsUrlRewriteRules,
@@ -1744,11 +1752,13 @@ export function commitFetchedFeedResult(options: {
         queueFullTextCrawl = Boolean(
           !archiveMode && fetchResult.items.length > 0 && state.fetchFullText,
         );
+        ignoreEntryUpdates = state.ignoreEntryUpdates;
       } else {
         const feedCrawlConfig = db
           .prepare(
             `SELECT url, enabled,
                   ${supportsFetchFullText ? 'fetch_full_text' : '0 AS fetch_full_text'},
+                  ${supportsIgnoreEntryUpdates ? 'ignore_entry_updates' : '0 AS ignore_entry_updates'},
                   ${supportsCssSelector ? 'css_selector' : "'' AS css_selector"},
                   ${supportsRemoveSelector ? 'remove_selector' : "'' AS remove_selector"},
                   ${supportsUrlRewriteRules ? 'url_rewrite_rules' : "'' AS url_rewrite_rules"},
@@ -1765,6 +1775,7 @@ export function commitFetchedFeedResult(options: {
               url: string;
               enabled: number | null;
               fetch_full_text: number | null;
+              ignore_entry_updates: number | null;
               css_selector: string | null;
               remove_selector: string | null;
               url_rewrite_rules: string | null;
@@ -1833,6 +1844,9 @@ export function commitFetchedFeedResult(options: {
           fetchResult.items.length > 0 &&
           liveFeed?.enabled &&
           liveFeed?.fetch_full_text,
+        );
+        ignoreEntryUpdates = Boolean(
+          supportsIgnoreEntryUpdates && liveFeed?.ignore_entry_updates,
         );
       }
 
@@ -2660,6 +2674,7 @@ export function commitFetchedFeedResult(options: {
         existing: ExistingArticle,
         prepared: PreparedItem,
       ) => {
+        if (ignoreEntryUpdates) return;
         const { item, normalizedUrl, guid } = prepared;
         const rawBodies = getRawFetchedItemBodies(item);
         let needsUpdate = false;
@@ -3676,7 +3691,9 @@ export function commitFetchedFeedResult(options: {
         const guidMatch =
           findGuidMatch(prepared.guid) || findExistingByIdForGuidItem(prepared);
         if (guidMatch) {
-          reconcileExisting(guidMatch, prepared);
+          if (!ignoreEntryUpdates) {
+            reconcileExisting(guidMatch, prepared);
+          }
         } else {
           deferredItems.push(prepared);
         }
@@ -3745,8 +3762,10 @@ export function commitFetchedFeedResult(options: {
         const { item, itemIndex, normalizedUrl, guid, articleId } = prepared;
         const existing = findStrategyMatch(prepared, 'deferred');
         if (existing) {
-          flushPendingInserts();
-          reconcileExisting(existing, prepared);
+          if (!ignoreEntryUpdates) {
+            flushPendingInserts();
+            reconcileExisting(existing, prepared);
+          }
           continue;
         }
 

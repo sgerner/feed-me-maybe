@@ -31,7 +31,7 @@ vi.mock('#lib/server/ai/runtime.ts', async (importOriginal) => {
   };
 });
 
-import { POST } from './+server';
+import { GET, POST } from './+server';
 
 describe('POST /api/articles/[id]/content', () => {
   let testDb: TestDbHandle;
@@ -578,7 +578,7 @@ describe('POST /api/articles/[id]/content', () => {
 
   it('keeps ready AI on matching 1,600-char prefixes, preserves the feedback revision, and refreshes changed summaries on read articles', async () => {
     const routeModule = await import('./+server');
-    expect(Object.keys(routeModule)).toEqual(['POST']);
+    expect(Object.keys(routeModule).sort()).toEqual(['GET', 'POST']);
 
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
@@ -2032,6 +2032,141 @@ describe('POST /api/articles/[id]/content', () => {
     const ssrfBody = (await ssrfRes.json()) as { error?: string };
     expect(ssrfBody.error).toContain('Rewritten URL blocked');
     expect(ssrfBody.error).not.toBe('Article has no publisher URL');
+    expect(fetchArchivedArticle).not.toHaveBeenCalled();
+  });
+});
+
+describe('GET /api/articles/[id]/content', () => {
+  let testDb: TestDbHandle;
+
+  beforeAll(() => {
+    testDb = createTestDb('feed-me-maybe-content-get-api-');
+  });
+
+  beforeEach(async () => {
+    testDb.reset();
+    const { fetchPublisherArticle, fetchArchivedArticle } =
+      await import('#lib/server/archive.ts');
+    const { wakePoller } = await import('#lib/server/poller.ts');
+    vi.mocked(fetchPublisherArticle).mockReset();
+    vi.mocked(fetchArchivedArticle).mockReset();
+    vi.mocked(wakePoller).mockClear();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  it('returns HTTP 401 for unauthenticated requests', async () => {
+    const response = await GET({
+      locals: { sessionId: null },
+      params: { id: 'art-any' },
+    } as unknown as Parameters<typeof GET>[0]);
+
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: 'Unauthorized' });
+  });
+
+  it('returns HTTP 404 when the article does not exist', async () => {
+    const response = await GET({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'missing-article' },
+    } as Parameters<typeof GET>[0]);
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: 'Article not found' });
+  });
+
+  it('returns sanitized stored content with clickable links and hasFullBody=true without triggering crawling', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle, fetchArchivedArticle } =
+      await import('#lib/server/archive.ts');
+    const { wakePoller } = await import('#lib/server/poller.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-get-1', 'https://example.com/rss', 'Example Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'full', ?, ?, ?)`,
+    ).run(
+      'art-full',
+      'feed-get-1',
+      'https://example.com/posts/hello',
+      'Hello Post',
+      'Short summary',
+      '<p>Full note with <a href="/docs">relative link</a> and <script>alert(1)</script><img src="https://example.com/pic.png" onerror="evil()"></p>',
+      now,
+      now,
+      now,
+    );
+
+    const response = await GET({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-full' },
+    } as Parameters<typeof GET>[0]);
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      content: string;
+      hasFullBody: boolean;
+      bodyOrigin: string;
+    };
+    expect(body.hasFullBody).toBe(true);
+    expect(body.bodyOrigin).toBe('full');
+    expect(body.content).toContain('Full note with');
+    expect(body.content).toContain('href="https://example.com/docs"');
+    expect(body.content).not.toContain('<script');
+    expect(body.content).not.toContain('onerror');
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+    expect(fetchArchivedArticle).not.toHaveBeenCalled();
+    expect(wakePoller).not.toHaveBeenCalled();
+  });
+
+  it('falls back to sanitized summary with hasFullBody=false when stored content is empty', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle, fetchArchivedArticle } =
+      await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-get-2', 'https://example.com/rss', 'Summary Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'summary', ?, ?, ?)`,
+    ).run(
+      'art-summary-only',
+      'feed-get-2',
+      'https://example.com/posts/summary',
+      'Summary Only Post',
+      '<p>Summary with <a href="https://example.com/ref">reference</a><script>bad()</script></p>',
+      '',
+      now,
+      now,
+      now,
+    );
+
+    const response = await GET({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-summary-only' },
+    } as Parameters<typeof GET>[0]);
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      content: string;
+      hasFullBody: boolean;
+      bodyOrigin: string;
+    };
+    expect(body.hasFullBody).toBe(false);
+    expect(body.bodyOrigin).toBe('summary');
+    expect(body.content).toContain('Summary with');
+    expect(body.content).toContain('href="https://example.com/ref"');
+    expect(body.content).not.toContain('<script');
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
     expect(fetchArchivedArticle).not.toHaveBeenCalled();
   });
 });

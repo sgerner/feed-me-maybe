@@ -3232,6 +3232,108 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     );
   });
 
+  it('displays saved ignore_entry_updates state, tracks dirty changes, and submits ignore_entry_updates only when changed', async () => {
+    const patchCalls: Array<Record<string, unknown>> = [];
+    let currentIgnoreEntryUpdates = 0;
+    globalThis.__feedDetailTestMocks!.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url === '/api/feeds/feed-1' && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          patchCalls.push(body);
+          if (body.ignore_entry_updates !== undefined) {
+            currentIgnoreEntryUpdates = body.ignore_entry_updates ? 1 : 0;
+          }
+          return new Response(
+            JSON.stringify({
+              feed: {
+                id: 'feed-1',
+                title:
+                  typeof body.title === 'string' ? body.title : 'Alpha Feed',
+                url: 'https://alpha.example.com/rss.xml',
+                category: 'Engineering',
+                enabled: 1,
+                hide_globally: 0,
+                ignore_entry_updates: currentIgnoreEntryUpdates,
+                error_count: 0,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      },
+    );
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        title: 'Alpha Feed',
+        url: 'https://alpha.example.com/rss.xml',
+        category: 'Engineering',
+        enabled: 1,
+        hide_globally: 0,
+        ignore_entry_updates: 0,
+        error_count: 0,
+      },
+    });
+
+    const settingsBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Settings'),
+    );
+    expect(settingsBtn).toBeDefined();
+    settingsBtn!.click();
+    flushSync();
+
+    const ignoreLabel = Array.from(target.querySelectorAll('label')).find(
+      (el) => el.textContent?.includes('Ignore entry updates'),
+    );
+    expect(ignoreLabel).toBeDefined();
+    const ignoreCheckbox = ignoreLabel!.querySelector(
+      'input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(ignoreCheckbox).not.toBeNull();
+    expect(ignoreCheckbox.checked).toBe(false);
+    expect(ignoreLabel!.textContent).not.toContain('Modified');
+
+    ignoreCheckbox.checked = true;
+    ignoreCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(ignoreLabel!.textContent).toContain('Modified');
+
+    const saveBtn = Array.from(target.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('Save Changes'),
+    );
+    expect(saveBtn).toBeDefined();
+    saveBtn!.click();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    expect(patchCalls).toHaveLength(1);
+    expect(patchCalls[0]).toEqual({ ignore_entry_updates: true });
+    expect(ignoreLabel!.textContent).not.toContain('Modified');
+    expect(ignoreCheckbox.checked).toBe(true);
+
+    // Changing another field without changing ignore_entry_updates omits it from payload
+    const titleInput = target.querySelector(
+      'input[type="text"]',
+    ) as HTMLInputElement | null;
+    expect(titleInput).not.toBeNull();
+    titleInput!.value = 'Alpha Feed Renamed';
+    titleInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    saveBtn!.click();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    expect(patchCalls).toHaveLength(2);
+    expect(patchCalls[1]).not.toHaveProperty('ignore_entry_updates');
+  });
+
   it('shows View blogroll in feed settings when blogroll_url is stored and launches OpmlImportPreviewModal on click', async () => {
     mocks.fetchWithCsrf.mockResolvedValueOnce(
       Response.json({
