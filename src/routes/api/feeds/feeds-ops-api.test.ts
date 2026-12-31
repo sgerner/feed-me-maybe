@@ -7723,4 +7723,72 @@ describe('feed settings, refresh, and batch APIs', () => {
       .get() as { c: number };
     expect(fetchJobs.c).toBe(0);
   });
+
+  it('exposes ignore_entry_updates in GET/PATCH feed endpoints with strict boolean validation', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET: listFeeds } = await import('./+server');
+    const { GET: getFeed, PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-ignore-api',
+      'https://ignore-api.example/rss.xml',
+      'Ignore API Feed',
+      now,
+      now,
+    );
+
+    const listRes = await listFeeds(requestEvent('GET'));
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      feeds: Array<{ id: string; ignore_entry_updates?: number }>;
+    };
+    expect(
+      listBody.feeds.find((f) => f.id === 'feed-ignore-api')
+        ?.ignore_entry_updates,
+    ).toBe(0);
+
+    const getRes = await getFeed(
+      requestEvent('GET', undefined, { id: 'feed-ignore-api' }),
+    );
+    expect(getRes.status).toBe(200);
+    expect((await getRes.json()).feed.ignore_entry_updates).toBe(0);
+
+    for (const invalidValue of [1, 'true', null, {}]) {
+      const badRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          { ignore_entry_updates: invalidValue },
+          { id: 'feed-ignore-api' },
+        ),
+      );
+      expect(badRes.status).toBe(400);
+      expect((await badRes.json()).error).toBe(
+        'ignore_entry_updates must be a boolean',
+      );
+    }
+
+    const enableRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { ignore_entry_updates: true },
+        { id: 'feed-ignore-api' },
+      ),
+    );
+    expect(enableRes.status).toBe(200);
+    expect((await enableRes.json()).feed.ignore_entry_updates).toBe(1);
+
+    const disableRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { ignore_entry_updates: false },
+        { id: 'feed-ignore-api' },
+      ),
+    );
+    expect(disableRes.status).toBe(200);
+    expect((await disableRes.json()).feed.ignore_entry_updates).toBe(0);
+  });
 });

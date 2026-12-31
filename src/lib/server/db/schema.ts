@@ -67,6 +67,9 @@ export const feeds = sqliteTable(
     hideGlobally: integer('hide_globally', { mode: 'boolean' })
       .notNull()
       .default(false),
+    ignoreEntryUpdates: integer('ignore_entry_updates', { mode: 'boolean' })
+      .notNull()
+      .default(false),
     snoozedUntil: integer('snoozed_until'),
     useProxy: integer('use_proxy', { mode: 'boolean' })
       .notNull()
