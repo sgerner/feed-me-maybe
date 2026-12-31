@@ -61,6 +61,8 @@
   import {
     formatContent,
     formatReadingTimeMinutes,
+    deferImagesInSanitizedHtml,
+    renderContent,
     sanitizeHtml,
   } from '#lib/utils/format.ts';
   import { deduplicateCardSummary } from '#lib/utils/headline.ts';
@@ -106,6 +108,7 @@
     markSessionExpired,
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
+  import { readReaderTypography } from '#lib/reader-typography.ts';
   import {
     createOverflowMenuDismissalGuard,
     getOverflowFallbackMenuHeight,
@@ -362,6 +365,7 @@
     string,
     ExpandedArticleBodyState
   >();
+  const deferredImageArticleIds = new SvelteSet<string>();
 
   function toggleClusterExpanded(articleId: string): void {
     if (expandedClusterIds.has(articleId)) {
@@ -372,42 +376,80 @@
   }
 
   function getFallbackInlineSummary(article: Article): string {
-    const source = article.summary;
-    if (!source) return '';
-    return sanitizeHtml(source, article.url || undefined);
+    return renderContent(article.summary, article.url || undefined);
   }
 
   function collapseArticleExpanded(articleId: string): void {
+    const panel = document.getElementById(`article-inline-body-${articleId}`);
+    if (panel?.contains(document.activeElement)) {
+      document
+        .getElementById(`article-${articleId}`)
+        ?.querySelector<HTMLElement>('[data-expand-article]')
+        ?.focus({ preventScroll: true });
+    }
     expandedArticleIds.delete(articleId);
+  }
+
+  async function getSavedInlineBody(article: Article): Promise<string> {
+    try {
+      const content =
+        article.content ||
+        (await getCachedArticleById(offlineScope(), article.id))?.content;
+      return renderContent(content, article.url || undefined);
+    } catch {
+      return '';
+    }
   }
 
   async function loadExpandedArticleBody(article: Article): Promise<void> {
     const existing = expandedArticleBodies.get(article.id);
-    if (existing?.status === 'loaded' || existing?.status === 'loading') {
+    // Only full bodies are reused; summaries and errors are retried because
+    // the full text may have arrived since.
+    if (
+      existing?.status === 'loading' ||
+      (existing?.status === 'loaded' && existing.hasFullBody)
+    ) {
       return;
     }
 
-    const fallbackSummary = getFallbackInlineSummary(article);
-    if (browserOffline || isSyntheticFallback || article.local_only) {
-      expandedArticleBodies.set(article.id, {
-        status: 'error',
-        content: fallbackSummary,
-        hasFullBody: false,
-        bodyOrigin: fallbackSummary ? 'summary' : 'empty',
-        notice: fallbackSummary
-          ? 'Full article text is unavailable offline. Showing the saved summary.'
-          : 'Full article text is unavailable offline.',
-      });
-      return;
-    }
-
-    expandedArticleBodies.set(article.id, {
+    const pending: ExpandedArticleBodyState = {
       status: 'loading',
       content: '',
       hasFullBody: false,
       bodyOrigin: null,
       notice: null,
-    });
+    };
+    expandedArticleBodies.set(article.id, pending);
+    // False once the stream or private data was reset under this request.
+    const isCurrent = () => expandedArticleBodies.get(article.id) === pending;
+
+    const fallbackSummary = getFallbackInlineSummary(article);
+    const showFallback = async (reason: 'offline' | 'right now') => {
+      if (!isCurrent()) return;
+      const saved = await getSavedInlineBody(article);
+      if (!isCurrent()) return;
+      const content = saved || fallbackSummary;
+      expandedArticleBodies.set(article.id, {
+        status: 'error',
+        content,
+        hasFullBody: false,
+        bodyOrigin: saved ? null : content ? 'summary' : 'empty',
+        notice: saved
+          ? 'Showing the article text saved on this device.'
+          : reason === 'offline'
+            ? content
+              ? 'Full article text is unavailable offline. Showing the saved summary.'
+              : 'Full article text is unavailable offline.'
+            : content
+              ? 'Full text is unavailable right now. Showing the saved summary.'
+              : 'Full article text is unavailable right now.',
+      });
+    };
+
+    if (browserOffline || isSyntheticFallback || article.local_only) {
+      await showFallback('offline');
+      return;
+    }
 
     try {
       const res = await fetch(
@@ -416,7 +458,10 @@
           headers: { Accept: 'application/json' },
         },
       );
+      // A late response must not expire a newer session or repopulate state.
+      if (!isCurrent()) return;
       if (!res.ok) {
+        if (res.status === 401) markSessionExpired();
         throw new Error(`HTTP ${res.status}`);
       }
       const data = (await res.json()) as {
@@ -424,6 +469,7 @@
         hasFullBody?: unknown;
         bodyOrigin?: unknown;
       };
+      if (!isCurrent()) return;
       const rawContent = typeof data.content === 'string' ? data.content : '';
       const sanitizedContent = sanitizeHtml(
         rawContent,
@@ -455,26 +501,25 @@
         notice,
       });
     } catch {
-      expandedArticleBodies.set(article.id, {
-        status: 'error',
-        content: fallbackSummary,
-        hasFullBody: false,
-        bodyOrigin: fallbackSummary ? 'summary' : 'empty',
-        notice: fallbackSummary
-          ? 'Full text is unavailable right now. Showing the saved summary.'
-          : 'Full article text is unavailable right now.',
-      });
+      await showFallback('right now');
     }
   }
 
   async function toggleArticleExpanded(article: Article): Promise<void> {
     if (expandedArticleIds.has(article.id)) {
-      expandedArticleIds.delete(article.id);
+      collapseArticleExpanded(article.id);
       return;
     }
 
+    if (readReaderTypography().hideImages) {
+      deferredImageArticleIds.add(article.id);
+    } else {
+      deferredImageArticleIds.delete(article.id);
+    }
     expandedArticleIds.add(article.id);
-    if (!isBoostReview && !article.read) {
+    if (!isBoostReview && !article.read && !pendingArticleIds[article.id]) {
+      // Keep the card being read in unread-only streams across reconciles.
+      scrollMarkedReadIds.add(article.id);
       void interact(article.id, 'read', { keepInStream: true });
     }
     await loadExpandedArticleBody(article);
@@ -2275,6 +2320,11 @@
     const paginationKey = buildPaginationKey();
     if (paginationKey === lastPaginationKey) return;
     lastPaginationKey = paginationKey;
+    untrack(() => {
+      for (const id of [...expandedArticleBodies.keys()]) {
+        if (!expandedArticleIds.has(id)) expandedArticleBodies.delete(id);
+      }
+    });
 
     const rawSnapshotAt = Number(loadMoreSearchParams.snapshotAt);
     const snapshotAt = Number.isFinite(rawSnapshotAt) ? rawSnapshotAt : null;
@@ -5344,6 +5394,9 @@
         scrollWriteTimeout = null;
       }
       articles = [];
+      expandedArticleIds.clear();
+      expandedArticleBodies.clear();
+      deferredImageArticleIds.clear();
       clearOfflineShelfToast();
     };
     window.addEventListener(
@@ -5972,6 +6025,10 @@
       {@const expandedBodyState = isArticleExpanded
         ? expandedArticleBodies.get(article.id)
         : undefined}
+      {@const inlineHtml = expandedBodyState?.content ?? ''}
+      {@const deferredInlineHtml = deferredImageArticleIds.has(article.id)
+        ? deferImagesInSanitizedHtml(inlineHtml)
+        : inlineHtml}
       {@const showSavedProgress =
         isSaved &&
         typeof article.reading_progress_ratio === 'number' &&
@@ -6217,8 +6274,8 @@
                 role="region"
                 aria-label="Expanded article content for {article.title}"
                 class={isCompact
-                  ? 'article-inline-panel relative z-20 border-t border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-[var(--fmm-mobile-gutter)] py-3.5 text-[var(--fmm-ink)] md:px-4 md:py-4'
-                  : 'article-inline-panel relative z-20 border-t border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-[var(--fmm-mobile-gutter)] py-4 text-[var(--fmm-ink)] md:px-6 md:py-5'}
+                  ? 'article-inline-panel relative z-10 border-t border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-[var(--fmm-mobile-gutter)] py-3.5 text-[var(--fmm-ink)] md:px-4 md:py-4'
+                  : 'article-inline-panel relative z-10 border-t border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-[var(--fmm-mobile-gutter)] py-4 text-[var(--fmm-ink)] md:px-6 md:py-5'}
               >
                 {#if !expandedBodyState || expandedBodyState.status === 'loading'}
                   <div
@@ -6264,13 +6321,33 @@
                     </div>
                   {/if}
 
+                  {#if deferredInlineHtml !== inlineHtml}
+                    <button
+                      type="button"
+                      data-inline-show-images={article.id}
+                      class="mb-3 inline-flex min-h-9 items-center border border-[var(--fmm-rule)] bg-[var(--fmm-canvas)] px-2.5 py-1 text-xs font-medium text-[var(--fmm-ink-secondary)] hover:text-[var(--fmm-ink)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--fmm-focus-ring)]"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        e.currentTarget
+                          .closest<HTMLElement>('[data-inline-article-body]')
+                          ?.querySelector<HTMLElement>(
+                            '[data-inline-open-reader]',
+                          )
+                          ?.focus({ preventScroll: true });
+                        deferredImageArticleIds.delete(article.id);
+                      }}
+                    >
+                      Show images
+                    </button>
+                  {/if}
+
                   {#if expandedBodyState.content}
                     <div
                       class="article-inline-body max-w-3xl text-sm leading-relaxed md:text-[0.9375rem]"
                       data-inline-article-html
                     >
                       <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                      {@html expandedBodyState.content}
+                      {@html deferredInlineHtml}
                     </div>
                   {/if}
                 {/if}
@@ -6354,9 +6431,10 @@
             {/if}
           {/snippet}
 
+          <!-- Keep compact actions in the same stacking context as the inline panel. -->
           <div
             class={isCompact
-              ? 'relative z-10 flex flex-col md:flex-row md:items-center md:gap-2'
+              ? 'relative flex flex-col md:flex-row md:items-center md:gap-2'
               : 'contents'}
           >
             <div
@@ -8105,6 +8183,11 @@
     background: var(--fmm-canvas);
     padding: 0.75rem 0.9rem;
     font-size: 0.8125rem;
+  }
+
+  .article-inline-body :global(img[data-deferred-src]),
+  .article-inline-body :global(img[data-deferred-srcset]) {
+    display: none;
   }
 
   .article-inline-body :global(img) {

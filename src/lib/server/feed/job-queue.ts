@@ -11376,7 +11376,6 @@ async function runDueJobsInternal(
             (control.wakePending || control.dirtyBackfill) &&
             !control.draining
           ) {
-            control.wakePending = false;
             continue;
           }
           break;
@@ -11521,7 +11520,16 @@ async function runDueJobsInternal(
     }
   }
 
+  // Stop accepting work before resolving. A caller can run in the microtask
+  // between this return and the promise's finally handler.
+  releaseActiveRun(control);
   return result;
+}
+
+function releaseActiveRun(control: JobRunControl): void {
+  if (runControl !== control) return;
+  activeRun = null;
+  runControl = null;
 }
 
 /**
@@ -11578,8 +11586,8 @@ export function runDueJobs(
   };
   const currentControl = runControl;
   activeRun = runDueJobsInternal(options, currentControl).finally(() => {
-    activeRun = null;
-    runControl = null;
+    // Also release a failed or drained run without clearing a newer worker.
+    releaseActiveRun(currentControl);
     if (currentControl.onParkCallbacks.size > 0) {
       const callbacks = [...currentControl.onParkCallbacks];
       currentControl.onParkCallbacks.clear();

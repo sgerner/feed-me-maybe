@@ -14,6 +14,7 @@ import {
   AUDIO_SKIP_MIN_SECS,
   ENCLOSURE_PLAYBACK_RATES,
   isEnclosurePlaybackRate,
+  normalizeAudioSkipSeconds,
 } from '#lib/constants/audio-playback.ts';
 import { isDedupStrategy } from '#lib/constants/dedup-strategies.ts';
 import {
@@ -958,56 +959,24 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
   }
 
-  if (body.audio_skip_intro_secs !== undefined) {
-    if (
-      body.audio_skip_intro_secs === null ||
-      body.audio_skip_intro_secs === ''
-    ) {
-      updates.push('audio_skip_intro_secs = ?');
-      values.push(null);
-    } else if (
-      typeof body.audio_skip_intro_secs !== 'number' ||
-      !Number.isInteger(body.audio_skip_intro_secs) ||
-      body.audio_skip_intro_secs < AUDIO_SKIP_MIN_SECS ||
-      body.audio_skip_intro_secs > AUDIO_SKIP_MAX_SECS
-    ) {
+  for (const field of [
+    'audio_skip_intro_secs',
+    'audio_skip_outro_secs',
+  ] as const) {
+    const value = body[field];
+    if (value === undefined) continue;
+    const seconds = normalizeAudioSkipSeconds(value);
+    if (seconds === null && value !== null && value !== '') {
       return Response.json(
         {
-          error: `audio_skip_intro_secs must be an integer between ${AUDIO_SKIP_MIN_SECS} and ${AUDIO_SKIP_MAX_SECS}`,
-          field: 'audio_skip_intro_secs',
+          error: `${field} must be an integer between ${AUDIO_SKIP_MIN_SECS} and ${AUDIO_SKIP_MAX_SECS}`,
+          field,
         },
         { status: 400 },
       );
-    } else {
-      updates.push('audio_skip_intro_secs = ?');
-      values.push(body.audio_skip_intro_secs);
     }
-  }
-
-  if (body.audio_skip_outro_secs !== undefined) {
-    if (
-      body.audio_skip_outro_secs === null ||
-      body.audio_skip_outro_secs === ''
-    ) {
-      updates.push('audio_skip_outro_secs = ?');
-      values.push(null);
-    } else if (
-      typeof body.audio_skip_outro_secs !== 'number' ||
-      !Number.isInteger(body.audio_skip_outro_secs) ||
-      body.audio_skip_outro_secs < AUDIO_SKIP_MIN_SECS ||
-      body.audio_skip_outro_secs > AUDIO_SKIP_MAX_SECS
-    ) {
-      return Response.json(
-        {
-          error: `audio_skip_outro_secs must be an integer between ${AUDIO_SKIP_MIN_SECS} and ${AUDIO_SKIP_MAX_SECS}`,
-          field: 'audio_skip_outro_secs',
-        },
-        { status: 400 },
-      );
-    } else {
-      updates.push('audio_skip_outro_secs = ?');
-      values.push(body.audio_skip_outro_secs);
-    }
+    updates.push(`${field} = ?`);
+    values.push(seconds);
   }
 
   let urlChanged = false;

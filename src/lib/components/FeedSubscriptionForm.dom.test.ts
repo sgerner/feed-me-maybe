@@ -2023,6 +2023,8 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     ) as HTMLInputElement;
     setInputValue(searchInputAgain, 'Obscure Show');
     flushSync();
+    expect(env.container.textContent).not.toContain('New Tech Cast');
+    expect(env.container.textContent).not.toContain('Subscribed Cast');
     form.dispatchEvent(
       new Event('submit', { bubbles: true, cancelable: true }),
     );
@@ -2060,5 +2062,81 @@ describe('FeedSubscriptionForm DOM behavior', () => {
         .getElementById('podcast-form-podcast-search-toggle')
         ?.getAttribute('aria-pressed'),
     ).toBe('false');
+  });
+
+  it('does not send credentials typed for another site to a podcast search result', async () => {
+    const previewBodies: Array<Record<string, unknown>> = [];
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      (url: string, init?: { body?: string }) => {
+        if (url === '/api/feeds/podcast-search') {
+          return Promise.resolve(
+            Response.json({
+              query: 'Cast',
+              results: [
+                {
+                  title: 'Directory Cast',
+                  author: '',
+                  genre: '',
+                  artworkUrl: '',
+                  feedUrl: 'https://feeds.example.com/cast.xml',
+                  alreadySubscribed: false,
+                },
+              ],
+            }),
+          );
+        }
+        previewBodies.push(JSON.parse(init?.body ?? '{}'));
+        return Promise.resolve(
+          Response.json({ error: 'nope' }, { status: 502 }),
+        );
+      },
+    );
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: { idPrefix: 'leak' },
+    });
+    flushSync();
+
+    env.container
+      .querySelector<HTMLButtonElement>(
+        'button[aria-controls="leak-auth-options"]',
+      )
+      ?.click();
+    flushSync();
+    for (const [field, value] of [
+      ['auth-username', 'member'],
+      ['auth-password', 'member-secret'],
+      ['cookie-header', 'sid=tok123'],
+    ]) {
+      setInputValue(
+        env.document.getElementById(`leak-${field}`) as HTMLInputElement,
+        value,
+      );
+    }
+    flushSync();
+
+    env.document.getElementById('leak-podcast-search-toggle')?.click();
+    await tick();
+    flushSync();
+    setInputValue(
+      env.document.getElementById('leak-podcast-query') as HTMLInputElement,
+      'Cast',
+    );
+    flushSync();
+    env.container
+      .querySelector('form')
+      ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Podcast results (1)');
+    });
+    Array.from(env.container.querySelectorAll('button'))
+      .find((button) => button.textContent?.trim() === 'Preview feed')
+      ?.click();
+    await vi.waitFor(() => expect(previewBodies).toHaveLength(1));
+
+    expect(previewBodies[0]).toEqual({
+      url: 'https://feeds.example.com/cast.xml',
+    });
   });
 });

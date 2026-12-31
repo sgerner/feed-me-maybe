@@ -161,6 +161,9 @@ export function buildOfflineArticlePayload(
         ? cached.feed_snoozed_until
         : null,
     feed_open_mode: cached.feed_open_mode ?? 'app',
+    feed_audio_playback_rate: cached.feed_audio_playback_rate ?? null,
+    feed_audio_skip_intro_secs: cached.feed_audio_skip_intro_secs ?? null,
+    feed_audio_skip_outro_secs: cached.feed_audio_skip_outro_secs ?? null,
     read: Boolean(cached.read),
     read_at: cached.read_at ?? null,
     ai_summary: cached.ai_summary ?? null,

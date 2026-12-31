@@ -80,6 +80,17 @@ describe('offline data-envelope synthesis', () => {
     });
   });
 
+  it('carries feed audio preferences into offline article payloads', () => {
+    const preferences = {
+      feed_audio_playback_rate: 1.5,
+      feed_audio_skip_intro_secs: 45,
+      feed_audio_skip_outro_secs: 30,
+    };
+    expect(
+      buildOfflineArticlePayload(makeCachedArticle(preferences)),
+    ).toMatchObject(preferences);
+  });
+
   it('builds normalized offline article payloads with explicit hide and rejection flags', () => {
     const manualHidden = buildOfflineArticlePayload(
       makeCachedArticle({ hidden: true, hide_reason: 'manual_hide' }),

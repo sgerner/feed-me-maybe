@@ -2697,17 +2697,17 @@
       feed_open_mode:
         source.feed_open_mode ?? fallback?.feed_open_mode ?? 'app',
       feed_audio_playback_rate:
-        source.feed_audio_playback_rate ??
-        fallback?.feed_audio_playback_rate ??
-        null,
+        source.feed_audio_playback_rate !== undefined
+          ? source.feed_audio_playback_rate
+          : (fallback?.feed_audio_playback_rate ?? null),
       feed_audio_skip_intro_secs:
-        source.feed_audio_skip_intro_secs ??
-        fallback?.feed_audio_skip_intro_secs ??
-        null,
+        source.feed_audio_skip_intro_secs !== undefined
+          ? source.feed_audio_skip_intro_secs
+          : (fallback?.feed_audio_skip_intro_secs ?? null),
       feed_audio_skip_outro_secs:
-        source.feed_audio_skip_outro_secs ??
-        fallback?.feed_audio_skip_outro_secs ??
-        null,
+        source.feed_audio_skip_outro_secs !== undefined
+          ? source.feed_audio_skip_outro_secs
+          : (fallback?.feed_audio_skip_outro_secs ?? null),
       published_at: source.published_at ?? fallback?.published_at ?? null,
       fetched_at: source.fetched_at ?? fallback?.fetched_at ?? null,
       read: Boolean(source.read),
@@ -3377,7 +3377,7 @@
     shouldShowArticleHero({
       articleUrl: primaryExternalHref,
       heroUrl: heroImageBroken ? null : heroImageUrl,
-      content: activeBodyContent,
+      content: activeBodyContent || article.summary,
     }),
   );
   const extractedArticleImages = $derived(
@@ -4144,11 +4144,6 @@
       },
       onEscape: (event) => {
         if (lightboxOpen) return false;
-        if (focusedParagraphIndex >= 0 || activeFocusedParagraphEl) {
-          event.preventDefault();
-          clearFocusedParagraph();
-          return true;
-        }
         if (selectionPopover) {
           event.preventDefault();
           closeSelectionPopover({ clearSelection: true, restoreFocus: true });
@@ -4157,6 +4152,11 @@
         if (footnotePopover) {
           event.preventDefault();
           closeFootnotePopover({ restoreFocus: true });
+          return true;
+        }
+        if (focusedParagraphIndex >= 0 || activeFocusedParagraphEl) {
+          event.preventDefault();
+          clearFocusedParagraph();
           return true;
         }
         event.preventDefault();
@@ -6838,6 +6838,11 @@
       addToast('Show the original to highlight', 'info');
       return;
     }
+    if (isShowingArticleChanges) {
+      // The diff view mixes removed words into the text, so it cannot anchor.
+      addToast('Hide changes to highlight', 'info');
+      return;
+    }
     if (isOfflineReader) {
       addToast('Highlights are unavailable while offline', 'info');
       return;
@@ -6846,6 +6851,16 @@
 
     const anchor = extractBlockHighlightAnchor(articleContentEl, focusedEl);
     if (!anchor?.quoteText) return;
+    const alreadySaved = articleHighlights.some(
+      (highlight) =>
+        highlight.quoteText === anchor.quoteText &&
+        highlight.prefixText === anchor.prefixText &&
+        highlight.suffixText === anchor.suffixText,
+    );
+    if (alreadySaved) {
+      addToast('Passage already highlighted', 'info');
+      return;
+    }
 
     const requestedArticleId = article.id;
     const requestToken = ++highlightMutationSeq;

@@ -695,11 +695,11 @@ export function extractReadableParagraphBlocks(
 
       let targetEl = fallbackElement;
       if (!targetEl || targetEl === contentRoot) {
-        const firstElement = runNodes.find(
-          (node): node is Element =>
-            isElementNode(node) && !isSkippedParagraphElement(node),
-        );
-        targetEl = firstElement ? (firstElement as HTMLElement) : null;
+        // Bare root text has no element to mark, so only use an element that
+        // holds the whole run; a lone link or <br> is not the paragraph.
+        const readable = runNodes.filter(hasReadableInlineText);
+        const only = readable.length === 1 ? readable[0] : null;
+        targetEl = only && isElementNode(only) ? (only as HTMLElement) : null;
       }
 
       if (targetEl && targetEl !== contentRoot && !seen.has(targetEl)) {

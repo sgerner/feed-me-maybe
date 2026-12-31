@@ -1577,6 +1577,42 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
     expect(htmlLink?.getAttribute('download')).toBe('saved-articles.html');
   });
 
+  it.each([
+    [true, true],
+    [false, false],
+  ])(
+    'enables Export for a zero-match filter only when the library has items (%s)',
+    (hasSavedArticles, enabled) => {
+      Object.defineProperty(globalThis.navigator, 'onLine', {
+        configurable: true,
+        value: true,
+      });
+
+      mounted = mount(SavedPage, {
+        target: mainEl,
+        props: {
+          data: {
+            articles: [],
+            savedArticleIds: [],
+            page: 1,
+            totalPages: 1,
+            totalArticles: 0,
+            initialHasMore: false,
+            nextCursor: null,
+            activeTag: 'rust',
+            hasSavedArticles,
+            snapshotAt: Date.now(),
+          },
+        },
+      });
+      flushSync();
+
+      expect(
+        Boolean(env.container.querySelector('[data-saved-export-menu]')),
+      ).toBe(enabled);
+    },
+  );
+
   it('disables the Export control when the saved library is empty or when offline', async () => {
     Object.defineProperty(globalThis.navigator, 'onLine', {
       configurable: true,

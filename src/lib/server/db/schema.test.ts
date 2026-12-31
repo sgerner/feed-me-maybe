@@ -1063,9 +1063,15 @@ describe('Drizzle schema parity with runtime migrations', () => {
          VALUES ('f-271', 'https://example.com/271.xml', 'Mig 271 Feed', 1, ?, ?)`,
       ).run(now, now);
 
-      db.prepare('DELETE FROM schema_migrations WHERE version = 271').run();
+      // Start at 270 with the independent update policy already configured.
+      db.exec(`
+        UPDATE feeds SET ignore_entry_updates = 1 WHERE id = 'f-271';
+        ALTER TABLE feeds DROP COLUMN audio_playback_rate;
+        ALTER TABLE feeds DROP COLUMN audio_skip_intro_secs;
+        ALTER TABLE feeds DROP COLUMN audio_skip_outro_secs;
+        DELETE FROM schema_migrations WHERE version = 271;
+      `);
       const { initializeDatabase } = await import('./migrate');
-      initializeDatabase();
       initializeDatabase();
 
       const columns = db.prepare('PRAGMA table_info(feeds)').all() as Array<{
@@ -1090,19 +1096,32 @@ describe('Drizzle schema parity with runtime migrations', () => {
       expect(outroCol?.type.toUpperCase()).toBe('INTEGER');
       expect(outroCol?.notnull).toBe(0);
 
-      const row = db
-        .prepare(
-          'SELECT audio_playback_rate, audio_skip_intro_secs, audio_skip_outro_secs FROM feeds WHERE id = ?',
-        )
-        .get('f-271') as {
-        audio_playback_rate: number | null;
-        audio_skip_intro_secs: number | null;
-        audio_skip_outro_secs: number | null;
-      };
-      expect(row).toEqual({
+      const readSettings = () =>
+        db
+          .prepare(
+            `SELECT ignore_entry_updates, audio_playback_rate, audio_skip_intro_secs, audio_skip_outro_secs
+           FROM feeds WHERE id = ?`,
+          )
+          .get('f-271');
+      expect(readSettings()).toEqual({
+        ignore_entry_updates: 1,
         audio_playback_rate: null,
         audio_skip_intro_secs: null,
         audio_skip_outro_secs: null,
+      });
+
+      db.exec(`
+        UPDATE feeds SET audio_playback_rate = 1.5, audio_skip_intro_secs = 30,
+          audio_skip_outro_secs = 0 WHERE id = 'f-271';
+        DELETE FROM schema_migrations WHERE version IN (270, 271);
+      `);
+      initializeDatabase();
+      initializeDatabase();
+      expect(readSettings()).toEqual({
+        ignore_entry_updates: 1,
+        audio_playback_rate: 1.5,
+        audio_skip_intro_secs: 30,
+        audio_skip_outro_secs: 0,
       });
 
       const recorded = db

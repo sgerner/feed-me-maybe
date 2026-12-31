@@ -29,7 +29,11 @@ import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { estimateReadingTimeMinutes } from '#lib/server/reading-time.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
-import { sanitizeHtml, stripHtmlToText } from '#lib/utils/format.ts';
+import {
+  renderContent,
+  sanitizeHtml,
+  stripHtmlToText,
+} from '#lib/utils/format.ts';
 
 const MAX_SSE_ARTICLE_CONTENT_CHARS = 250_000;
 
@@ -52,11 +56,11 @@ export const GET: RequestHandler = async ({ locals, params }) => {
     summary: article.summary,
     content: article.content,
   });
-  const sanitizedContent = sanitizeHtml(article.content, baseUrl);
+  const sanitizedContent = renderContent(article.content, baseUrl);
   const hasSanitizedContent = hasNonEmptyArticleBody(sanitizedContent);
   const content = hasSanitizedContent
     ? sanitizedContent
-    : sanitizeHtml(article.summary, baseUrl);
+    : renderContent(article.summary, baseUrl);
   const hasFullBody =
     hasSanitizedContent &&
     hasStoredFullArticleBody({

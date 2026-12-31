@@ -2077,6 +2077,27 @@ describe('GET /api/articles/[id]/content', () => {
     expect(await response.json()).toEqual({ error: 'Article not found' });
   });
 
+  it('renders plain-text bodies into paragraphs like the reader does', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-text', 'https://example.com/text-rss', 'Text', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-text', 'feed-text', 'https://example.com/t', 'T', '', ?, ?, ?, ?)`,
+    ).run('First paragraph.\n\nSecond paragraph.', now, now, now);
+
+    const response = await GET({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-text' },
+    } as Parameters<typeof GET>[0]);
+
+    const { content } = (await response.json()) as { content: string };
+    expect(content.match(/<p>/g)).toHaveLength(2);
+  });
+
   it('returns sanitized stored content with clickable links and hasFullBody=true without triggering crawling', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle, fetchArchivedArticle } =

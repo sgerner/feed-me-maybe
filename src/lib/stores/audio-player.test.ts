@@ -1811,4 +1811,79 @@ describe('per-feed audio speed and intro/outro skip preferences', () => {
     expect(getAudioPlayerState().isFeedPlaybackRateOverride).toBe(false);
     expect(mockAudio.getCurrentTime()).toBe(0);
   });
+
+  async function finishInterviewByOutro(outroSecs: number) {
+    await loadAndPlayAudio({
+      ...INTERVIEW_EPISODE,
+      audioSkipOutroSecs: outroSecs,
+    });
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+    mockAudio.setCurrentTime(1800 - outroSecs);
+    handleAudioTimeUpdateEvent();
+  }
+
+  it('does not re-save an outro-skipped episode on the late pause event or queue advance', async () => {
+    // 300s from the end is well outside the near-completion window.
+    await finishInterviewByOutro(300);
+    handleAudioPauseEvent();
+    expect(readEnclosureResumePosition('interview-1', storage)).toBeNull();
+
+    enqueueAudioTrack(NEWS_EPISODE);
+    await playNextQueuedAudio();
+    expect(readEnclosureResumePosition('interview-1', storage)).toBeNull();
+
+    resetAudioPlayerForTests();
+    configureAudioPlayerForTests({ storage, mediaSession: null });
+    attachAudioElement(mockAudio.el);
+    enqueueAudioTrack(NEWS_EPISODE);
+    await finishInterviewByOutro(300);
+    await Promise.resolve();
+    expect(getAudioPlayerState().track?.articleId).toBe('news-1');
+    expect(readEnclosureResumePosition('interview-1', storage)).toBeNull();
+  });
+
+  it('replays an outro-skipped episode from the intro and allows queueing it again', async () => {
+    await finishInterviewByOutro(300);
+    enqueueAudioTrack(INTERVIEW_EPISODE);
+    expect(getAudioPlayerState().queue).toHaveLength(1);
+
+    await toggleAudioPlayPause();
+    expect(mockAudio.getCurrentTime()).toBe(45);
+    expect(getAudioPlayerState().queue).toHaveLength(0);
+    handleAudioTimeUpdateEvent();
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+  });
+
+  it('re-arms the outro skip after seeking back out of the outro', async () => {
+    await loadAndPlayAudio(INTERVIEW_EPISODE);
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+    seekAudioTo(1775);
+    seekAudioTo(600);
+
+    mockAudio.setCurrentTime(1771);
+    handleAudioTimeUpdateEvent();
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+  });
+
+  it('plays through when the restored resume position is already inside the outro', async () => {
+    writeEnclosureResumePosition('interview-1', 1600, 1800, storage, 1000);
+    await loadAndPlayAudio({ ...INTERVIEW_EPISODE, audioSkipOutroSecs: 300 });
+    handleAudioLoadedMetadata();
+    handleAudioPlayEvent();
+
+    handleAudioTimeUpdateEvent();
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+  });
+
+  it('keeps a manual speed change when the active episode is loaded again', async () => {
+    await loadAndPlayAudio(INTERVIEW_EPISODE);
+    setAudioPlaybackRate(2);
+    await loadAndPlayAudio(INTERVIEW_EPISODE, { startSeconds: 100 });
+    expect(getAudioPlayerState().playbackRate).toBe(2);
+
+    await loadAndPlayAudio({ ...INTERVIEW_EPISODE, audioPlaybackRate: 1.25 });
+    expect(getAudioPlayerState().playbackRate).toBe(1.25);
+  });
 });

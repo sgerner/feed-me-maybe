@@ -14268,6 +14268,28 @@ describe('feed job queue', () => {
     }
   });
 
+  it('does not join an empty worker after its last claim check', async () => {
+    const {
+      WEBHOOK_DELIVER_JOB_TYPE,
+      enqueueWebhookDelivery,
+      getJob,
+      runDueJobs,
+    } = await import('./job-queue');
+    const options = { now: Date.now(), types: [WEBHOOK_DELIVER_JOB_TYPE] };
+    const empty = runDueJobs(options);
+    // Let the claim loop exit, before the promise cleanup callback has run.
+    await Promise.resolve();
+    const job = enqueueWebhookDelivery(
+      'late-delivery',
+      'late-webhook',
+      options,
+    );
+    const next = runDueJobs(options);
+    await empty;
+    expect((await next).completed).toBe(1);
+    expect(getJob(job.id)?.status).toBe('completed');
+  });
+
   it('honors a typed webhook_deliver wakeup arriving after the last job settles', async () => {
     const {
       FEED_FETCH_JOB_TYPE,

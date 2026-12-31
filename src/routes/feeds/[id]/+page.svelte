@@ -3047,6 +3047,9 @@
           category: savedCategory,
           openMode: savedOpenMode,
           defaultSort: savedDefaultSort,
+          audioPlaybackRate: data.feed.audio_playback_rate,
+          audioSkipIntroSecs: data.feed.audio_skip_intro_secs,
+          audioSkipOutroSecs: data.feed.audio_skip_outro_secs,
         },
         {
           resumed: !wasEnabled && savedEnabled,

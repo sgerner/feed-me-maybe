@@ -903,6 +903,12 @@
 
   async function selectPodcastSearchResult(result: PodcastSearchResult) {
     if (formDisabled || result.alreadySubscribed) return;
+    // Credentials typed for another site must not reach a directory result.
+    authUsername = '';
+    authPassword = '';
+    cookieHeader = '';
+    customHeaders = '';
+    candidateFallbackAuth = null;
     feedUrl = result.feedUrl;
     previewingPodcastFeedUrl = result.feedUrl;
     try {
@@ -2111,6 +2117,7 @@
             postSaveError = '';
             podcastQueryInvalid = false;
             podcastSearchSubmittedQuery = '';
+            podcastSearchResults = [];
           }}
           placeholder="e.g., Acquired, Hard Fork, 99% Invisible"
           autocomplete="off"

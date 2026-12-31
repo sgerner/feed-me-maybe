@@ -10973,6 +10973,94 @@ describe('offline article cache', () => {
   });
 });
 
+describe('cached feed audio preferences', () => {
+  it('patches provided preferences, clears explicit nulls and keeps omitted ones', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'art-audio-1',
+        feed_id: 'feed-audio-1',
+        url: 'https://example.com/audio-1',
+        title: 'Episode',
+        feed_audio_playback_rate: 1.25,
+      },
+    ]);
+    const readPrefs = async () => {
+      const article = await getCachedArticleById('reader', 'art-audio-1');
+      return [
+        article?.feed_audio_playback_rate,
+        article?.feed_audio_skip_intro_secs,
+        article?.feed_audio_skip_outro_secs,
+      ];
+    };
+
+    await syncOfflineFeedAction('reader', 'feed-audio-1', {
+      type: 'update',
+      audioPlaybackRate: 1.5,
+      audioSkipIntroSecs: 45,
+      audioSkipOutroSecs: 30,
+    });
+    expect(await readPrefs()).toEqual([1.5, 45, 30]);
+
+    await syncOfflineFeedAction('reader', 'feed-audio-1', {
+      type: 'update',
+      audioPlaybackRate: null,
+      audioSkipOutroSecs: null,
+    });
+    expect(await readPrefs()).toEqual([null, 45, null]);
+  });
+
+  it('patches preferences on cached digest articles', async () => {
+    await cacheDigest('reader', {
+      id: 'audio-digest',
+      generatedAt: 1_000,
+      payload: {
+        allArticles: [
+          {
+            id: 'art-audio-digest',
+            feed_id: 'feed-audio-3',
+            title: 'Episode',
+            feed_audio_skip_intro_secs: 45,
+          },
+        ],
+      },
+    });
+
+    await syncOfflineFeedAction('reader', 'feed-audio-3', {
+      type: 'update',
+      audioPlaybackRate: 1.75,
+      audioSkipIntroSecs: null,
+    });
+
+    const [digest] = await getCachedDigests('reader');
+    expect(
+      (digest.payload as { allArticles: unknown[] }).allArticles[0],
+    ).toMatchObject({
+      feed_audio_playback_rate: 1.75,
+      feed_audio_skip_intro_secs: null,
+    });
+  });
+
+  it('stores a re-cached article whose only change is an audio preference', async () => {
+    const article = {
+      id: 'art-audio-2',
+      feed_id: 'feed-audio-2',
+      url: 'https://example.com/audio-2',
+      title: 'Episode',
+    };
+    for (const [field, value] of [
+      ['feed_audio_playback_rate', 2],
+      ['feed_audio_skip_intro_secs', 15],
+      ['feed_audio_skip_outro_secs', 20],
+    ] as const) {
+      await cacheArticles('reader', [article]);
+      await cacheArticles('reader', [{ ...article, [field]: value }]);
+      expect(
+        (await getCachedArticleById('reader', 'art-audio-2'))?.[field],
+      ).toBe(value);
+    }
+  });
+});
+
 describe('reader web storage cleanup', () => {
   it('removes the Up Next queue, whose podcast URLs can hold private tokens', () => {
     const removeItem = vi.fn();

@@ -1699,7 +1699,7 @@ export function commitFetchedFeedResult(options: {
     commitTimestamp = batchFetchedAt;
     return withBatchedPromptSnapshotWrites(db, batchFetchedAt, () => {
       let queueFullTextCrawl = false;
-      let ignoreEntryUpdates = false;
+      let ignoreEntryUpdates: boolean;
       let isRedditFeed = false;
       let dedupStrategy: DedupStrategy = 'default';
       let crawlSettings = normalizeCrawlSettings({});
@@ -2674,7 +2674,6 @@ export function commitFetchedFeedResult(options: {
         existing: ExistingArticle,
         prepared: PreparedItem,
       ) => {
-        if (ignoreEntryUpdates) return;
         const { item, normalizedUrl, guid } = prepared;
         const rawBodies = getRawFetchedItemBodies(item);
         let needsUpdate = false;

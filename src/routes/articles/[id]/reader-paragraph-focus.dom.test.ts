@@ -667,6 +667,124 @@ describe('Reader paragraph focus guide and keyboard highlight/copy (DOM)', () =>
     ).toBe(true);
   });
 
+  it('closes a footnote popover on Escape before clearing paragraph focus', async () => {
+    domEnv = setupDomTestEnv();
+    const { document, target, context, getHandler } = installReaderDom(domEnv);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ success: true }, { status: 200 })),
+    );
+
+    mounted = mount(Page, {
+      target,
+      props: {
+        data: makeArticleData({
+          content:
+            '<p>A claim.<sup><a id="fnref-1" href="#fn-1">1</a></sup></p>' +
+            '<ol><li id="fn-1"><p>The footnote. <a href="#fnref-1">↩</a></p></li></ol>',
+        }) as never,
+      },
+      context,
+    });
+    flushSync();
+    await tick();
+
+    const handler = getHandler()!;
+    handler.onShortcut?.(makeKeyEvent('f'));
+    const footnoteLink = document.querySelector<HTMLAnchorElement>(
+      '#reader-article-panel sup a',
+    )!;
+    footnoteLink.dispatchEvent(
+      Object.assign(
+        new domEnv.window.Event('click', { bubbles: true, cancelable: true }),
+        {
+          button: 0,
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+        },
+      ),
+    );
+    flushSync();
+    await tick();
+    expect(document.querySelector('[data-footnote-popover]')).not.toBeNull();
+
+    handler.onEscape?.(makeKeyEvent('Escape'));
+    flushSync();
+    expect(document.querySelector('[data-footnote-popover]')).toBeNull();
+    expect(
+      document.querySelector('[data-paragraph-focus="true"]'),
+    ).not.toBeNull();
+
+    handler.onEscape?.(makeKeyEvent('Escape'));
+    expect(document.querySelector('[data-paragraph-focus="true"]')).toBeNull();
+  });
+
+  it('does not post a highlight that is already saved or taken from the changes view', async () => {
+    domEnv = setupDomTestEnv();
+    const { document, target, context, getHandler } = installReaderDom(domEnv);
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit) =>
+        Response.json({
+          highlight: {
+            id: 'hl-once',
+            articleId: 'art-pf-1',
+            note: '',
+            ...(JSON.parse(String(init?.body ?? '{}')) as object),
+          },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const highlightPosts = () =>
+      fetchMock.mock.calls.filter(([url]) =>
+        String(url).includes('/highlights'),
+      );
+    const pressShiftH = async () => {
+      getHandler()!.onShortcut?.(makeKeyEvent('H', { shiftKey: true }));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      flushSync();
+    };
+
+    mounted = mount(Page, {
+      target,
+      props: {
+        data: makeArticleData({
+          revision_count: 1,
+          latest_revision: {
+            title: 'Keyboard-First Reading',
+            content: '<p>Earlier wording.</p>',
+            summary: '',
+            captured_at: 1_700_000_000,
+          },
+        }) as never,
+      },
+      context,
+    });
+    flushSync();
+    await tick();
+
+    getHandler()!.onShortcut?.(makeKeyEvent('f'));
+    await pressShiftH();
+    await pressShiftH();
+    expect(highlightPosts()).toHaveLength(1);
+    expect(getToasts().map((t) => t.message)).toContain(
+      'Passage already highlighted',
+    );
+
+    document
+      .querySelector<HTMLButtonElement>('[data-toggle-article-changes]')!
+      .click();
+    flushSync();
+    await tick();
+    getHandler()!.onShortcut?.(makeKeyEvent('j', { altKey: true }));
+    await pressShiftH();
+    expect(highlightPosts()).toHaveLength(1);
+    expect(getToasts().map((t) => t.message)).toContain(
+      'Hide changes to highlight',
+    );
+  });
+
   it('resets focused paragraph state when navigating to another article', async () => {
     domEnv = setupDomTestEnv();
     const { document, target, context, getHandler } = installReaderDom(domEnv);

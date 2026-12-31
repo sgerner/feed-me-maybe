@@ -164,6 +164,15 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   const allTags = listUserTags(db);
   const totalArticles = totalResult.count;
   const totalPages = Math.max(1, Math.ceil(totalArticles / limit));
+  // Export covers the whole library, so a filtered count of zero is not enough.
+  const hasSavedArticles =
+    totalArticles > 0 ||
+    (whereParts.length > 1 &&
+      db
+        .prepare(
+          'SELECT 1 FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.saved = 1 LIMIT 1',
+        )
+        .get() !== undefined);
 
   return {
     articles,
@@ -171,6 +180,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     page,
     totalPages,
     totalArticles,
+    hasSavedArticles,
     initialHasMore,
     nextCursor,
     unreadOnly,

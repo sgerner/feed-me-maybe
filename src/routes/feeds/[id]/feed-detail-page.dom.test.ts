@@ -3779,6 +3779,17 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       }),
     );
 
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'reader',
+      ['feed-1'],
+      expect.objectContaining({
+        audioPlaybackRate: 1.5,
+        audioSkipIntroSecs: 45,
+        audioSkipOutroSecs: 30,
+      }),
+      { resumed: false },
+    );
+
     // Clear overrides back to defaults and save
     selectOption(speedSelect!, '');
     introInput!.value = '';
@@ -3799,6 +3810,16 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
           audio_skip_outro_secs: null,
         }),
       }),
+    );
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'reader',
+      ['feed-1'],
+      expect.objectContaining({
+        audioPlaybackRate: null,
+        audioSkipIntroSecs: null,
+        audioSkipOutroSecs: null,
+      }),
+      { resumed: false },
     );
   });
 

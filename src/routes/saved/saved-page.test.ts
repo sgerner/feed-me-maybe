@@ -1240,4 +1240,36 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
     const planDetails = planRows.map((row) => row.detail).join(' | ');
     expect(planDetails).toContain('idx_articles_saved_in_progress_order');
   });
+
+  it('reports whether the library has saved articles when a filter matches none', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const loadUnread = async () =>
+      (await load({
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/saved?unread=1'),
+      } as unknown as Parameters<typeof load>[0])) as {
+        totalArticles: number;
+        hasSavedArticles: boolean;
+      };
+
+    expect(await loadUnread()).toMatchObject({
+      totalArticles: 0,
+      hasSavedArticles: false,
+    });
+
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('has-feed', 'https://example.com/has.xml', 'Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, saved, read, fetched_at, created_at, updated_at)
+       VALUES ('has-1', 'has-feed', 'https://example.com/has-1', 'Read', 1, 1, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    expect(await loadUnread()).toMatchObject({
+      totalArticles: 0,
+      hasSavedArticles: true,
+    });
+  });
 });

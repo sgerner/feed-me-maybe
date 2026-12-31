@@ -8406,6 +8406,9 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         id: 'reader-pod-queue-1',
         title: 'Reader Podcast Episode',
         feed_title: 'Reader Show',
+        feed_audio_playback_rate: 1.75,
+        feed_audio_skip_intro_secs: 10,
+        feed_audio_skip_outro_secs: 30,
         enclosure_url: 'https://cdn.example.com/episodes/queue-1.mp3',
         enclosure_type: 'audio/mpeg',
         enclosure_kind: 'audio',
@@ -8434,6 +8437,11 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       expect(
         audioStore.getAudioPlayerState().queue.map((t) => t.articleId),
       ).toEqual(['reader-pod-queue-1']);
+      expect(audioStore.getAudioPlayerState().queue[0]).toMatchObject({
+        audioPlaybackRate: 1.75,
+        audioSkipIntroSecs: 10,
+        audioSkipOutroSecs: 30,
+      });
 
       // Enqueue another episode and verify Play next moves reader episode to front.
       audioStore.enqueueAudioTrack(

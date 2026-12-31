@@ -1,4 +1,5 @@
 import { createRawSnippet, flushSync, mount, tick, unmount } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import {
   afterEach,
   beforeEach,
@@ -8,8 +9,10 @@ import {
   vi,
   type Mock,
 } from 'vitest';
+import { clearSessionExpired, isSessionExpired } from '#lib/client/auth.ts';
 import type { ArticleRankingReasons } from '#lib/article-ranking-reasons.ts';
 import { READER_QUEUE_STORAGE_KEY } from '#lib/reader-queue.ts';
+import { READER_TYPOGRAPHY_STORAGE_KEY } from '#lib/reader-typography.ts';
 import {
   STREAM_DENSITY_STORAGE_KEY,
   writeStreamDensity,
@@ -93,7 +96,10 @@ vi.mock('#lib/offline/index.ts', () => offlineMocks);
 
 import ArticleList from './ArticleList.svelte';
 import PullToRefresh from './PullToRefresh.svelte';
-import { OFFLINE_STORAGE_FULL_TOAST_MESSAGE } from '#lib/client/triage.ts';
+import {
+  OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+  OFFLINE_SYNC_RECONCILED_EVENT,
+} from '#lib/client/triage.ts';
 
 function createStorageMock(): Storage {
   const store = new Map<string, string>();
@@ -5854,6 +5860,13 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       expect(
         env.container.querySelector('#article-inline-body-inline-1'),
       ).not.toBeNull();
+      // A separate stacking context on the compact row traps the menu under
+      // the expanded panel, even with a higher z-index on the actions.
+      const compactRow = env.container.querySelector(
+        '#article-inline-1 .article-card-body',
+      )!.parentElement!;
+      expect(compactRow.querySelector('[data-article-overflow]')).toBeTruthy();
+      expect(compactRow.className).not.toMatch(/\bz-\d+/);
     } finally {
       globalThis.fetch = originalFetch;
       windowOpen.mockRestore();
@@ -6111,6 +6124,319 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       );
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  function mountInlineArticle(overrides: Record<string, unknown> = {}) {
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [
+          {
+            id: 'inline-fix',
+            url: 'https://example.com/posts/inline-fix',
+            title: 'Inline fix',
+            summary: '<p>Saved summary</p>',
+            feed_id: 'feed-1',
+            feed_title: 'Feed',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 60_000,
+            read: true,
+            saved: false,
+            ...overrides,
+          },
+        ],
+      },
+    });
+    flushSync();
+    return env.container.querySelector<HTMLButtonElement>(
+      '[data-expand-article="inline-fix"]',
+    )!;
+  }
+
+  const inlinePanel = () =>
+    env.container.querySelector<HTMLElement>(
+      '[data-inline-article-body="inline-fix"]',
+    );
+
+  it('honors hidden images inline, stays under card menus, and returns focus on collapse', async () => {
+    vi.stubGlobal('localStorage', createStorageMock());
+    localStorage.setItem(
+      READER_TYPOGRAPHY_STORAGE_KEY,
+      JSON.stringify({ hideImages: true }),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          content: '<p>Body</p><img src="https://example.com/a.png" alt="A">',
+          hasFullBody: true,
+          bodyOrigin: 'full',
+        }),
+      ),
+    );
+    try {
+      const expandBtn = mountInlineArticle();
+      expandBtn.click();
+      await vi.waitFor(() => {
+        expect(inlinePanel()?.querySelector('img')).toBeTruthy();
+      });
+      const image = () => inlinePanel()!.querySelector('img')!;
+      expect(image().hasAttribute('src')).toBe(false);
+      // The action row (and its overflow menu) is z-20.
+      expect(inlinePanel()!.classList.contains('z-10')).toBe(true);
+
+      inlinePanel()!
+        .querySelector<HTMLButtonElement>('[data-inline-show-images]')!
+        .click();
+      flushSync();
+      expect(image().getAttribute('src')).toBe('https://example.com/a.png');
+
+      const collapse = inlinePanel()!.querySelector<HTMLButtonElement>(
+        '[data-inline-collapse]',
+      )!;
+      collapse.focus();
+      collapse.click();
+      flushSync();
+      expect(document.activeElement).toBe(expandBtn);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('shows the article text saved on this device when the content request fails', async () => {
+    offlineMocks.getCachedArticleById.mockResolvedValueOnce({
+      content: '<p>Offline copy of the full article</p>',
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('offline');
+      }),
+    );
+    try {
+      mountInlineArticle().click();
+      await vi.waitFor(() => {
+        expect(inlinePanel()?.textContent).toContain(
+          'Offline copy of the full article',
+        );
+      });
+      expect(inlinePanel()!.textContent).toContain('saved on this device');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('drops an in-flight inline body after private data is cleared', async () => {
+    let respond!: (response: Response) => void;
+    const fetchMock = vi.fn(
+      () => new Promise<Response>((resolve) => (respond = resolve)),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      mountInlineArticle().click();
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+      window.dispatchEvent(
+        new env.window.Event(offlineMocks.OFFLINE_PRIVATE_DATA_CLEARED_EVENT),
+      );
+      flushSync();
+      respond(Response.json({ content: '<p>Private</p>', hasFullBody: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+      expect(env.container.textContent).not.toContain('Private');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  const clearPrivateData = () => {
+    window.dispatchEvent(
+      new env.window.Event(offlineMocks.OFFLINE_PRIVATE_DATA_CLEARED_EVENT),
+    );
+    flushSync();
+  };
+
+  const settle = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+  };
+
+  it('marks the session expired on a current 401 but not on one arriving after private data is cleared', async () => {
+    let respond!: (response: Response) => void;
+    const fetchMock = vi.fn(
+      () => new Promise<Response>((resolve) => (respond = resolve)),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    clearSessionExpired();
+    try {
+      mountInlineArticle().click();
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      clearPrivateData();
+      respond(new Response('{}', { status: 401 }));
+      await settle();
+      expect(isSessionExpired()).toBe(false);
+      expect(offlineMocks.getCachedArticleById).not.toHaveBeenCalled();
+
+      void unmount(mounted!);
+      mountInlineArticle().click();
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      respond(new Response('{}', { status: 401 }));
+      await vi.waitFor(() => expect(isSessionExpired()).toBe(true));
+    } finally {
+      clearSessionExpired();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not read cached article text when a request fails after private data is cleared', async () => {
+    let fail!: (error: Error) => void;
+    const fetchMock = vi.fn(
+      () => new Promise<Response>((_resolve, reject) => (fail = reject)),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      mountInlineArticle().click();
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+      clearPrivateData();
+      fail(new TypeError('offline'));
+      await settle();
+      expect(offlineMocks.getCachedArticleById).not.toHaveBeenCalled();
+      expect(inlinePanel()).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('refetches a summary-only body on re-expand', async () => {
+    const fetchMock = vi.fn(async () =>
+      Response.json({ content: '<p>Summary</p>', hasFullBody: false }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const expandBtn = mountInlineArticle();
+      expandBtn.click();
+      await vi.waitFor(() =>
+        expect(inlinePanel()?.textContent).toContain('Summary'),
+      );
+      expandBtn.click();
+      flushSync();
+      expandBtn.click();
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('drops a collapsed in-flight body when pagination resets', async () => {
+    const responders: ((response: Response) => void)[] = [];
+    const fetchMock = vi.fn(
+      () => new Promise<Response>((resolve) => responders.push(resolve)),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const feed = new SvelteMap([['id', 'feed-1']]);
+    try {
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          articles: [
+            {
+              id: 'inline-fix',
+              url: 'https://example.com/posts/inline-fix',
+              title: 'Inline fix',
+              summary: '',
+              feed_id: 'feed-1',
+              feed_title: 'Feed',
+              feed_open_mode: 'app',
+              published_at: Date.now(),
+              read: true,
+              saved: false,
+            },
+          ],
+          get feedId() {
+            return feed.get('id');
+          },
+        },
+      });
+      flushSync();
+      const expandBtn = env.container.querySelector<HTMLButtonElement>(
+        '[data-expand-article="inline-fix"]',
+      )!;
+      expandBtn.click();
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      expandBtn.click();
+      feed.set('id', 'feed-2');
+      flushSync();
+      responders[0](
+        Response.json({ content: '<p>Stale</p>', hasFullBody: true }),
+      );
+      await settle();
+      expandBtn.click();
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      expect(inlinePanel()!.textContent).not.toContain('Stale');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps an expanded card in unread streams across sync and offline update events', async () => {
+    offlineMocks.reconcileArticlesWithOfflineState.mockImplementation(
+      async (_scope, items, options) => {
+        const keep = (options?.preserveReadIds ?? []) as string[];
+        return (items as { id: string; read?: boolean }[])
+          .map((item) =>
+            item.id === 'unread-1' ? { ...item, read: true } : item,
+          )
+          .filter((item) => !item.read || keep.includes(item.id));
+      },
+    );
+    csrfMocks.fetchWithCsrf.mockResolvedValue(Response.json({ ok: true }));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({ content: '<p>Full</p>', hasFullBody: true }),
+      ),
+    );
+    const article = {
+      id: 'unread-1',
+      url: 'https://example.com/unread-1',
+      title: 'Unread',
+      feed_id: 'feed-1',
+      feed_title: 'Feed',
+      published_at: Date.now(),
+      read: false,
+      saved: false,
+    };
+    try {
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: { articles: [article], unreadOnly: true },
+      });
+      flushSync();
+      env.container
+        .querySelector<HTMLButtonElement>('[data-expand-article="unread-1"]')!
+        .click();
+      await vi.waitFor(() =>
+        expect(env.container.textContent).toContain('Full'),
+      );
+      offlineMocks.reconcileArticlesWithOfflineState.mockClear();
+      window.dispatchEvent(
+        new env.window.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT),
+      );
+      await vi.waitFor(() =>
+        expect(
+          offlineMocks.reconcileArticlesWithOfflineState,
+        ).toHaveBeenCalled(),
+      );
+      await settle();
+      window.dispatchEvent(
+        new env.window.CustomEvent('feed-me-maybe:offline-article-updated', {
+          detail: { ...article, read: true, hidden: false },
+        }),
+      );
+      await settle();
+      expect(env.container.querySelector('#article-unread-1')).not.toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

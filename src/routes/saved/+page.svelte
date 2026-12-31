@@ -83,6 +83,7 @@
       unreadOnly?: boolean;
       inProgressOnly?: boolean;
       activeTag?: string;
+      hasSavedArticles?: boolean;
       savedTags?: UserTagSummary[];
       allTags?: UserTagSummary[];
       sort?: ArticleSort;
@@ -320,7 +321,16 @@
           articles.length,
         ),
   );
-  const canExportSaved = $derived(effectiveSavedCount > 0 && !isOffline);
+  // Export always covers the whole library, but the count only covers the
+  // filtered view, so zero matches falls back to the server's library check.
+  const canExportSaved = $derived(
+    !isOffline &&
+      (effectiveSavedCount > 0 ||
+        ((currentUnreadOnly ||
+          currentInProgressOnly ||
+          Boolean(currentTagKey)) &&
+          data.hasSavedArticles === true)),
+  );
 
   const effectiveSnapshotAt = $derived(
     !isFallbackPageData && data.snapshotAt > 0

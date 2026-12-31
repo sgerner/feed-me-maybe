@@ -944,6 +944,29 @@ describe('Reader typography and width controls (DOM)', () => {
     }
   });
 
+  it('omits the hero when a summary-only article already leads with that image', async () => {
+    mounted = mount(ArticlePage, {
+      target: domEnv.container,
+      props: {
+        data: makeArticleData({
+          content: null,
+          feed_content: null,
+          image_url: 'https://example.com/lead.jpg',
+          summary:
+            '<p><img src="https://example.com/lead.jpg" alt="Lead" /></p>',
+        }),
+      } as never,
+    });
+    flushSync();
+    await tick();
+
+    expect(
+      domEnv.container.querySelectorAll(
+        'img[src="https://example.com/lead.jpg"]',
+      ),
+    ).toHaveLength(1);
+  });
+
   it('toggles Hide images on summary-only articles, reveals individual images with focus and lightbox, and restores on toggle off', async () => {
     const summaryOnlyArticle = makeArticleData({
       content: null,

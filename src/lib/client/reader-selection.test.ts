@@ -417,6 +417,19 @@ describe('extractReadableParagraphBlocks', () => {
   });
 });
 
+describe('extractReadableParagraphBlocks with bare root text', () => {
+  it('never targets a link or line break that holds only part of the text', () => {
+    const { document } = parseHTML(`
+      <div id="panel">Bare intro with <a href="#x">a link</a><br>and more.<p id="p">A paragraph.</p><em id="whole">Whole run.</em></div>
+    `);
+    const blocks = extractReadableParagraphBlocks(
+      document.getElementById('panel')!,
+    );
+
+    expect(blocks.map((el) => el.id)).toEqual(['p', 'whole']);
+  });
+});
+
 describe('extractBlockHighlightAnchor', () => {
   it('extracts normalized quoteText, prefixText, and suffixText that re-anchor cleanly on duplicate paragraphs', () => {
     const { document } = parseHTML(`

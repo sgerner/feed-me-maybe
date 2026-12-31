@@ -140,6 +140,21 @@ function getTrackKey(track: AudioTrack | null): string | null {
   return `${track.articleId}:${track.enclosureUrl}`;
 }
 
+// A position deliberately chosen (or restored) inside the outro must play through.
+function syncOutroSkipSuppression(
+  track: AudioTrack,
+  positionSeconds: number,
+  durationSeconds: number | null,
+): void {
+  const { outroSecs } = resolveSafeSkipWindow(track, durationSeconds);
+  outroSkipSuppressedTrackKey =
+    durationSeconds !== null &&
+    outroSecs > 0 &&
+    positionSeconds >= durationSeconds - outroSecs
+      ? getTrackKey(track)
+      : null;
+}
+
 function isBrowserOffline(): boolean {
   if (offlineOverride !== undefined) return offlineOverride;
   return typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -289,6 +304,8 @@ function persistResumePosition(force: boolean): void {
   if (!track || !activeKey || resumeRestoredTrackKey !== activeKey) {
     return;
   }
+  // An outro-skipped episode is finished; late flushes must not save it again.
+  if (outroAutoEndedTrackKey === activeKey) return;
   const current =
     audioEl && Number.isFinite(audioEl.currentTime)
       ? audioEl.currentTime
@@ -480,6 +497,12 @@ export async function playAudio(): Promise<void> {
   }
   // A playing episode must not also wait in Up Next.
   removeQueuedAudioTrack(state.track.articleId, state.track.enclosureUrl);
+  // Replaying an outro-skipped episode starts over, like a naturally ended one.
+  if (outroAutoEndedTrackKey === getTrackKey(state.track)) {
+    seekAudioTo(
+      resolveSafeSkipWindow(state.track, getEffectiveDuration()).introSecs,
+    );
+  }
   if (!audioEl) {
     notifyPlaybackStarted('audio');
     state.isPlaying = true;
@@ -547,12 +570,18 @@ export async function loadAndPlayAudio(
       syncAudioMediaSession();
       return;
     }
+    const previousFeedRate = normalizeAudioPlaybackRate(
+      state.track?.audioPlaybackRate,
+    );
     state.track = { ...track };
-    applyResolvedPlaybackRate(state.track);
+    // Keep a manual speed change unless the feed preference itself changed.
+    if (
+      normalizeAudioPlaybackRate(track.audioPlaybackRate) !== previousFeedRate
+    ) {
+      applyResolvedPlaybackRate(state.track);
+    }
     if (requestedStartSeconds !== null) {
       seekAudioTo(requestedStartSeconds);
-    } else {
-      outroAutoEndedTrackKey = null;
     }
     await playAudio();
     return;
@@ -608,11 +637,8 @@ export async function loadAndPlayAudio(
   lastResumeSavedAt = 0;
   outroSkipSuppressedTrackKey = null;
   outroAutoEndedTrackKey = null;
-  if (requestedStartSeconds !== null && parsedDuration !== null) {
-    const { outroSecs } = resolveSafeSkipWindow(state.track, parsedDuration);
-    if (outroSecs > 0 && initialPosition >= parsedDuration - outroSecs) {
-      outroSkipSuppressedTrackKey = nextKey;
-    }
+  if (requestedStartSeconds !== null) {
+    syncOutroSkipSuppression(state.track, initialPosition, parsedDuration);
   }
 
   if (isBrowserOffline()) {
@@ -660,14 +686,8 @@ export function seekAudioTo(seconds: number): void {
   }
   state.currentTime = clamped;
   const activeKey = getTrackKey(state.track);
-  if (activeKey && effectiveDuration !== null) {
-    const { outroSecs } = resolveSafeSkipWindow(state.track, effectiveDuration);
-    if (outroSecs > 0 && clamped >= effectiveDuration - outroSecs) {
-      outroSkipSuppressedTrackKey = activeKey;
-    } else if (outroAutoEndedTrackKey === activeKey) {
-      outroAutoEndedTrackKey = null;
-    }
-  }
+  outroAutoEndedTrackKey = null;
+  syncOutroSkipSuppression(state.track, clamped, effectiveDuration);
   // Before metadata arrives, this target must win over the earlier start/resume position.
   if (resumeRestoredTrackKey !== activeKey) {
     pendingStartTimeSeconds = clamped;
@@ -850,7 +870,13 @@ export function enqueueAudioTrack(
   if (!normalized) return;
   const targetKey = getTrackKey(normalized);
   // The loaded episode is only worth queueing (to replay) once it has ended.
-  if (targetKey === getTrackKey(state.track) && !audioEl?.ended) return;
+  if (
+    targetKey === getTrackKey(state.track) &&
+    !audioEl?.ended &&
+    targetKey !== outroAutoEndedTrackKey
+  ) {
+    return;
+  }
   const filtered = state.queue.filter(
     (item) => getTrackKey(item) !== targetKey,
   );
@@ -985,12 +1011,7 @@ export function handleAudioLoadedMetadata(): void {
         audioEl.currentTime = clamped;
       }
       state.currentTime = clamped;
-      if (effectiveDuration !== null) {
-        const { outroSecs } = resolveSafeSkipWindow(track, effectiveDuration);
-        if (outroSecs > 0 && clamped >= effectiveDuration - outroSecs) {
-          outroSkipSuppressedTrackKey = activeKey;
-        }
-      }
+      syncOutroSkipSuppression(track, clamped, effectiveDuration);
       persistResumePosition(true);
     } else {
       const savedPosition = readEnclosureResumePosition(
@@ -1013,6 +1034,7 @@ export function handleAudioLoadedMetadata(): void {
             }
             state.currentTime = clamped;
             restoredPosition = true;
+            syncOutroSkipSuppression(track, clamped, effectiveDuration);
           }
         }
       }
