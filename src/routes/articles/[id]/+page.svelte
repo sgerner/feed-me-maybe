@@ -3324,17 +3324,19 @@
   );
   const renderedSummaryFallback = $derived(
     !activeBodyContent && article.summary
-      ? formatContent(
+      ? renderContent(
           article.summary,
           primaryExternalHref,
           article.archive_url ?? undefined,
+          { hideImages: untrack(() => typography.hideImages) },
         )
       : '',
   );
   const exportableArticleHtml = $derived(
-    activeBodyContent || isShowingTranslation
-      ? renderedArticleContent.replace(/\bdata-deferred-(srcset|src)=/gi, '$1=')
-      : renderedSummaryFallback,
+    (activeBodyContent || isShowingTranslation
+      ? renderedArticleContent
+      : renderedSummaryFallback
+    ).replace(/\bdata-deferred-(srcset|src)=/gi, '$1='),
   );
   const activeExportContentSource = $derived<ArticleMarkdownContentSource>(
     activeBodyContent ? activeContentSource : 'summary',
@@ -3356,7 +3358,7 @@
     extractArticleImages({
       articleUrl: primaryExternalHref,
       heroUrl: showHero ? heroImageUrl : null,
-      content: activeBodyContent,
+      content: activeBodyContent || article.summary,
     }),
   );
   const articleImages = $derived(
@@ -5221,7 +5223,7 @@
     const hideImages = typography.hideImages;
     const revealedKeys = revealedHiddenImageKeys;
     // Rebuild controls when Svelte replaces the rendered article HTML.
-    if (!content || !renderedArticleContent) {
+    if (!content || (!renderedArticleContent && !renderedSummaryFallback)) {
       mediaPictureSources = {};
       inlineImageFallbacks = {};
       failedLightboxPrimary = {};
@@ -12029,11 +12031,7 @@
           {:else if article.summary}
             <div class="leading-relaxed">
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html formatContent(
-                article.summary,
-                primaryExternalHref,
-                article.archive_url ?? undefined,
-              )}
+              {@html renderedSummaryFallback}
             </div>
           {:else}
             <p

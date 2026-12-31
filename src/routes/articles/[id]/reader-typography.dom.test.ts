@@ -1,3 +1,4 @@
+import { parseHTML } from 'linkedom';
 import {
   createRawSnippet,
   flushSync,
@@ -835,5 +836,260 @@ describe('Reader typography and width controls (DOM)', () => {
     expect(
       panel.querySelector('a[href="https://example.com/ext-page"]'),
     ).not.toBeNull();
+  });
+
+  it('defers summary-only HTML images at initial mount when hideImages is pre-enabled and preserves live URLs on Markdown export', async () => {
+    writeReaderTypography({ hideImages: true });
+    const writeText = vi.fn(async () => undefined);
+    const originalDomParser = globalThis.DOMParser;
+    const originalNavigator = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'navigator',
+    );
+    class LinkedomDOMParser {
+      parseFromString(html: string): Document {
+        return parseHTML(html).document as unknown as Document;
+      }
+    }
+    vi.stubGlobal(
+      'DOMParser',
+      LinkedomDOMParser as unknown as typeof globalThis.DOMParser,
+    );
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: { writeText } },
+      configurable: true,
+    });
+
+    try {
+      const summaryOnlyArticle = makeArticleData({
+        content: null,
+        feed_content: null,
+        summary:
+          '<p>Summary intro text.</p>' +
+          '<figure><picture><source srcset="https://example.com/summary-pic-2x.webp" type="image/webp" /><img src="https://example.com/summary-pic.jpg" alt="Deferred summary pic" /></picture><figcaption>Summary caption</figcaption></figure>' +
+          '<p><a href="https://example.com/summary-ext"><img src="https://example.com/summary-badge.png" alt="Summary external badge" /></a></p>',
+      });
+
+      mounted = mount(ArticlePage, {
+        target: domEnv.container,
+        props: { data: summaryOnlyArticle } as never,
+      });
+      flushSync();
+      await tick();
+
+      const panel = domEnv.container.querySelector<HTMLElement>(
+        '#reader-article-panel',
+      )!;
+      expect(panel.getAttribute('data-hide-images')).toBe('true');
+
+      // Zero live src or srcset attributes on mount for summary-only articles
+      expect(domEnv.container.querySelectorAll('img[src]').length).toBe(0);
+      expect(domEnv.container.querySelectorAll('source[srcset]').length).toBe(
+        0,
+      );
+      expect(panel.querySelectorAll('img[data-deferred-src]').length).toBe(2);
+      expect(
+        panel.querySelectorAll('source[data-deferred-srcset]').length,
+      ).toBe(1);
+
+      // Show image placeholder buttons are attached with data-tts-ignore
+      const placeholders = Array.from(
+        panel.querySelectorAll<HTMLButtonElement>(
+          'button[data-reader-image-placeholder="true"]',
+        ),
+      );
+      expect(placeholders).toHaveLength(2);
+      for (const placeholder of placeholders) {
+        expect(placeholder.hasAttribute('data-tts-ignore')).toBe(true);
+        expect(placeholder.textContent).toContain('Show image');
+        expect(placeholder.closest('a[href]')).toBeNull();
+      }
+      expect(placeholders[0].textContent).toContain('Deferred summary pic');
+      expect(placeholders[1].textContent).toContain('Summary external badge');
+
+      // Wrapper nodes remain connected
+      expect(panel.querySelector('figcaption')?.textContent).toBe(
+        'Summary caption',
+      );
+      expect(
+        panel.querySelector('a[href="https://example.com/summary-ext"]'),
+      ).not.toBeNull();
+
+      // Markdown export while Hide images is active still emits live image URLs
+      const copyBtn = domEnv.container.querySelector<HTMLButtonElement>(
+        '[data-reader-copy-markdown]',
+      );
+      expect(copyBtn).not.toBeNull();
+      copyBtn!.click();
+      await tick();
+      await Promise.resolve();
+
+      expect(writeText).toHaveBeenCalledTimes(1);
+      const copied = String((writeText.mock.calls[0] as unknown[])[0]);
+      expect(copied).toContain(
+        '![Deferred summary pic](https://example.com/summary-pic.jpg)',
+      );
+      expect(copied).toContain(
+        '![Summary external badge](https://example.com/summary-badge.png)',
+      );
+      expect(copied).not.toContain('data-deferred-src');
+    } finally {
+      vi.stubGlobal('DOMParser', originalDomParser);
+      if (originalNavigator) {
+        Object.defineProperty(globalThis, 'navigator', originalNavigator);
+      }
+    }
+  });
+
+  it('toggles Hide images on summary-only articles, reveals individual images with focus and lightbox, and restores on toggle off', async () => {
+    const summaryOnlyArticle = makeArticleData({
+      content: null,
+      feed_content: null,
+      summary:
+        '<p>Summary opening paragraph.</p>' +
+        '<figure><img src="https://example.com/summary-chart.png" alt="Summary revenue chart" title="Summary breakdown" /><figcaption>Summary revenue chart</figcaption></figure>' +
+        '<p><picture><source srcset="https://example.com/summary-photo-2x.webp" type="image/webp" /><img src="https://example.com/summary-photo.jpg" title="Summary studio photo" /></picture></p>' +
+        '<p><a href="https://example.com/summary-linked-full.jpg"><img src="https://example.com/summary-linked-thumb.jpg" alt="Summary linked thumbnail" /></a></p>',
+    });
+
+    mounted = mount(ArticlePage, {
+      target: domEnv.container,
+      props: { data: summaryOnlyArticle } as never,
+    });
+    flushSync();
+    await tick();
+
+    const moreMenu = domEnv.container.querySelector<HTMLElement>(
+      '#reader-more-actions',
+    )!;
+    const hideImagesToggle = moreMenu.querySelector<HTMLButtonElement>(
+      'button[data-reader-hide-images-toggle]',
+    )!;
+    const panel = domEnv.container.querySelector<HTMLElement>(
+      '#reader-article-panel',
+    )!;
+
+    expect(hideImagesToggle.getAttribute('aria-pressed')).toBe('false');
+    expect(panel.getAttribute('data-hide-images')).toBeNull();
+    expect(panel.querySelectorAll('img[src]').length).toBe(3);
+    expect(
+      panel.querySelectorAll('[data-reader-image-placeholder="true"]').length,
+    ).toBe(0);
+
+    const figureNode = panel.querySelector('figure')!;
+    const figcaptionNode = panel.querySelector('figcaption')!;
+    const linkedAnchorNode = panel.querySelector<HTMLAnchorElement>(
+      'a[href="https://example.com/summary-linked-full.jpg"]',
+    )!;
+
+    // Enable Hide images
+    hideImagesToggle.click();
+    flushSync();
+    await tick();
+
+    expect(hideImagesToggle.getAttribute('aria-pressed')).toBe('true');
+    expect(panel.getAttribute('data-hide-images')).toBe('true');
+    expect(figureNode.isConnected).toBe(true);
+    expect(figcaptionNode.isConnected).toBe(true);
+    expect(linkedAnchorNode.isConnected).toBe(true);
+
+    const deferredImages = Array.from(panel.querySelectorAll('img'));
+    expect(deferredImages).toHaveLength(3);
+    for (const img of deferredImages) {
+      expect(img.hasAttribute('src')).toBe(false);
+      expect(img.hasAttribute('data-deferred-src')).toBe(true);
+      expect(img.getAttribute('data-image-revealed')).toBeNull();
+    }
+    const deferredSource = panel.querySelector('picture source')!;
+    expect(deferredSource.hasAttribute('srcset')).toBe(false);
+    expect(deferredSource.getAttribute('data-deferred-srcset')).toBe(
+      'https://example.com/summary-photo-2x.webp',
+    );
+
+    const placeholders = Array.from(
+      panel.querySelectorAll<HTMLButtonElement>(
+        'button[data-reader-image-placeholder="true"]',
+      ),
+    );
+    expect(placeholders).toHaveLength(3);
+    expect(placeholders[0].textContent).toContain('Summary revenue chart');
+    expect(placeholders[1].textContent).toContain('Summary studio photo');
+    expect(placeholders[2].textContent).toContain('Summary linked thumbnail');
+
+    // Reveal the first image and verify focus moves to its lightbox trigger
+    placeholders[0].focus();
+    placeholders[0].click();
+    flushSync();
+    await tick();
+
+    expect(
+      panel.querySelectorAll('button[data-reader-image-placeholder="true"]')
+        .length,
+    ).toBe(2);
+    const revealedImages = panel.querySelectorAll(
+      'img[data-image-revealed="true"]',
+    );
+    expect(revealedImages).toHaveLength(1);
+    expect(revealedImages[0].getAttribute('src')).toBe(
+      'https://example.com/summary-chart.png',
+    );
+    expect(revealedImages[0].hasAttribute('data-deferred-src')).toBe(false);
+
+    const enlargeBtn = panel.querySelector<HTMLButtonElement>(
+      'button[aria-label="Enlarge image: Summary revenue chart"]',
+    )!;
+    expect(enlargeBtn).not.toBeNull();
+    expect(document.activeElement).toBe(enlargeBtn);
+
+    // Lightbox zoom works on the revealed summary image
+    enlargeBtn.click();
+    flushSync();
+    await tick();
+
+    const lightboxDialog = domEnv.container.querySelector<HTMLElement>(
+      '[role="dialog"][aria-label*="Image viewer"], [role="dialog"][aria-modal="true"]',
+    );
+    expect(lightboxDialog).not.toBeNull();
+    expect(
+      lightboxDialog?.querySelector(
+        'img[src="https://example.com/summary-chart.png"]',
+      ),
+    ).not.toBeNull();
+
+    // Reveal the linked image and verify focus moves to the parent anchor
+    const linkedPlaceholder = Array.from(
+      panel.querySelectorAll<HTMLButtonElement>(
+        'button[data-reader-image-placeholder="true"]',
+      ),
+    ).find((btn) => btn.textContent?.includes('Summary linked thumbnail'))!;
+    expect(linkedPlaceholder).not.toBeNull();
+    linkedPlaceholder.focus();
+    linkedPlaceholder.click();
+    flushSync();
+    await tick();
+
+    expect(document.activeElement).toBe(linkedAnchorNode);
+    expect(linkedAnchorNode.querySelector('img')?.getAttribute('src')).toBe(
+      'https://example.com/summary-linked-thumb.jpg',
+    );
+
+    // Toggle Hide images off: restores all images while keeping wrappers connected
+    hideImagesToggle.click();
+    flushSync();
+    await tick();
+
+    expect(hideImagesToggle.getAttribute('aria-pressed')).toBe('false');
+    expect(panel.getAttribute('data-hide-images')).toBeNull();
+    expect(figureNode.isConnected).toBe(true);
+    expect(figcaptionNode.isConnected).toBe(true);
+    expect(linkedAnchorNode.isConnected).toBe(true);
+    expect(panel.querySelectorAll('img[src]').length).toBe(3);
+    expect(panel.querySelectorAll('img[data-deferred-src]').length).toBe(0);
+    expect(panel.querySelector('picture source')?.getAttribute('srcset')).toBe(
+      'https://example.com/summary-photo-2x.webp',
+    );
+    expect(
+      panel.querySelectorAll('[data-reader-image-placeholder="true"]').length,
+    ).toBe(0);
   });
 });
