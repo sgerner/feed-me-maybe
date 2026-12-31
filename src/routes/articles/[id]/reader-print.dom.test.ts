@@ -307,6 +307,8 @@ describe('global print stylesheet in src/app.css', () => {
       '[data-search-match-bar]',
       '[data-reader-return-pill]',
       '[data-reader-swipe-hint]',
+      '[data-reader-progress-bar]',
+      '[data-reader-progress-pill]',
       '.reader-code-header',
       '.article-image-placeholder',
       "[data-reader-image-placeholder='true']",

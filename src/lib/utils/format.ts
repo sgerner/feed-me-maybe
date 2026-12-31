@@ -199,6 +199,67 @@ export function formatReadingTimeMinutes(value: unknown): string | null {
   return `${value} min read`;
 }
 
+export interface ReadingProgressPillDisplay {
+  text: string;
+  percent: number;
+  isFallbackPercent: boolean;
+}
+
+export function formatReadingProgressPill(
+  readingProgress: number,
+  totalMinutes: number | null | undefined,
+  mode: 'time-left' | 'percent',
+): ReadingProgressPillDisplay {
+  const clamped = Number.isFinite(readingProgress)
+    ? Math.max(0, Math.min(100, readingProgress))
+    : 0;
+  const percent = Math.round(clamped);
+
+  if (mode === 'percent') {
+    return {
+      text: `${percent}%`,
+      percent,
+      isFallbackPercent: false,
+    };
+  }
+
+  const hasValidMinutes =
+    typeof totalMinutes === 'number' &&
+    Number.isFinite(totalMinutes) &&
+    totalMinutes > 0;
+
+  if (!hasValidMinutes) {
+    return {
+      text: `${percent}%`,
+      percent,
+      isFallbackPercent: true,
+    };
+  }
+
+  if (percent >= 100) {
+    return {
+      text: 'Done',
+      percent: 100,
+      isFallbackPercent: false,
+    };
+  }
+
+  const remainingMinutes = totalMinutes * (1 - clamped / 100);
+  if (remainingMinutes > 0 && remainingMinutes < 1) {
+    return {
+      text: '< 1 min left',
+      percent,
+      isFallbackPercent: false,
+    };
+  }
+
+  return {
+    text: `${Math.ceil(remainingMinutes)} min left`,
+    percent,
+    isFallbackPercent: false,
+  };
+}
+
 export function countUserContentIds(html: unknown): number {
   if (typeof html !== 'string' || !html) return 0;
   return (html.match(USER_CONTENT_ID_ATTR_RE) ?? []).length;

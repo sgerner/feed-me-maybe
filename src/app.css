@@ -1234,6 +1234,128 @@ body:has(.reader-action-bar-tts) {
   display: none;
 }
 
+.reader-progress-pill {
+  position: fixed;
+  top: calc(0.5rem + env(safe-area-inset-top));
+  right: calc(0.75rem + env(safe-area-inset-right));
+  z-index: 60;
+  display: inline-flex;
+  min-height: 1.75rem;
+  align-items: center;
+  justify-content: center;
+  padding: 0.25rem 0.625rem;
+  border-radius: 9999px;
+  border: 1px solid var(--fmm-rule-strong);
+  background-color: color-mix(in oklch, var(--fmm-surface) 92%, transparent);
+  color: var(--fmm-ink-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 18%);
+  transition:
+    opacity var(--fmm-duration-fast) ease-out,
+    background-color var(--fmm-duration-fast) ease-out,
+    border-color var(--fmm-duration-fast) ease-out,
+    color var(--fmm-duration-fast) ease-out,
+    transform var(--fmm-duration-fast) var(--fmm-ease-standard);
+}
+
+.reader-progress-pill:active {
+  transform: scale(0.96);
+}
+
+.reader-progress-pill:focus-visible {
+  outline: 2px solid var(--fmm-focus-ring);
+  outline-offset: 2px;
+}
+
+.reader-progress-pill[data-reader-surface-theme='dark'] {
+  background-color: rgb(24 24 27 / 90%);
+  border-color: rgb(244 244 245 / 18%);
+  color: #e4e4e7;
+}
+
+.reader-progress-pill[data-reader-surface-theme='light'] {
+  --fmm-focus-ring: #1d4ed8;
+  background-color: rgb(241 245 249 / 94%);
+  border-color: #cbd5e1;
+  color: #1e293b;
+  box-shadow: 0 2px 8px rgb(15 23 42 / 10%);
+}
+
+.reader-progress-pill[data-reader-surface-theme='sepia'] {
+  --fmm-focus-ring: #9a5b13;
+  background-color: rgb(239 228 203 / 94%);
+  border-color: #cbb994;
+  color: #3b2f20;
+  box-shadow: 0 2px 8px rgb(59 47 32 / 12%);
+}
+
+.reader-progress-pill[data-reader-surface-theme='high-contrast'] {
+  --fmm-focus-ring: #fde047;
+  background-color: #000000;
+  border-color: #ffffff;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+.reader-progress-pill[data-reader-focus='true'] {
+  opacity: 0.36;
+  box-shadow: none;
+}
+
+.reader-progress-pill[data-reader-surface-theme='high-contrast'][data-reader-focus='true'] {
+  opacity: 0.55;
+}
+
+.reader-progress-pill[data-reader-focus='true']:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .reader-progress-pill[data-reader-focus='true']:hover {
+    opacity: 1;
+  }
+
+  .reader-progress-pill[data-reader-surface-theme='dark']:hover {
+    background-color: rgb(39 39 42 / 96%);
+    border-color: rgb(244 244 245 / 32%);
+    color: #fafafa;
+  }
+
+  .reader-progress-pill[data-reader-surface-theme='light']:hover {
+    background-color: #e2e8f0;
+    border-color: #94a3b8;
+    color: #0f172a;
+  }
+
+  .reader-progress-pill[data-reader-surface-theme='sepia']:hover {
+    background-color: #e6d6b3;
+    border-color: #a8936a;
+    color: #241b11;
+  }
+
+  .reader-progress-pill[data-reader-surface-theme='high-contrast']:hover {
+    background-color: #18181b;
+    border-color: #fde047;
+    color: #ffffff;
+  }
+}
+
+@media (min-width: 768px) {
+  .reader-progress-pill {
+    top: calc(0.625rem + env(safe-area-inset-top));
+    right: calc(1rem + env(safe-area-inset-right));
+  }
+}
+
 .reader-return-pill {
   position: fixed;
   left: 50%;
@@ -4619,6 +4741,7 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   [data-reader-return-pill],
   [data-reader-swipe-hint],
   [data-reader-progress-bar],
+  [data-reader-progress-pill],
   [data-reader-more],
   [data-reader-links-panel],
   [data-reader-tag-editor],

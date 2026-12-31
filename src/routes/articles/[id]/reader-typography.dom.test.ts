@@ -290,6 +290,7 @@ describe('Reader typography and width controls (DOM)', () => {
       surfaceTheme: 'dark',
       hideImages: false,
       paragraphFocus: false,
+      progressIndicator: 'time-left',
     });
 
     expect(serifBtn.getAttribute('aria-pressed')).toBe('true');
@@ -320,6 +321,7 @@ describe('Reader typography and width controls (DOM)', () => {
       surfaceTheme: 'dark',
       hideImages: false,
       paragraphFocus: false,
+      progressIndicator: 'time-left',
     });
 
     // Remount simulates page reload -> settings persist
@@ -506,6 +508,7 @@ describe('Reader typography and width controls (DOM)', () => {
       surfaceTheme: 'sepia',
       hideImages: false,
       paragraphFocus: false,
+      progressIndicator: 'time-left',
     });
 
     const cachedArticle = {

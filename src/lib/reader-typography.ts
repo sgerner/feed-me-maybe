@@ -12,6 +12,7 @@ export type ReaderFontFamily = 'sans' | 'serif' | 'mono';
 export type ReaderLineSpacing = 'compact' | 'default' | 'relaxed';
 export type ReaderColumnWidth = 'narrow' | 'medium' | 'wide';
 export type ReaderSurfaceTheme = 'dark' | 'light' | 'sepia' | 'high-contrast';
+export type ReaderProgressIndicator = 'time-left' | 'percent' | 'hidden';
 
 export interface ReaderTypographyPreferences {
   fontScale: number;
@@ -21,6 +22,7 @@ export interface ReaderTypographyPreferences {
   surfaceTheme: ReaderSurfaceTheme;
   hideImages: boolean;
   paragraphFocus: boolean;
+  progressIndicator: ReaderProgressIndicator;
 }
 
 export interface ReaderTypographyCssVars {
@@ -111,6 +113,15 @@ export const READER_SURFACE_THEME_OPTIONS: ReadonlyArray<{
   },
 ];
 
+export const READER_PROGRESS_INDICATOR_OPTIONS: ReadonlyArray<{
+  value: ReaderProgressIndicator;
+  label: string;
+}> = [
+  { value: 'time-left', label: 'Time left' },
+  { value: 'percent', label: 'Percent' },
+  { value: 'hidden', label: 'Hidden' },
+];
+
 export const DEFAULT_READER_TYPOGRAPHY: Readonly<ReaderTypographyPreferences> =
   {
     fontScale: DEFAULT_FONT_SCALE,
@@ -120,6 +131,7 @@ export const DEFAULT_READER_TYPOGRAPHY: Readonly<ReaderTypographyPreferences> =
     surfaceTheme: 'dark',
     hideImages: false,
     paragraphFocus: false,
+    progressIndicator: 'time-left',
   };
 
 const FONT_FAMILY_STACKS: Record<ReaderFontFamily, string> = {
@@ -201,6 +213,23 @@ export function parseReaderParagraphFocus(value: unknown): boolean {
   return DEFAULT_READER_TYPOGRAPHY.paragraphFocus;
 }
 
+export function parseReaderProgressIndicator(
+  value: unknown,
+): ReaderProgressIndicator {
+  if (value === 'time-left' || value === 'percent' || value === 'hidden') {
+    return value;
+  }
+  return DEFAULT_READER_TYPOGRAPHY.progressIndicator;
+}
+
+export function cycleReaderProgressIndicator(
+  current: ReaderProgressIndicator,
+): ReaderProgressIndicator {
+  if (current === 'time-left') return 'percent';
+  if (current === 'percent') return 'hidden';
+  return 'time-left';
+}
+
 export function normalizeReaderTypography(
   candidate?: Partial<
     Record<keyof ReaderTypographyPreferences, unknown>
@@ -217,6 +246,9 @@ export function normalizeReaderTypography(
     surfaceTheme: parseReaderSurfaceTheme(candidate.surfaceTheme),
     hideImages: parseReaderHideImages(candidate.hideImages),
     paragraphFocus: parseReaderParagraphFocus(candidate.paragraphFocus),
+    progressIndicator: parseReaderProgressIndicator(
+      candidate.progressIndicator,
+    ),
   };
 }
 
@@ -230,7 +262,8 @@ export function isDefaultReaderTypography(
     prefs.columnWidth === DEFAULT_READER_TYPOGRAPHY.columnWidth &&
     prefs.surfaceTheme === DEFAULT_READER_TYPOGRAPHY.surfaceTheme &&
     prefs.hideImages === DEFAULT_READER_TYPOGRAPHY.hideImages &&
-    prefs.paragraphFocus === DEFAULT_READER_TYPOGRAPHY.paragraphFocus
+    prefs.paragraphFocus === DEFAULT_READER_TYPOGRAPHY.paragraphFocus &&
+    prefs.progressIndicator === DEFAULT_READER_TYPOGRAPHY.progressIndicator
   );
 }
 

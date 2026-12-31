@@ -138,6 +138,7 @@
   } from '#lib/client/reader-speech.ts';
   import type { SpeechEngine } from '#lib/speech-engine.ts';
   import {
+    cycleReaderProgressIndicator,
     DEFAULT_READER_TYPOGRAPHY,
     FONT_SCALE_STEP,
     isDefaultReaderTypography,
@@ -147,6 +148,7 @@
     READER_COLUMN_WIDTH_OPTIONS,
     READER_FONT_FAMILY_OPTIONS,
     READER_LINE_SPACING_OPTIONS,
+    READER_PROGRESS_INDICATOR_OPTIONS,
     READER_SURFACE_THEME_OPTIONS,
     READER_TYPOGRAPHY_CHANGED_EVENT,
     readReaderTypography,
@@ -156,6 +158,7 @@
     type ReaderColumnWidth,
     type ReaderFontFamily,
     type ReaderLineSpacing,
+    type ReaderProgressIndicator,
     type ReaderSurfaceTheme,
     type ReaderTypographyPreferences,
   } from '#lib/reader-typography.ts';
@@ -164,6 +167,7 @@
     extractArticleHeadings,
     extractSameDocumentFragment,
     formatContent,
+    formatReadingProgressPill,
     formatReadingTimeMinutes,
     parseSrcsetCandidates,
     renderContent,
@@ -1272,6 +1276,35 @@
     resolveReaderTypographyCssVars(typography),
   );
   const isDefaultTypography = $derived(isDefaultReaderTypography(typography));
+  const progressPillDisplay = $derived.by(() => {
+    const indicatorMode = typography.progressIndicator;
+    if (indicatorMode === 'hidden') return null;
+    return formatReadingProgressPill(
+      readingProgress,
+      effectiveReadingTimeMinutes,
+      indicatorMode,
+    );
+  });
+  const progressPillAriaLabel = $derived.by(() => {
+    if (!progressPillDisplay) return '';
+    const indicatorMode = typography.progressIndicator;
+    const nextAction =
+      indicatorMode === 'time-left'
+        ? 'Click to show percentage.'
+        : 'Click to hide progress indicator.';
+    if (
+      indicatorMode === 'time-left' &&
+      !progressPillDisplay.isFallbackPercent
+    ) {
+      return `${progressPillDisplay.text} — reading progress (${progressPillDisplay.percent}%). ${nextAction}`;
+    }
+    return `${progressPillDisplay.text} — reading progress. ${nextAction}`;
+  });
+  const progressPillTitle = $derived(
+    typography.progressIndicator === 'time-left'
+      ? 'Show reading progress as percentage'
+      : 'Hide reading progress indicator',
+  );
   let speechState = $state<SpeechPlaybackState>('idle');
   let speechBlocks = $state<ReaderSpeechBlock[]>([]);
   let currentSpeechBlockIndex = $state(0);
@@ -4468,6 +4501,19 @@
     } else {
       clearFocusedParagraph();
     }
+  }
+
+  function setProgressIndicator(progressIndicator: ReaderProgressIndicator) {
+    typography = writeReaderTypography({
+      ...typography,
+      progressIndicator,
+    });
+  }
+
+  function cycleProgressIndicator() {
+    setProgressIndicator(
+      cycleReaderProgressIndicator(typography.progressIndicator),
+    );
   }
 
   function resetTypography() {
@@ -12791,6 +12837,22 @@
         style="width: {readingProgress}%;"
       ></div>
     </div>
+    {#if !lightboxOpen && progressPillDisplay}
+      <button
+        type="button"
+        class="reader-progress-pill tabular-nums"
+        data-reader-progress-pill
+        data-no-reader-swipe
+        data-progress-mode={typography.progressIndicator}
+        data-reader-surface-theme={typography.surfaceTheme}
+        data-reader-focus={readerFocusActive ? 'true' : undefined}
+        aria-label={progressPillAriaLabel}
+        title={progressPillTitle}
+        onclick={cycleProgressIndicator}
+      >
+        {progressPillDisplay.text}
+      </button>
+    {/if}
   {/if}
 
   {#if isReaderMode && footnotePopover && !lightboxOpen}
@@ -14129,6 +14191,35 @@
                   {typography.paragraphFocus ? 'On' : 'Off'}
                 </span>
               </button>
+
+              <div class="flex flex-col gap-1 pt-0.5">
+                <span
+                  class="px-1 text-[10px] font-semibold tracking-wider text-[var(--fmm-ink-muted)] uppercase"
+                >
+                  Progress pill
+                </span>
+                <div
+                  class="grid w-full grid-cols-3 gap-1"
+                  role="group"
+                  aria-label="Progress indicator"
+                >
+                  {#each READER_PROGRESS_INDICATOR_OPTIONS as option (option.value)}
+                    {@const active =
+                      typography.progressIndicator === option.value}
+                    <button
+                      type="button"
+                      class="action-btn min-h-9 rounded-none px-2 text-xs {active
+                        ? '!text-[var(--fmm-accent-fg)] !bg-[var(--fmm-surface-active)] !border-[var(--fmm-accent-border)]'
+                        : ''}"
+                      aria-pressed={active}
+                      data-reader-progress-option={option.value}
+                      onclick={() => setProgressIndicator(option.value)}
+                    >
+                      {option.label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
             </div>
 
             {#if hasOutline}
