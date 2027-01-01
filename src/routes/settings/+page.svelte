@@ -1,6 +1,13 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { enhance } from '$app/forms';
+  import { invalidateAll } from '$app/navigation';
+  import {
+    KEYWORD_SPOTLIGHTS_SETTING_KEY,
+    MAX_KEYWORD_SPOTLIGHT_LENGTH,
+    MAX_KEYWORD_SPOTLIGHT_TERMS,
+    MIN_KEYWORD_SPOTLIGHT_LENGTH,
+  } from '#lib/utils/keyword-spotlights.ts';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
   import BatchUrlImportPanel from '#lib/components/BatchUrlImportPanel.svelte';
   import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
@@ -73,16 +80,31 @@
   } from '#lib/utils/reader-tts.ts';
 
   let { data, form } = $props();
-  let globalBlockRules = $state('');
-  let savedGlobalBlockRules = $state('');
-  let globalKeepRules = $state('');
-  let savedGlobalKeepRules = $state('');
-  let globalMarkReadRules = $state('');
-  let savedGlobalMarkReadRules = $state('');
-  let globalAutoSaveRules = $state('');
-  let savedGlobalAutoSaveRules = $state('');
-  let globalAutoTagRules = $state('');
-  let savedGlobalAutoTagRules = $state('');
+  // Writable deriveds reset only when the server value changes, so reloading
+  // page data after one section saves keeps unsaved drafts in the others.
+  const serverKeywordSpotlights = $derived(data.keywordSpotlights ?? '');
+  const serverBlockRules = $derived(data.globalBlockRules ?? '');
+  const serverKeepRules = $derived(data.globalKeepRules ?? '');
+  const serverMarkReadRules = $derived(data.globalMarkReadRules ?? '');
+  const serverAutoSaveRules = $derived(data.globalAutoSaveRules ?? '');
+  const serverAutoTagRules = $derived(data.globalAutoTagRules ?? '');
+  let keywordSpotlights = $derived(serverKeywordSpotlights);
+  let savedKeywordSpotlights = $derived(serverKeywordSpotlights);
+  let globalBlockRules = $derived(serverBlockRules);
+  let savedGlobalBlockRules = $derived(serverBlockRules);
+  let globalKeepRules = $derived(serverKeepRules);
+  let savedGlobalKeepRules = $derived(serverKeepRules);
+  let globalMarkReadRules = $derived(serverMarkReadRules);
+  let savedGlobalMarkReadRules = $derived(serverMarkReadRules);
+  let globalAutoSaveRules = $derived(serverAutoSaveRules);
+  let savedGlobalAutoSaveRules = $derived(serverAutoSaveRules);
+  let globalAutoTagRules = $derived(serverAutoTagRules);
+  let savedGlobalAutoTagRules = $derived(serverAutoTagRules);
+  let globalFilterRuleStats = $derived(data.globalFilterRuleStats ?? null);
+  let savingKeywordSpotlights = $state(false);
+  let keywordSpotlightsMessage = $state('');
+  let keywordSpotlightsError = $state('');
+  let saveKeywordSpotlightsButtonEl = $state<HTMLButtonElement | null>(null);
   let savingGlobalFilterRules = $state(false);
   let globalFilterRulesMessage = $state('');
   let globalFilterRulesError = $state('');
@@ -102,7 +124,6 @@
   let globalFilterPreviewResult = $state<FilterRulePreviewResponse | null>(
     null,
   );
-  let globalFilterRuleStats = $state<FilterRuleStatsByCategory | null>(null);
   let globalFilterApplying = $state(false);
   let globalFilterApplyError = $state('');
   let globalFilterApplyResult =
@@ -128,6 +149,9 @@
         globalAutoSaveRules !== globalFilterPreviewSnapshot.autoSaveRules ||
         globalAutoTagRules !== globalFilterPreviewSnapshot.autoTagRules),
   );
+  const keywordSpotlightsDirty = $derived(
+    keywordSpotlights !== savedKeywordSpotlights,
+  );
   const globalFilterRulesDirty = $derived(
     globalBlockRules !== savedGlobalBlockRules ||
       globalKeepRules !== savedGlobalKeepRules ||
@@ -136,24 +160,57 @@
       globalAutoTagRules !== savedGlobalAutoTagRules,
   );
 
-  $effect(() => {
-    const nextBlock = data.globalBlockRules ?? '';
-    const nextKeep = data.globalKeepRules ?? '';
-    const nextMarkRead = data.globalMarkReadRules ?? '';
-    const nextAutoSave = data.globalAutoSaveRules ?? '';
-    const nextAutoTag = data.globalAutoTagRules ?? '';
-    globalBlockRules = nextBlock;
-    savedGlobalBlockRules = nextBlock;
-    globalKeepRules = nextKeep;
-    savedGlobalKeepRules = nextKeep;
-    globalMarkReadRules = nextMarkRead;
-    savedGlobalMarkReadRules = nextMarkRead;
-    globalAutoSaveRules = nextAutoSave;
-    savedGlobalAutoSaveRules = nextAutoSave;
-    globalAutoTagRules = nextAutoTag;
-    savedGlobalAutoTagRules = nextAutoTag;
-    globalFilterRuleStats = data.globalFilterRuleStats ?? null;
-  });
+  async function saveKeywordSpotlights(triggerEl?: HTMLElement | null) {
+    if (savingKeywordSpotlights || !keywordSpotlightsDirty) return;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? (() => saveKeywordSpotlightsButtonEl),
+    );
+    savingKeywordSpotlights = true;
+    keywordSpotlightsMessage = '';
+    keywordSpotlightsError = '';
+    try {
+      const response = await fetchWithCsrf('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: KEYWORD_SPOTLIGHTS_SETTING_KEY,
+          value: keywordSpotlights,
+        }),
+      });
+      const result = (await response.json().catch(() => null)) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+        keywordSpotlights?: string;
+      } | null;
+      if (response.status === 401) {
+        markSessionExpired();
+        keywordSpotlightsError =
+          'Session expired — sign in to save keyword spotlights.';
+        return;
+      }
+      if (!response.ok || !result?.success) {
+        keywordSpotlightsError =
+          result?.message ||
+          result?.error ||
+          'Could not save keyword spotlights.';
+        return;
+      }
+      savedKeywordSpotlights =
+        typeof result.keywordSpotlights === 'string'
+          ? result.keywordSpotlights
+          : keywordSpotlights;
+      keywordSpotlights = savedKeywordSpotlights;
+      keywordSpotlightsMessage = result.message || 'Keyword spotlights saved.';
+      await invalidateAll();
+    } catch {
+      keywordSpotlightsError = 'Could not save keyword spotlights.';
+    } finally {
+      savingKeywordSpotlights = false;
+      await tick();
+      focusGuard.retain();
+    }
+  }
 
   async function saveGlobalFilterRules(triggerEl?: HTMLElement | null) {
     if (savingGlobalFilterRules || !globalFilterRulesDirty) return;
@@ -1157,6 +1214,109 @@
             Auto-advance to next article while listening
           </span>
         </label>
+      </div>
+    </div>
+  </section>
+
+  <section
+    class="glass-card p-5"
+    aria-labelledby="keyword-spotlights-heading"
+    in:fly={{ y: 12, duration: 300, delay: 65 }}
+  >
+    <div class="mb-4">
+      <h2
+        id="keyword-spotlights-heading"
+        class="text-sm font-semibold text-[var(--fmm-ink)]"
+      >
+        Keyword spotlights
+      </h2>
+      <p class="mt-1 text-xs leading-5 text-[var(--fmm-ink-muted)]">
+        Passively highlight watched words or phrases across all streams and
+        opened articles without hiding items or changing tags.
+      </p>
+    </div>
+    <div class="space-y-4">
+      <label class="label">
+        <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
+          Watched terms (optional)
+        </span>
+        <textarea
+          id="keyword-spotlights"
+          class="textarea glass-input font-mono text-sm"
+          rows="4"
+          bind:value={keywordSpotlights}
+          oninput={() => {
+            keywordSpotlightsMessage = '';
+            keywordSpotlightsError = '';
+          }}
+          placeholder="local-first&#10;SQLite&#10;SvelteKit"
+          readonly={savingKeywordSpotlights}
+          aria-disabled={savingKeywordSpotlights ? 'true' : undefined}
+          aria-invalid={keywordSpotlightsError ? 'true' : undefined}
+          aria-describedby={keywordSpotlightsError
+            ? 'keyword-spotlights-help keyword-spotlights-error'
+            : 'keyword-spotlights-help'}></textarea>
+        <span
+          id="keyword-spotlights-help"
+          class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
+        >
+          One word or phrase per line ({MIN_KEYWORD_SPOTLIGHT_LENGTH}–{MAX_KEYWORD_SPOTLIGHT_LENGTH}
+          characters each, up to {MAX_KEYWORD_SPOTLIGHT_TERMS} terms). Matches are
+          case-insensitive and ignore accents. Clear all lines and save to turn off
+          spotlights.
+        </span>
+      </label>
+      {#if keywordSpotlightsError}
+        <p
+          id="keyword-spotlights-error"
+          class="text-sm text-[var(--fmm-error-fg)]"
+          role="alert"
+        >
+          {keywordSpotlightsError}
+        </p>
+      {/if}
+      <div class="flex flex-wrap items-center gap-3">
+        <button
+          bind:this={saveKeywordSpotlightsButtonEl}
+          id="save-keyword-spotlights-trigger"
+          type="button"
+          class="btn preset-filled-primary-500 inline-flex min-h-11 items-center gap-2 text-sm"
+          aria-disabled={savingKeywordSpotlights || !keywordSpotlightsDirty}
+          aria-busy={savingKeywordSpotlights}
+          aria-describedby={keywordSpotlightsError
+            ? 'keyword-spotlights-error'
+            : keywordSpotlightsMessage
+              ? 'keyword-spotlights-status'
+              : undefined}
+          onclick={(event) => {
+            if (
+              guardAriaDisabledClick(
+                event,
+                savingKeywordSpotlights || !keywordSpotlightsDirty,
+              )
+            ) {
+              return;
+            }
+            void saveKeywordSpotlights(event.currentTarget);
+          }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(
+              event,
+              savingKeywordSpotlights || !keywordSpotlightsDirty,
+            )}
+        >
+          {savingKeywordSpotlights ? 'Saving…' : 'Save keyword spotlights'}
+        </button>
+        {#if !savingKeywordSpotlights && !keywordSpotlightsError && keywordSpotlightsMessage}
+          <p
+            id="keyword-spotlights-status"
+            class="text-xs text-[var(--fmm-success-fg)]"
+            role="status"
+            aria-live="polite"
+          >
+            {keywordSpotlightsMessage}
+          </p>
+        {/if}
       </div>
     </div>
   </section>

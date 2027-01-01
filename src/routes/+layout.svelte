@@ -317,7 +317,10 @@
       proxyAvailable?: LayoutProps['data']['proxyAvailable'];
       globalSettings?: Omit<
         NonNullable<LayoutProps['data']['globalSettings']>,
-        'defaultArticleSort' | 'defaultFeedFilter' | 'markReadOnScroll'
+        | 'defaultArticleSort'
+        | 'defaultFeedFilter'
+        | 'markReadOnScroll'
+        | 'keywordSpotlights'
       > & {
         markReadOnScroll?: NonNullable<
           LayoutProps['data']['globalSettings']
@@ -328,6 +331,9 @@
         defaultFeedFilter?: NonNullable<
           LayoutProps['data']['globalSettings']
         >['defaultFeedFilter'];
+        keywordSpotlights?: NonNullable<
+          LayoutProps['data']['globalSettings']
+        >['keywordSpotlights'];
       };
     };
   } = $props();
