@@ -103,13 +103,33 @@ describe('GET /api/articles/[id]/transcript', () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response('not a transcript', {
         status: 200,
-        headers: { 'content-type': 'application/octet-stream' },
+        headers: { 'content-type': 'image/png' },
       }),
     );
 
     const res = await GET(createEvent(articleId));
     expect(res.status).toBe(502);
   });
+
+  it.each(['application/octet-stream', 'binary/octet-stream'])(
+    'accepts a WebVTT transcript served as %s',
+    async (contentType) => {
+      const feedId = insertTestFeed(dbHandle.db);
+      const articleId = insertTestArticle(dbHandle.db, {
+        feedId,
+        enclosureTranscriptUrl: 'https://93.184.216.34/ep.vtt',
+        enclosureTranscriptType: 'text/vtt',
+      });
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response('WEBVTT\n\n00:01.000 --> 00:02.000\nhi\n', {
+          headers: { 'content-type': contentType },
+        }),
+      );
+
+      const res = await GET(createEvent(articleId));
+      expect(res.status).toBe(200);
+    },
+  );
 
   it('returns normalized timed cues for a valid WebVTT transcript', async () => {
     const feedId = insertTestFeed(dbHandle.db);

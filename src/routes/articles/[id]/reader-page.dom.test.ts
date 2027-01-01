@@ -8748,6 +8748,9 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       await mounted.flushUi();
       expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
       expect(transcriptFetchCount).toBe(1);
+      expect(toggleBtn?.getAttribute('aria-controls')).toBe(
+        'reader-enclosure-transcript-panel',
+      );
       expect(toggleBtn?.textContent).toContain('Transcript (3 cues)');
 
       const cueButtons = Array.from(
@@ -8774,6 +8777,12 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         '#reader-enclosure-transcript-search',
       );
       expect(searchInput).not.toBeNull();
+      // The live region must exist before its text changes to be announced.
+      expect(
+        mounted.target
+          .querySelector('#reader-enclosure-transcript-match-count')
+          ?.getAttribute('role'),
+      ).toBe('status');
       searchInput!.value = 'hybrid logical';
       searchInput!.dispatchEvent(
         new mounted.window.Event('input', { bubbles: true }),

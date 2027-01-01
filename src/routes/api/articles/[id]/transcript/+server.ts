@@ -17,8 +17,14 @@ import {
 
 const MAX_TRANSCRIPT_RESPONSE_BYTES = 2 * 1024 * 1024;
 const TRANSCRIPT_FETCH_TIMEOUT_MS = 10_000;
-const ALLOWED_TRANSCRIPT_CONTENT_TYPES =
-  SUPPORTED_PODCAST_TRANSCRIPT_MIME_TYPES;
+// Object stores and static hosts often mislabel .vtt/.srt files.
+const ALLOWED_TRANSCRIPT_CONTENT_TYPES = [
+  ...SUPPORTED_PODCAST_TRANSCRIPT_MIME_TYPES,
+  'application/octet-stream',
+  'binary/octet-stream',
+  'application/x-srt',
+  'text/x-srt',
+];
 
 function hasArticleColumn(
   db: ReturnType<typeof getDb>,

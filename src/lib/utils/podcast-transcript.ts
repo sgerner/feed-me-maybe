@@ -40,6 +40,7 @@ const VALID_FORMATS = new Set<string>(['vtt', 'srt', 'json', 'text', 'html']);
 export const MAX_PODCAST_TRANSCRIPT_CUES = 10_000;
 const MAX_CUE_TEXT_LENGTH = 2_000;
 const MAX_SPEAKER_LENGTH = 120;
+const MAX_MERGED_WORD_CUE_LENGTH = 200;
 
 export function getTranscriptMimePriority(
   value: string | null | undefined,
@@ -105,12 +106,28 @@ function decodeHtmlEntities(input: string): string {
   );
 }
 
+// Tag patterns exclude `<` so hostile unclosed tags cannot make matching quadratic.
+function toPlainText(input: string): string {
+  const withoutTags = input.replace(/<[^<>]*>/g, '');
+  return decodeHtmlEntities(withoutTags).replace(/\s+/g, ' ').trim();
+}
+
 function stripTagsToPlainText(input: string): string {
-  const withoutTags = input.replace(/<[^>]*>/g, '');
-  return decodeHtmlEntities(withoutTags)
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, MAX_CUE_TEXT_LENGTH);
+  return toPlainText(input).slice(0, MAX_CUE_TEXT_LENGTH);
+}
+
+// Untimed prose can be one huge block, so split it instead of truncating it.
+function appendUntimedCues(cues: PodcastTranscriptCue[], block: string): void {
+  let rest = toPlainText(block);
+  while (rest && cues.length < MAX_PODCAST_TRANSCRIPT_CUES) {
+    let end = rest.length;
+    if (end > MAX_CUE_TEXT_LENGTH) {
+      const space = rest.lastIndexOf(' ', MAX_CUE_TEXT_LENGTH);
+      end = space > 0 ? space : MAX_CUE_TEXT_LENGTH;
+    }
+    cues.push({ startTime: null, text: rest.slice(0, end) });
+    rest = rest.slice(end).trimStart();
+  }
 }
 
 function normalizeSpeaker(raw: string | null | undefined): string | undefined {
@@ -179,7 +196,11 @@ export function parseWebVttTranscript(
   }
   if (i < lines.length && /^WEBVTT(?:\s|$)/i.test(lines[i].trim())) {
     i++;
-    while (i < lines.length && lines[i].trim() !== '') {
+    while (
+      i < lines.length &&
+      lines[i].trim() !== '' &&
+      !lines[i].includes('-->')
+    ) {
       i++;
     }
   }
@@ -228,7 +249,7 @@ export function parseWebVttTranscript(
 
     if (startTime === null) continue;
     const rawBody = textLines.join(' ');
-    const voiceMatch = rawBody.match(/<v(?:\.[^>\s]+)*\s+([^>]+)>/i);
+    const voiceMatch = rawBody.match(/<v(?:\.[^<>\s.]+)*\s([^<>]+)>/i);
     const speaker = normalizeSpeaker(voiceMatch?.[1]);
     const text = stripTagsToPlainText(rawBody);
     if (!text) continue;
@@ -255,7 +276,7 @@ export function parseSrtTranscript(
   rawText: string,
 ): PodcastTranscriptPayload | null {
   const normalized = normalizeNewlines(rawText);
-  const blocks = normalized.split(/\n{2,}/);
+  const blocks = normalized.split(/\n(?:[^\S\n]*\n)+/);
   const entries: Array<{ cue: PodcastTranscriptCue; index: number }> = [];
 
   for (const block of blocks) {
@@ -330,6 +351,8 @@ export function parseJsonTranscript(
 
   const entries: Array<{ cue: PodcastTranscriptCue; index: number }> = [];
   let hasTimedCue = false;
+  // Podcasting 2.0 JSON often has one segment per word; join those into phrases.
+  let wordRun: PodcastTranscriptCue | null = null;
 
   for (
     let i = 0;
@@ -361,6 +384,23 @@ export function parseJsonTranscript(
         ? normalizeSpeaker(item.speaker)
         : undefined;
 
+    const isWord = !text.includes(' ');
+    const isPunctuation = /^[.,!?;:…]+$/.test(text);
+    if (
+      wordRun &&
+      isWord &&
+      wordRun.speaker === speaker &&
+      (wordRun.startTime === null) === (startTime === null) &&
+      (isPunctuation || !/[.!?…]$/.test(wordRun.text)) &&
+      wordRun.text.length + text.length < MAX_MERGED_WORD_CUE_LENGTH
+    ) {
+      wordRun.text += isPunctuation ? text : ` ${text}`;
+      if (endTime !== null && endTime >= (wordRun.startTime ?? Infinity)) {
+        wordRun.endTime = endTime;
+      }
+      continue;
+    }
+
     const cue: PodcastTranscriptCue = {
       startTime,
       ...(startTime !== null && endTime !== null && endTime >= startTime
@@ -370,6 +410,7 @@ export function parseJsonTranscript(
       text,
     };
     entries.push({ cue, index: i });
+    wordRun = isWord ? cue : null;
   }
 
   if (entries.length === 0) return null;
@@ -387,7 +428,7 @@ export function parseHtmlTranscript(
   rawText: string,
 ): PodcastTranscriptPayload | null {
   const withoutScripts = normalizeNewlines(rawText)
-    .replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, '\n')
+    .replace(/<(script|style|noscript)\b[^<>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '\n')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(
       /<\/(?:p|div|li|tr|blockquote|h[1-6]|section|article|dt|dd)>/gi,
@@ -399,12 +440,7 @@ export function parseHtmlTranscript(
 
   for (const line of lines) {
     if (cues.length >= MAX_PODCAST_TRANSCRIPT_CUES) break;
-    const text = stripTagsToPlainText(line);
-    if (!text) continue;
-    cues.push({
-      startTime: null,
-      text,
-    });
+    appendUntimedCues(cues, line);
   }
 
   if (cues.length === 0) return null;
@@ -429,12 +465,7 @@ export function parsePlainTextTranscript(
 
   for (const block of rawBlocks) {
     if (cues.length >= MAX_PODCAST_TRANSCRIPT_CUES) break;
-    const text = stripTagsToPlainText(block);
-    if (!text) continue;
-    cues.push({
-      startTime: null,
-      text,
-    });
+    appendUntimedCues(cues, block);
   }
 
   if (cues.length === 0) return null;
@@ -507,7 +538,7 @@ export function parsePodcastTranscript(
   }
   if (format === 'json') {
     try {
-      const parsed: unknown = JSON.parse(rawText);
+      const parsed: unknown = JSON.parse(normalizeNewlines(rawText));
       return parseJsonTranscript(parsed);
     } catch {
       return null;

@@ -12558,7 +12558,9 @@
                   id="reader-enclosure-transcript-toggle"
                   type="button"
                   aria-expanded={transcriptExpanded}
-                  aria-controls="reader-enclosure-transcript-panel"
+                  aria-controls={transcriptExpanded
+                    ? 'reader-enclosure-transcript-panel'
+                    : undefined}
                   class="flex w-full items-center justify-between gap-2 rounded-none px-1 py-1 text-left text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
                   style="color: var(--fmm-ink);"
                   onclick={handleToggleTranscript}
@@ -12602,6 +12604,7 @@
                     {#if transcriptLoading}
                       <p
                         id="reader-enclosure-transcript-loading"
+                        role="status"
                         class="px-1 py-2 text-xs"
                         style="color: var(--fmm-ink-muted);"
                       >
@@ -12610,6 +12613,7 @@
                     {:else if transcriptError}
                       <div
                         id="reader-enclosure-transcript-error"
+                        role="alert"
                         class="flex flex-wrap items-center justify-between gap-2 px-1 py-1.5 text-xs"
                         style="color: var(--fmm-ink-secondary);"
                       >
@@ -12643,15 +12647,16 @@
                           class="min-w-0 flex-1 rounded-none border bg-transparent px-2.5 py-1 text-xs focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
                           style="border-color: var(--fmm-rule); color: var(--fmm-ink);"
                         />
-                        {#if normalizedTranscriptQuery}
-                          <span
-                            id="reader-enclosure-transcript-match-count"
-                            class="shrink-0 font-mono text-[11px] tabular-nums"
-                            style="color: var(--fmm-ink-muted);"
-                          >
+                        <span
+                          id="reader-enclosure-transcript-match-count"
+                          role="status"
+                          class="shrink-0 font-mono text-[11px] tabular-nums"
+                          style="color: var(--fmm-ink-muted);"
+                        >
+                          {#if normalizedTranscriptQuery}
                             {`${filteredTranscriptCues.length} ${filteredTranscriptCues.length === 1 ? 'match' : 'matches'}`}
-                          </span>
-                        {/if}
+                          {/if}
+                        </span>
                       </div>
 
                       {#if filteredTranscriptCues.length === 0}

@@ -4,6 +4,11 @@ import {
   findActiveTranscriptCueIndex,
   getCachedPodcastTranscript,
   getTranscriptMimePriority,
+  parseHtmlTranscript,
+  parseJsonTranscript,
+  parsePlainTextTranscript,
+  parseSrtTranscript,
+  parseWebVttTranscript,
   inferTranscriptMimeFromUrl,
   isSupportedTranscriptMimeType,
   parsePodcastTranscript,
@@ -240,5 +245,73 @@ Today we discuss <b>sync engines</b> &quot;in depth&quot;.
     expect(getCachedPodcastTranscript('art-1:url')).toEqual(valid);
     clearPodcastTranscriptCacheForTests();
     expect(getCachedPodcastTranscript('art-1:url')).toBeUndefined();
+  });
+});
+
+describe('real-world transcript input', () => {
+  it('stays fast on hostile unclosed markup', { timeout: 2000 }, () => {
+    const size = 500_000;
+    parsePlainTextTranscript('<'.repeat(size));
+    parseHtmlTranscript('<script>'.repeat(size / 8));
+    parseWebVttTranscript(
+      `WEBVTT\n\n00:01.000 --> 00:02.000\n<v${'.'.repeat(size)}\n`,
+    );
+  });
+
+  it('keeps the first VTT cue when no blank line follows the header', () => {
+    const result = parseWebVttTranscript(
+      'WEBVTT\n00:01.000 --> 00:02.000\nfirst\n',
+    );
+    expect(result?.cues.map((cue) => cue.text)).toEqual(['first']);
+  });
+
+  it('separates SRT cues divided by a whitespace-only line', () => {
+    const result = parseSrtTranscript(
+      '1\n00:00:01,000 --> 00:00:02,000\na\n \n2\n00:00:03,000 --> 00:00:04,000\nb\n',
+    );
+    expect(result?.cues.map((cue) => cue.text)).toEqual(['a', 'b']);
+  });
+
+  it('parses JSON that starts with a BOM', () => {
+    const result = parsePodcastTranscript(
+      '\uFEFF{"segments":[{"startTime":1,"body":"hi"}]}',
+      'application/json',
+      'application/json',
+    );
+    expect(result?.cues).toHaveLength(1);
+  });
+
+  it('splits long untimed blocks instead of truncating them', () => {
+    const source = 'word '.repeat(2000).trim();
+    for (const result of [
+      parsePlainTextTranscript(source),
+      parseHtmlTranscript(`<p>${source}</p>`),
+    ]) {
+      expect(result?.cues.map((cue) => cue.text).join(' ')).toBe(source);
+    }
+  });
+
+  it('joins per-word JSON segments by sentence and speaker', () => {
+    const words = [
+      ['A', 'I'],
+      ['A', 'am'],
+      ['A', 'here'],
+      ['A', '.'],
+      ['A', 'Yes'],
+      ['B', 'No'],
+    ];
+    const result = parseJsonTranscript({
+      segments: words.map(([speaker, body], i) => ({
+        speaker,
+        body,
+        startTime: i,
+        endTime: i + 1,
+      })),
+    });
+    expect(result?.cues).toEqual([
+      { startTime: 0, endTime: 4, speaker: 'A', text: 'I am here.' },
+      { startTime: 4, endTime: 5, speaker: 'A', text: 'Yes' },
+      { startTime: 5, endTime: 6, speaker: 'B', text: 'No' },
+    ]);
   });
 });
