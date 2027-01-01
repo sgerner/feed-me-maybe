@@ -58,6 +58,8 @@ interface ArticleMergeRow {
   enclosure_duration_seconds: number | null;
   enclosure_chapters_url: string | null;
   enclosure_chapters_type: string | null;
+  enclosure_transcript_url: string | null;
+  enclosure_transcript_type: string | null;
   external_url: string | null;
   comments_url: string | null;
   categories: string | null;
@@ -99,7 +101,8 @@ const ARTICLE_SELECT_COLUMNS = `
   author, summary, content, feed_content, archive_content, archive_title, archive_url,
   body_origin, image_url, enclosure_url, enclosure_type, enclosure_kind,
   enclosure_length, enclosure_duration_seconds, enclosure_chapters_url,
-  enclosure_chapters_type, external_url, comments_url, categories,
+  enclosure_chapters_type, enclosure_transcript_url, enclosure_transcript_type,
+  external_url, comments_url, categories,
   published_at, fetched_at, read, read_at, saved, saved_at,
   hidden, hidden_at, cleared_at, snoozed_until,
   thumbs_up, boosted, thumbs_down, rejected, rejected_at,
@@ -156,6 +159,8 @@ type EnclosureFields = Pick<
   | 'enclosure_duration_seconds'
   | 'enclosure_chapters_url'
   | 'enclosure_chapters_type'
+  | 'enclosure_transcript_url'
+  | 'enclosure_transcript_type'
 >;
 
 function hasEnclosureData(enclosure: EnclosureFields): boolean {
@@ -166,6 +171,8 @@ function hasEnclosureData(enclosure: EnclosureFields): boolean {
     enclosure.enclosure_duration_seconds,
     enclosure.enclosure_chapters_url,
     enclosure.enclosure_chapters_type,
+    enclosure.enclosure_transcript_url,
+    enclosure.enclosure_transcript_type,
   ].some((value) =>
     typeof value === 'string' ? value.trim() !== '' : value != null,
   );
@@ -193,6 +200,8 @@ function mergeEnclosure(
     enclosure_duration_seconds: selected.enclosure_duration_seconds,
     enclosure_chapters_url: selected.enclosure_chapters_url,
     enclosure_chapters_type: selected.enclosure_chapters_type,
+    enclosure_transcript_url: selected.enclosure_transcript_url,
+    enclosure_transcript_type: selected.enclosure_transcript_type,
   };
 }
 
@@ -432,6 +441,8 @@ export function mergeFeeds(
             enclosure_duration_seconds = ?,
             enclosure_chapters_url = ?,
             enclosure_chapters_type = ?,
+            enclosure_transcript_url = ?,
+            enclosure_transcript_type = ?,
             external_url = ?,
             comments_url = ?,
             categories = ?,
@@ -676,6 +687,8 @@ export function mergeFeeds(
           mergedEnclosure.enclosure_duration_seconds,
           mergedEnclosure.enclosure_chapters_url,
           mergedEnclosure.enclosure_chapters_type,
+          mergedEnclosure.enclosure_transcript_url,
+          mergedEnclosure.enclosure_transcript_type,
           mergedExternalUrl,
           mergedCommentsUrl,
           mergedCategories,
@@ -732,6 +745,10 @@ export function mergeFeeds(
         target.enclosure_chapters_url = mergedEnclosure.enclosure_chapters_url;
         target.enclosure_chapters_type =
           mergedEnclosure.enclosure_chapters_type;
+        target.enclosure_transcript_url =
+          mergedEnclosure.enclosure_transcript_url;
+        target.enclosure_transcript_type =
+          mergedEnclosure.enclosure_transcript_type;
         target.external_url = mergedExternalUrl;
         target.comments_url = mergedCommentsUrl;
         target.categories = mergedCategories;

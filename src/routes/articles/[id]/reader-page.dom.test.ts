@@ -8664,4 +8664,242 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       await mounted.unmountPage();
     }
   });
+
+  it('lazy-loads collapsible Podcasting 2.0 transcript on expand, filters cues by search, highlights active cue, seeks on click, and supports retry on error', async () => {
+    const audioStore = await import('#lib/stores/audio-player.svelte.ts');
+    const { clearPodcastTranscriptCacheForTests } =
+      await import('#lib/utils/podcast-transcript.ts');
+    audioStore.resetAudioPlayerForTests();
+    clearPodcastTranscriptCacheForTests();
+
+    const transcriptResponse = {
+      format: 'vtt',
+      timed: true,
+      cues: [
+        {
+          startTime: 845,
+          endTime: 857,
+          speaker: 'Alex Chen',
+          text: 'When a client reconnects after three days offline.',
+        },
+        {
+          startTime: 858,
+          endTime: 871,
+          speaker: 'Maya Patel',
+          text: 'We pair Hybrid Logical Clocks with deterministic tie-breakers.',
+        },
+        {
+          startTime: 872,
+          endTime: 888,
+          speaker: 'Alex Chen',
+          text: 'How do you handle schema migrations for older clients?',
+        },
+      ],
+    };
+
+    let transcriptFetchCount = 0;
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-transcript-1',
+        enclosure_url: 'https://cdn.example.com/episodes/tr-1.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_duration_seconds: 2890,
+        enclosure_transcript_url: 'https://cdn.example.com/episodes/tr-1.vtt',
+        enclosure_transcript_type: 'text/vtt',
+      },
+      content: '<p>Episode with transcript</p>',
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes('/api/articles/art-pod-transcript-1/transcript')) {
+          transcriptFetchCount++;
+          return new Response(JSON.stringify(transcriptResponse), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+
+    try {
+      await mounted.flushUi();
+      const toggleBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-toggle',
+      );
+      expect(toggleBtn).not.toBeNull();
+      expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
+      expect(
+        mounted.target.querySelector('#reader-enclosure-transcript-panel'),
+      ).toBeNull();
+      // Lazy-loaded: no fetch before expanding
+      expect(transcriptFetchCount).toBe(0);
+
+      // Expand transcript -> fetches cues
+      mounted.dispatchPrimaryClick(toggleBtn!);
+      await mounted.flushUi();
+      expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
+      expect(transcriptFetchCount).toBe(1);
+      expect(toggleBtn?.textContent).toContain('Transcript (3 cues)');
+
+      const cueButtons = Array.from(
+        mounted.target.querySelectorAll<HTMLButtonElement>(
+          '#reader-enclosure-transcript-list button.reader-transcript-row',
+        ),
+      );
+      expect(cueButtons.length).toBe(3);
+      expect(cueButtons[0]?.textContent).toContain('14:05');
+      expect(cueButtons[0]?.textContent).toContain('Alex Chen:');
+
+      // Click second cue -> seeks audio to 858s and highlights active cue
+      mounted.dispatchPrimaryClick(cueButtons[1]!);
+      await mounted.flushUi();
+      expect(audioStore.getAudioPlayerState().track?.articleId).toBe(
+        'art-pod-transcript-1',
+      );
+      expect(audioStore.getAudioPlayerState().currentTime).toBe(858);
+      expect(cueButtons[1]?.getAttribute('aria-current')).toBe('true');
+      expect(cueButtons[0]?.getAttribute('aria-current')).toBeNull();
+
+      // Filter cues via search input (case-insensitive)
+      const searchInput = mounted.target.querySelector<HTMLInputElement>(
+        '#reader-enclosure-transcript-search',
+      );
+      expect(searchInput).not.toBeNull();
+      searchInput!.value = 'hybrid logical';
+      searchInput!.dispatchEvent(
+        new mounted.window.Event('input', { bubbles: true }),
+      );
+      await mounted.flushUi();
+
+      expect(
+        mounted.target.querySelector('#reader-enclosure-transcript-match-count')
+          ?.textContent,
+      ).toContain('1 match');
+      const filteredButtons = mounted.target.querySelectorAll(
+        '#reader-enclosure-transcript-list button.reader-transcript-row',
+      );
+      expect(filteredButtons.length).toBe(1);
+      expect(filteredButtons[0]?.textContent).toContain('Maya Patel:');
+
+      // Collapse transcript cleanly
+      mounted.dispatchPrimaryClick(toggleBtn!);
+      await mounted.flushUi();
+      expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
+      expect(
+        mounted.target.querySelector('#reader-enclosure-transcript-panel'),
+      ).toBeNull();
+    } finally {
+      audioStore.resetAudioPlayerForTests();
+      clearPodcastTranscriptCacheForTests();
+      await mounted.unmountPage();
+    }
+
+    // Error state shows retry button and succeeds on retry
+    let attempt = 0;
+    const retryMount = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-transcript-retry',
+        enclosure_url: 'https://cdn.example.com/episodes/tr-retry.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_transcript_url:
+          'https://cdn.example.com/episodes/tr-retry.vtt',
+        enclosure_transcript_type: 'text/vtt',
+      },
+      content: '<p>Episode with flaky transcript</p>',
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes('/api/articles/art-pod-transcript-retry/transcript')) {
+          attempt++;
+          if (attempt === 1) {
+            return new Response(JSON.stringify({ error: 'Upstream failed' }), {
+              status: 502,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              format: 'text',
+              timed: false,
+              cues: [{ startTime: null, text: 'Recovered transcript line.' }],
+            }),
+            {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+
+    try {
+      await retryMount.flushUi();
+      const toggleBtn = retryMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-toggle',
+      );
+      retryMount.dispatchPrimaryClick(toggleBtn!);
+      await retryMount.flushUi();
+
+      expect(
+        retryMount.target.querySelector('#reader-enclosure-transcript-error')
+          ?.textContent,
+      ).toContain('Unable to load transcript.');
+
+      const retryBtn = retryMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-retry',
+      );
+      expect(retryBtn).not.toBeNull();
+      retryMount.dispatchPrimaryClick(retryBtn!);
+      await retryMount.flushUi();
+
+      expect(
+        retryMount.target.querySelector('#reader-enclosure-transcript-error'),
+      ).toBeNull();
+      expect(
+        retryMount.target.querySelector('#reader-enclosure-transcript-list')
+          ?.textContent,
+      ).toContain('Recovered transcript line.');
+    } finally {
+      clearPodcastTranscriptCacheForTests();
+      await retryMount.unmountPage();
+    }
+
+    // Hidden when article has no transcript URL
+    const noTranscriptMount = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-no-transcript',
+        enclosure_url: 'https://cdn.example.com/episodes/no-tr.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+      },
+      content: '<p>Episode without transcript</p>',
+    });
+
+    try {
+      await noTranscriptMount.flushUi();
+      expect(
+        noTranscriptMount.target.querySelector('#reader-enclosure-transcript'),
+      ).toBeNull();
+    } finally {
+      await noTranscriptMount.unmountPage();
+    }
+  });
 });
