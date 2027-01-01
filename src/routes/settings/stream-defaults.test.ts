@@ -103,6 +103,7 @@ describe('global stream sort and unread defaults', () => {
         markReadOnScroll: boolean;
         defaultArticleSort: string;
         defaultFeedFilter: string;
+        keywordSpotlights: string[];
       };
     };
     expect(layoutData.globalSettings).toEqual({
@@ -111,6 +112,7 @@ describe('global stream sort and unread defaults', () => {
       markReadOnScroll: true,
       defaultArticleSort: 'newest',
       defaultFeedFilter: 'unread',
+      keywordSpotlights: [],
     });
 
     const invalidSortForm = new FormData();

@@ -8,6 +8,11 @@ import {
   type ArticleSort,
   type FeedFilter,
 } from '#lib/constants/article-sort.ts';
+import {
+  KEYWORD_SPOTLIGHTS_SETTING_KEY,
+  parseKeywordSpotlightsInput,
+  parseStoredKeywordSpotlights,
+} from '#lib/utils/keyword-spotlights.ts';
 import type { FilterRuleStatsByCategory } from '#lib/filter-rule-preview.ts';
 import {
   getReadingInterestMode,
@@ -903,6 +908,16 @@ export function getGlobalStreamDefaults(db: Database.Database = getDb()): {
   };
 }
 
+export function getGlobalKeywordSpotlights(db: Database.Database = getDb()): {
+  raw: string;
+  terms: string[];
+} {
+  const row = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(KEYWORD_SPOTLIGHTS_SETTING_KEY) as { value: string } | undefined;
+  return parseStoredKeywordSpotlights(row?.value);
+}
+
 function upsertAppSetting(
   db: Database.Database,
   key: string,
@@ -954,6 +969,8 @@ export function applySettingsMutation(
   globalAutoSaveRules?: string;
   globalAutoTagRules?: string;
   globalFilterRuleStats?: FilterRuleStatsByCategory;
+  keywordSpotlights?: string;
+  keywordSpotlightTerms?: string[];
   restoredCount?: number;
 } {
   const db = getDb();
@@ -979,6 +996,31 @@ export function applySettingsMutation(
       .immediate();
     if (changed) scheduleReadingDepthRefresh();
     return { success: true, changed };
+  }
+
+  if (key === KEYWORD_SPOTLIGHTS_SETTING_KEY) {
+    const parsed = parseKeywordSpotlightsInput(value);
+    if (!parsed.valid) {
+      return {
+        success: false,
+        message: parsed.error,
+      };
+    }
+    upsertAppSetting(
+      db,
+      KEYWORD_SPOTLIGHTS_SETTING_KEY,
+      parsed.raw,
+      Date.now(),
+    );
+    return {
+      success: true,
+      keywordSpotlights: parsed.raw,
+      keywordSpotlightTerms: parsed.terms,
+      message:
+        parsed.terms.length > 0
+          ? 'Keyword spotlights saved.'
+          : 'Keyword spotlights cleared.',
+    };
   }
 
   if (key === AUTO_HIDE_STRONG_DISLIKES) {

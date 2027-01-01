@@ -2618,6 +2618,25 @@ main::-webkit-scrollbar-thumb,
 .reader-article mark.reader-highlight:hover {
   background-color: rgb(250 204 21 / 36%);
 }
+.prose-glass mark[data-keyword-spotlight='true'],
+.prose-glass a mark[data-keyword-spotlight='true'],
+.reader-article mark[data-keyword-spotlight='true'],
+.article-card mark[data-keyword-spotlight='true'],
+mark[data-keyword-spotlight='true'] {
+  background-color: light-dark(rgb(13 148 136 / 13%), rgb(94 234 212 / 16%));
+  color: light-dark(#0f766e, #5eead4);
+  border: 1px solid light-dark(rgb(13 148 136 / 24%), rgb(94 234 212 / 26%));
+  padding: 0.02em 0.3em;
+  border-radius: 0.45em;
+  font-weight: 500;
+  text-shadow: none;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.article-card-title mark[data-keyword-spotlight='true'],
+.reader-article h1 mark[data-keyword-spotlight='true'] {
+  font-weight: inherit;
+}
 .reader-article [data-paragraph-focus='true'],
 .prose-glass [data-paragraph-focus='true'] {
   background-color: color-mix(

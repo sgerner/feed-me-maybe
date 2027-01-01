@@ -212,7 +212,9 @@
     type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
   import {
+    applyDomKeywordSpotlights,
     applyDomSearchHighlightsWithMatches,
+    clearDomKeywordSpotlights,
     getReaderHighlightTermsFromOrigin,
     setActiveDomSearchHighlight,
   } from '#lib/utils/search-highlights.ts';
@@ -1059,6 +1061,9 @@
   );
   const readerHighlightTerms = $derived(
     getReaderHighlightTermsFromOrigin(preservedFrom),
+  );
+  const keywordSpotlightTerms = $derived<readonly string[]>(
+    page.data.globalSettings?.keywordSpotlights ?? [],
   );
   const searchHighlightsDismissed = $derived(
     searchHighlightsDismissedForId === article.id,
@@ -7454,6 +7459,7 @@
       return;
     }
     clearAudioTimestampLinks(panel);
+    clearDomKeywordSpotlights(panel);
     const applied = applyArticleHighlights(panel, highlightsSnapshot);
     unanchoredHighlightIds = applied.unanchoredIds;
     highlightDocumentOrderIds = applied.documentOrderIds;
@@ -7896,16 +7902,19 @@
     const cleanups: Array<() => void> = [];
     const collectedMatches: HTMLElement[] = [];
     if (titleEl) {
+      clearDomKeywordSpotlights(titleEl);
       const result = applyDomSearchHighlightsWithMatches(titleEl, terms);
       cleanups.push(result.cleanup);
       collectedMatches.push(...result.matches);
     }
     if (authorEl) {
+      clearDomKeywordSpotlights(authorEl);
       const result = applyDomSearchHighlightsWithMatches(authorEl, terms);
       cleanups.push(result.cleanup);
       collectedMatches.push(...result.matches);
     }
     if (contentEl && hasBodyOrSummary) {
+      clearDomKeywordSpotlights(contentEl);
       const result = applyDomSearchHighlightsWithMatches(contentEl, terms);
       cleanups.push(result.cleanup);
       collectedMatches.push(...result.matches);
@@ -7930,6 +7939,48 @@
         cleanup();
       }
       searchHighlightMatches = [];
+    };
+  });
+
+  $effect(() => {
+    const terms = keywordSpotlightTerms;
+    const readerActive = isReaderMode;
+    const titleEl = articleTitleEl;
+    const authorEl = readerAuthorEl;
+    const contentEl = articleContentEl;
+    const rendered = renderedArticleContent;
+    const summaryFallback = !activeBodyContent ? article.summary : null;
+    const hasBodyOrSummary = Boolean(activeBodyContent || summaryFallback);
+    const _highlights = articleHighlights;
+    const _searchTerms = readerHighlightTerms;
+    const _searchDismissed = searchHighlightsDismissed;
+    const _translation = isShowingTranslation;
+    void rendered;
+    void summaryFallback;
+    void _highlights;
+    void _searchTerms;
+    void _searchDismissed;
+    void _translation;
+
+    if (!readerActive || terms.length === 0) {
+      return;
+    }
+
+    const cleanups: Array<() => void> = [];
+    if (titleEl) {
+      cleanups.push(applyDomKeywordSpotlights(titleEl, terms));
+    }
+    if (authorEl) {
+      cleanups.push(applyDomKeywordSpotlights(authorEl, terms));
+    }
+    if (contentEl && hasBodyOrSummary) {
+      cleanups.push(applyDomKeywordSpotlights(contentEl, terms));
+    }
+
+    return () => {
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
     };
   });
 
