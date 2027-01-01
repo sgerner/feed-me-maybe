@@ -488,6 +488,66 @@ describe('reader heading and highlight keyboard shortcuts', () => {
     ).toBe('hl-details');
   });
 
+  it('steps from the viewport once the last stepped highlight was scrolled away', async () => {
+    domEnv = setupDomTestEnv();
+    const { document, target, context, getHandler } = installReaderDom(domEnv);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ success: true }, { status: 200 })),
+    );
+
+    mounted = mount(Page, {
+      target,
+      props: {
+        data: makeArticleData({
+          highlights: [
+            makeHighlight(
+              'hl-first',
+              'First notable passage about keyboard ergonomics',
+            ),
+            makeHighlight(
+              'hl-details',
+              'Hidden insight inside a collapsible details section',
+            ),
+            makeHighlight(
+              'hl-closing',
+              'Closing conclusion passage worth highlighting',
+            ),
+          ],
+        }) as never,
+      },
+      context,
+    });
+    flushSync();
+    await tick();
+
+    const handler = getHandler()!;
+    const focusedId = () =>
+      document.activeElement?.getAttribute('data-highlight-id');
+    handler.onShortcut?.(makeKeyEvent('J', { shiftKey: true }));
+    expect(focusedId()).toBe('hl-first');
+
+    // Reader scrolls by hand until only the last highlight is still ahead.
+    document
+      .querySelector('main')!
+      .dispatchEvent(new domEnv.window.Event('wheel', { bubbles: true }));
+    const tops: Record<string, number> = {
+      'hl-first': -900,
+      'hl-details': -400,
+      'hl-closing': 300,
+    };
+    for (const mark of document.querySelectorAll<HTMLElement>(
+      'mark[data-highlight-id]',
+    )) {
+      const top = tops[mark.getAttribute('data-highlight-id')!]!;
+      mark.getBoundingClientRect = () => makeRect({ top, bottom: top + 20 });
+    }
+
+    handler.onShortcut?.(makeKeyEvent('J', { shiftKey: true }));
+    expect(focusedId()).toBe('hl-closing');
+  });
+
   it('resets active stepped highlight tracking when navigating to another article', async () => {
     domEnv = setupDomTestEnv();
     const { document, target, context, getHandler } = installReaderDom(domEnv);

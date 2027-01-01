@@ -1298,7 +1298,7 @@ export type ReaderStepShortcutAction =
 
 const STEP_POSITION_TOLERANCE_PX = 8;
 
-function hasUsableElementRect(
+export function hasUsableElementRect(
   rect: Pick<DOMRect, 'top' | 'bottom' | 'width' | 'height'>,
 ): boolean {
   return (
@@ -1439,6 +1439,15 @@ export function resolveHeadingStepTargetId(options: {
       });
     }
     if (activeHeadingId && ids.includes(activeHeadingId)) {
+      // Mid-section, "previous" means the start of the section being read.
+      const activeTop = positions.find(({ id }) => id === activeHeadingId)?.top;
+      if (
+        direction === -1 &&
+        activeTop !== undefined &&
+        activeTop < mainTop - STEP_POSITION_TOLERANCE_PX
+      ) {
+        return activeHeadingId;
+      }
       return resolveSteppedTargetId({
         ids,
         direction,
@@ -1506,7 +1515,7 @@ export function resolveReaderStepShortcut(
     | 'repeat'
     | 'defaultPrevented'
     | 'target'
-  >,
+  > & { getModifierState?: (key: string) => boolean },
   context: {
     isReaderMode: boolean;
     lightboxOpen: boolean;
@@ -1520,12 +1529,12 @@ export function resolveReaderStepShortcut(
   }
 
   let candidate: ReaderStepShortcutAction | null = null;
-  if (
+  // Many layouts type braces with AltGr (Ctrl+Alt on Windows) or Option.
+  const isTypedBrace =
     (event.key === '{' || event.key === '}') &&
-    !event.ctrlKey &&
     !event.metaKey &&
-    !event.altKey
-  ) {
+    (!event.ctrlKey || Boolean(event.getModifierState?.('AltGraph')));
+  if (isTypedBrace) {
     candidate = event.key === '{' ? 'heading-prev' : 'heading-next';
   } else if (
     event.shiftKey &&
@@ -1551,11 +1560,22 @@ export function resolveReaderStepShortcut(
   }
 
   if (
-    !canTriggerSingleKeyShortcut(event, {
-      allowRepeat: true,
-      enabled: context.singleKeyShortcutsEnabled,
-      doc: context.doc,
-    })
+    !canTriggerSingleKeyShortcut(
+      // Copy fields by name: KeyboardEvent getters do not survive spreading.
+      isTypedBrace
+        ? {
+            defaultPrevented: event.defaultPrevented,
+            repeat: event.repeat,
+            isComposing: event.isComposing,
+            target: event.target,
+          }
+        : event,
+      {
+        allowRepeat: true,
+        enabled: context.singleKeyShortcutsEnabled,
+        doc: context.doc,
+      },
+    )
   ) {
     return null;
   }

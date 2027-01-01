@@ -1795,4 +1795,54 @@ describe('heading and highlight keyboard stepping helpers', () => {
       }),
     ).toBeNull();
   });
+
+  it("goes back to the current section's heading once it is scrolled past", () => {
+    const heading = (id: string, top: number) => ({
+      id,
+      element: {
+        getBoundingClientRect: () =>
+          ({ top, bottom: top + 30, width: 500, height: 30 }) as DOMRect,
+      } as unknown as HTMLElement,
+    });
+    const step = (activeTop: number) =>
+      resolveHeadingStepTargetId({
+        headings: [{ id: 'one' }, { id: 'two' }, { id: 'three' }],
+        direction: -1,
+        activeHeadingId: 'two',
+        cachedHeadings: [
+          heading('one', -900),
+          heading('two', activeTop),
+          heading('three', 900),
+        ],
+      });
+    expect(step(-300)).toBe('two');
+    expect(step(40)).toBe('one');
+  });
+
+  it('accepts braces typed with AltGr or Option but not Ctrl chords', () => {
+    const resolve = (
+      key: string,
+      modifiers: Partial<
+        Record<'ctrlKey' | 'altKey' | 'metaKey' | 'altGraph', boolean>
+      >,
+    ) =>
+      resolveReaderStepShortcut(
+        {
+          key,
+          ...modifiers,
+          getModifierState: (name: string) =>
+            name === 'AltGraph' && Boolean(modifiers.altGraph),
+        },
+        { isReaderMode: true, lightboxOpen: false, doc: null },
+      );
+
+    // Windows reports AltGr as Ctrl+Alt; macOS layouts use Option.
+    expect(resolve('{', { ctrlKey: true, altKey: true, altGraph: true })).toBe(
+      'heading-prev',
+    );
+    expect(resolve('}', { altKey: true })).toBe('heading-next');
+    expect(resolve('}', { ctrlKey: true, altKey: true })).toBeNull();
+    expect(resolve('}', { ctrlKey: true })).toBeNull();
+    expect(resolve('}', { metaKey: true, altKey: true })).toBeNull();
+  });
 });

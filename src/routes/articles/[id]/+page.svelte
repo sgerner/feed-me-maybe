@@ -264,6 +264,7 @@
     READING_CHECKPOINT_DEBOUNCE_MS,
     resolveClickTargetElement,
     resolveFootnotePreview,
+    hasUsableElementRect,
     resolveHeadingElements,
     resolveHeadingStepTargetId,
     resolveHighlightStepTargetId,
@@ -6606,7 +6607,6 @@
   let unanchoredHighlightIds = $state<string[]>([]);
   let highlightDocumentOrderIds = $state<string[]>([]);
   let activeSteppedHighlightId: string | null = null;
-  let lastSteppedHighlightResetKey = '';
   let highlightSaving = $state(false);
   let highlightMutationSeq = 0;
   let highlightNoteDraft = $state('');
@@ -7454,27 +7454,17 @@
     const shouldLinkifyTimestamps =
       isAudioEnclosure && !isShowingArticleChanges;
     const maxDurationSeconds = enclosureDurationSeconds;
-    const resetKey = `${article.id}::${isReaderMode}::${isShowingTranslation}::${_rendered}::${_summary}`;
-    if (resetKey !== lastSteppedHighlightResetKey) {
-      lastSteppedHighlightResetKey = resetKey;
-      activeSteppedHighlightId = null;
-    }
+    void _rendered;
+    void _summary;
     if (!isReaderMode || !panel || isShowingTranslation) {
       unanchoredHighlightIds = [];
       highlightDocumentOrderIds = highlightsSnapshot.map((item) => item.id);
-      activeSteppedHighlightId = null;
       return;
     }
     clearAudioTimestampLinks(panel);
     const applied = applyArticleHighlights(panel, highlightsSnapshot);
     unanchoredHighlightIds = applied.unanchoredIds;
     highlightDocumentOrderIds = applied.documentOrderIds;
-    if (
-      activeSteppedHighlightId &&
-      !applied.anchoredIds.includes(activeSteppedHighlightId)
-    ) {
-      activeSteppedHighlightId = null;
-    }
     if (shouldLinkifyTimestamps) {
       linkifyAudioTimestamps(panel, { maxDurationSeconds });
     }
@@ -7949,22 +7939,31 @@
       }
     }
 
+    const mainRect = getMainScrollContainer()?.getBoundingClientRect();
+    const mainTop = mainRect?.top ?? 0;
+
+    // A highlight scrolled out of view is no longer the current position. A
+    // smooth step still in flight has not brought its target into view yet.
+    if (currentId && mainRect && !programmaticScroll) {
+      const rect = firstMarkById[currentId]!.getBoundingClientRect();
+      if (
+        hasUsableElementRect(rect) &&
+        (rect.bottom <= mainRect.top || rect.top >= mainRect.bottom)
+      ) {
+        currentId = null;
+      }
+    }
+
     const positions: SteppedTargetPosition[] = [];
     if (!currentId) {
       for (const [id, markEl] of Object.entries(firstMarkById)) {
         const rect = markEl.getBoundingClientRect();
-        if (
-          rect.width > 0 ||
-          rect.height > 0 ||
-          rect.top !== 0 ||
-          rect.bottom !== 0
-        ) {
+        if (hasUsableElementRect(rect)) {
           positions.push({ id, top: rect.top });
         }
       }
     }
 
-    const mainTop = getMainScrollContainer()?.getBoundingClientRect().top ?? 0;
     const targetId = resolveHighlightStepTargetId({
       documentOrderIds: highlightDocumentOrderIds,
       unanchoredIds: unanchoredHighlightIds,
