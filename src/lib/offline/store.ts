@@ -6134,6 +6134,13 @@ export type ReconcileCachedFeedAction =
   | { type: 'delete'; articleIds?: ReadonlyArray<string> }
   | { type: 'clear' }
   | {
+      type: 'merge';
+      targetFeedId: string;
+      targetFeedTitle?: string | null;
+      targetFeedCategory?: string | null;
+      deletedArticleIds?: ReadonlyArray<string>;
+    }
+  | {
       type: 'update';
       enabled?: boolean;
       hideGlobally?: boolean;
@@ -6146,6 +6153,97 @@ export type ReconcileCachedFeedAction =
       audioSkipIntroSecs?: number | null;
       audioSkipOutroSecs?: number | null;
     };
+
+type ResolvedMergeTargetMetadata = {
+  feed_title: string | null;
+  feed_url: string | null;
+  feed_site_url: string | null;
+  feed_category: string | null;
+  feed_language: string | null;
+  feed_open_mode: string | null;
+  feed_default_sort: OfflineArticleSort | null;
+  feed_enabled: boolean | number | null;
+  feed_hide_globally: boolean | number | null;
+  feed_snoozed_until: number | null;
+  feed_audio_playback_rate: number | null;
+  feed_audio_skip_intro_secs: number | null;
+  feed_audio_skip_outro_secs: number | null;
+};
+
+function resolveMergeTargetMetadata(
+  action: Extract<ReconcileCachedFeedAction, { type: 'merge' }>,
+  targetArticle: CachedArticle | undefined,
+  targetLayoutFeed: CachedLayoutFeedItem | undefined,
+): ResolvedMergeTargetMetadata {
+  const normalizedActionTitle =
+    typeof action.targetFeedTitle === 'string' &&
+    action.targetFeedTitle.trim().length > 0
+      ? action.targetFeedTitle.trim()
+      : action.targetFeedTitle === null
+        ? null
+        : undefined;
+  const normalizedActionCategory =
+    typeof action.targetFeedCategory === 'string' &&
+    action.targetFeedCategory.trim().length > 0
+      ? action.targetFeedCategory.trim()
+      : action.targetFeedCategory === null
+        ? null
+        : undefined;
+
+  const feedTitle =
+    (typeof targetArticle?.feed_title === 'string' &&
+    targetArticle.feed_title.trim().length > 0
+      ? targetArticle.feed_title
+      : undefined) ??
+    (typeof targetLayoutFeed?.title === 'string' &&
+    targetLayoutFeed.title.trim().length > 0
+      ? targetLayoutFeed.title
+      : undefined) ??
+    normalizedActionTitle ??
+    null;
+
+  const feedCategory =
+    targetArticle?.feed_category !== undefined
+      ? targetArticle.feed_category
+      : targetLayoutFeed !== undefined
+        ? targetLayoutFeed.category
+        : normalizedActionCategory !== undefined
+          ? normalizedActionCategory
+          : null;
+
+  const feedEnabled =
+    targetArticle?.feed_enabled !== undefined
+      ? targetArticle.feed_enabled
+      : targetLayoutFeed?.enabled !== undefined
+        ? targetLayoutFeed.enabled
+        : true;
+
+  const feedDefaultSort =
+    targetArticle?.feed_default_sort !== undefined
+      ? targetArticle.feed_default_sort
+      : targetLayoutFeed?.default_sort !== undefined
+        ? normalizeOptionalArticleSort(targetLayoutFeed.default_sort)
+        : null;
+
+  return {
+    feed_title: feedTitle,
+    feed_url: targetArticle?.feed_url ?? targetLayoutFeed?.url ?? null,
+    feed_site_url:
+      targetArticle?.feed_site_url ?? targetLayoutFeed?.site_url ?? null,
+    feed_category: feedCategory,
+    feed_language: targetArticle?.feed_language ?? null,
+    feed_open_mode: targetArticle?.feed_open_mode ?? null,
+    feed_default_sort: feedDefaultSort,
+    feed_enabled: feedEnabled,
+    feed_hide_globally: targetArticle?.feed_hide_globally ?? null,
+    feed_snoozed_until: targetArticle?.feed_snoozed_until ?? null,
+    feed_audio_playback_rate: targetArticle?.feed_audio_playback_rate ?? null,
+    feed_audio_skip_intro_secs:
+      targetArticle?.feed_audio_skip_intro_secs ?? null,
+    feed_audio_skip_outro_secs:
+      targetArticle?.feed_audio_skip_outro_secs ?? null,
+  };
+}
 
 export type ReconcileCachedFeedUpdateEntry = {
   id: string;
@@ -6273,6 +6371,7 @@ function reconcileDigestPayloadForFeed(
   context?: {
     actionsByFeedId?: ReadonlyMap<string, ReconcileCachedFeedAction>;
     previousFeedCategories?: ReadonlyMap<string, string | null>;
+    mergeTargetMetaByFeedId?: ReadonlyMap<string, ResolvedMergeTargetMetadata>;
     nowMs?: number;
   },
 ): { changed: boolean; empty: boolean; payload: OfflineJsonValue } {
@@ -6281,6 +6380,28 @@ function reconcileDigestPayloadForFeed(
   }
 
   const record = payload as Record<string, unknown>;
+  const mergeTargetFeedId =
+    action.type === 'merge' ? action.targetFeedId.trim() : '';
+  if (action.type === 'merge') {
+    if (!mergeTargetFeedId) {
+      return { changed: false, empty: false, payload };
+    }
+    if (
+      record.isHistorical !== true &&
+      typeof record.feedId === 'string' &&
+      record.feedId.trim() === feedId
+    ) {
+      return { changed: true, empty: true, payload };
+    }
+  }
+  const mergeDeletedIds = new Set<string>();
+  if (action.type === 'merge' && action.deletedArticleIds) {
+    for (const id of action.deletedArticleIds) {
+      if (typeof id === 'string' && id.trim()) {
+        mergeDeletedIds.add(id.trim());
+      }
+    }
+  }
   let changed = false;
   const removedIds = new Set<string>();
   const normalizedActionCategory =
@@ -6334,7 +6455,9 @@ function reconcileDigestPayloadForFeed(
           if (targetCategoryKey === digestCategoryKey) return true;
           const otherAction = context?.actionsByFeedId?.get(otherFeedId);
           if (!otherAction) return false;
-          if (otherAction.type === 'delete') return true;
+          if (otherAction.type === 'delete' || otherAction.type === 'merge') {
+            return true;
+          }
           if (otherAction.type === 'update') {
             if (otherAction.enabled === false) return true;
             if (otherAction.category !== undefined) {
@@ -6408,6 +6531,61 @@ function reconcileDigestPayloadForFeed(
       changed = true;
       if (artId) removedIds.add(artId);
       return { keep: false, article: null };
+    }
+    if (action.type === 'merge') {
+      if (artId && mergeDeletedIds.has(artId)) {
+        changed = true;
+        removedIds.add(artId);
+        return { keep: false, article: null };
+      }
+      const targetMeta = context?.mergeTargetMetaByFeedId?.get(feedId);
+      const nextTitle =
+        targetMeta?.feed_title !== undefined
+          ? targetMeta.feed_title
+          : action.targetFeedTitle !== undefined
+            ? action.targetFeedTitle
+            : undefined;
+      const nextCategory =
+        targetMeta?.feed_category !== undefined
+          ? targetMeta.feed_category
+          : action.targetFeedCategory !== undefined
+            ? typeof action.targetFeedCategory === 'string' &&
+              action.targetFeedCategory.trim().length > 0
+              ? action.targetFeedCategory.trim()
+              : null
+            : undefined;
+      changed = true;
+      return {
+        keep: true,
+        article: {
+          ...art,
+          feed_id: mergeTargetFeedId,
+          ...(nextTitle !== undefined ? { feed_title: nextTitle } : {}),
+          ...(nextCategory !== undefined
+            ? { feed_category: nextCategory }
+            : {}),
+          ...(targetMeta?.feed_open_mode !== undefined
+            ? { feed_open_mode: targetMeta.feed_open_mode }
+            : {}),
+          ...(targetMeta?.feed_audio_playback_rate !== undefined
+            ? {
+                feed_audio_playback_rate: targetMeta.feed_audio_playback_rate,
+              }
+            : {}),
+          ...(targetMeta?.feed_audio_skip_intro_secs !== undefined
+            ? {
+                feed_audio_skip_intro_secs:
+                  targetMeta.feed_audio_skip_intro_secs,
+              }
+            : {}),
+          ...(targetMeta?.feed_audio_skip_outro_secs !== undefined
+            ? {
+                feed_audio_skip_outro_secs:
+                  targetMeta.feed_audio_skip_outro_secs,
+              }
+            : {}),
+        },
+      };
     }
     if (action.type === 'clear') {
       if (isFlagTrue(art.saved)) {
@@ -6592,20 +6770,42 @@ function reconcileDigestPayloadForFeed(
               removeFeedFromUnscopedDigest ||
               (action.type === 'update' && action.enabled === false)
             ? rawFeedIds.filter((id) => id !== feedId)
-            : rawFeedIds;
+            : action.type === 'merge'
+              ? Array.from(
+                  new Set(
+                    rawFeedIds.map((id) =>
+                      id === feedId ? mergeTargetFeedId : id,
+                    ),
+                  ),
+                )
+              : rawFeedIds;
       const representativeId =
         typeof cluster.representativeId === 'string' &&
         articleIds.includes(cluster.representativeId)
           ? cluster.representativeId
           : articleIds[0];
+      const fallbackFeedIds =
+        action.type === 'merge'
+          ? Array.from(
+              new Set(
+                rawFeedIds.map((id) =>
+                  id === feedId ? mergeTargetFeedId : id,
+                ),
+              ),
+            )
+          : rawFeedIds.filter((id) => id !== feedId);
+      const nextFeedIds = feedIds.length > 0 ? feedIds : fallbackFeedIds;
+      if (
+        nextFeedIds.length !== rawFeedIds.length ||
+        nextFeedIds.some((id, idx) => id !== rawFeedIds[idx])
+      ) {
+        changed = true;
+      }
       const nextCluster = {
         ...cluster,
         representativeId,
         articleIds,
-        feedIds:
-          feedIds.length > 0
-            ? feedIds
-            : rawFeedIds.filter((id) => id !== feedId),
+        feedIds: nextFeedIds,
       };
       updatedClusters.push(nextCluster);
       for (const id of articleIds) clusterByArticleId.set(id, nextCluster);
@@ -6699,6 +6899,17 @@ function reconcileDigestPayloadForFeed(
     );
   } else if (Array.isArray(record.activeFeeds)) {
     const updatedFeeds: unknown[] = [];
+    const targetEntryIndex =
+      action.type === 'merge'
+        ? record.activeFeeds.findIndex(
+            (rawFeed) =>
+              rawFeed &&
+              typeof rawFeed === 'object' &&
+              !Array.isArray(rawFeed) &&
+              (rawFeed as Record<string, unknown>).feedId === mergeTargetFeedId,
+          )
+        : -1;
+    let mergedSourceCount = 0;
     for (const rawFeed of record.activeFeeds) {
       if (!rawFeed || typeof rawFeed !== 'object' || Array.isArray(rawFeed)) {
         updatedFeeds.push(rawFeed);
@@ -6707,6 +6918,27 @@ function reconcileDigestPayloadForFeed(
       const feedEntry = rawFeed as Record<string, unknown>;
       if (feedEntry.feedId !== feedId) {
         updatedFeeds.push(feedEntry);
+        continue;
+      }
+      if (action.type === 'merge') {
+        changed = true;
+        const sourceCount = Math.max(0, Number(feedEntry.count || 0));
+        if (targetEntryIndex >= 0) {
+          mergedSourceCount += sourceCount;
+          continue;
+        }
+        const targetMeta = context?.mergeTargetMetaByFeedId?.get(feedId);
+        const targetTitle =
+          targetMeta?.feed_title ||
+          action.targetFeedTitle?.trim() ||
+          (typeof feedEntry.title === 'string' && feedEntry.title.trim()
+            ? feedEntry.title.trim()
+            : 'Unknown Feed');
+        updatedFeeds.push({
+          ...feedEntry,
+          feedId: mergeTargetFeedId,
+          title: targetTitle,
+        });
         continue;
       }
       if (
@@ -6728,6 +6960,25 @@ function reconcileDigestPayloadForFeed(
         }
       }
       updatedFeeds.push(feedEntry);
+    }
+    if (mergedSourceCount > 0) {
+      for (let i = 0; i < updatedFeeds.length; i += 1) {
+        const entry = updatedFeeds[i];
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          !Array.isArray(entry) &&
+          (entry as Record<string, unknown>).feedId === mergeTargetFeedId
+        ) {
+          const targetObj = entry as Record<string, unknown>;
+          updatedFeeds[i] = {
+            ...targetObj,
+            count:
+              Math.max(0, Number(targetObj.count || 0)) + mergedSourceCount,
+          };
+          break;
+        }
+      }
     }
     nextActiveFeeds = updatedFeeds;
   }
@@ -6856,6 +7107,7 @@ async function reconcileCachedLayoutSummaryForFeedMap(
   scope: string,
   actionsByFeedId: ReadonlyMap<string, ReconcileCachedFeedAction>,
   previousFeedCategories: Map<string, string | null>,
+  layoutFeedsById?: Map<string, CachedLayoutFeedItem>,
 ): Promise<void> {
   const raw = await getMetaValue(layoutSummaryMetaKey(scope));
   if (typeof raw !== 'string' || !raw) return;
@@ -6879,6 +7131,7 @@ async function reconcileCachedLayoutSummaryForFeedMap(
 
   if (Array.isArray(currentSummary.feeds)) {
     for (const feed of currentSummary.feeds) {
+      layoutFeedsById?.set(feed.id, feed);
       if (!previousFeedCategories.has(feed.id)) {
         previousFeedCategories.set(feed.id, feed.category ?? null);
       }
@@ -6895,7 +7148,7 @@ async function reconcileCachedLayoutSummaryForFeedMap(
       nextFeeds.push(feed);
       continue;
     }
-    if (action.type === 'delete') {
+    if (action.type === 'delete' || action.type === 'merge') {
       summaryChanged = true;
       continue;
     }
@@ -7016,12 +7269,22 @@ async function reconcileCachedFeedMap(
             deletedArticleIds.add(id.trim());
           }
         }
+      } else if (feedAction.type === 'merge' && feedAction.deletedArticleIds) {
+        for (const id of feedAction.deletedArticleIds) {
+          if (typeof id === 'string' && id.trim()) {
+            deletedArticleIds.add(id.trim());
+          }
+        }
       }
     }
 
     const previousFeedCategories = new Map<string, string | null>();
+    const cachedArticleByFeedId = new Map<string, CachedArticle>();
     for (const article of existing) {
       if (!article.feed_id) continue;
+      if (!cachedArticleByFeedId.has(article.feed_id)) {
+        cachedArticleByFeedId.set(article.feed_id, article);
+      }
       const cat =
         typeof article.feed_category === 'string' &&
         article.feed_category.trim().length > 0
@@ -7032,13 +7295,33 @@ async function reconcileCachedFeedMap(
       }
     }
 
+    const layoutFeedsById = new Map<string, CachedLayoutFeedItem>();
     await reconcileCachedLayoutSummaryForFeedMap(
       scope,
       actionsByFeedId,
       previousFeedCategories,
+      layoutFeedsById,
     );
     if (generation !== clearGeneration) {
       return { unhiddenGlobally: false, unsnoozed: false };
+    }
+
+    const mergeTargetMetaByFeedId = new Map<
+      string,
+      ResolvedMergeTargetMetadata
+    >();
+    for (const [sourceFeedId, feedAction] of actionsByFeedId) {
+      if (feedAction.type !== 'merge') continue;
+      const targetFeedId = feedAction.targetFeedId.trim();
+      if (!targetFeedId) continue;
+      mergeTargetMetaByFeedId.set(
+        sourceFeedId,
+        resolveMergeTargetMetadata(
+          feedAction,
+          cachedArticleByFeedId.get(targetFeedId),
+          layoutFeedsById.get(targetFeedId),
+        ),
+      );
     }
 
     for (const article of existing) {
@@ -7063,6 +7346,51 @@ async function reconcileCachedFeedMap(
       const isHistoryItem = matchesOfflineVisibility(resolved, 'history');
       const isRecoveryItem = isCachedRecoveryCandidate(resolved);
       const isHistoryVisible = matchesOfflineVisibility(resolved, 'history');
+      if (action.type === 'merge') {
+        if (deletedArticleIds.has(article.id)) {
+          continue;
+        }
+        const targetFeedId = action.targetFeedId.trim();
+        if (!targetFeedId) {
+          updated.push(article);
+          continue;
+        }
+        const targetMeta =
+          (article.feed_id
+            ? mergeTargetMetaByFeedId.get(article.feed_id)
+            : undefined) ??
+          resolveMergeTargetMetadata(
+            action,
+            cachedArticleByFeedId.get(targetFeedId),
+            layoutFeedsById.get(targetFeedId),
+          );
+        const isTargetDisabled =
+          targetMeta.feed_enabled === false || targetMeta.feed_enabled === 0;
+        const isTargetHiddenGlobally =
+          targetMeta.feed_hide_globally === true ||
+          targetMeta.feed_hide_globally === 1;
+        if (
+          (isTargetDisabled || isTargetHiddenGlobally) &&
+          !isSavedOrProtected &&
+          !isHistoryItem &&
+          !isRecoveryItem
+        ) {
+          continue;
+        }
+        updated.push(
+          makeCachedArticle(
+            scope,
+            {
+              ...resolved,
+              feed_id: targetFeedId,
+              ...targetMeta,
+            },
+            article,
+            timestamp,
+          ),
+        );
+        continue;
+      }
       if (action.type === 'clear') {
         const isReadRetainedRecovery =
           resolved.read === true &&
@@ -7180,6 +7508,7 @@ async function reconcileCachedFeedMap(
     const digestContext = {
       actionsByFeedId,
       previousFeedCategories,
+      mergeTargetMetaByFeedId,
       nowMs: timestamp,
     };
     for (const digest of existingDigests) {
