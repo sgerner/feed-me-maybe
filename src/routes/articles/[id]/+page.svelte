@@ -849,6 +849,7 @@
   let readerLinksButton = $state<HTMLButtonElement | null>(null);
   let linkSaveStates = $state<Record<string, ReaderLinkSaveState>>({});
   let returnPillEl = $state<HTMLDivElement | null>(null);
+  let progressPillEl = $state<HTMLButtonElement | null>(null);
   let loadFullTextController: AbortController | null = null;
   let activeArticleId = '';
   let activeEmbeddedUrl = '';
@@ -4530,9 +4531,17 @@
   }
 
   function cycleProgressIndicator() {
-    setProgressIndicator(
-      cycleReaderProgressIndicator(typography.progressIndicator),
-    );
+    const nextMode = cycleReaderProgressIndicator(typography.progressIndicator);
+    const focusWasInsidePill =
+      typeof document !== 'undefined' &&
+      Boolean(
+        document.activeElement &&
+        progressPillEl?.contains(document.activeElement),
+      );
+    setProgressIndicator(nextMode);
+    if (nextMode === 'hidden' && focusWasInsidePill) {
+      shortcutShell?.focusMainContent();
+    }
   }
 
   function resetTypography() {
@@ -12922,6 +12931,7 @@
     </div>
     {#if !lightboxOpen && progressPillDisplay}
       <button
+        bind:this={progressPillEl}
         type="button"
         class="reader-progress-pill tabular-nums"
         data-reader-progress-pill
