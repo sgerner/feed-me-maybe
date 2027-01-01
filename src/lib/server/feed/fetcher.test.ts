@@ -7430,8 +7430,8 @@ describe('Feed Fetcher', () => {
         'https://sections.example/blog/feed.xml',
         'https://sections.example/feed',
       ]);
-      // 1 HTML fetch + at most 12 fallback probes
-      expect(requestedUrls.length).toBeLessThanOrEqual(13);
+      // 1 HTML fetch + 4 probes per subpath + 7 at the origin
+      expect(requestedUrls).toHaveLength(16);
       expect(maxInFlight).toBeLessThanOrEqual(4);
       // Closest subpath probes start before parent /blog probes, which precede origin probes
       const firstYearIdx = requestedUrls.indexOf(
@@ -7507,6 +7507,127 @@ describe('Feed Fetcher', () => {
       );
       expect(requestedUrls).not.toContain(
         'https://advertised.example/blog/feed.xml',
+      );
+    });
+
+    const rss = (title: string) =>
+      new Response(
+        `<rss version="2.0"><channel><title>${title}</title></channel></rss>`,
+        { headers: { 'content-type': 'application/rss+xml' } },
+      );
+
+    async function discover(
+      pageUrl: string,
+      body: string,
+      feeds: readonly string[],
+    ) {
+      const requestedUrls: string[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => {
+          const target = String(input);
+          requestedUrls.push(target);
+          if (target === pageUrl) {
+            return new Response(
+              `<!doctype html><html><body>${body}</body></html>`,
+              {
+                headers: { 'content-type': 'text/html' },
+              },
+            );
+          }
+          if (feeds.includes(target)) return rss(target);
+          return new Response('Not Found', { status: 404 });
+        }),
+      );
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed(pageUrl, { discover: true });
+      return { result, requestedUrls };
+    }
+
+    it('probes a single-segment section without a trailing slash before the root', async () => {
+      const { result } = await discover(
+        'https://one-segment.example/blog',
+        '<h1>Blog</h1>',
+        [
+          'https://one-segment.example/blog/feed',
+          'https://one-segment.example/feed',
+        ],
+      );
+
+      expect(result.subscriptionUrl).toBe(
+        'https://one-segment.example/blog/feed',
+      );
+    });
+
+    it.each(['/index.xml', '/rss', '/feed.json'])(
+      'still probes the root %s fallback from a deep URL',
+      async (path) => {
+        const feed = `https://deep-root.example${path}`;
+        const { result } = await discover(
+          'https://deep-root.example/a/b/c/post',
+          '<h1>Post</h1>',
+          [feed],
+        );
+
+        expect(result.subscriptionUrl).toBe(feed);
+      },
+    );
+
+    it('falls back to conventional paths when every anchor candidate fails', async () => {
+      const { result } = await discover(
+        'https://dead-anchor.example/',
+        '<a href="/guides/setup">How to set up an RSS feed</a>',
+        ['https://dead-anchor.example/feed'],
+      );
+
+      expect(result.subscriptionUrl).toBe('https://dead-anchor.example/feed');
+    });
+
+    it("prefers a conventional same-origin feed over another site's feed link", async () => {
+      const { result } = await discover(
+        'https://own-site.example/',
+        '<a href="https://friend.example/feed.xml">RSS</a>',
+        ['https://friend.example/feed.xml', 'https://own-site.example/feed'],
+      );
+
+      expect(result.subscriptionUrl).toBe('https://own-site.example/feed');
+    });
+
+    it('uses an off-origin feed link when the site has no conventional feed', async () => {
+      const { result } = await discover(
+        'https://hosted.example/',
+        '<a href="https://feeds.host.example/hosted.rss">RSS</a>',
+        ['https://feeds.host.example/hosted.rss'],
+      );
+
+      expect(result.subscriptionUrl).toBe(
+        'https://feeds.host.example/hosted.rss',
+      );
+    });
+
+    it('stays fast on deeply nested unclosed anchors', async () => {
+      const { result } = await discover(
+        'https://nested.example/',
+        '<div><a href="/x">t   '.repeat(8000),
+        ['https://nested.example/feed'],
+      );
+
+      expect(result.subscriptionUrl).toBe('https://nested.example/feed');
+    }, 3000);
+
+    it('ignores comment feed anchors', async () => {
+      const { result, requestedUrls } = await discover(
+        'https://comments.example/',
+        '<a href="/comments/feed">Comments RSS feed</a>',
+        [
+          'https://comments.example/comments/feed',
+          'https://comments.example/feed',
+        ],
+      );
+
+      expect(result.subscriptionUrl).toBe('https://comments.example/feed');
+      expect(requestedUrls).not.toContain(
+        'https://comments.example/comments/feed',
       );
     });
   });

@@ -2096,6 +2096,7 @@ export function parseJsonFeed(source: string, baseUrl?: string) {
 
 const MAX_DISCOVERY_CANDIDATES = 12;
 const MAX_CONCURRENT_DISCOVERY_FETCHES = 4;
+const SUBPATH_FALLBACK_PATH_COUNT = 4;
 
 export const STANDARD_FALLBACK_FEED_PATHS = [
   '/feed',
@@ -2701,6 +2702,27 @@ function isFeedAnchorText(rawText: string): boolean {
   return false;
 }
 
+// linkedom nests unclosed anchors, so `textContent` on every anchor is quadratic. Feed labels are
+// short, so read only the start of each one.
+function readAnchorText(anchor: Element): string {
+  let text = '';
+  let node: Node | null = anchor.firstChild;
+  for (
+    let visited = 0;
+    node && visited < 64 && text.length < 256;
+    visited += 1
+  ) {
+    if (node.nodeType === 3) text += node.nodeValue ?? '';
+    if (node.firstChild) {
+      node = node.firstChild;
+      continue;
+    }
+    while (node && node !== anchor && !node.nextSibling) node = node.parentNode;
+    node = node && node !== anchor ? node.nextSibling : null;
+  }
+  return text.replace(/\s+/g, ' ').trim();
+}
+
 function extractAnchorDiscoveryCandidates(
   document: Document,
   base: string,
@@ -2751,9 +2773,11 @@ function extractAnchorDiscoveryCandidates(
       continue;
     }
 
-    const anchorText = (anchor.textContent || '').replace(/\s+/g, ' ').trim();
+    const anchorText = readAnchorText(anchor);
     const titleAttr = attrs.title?.trim() || '';
     const ariaLabel = attrs['aria-label']?.trim() || '';
+    const labels = `${parsedCandidate.pathname} ${anchorText} ${titleAttr} ${ariaLabel}`;
+    if (/\bcomments?\b/i.test(labels)) continue;
 
     let tier: 1 | 2 | 3 | null = null;
     if (
@@ -2835,8 +2859,11 @@ function buildParentSubpathPrefixes(finalUrl: string): string[] {
   }
 
   const segments = parsed.pathname.split('/').filter(Boolean);
-  const hasTrailingSlash = parsed.pathname.endsWith('/');
-  const dirSegments = hasTrailingSlash ? segments : segments.slice(0, -1);
+  // A lone extensionless segment such as `/blog` is a section even without a trailing slash.
+  const isDirectory =
+    parsed.pathname.endsWith('/') ||
+    (segments.length === 1 && !segments[0].includes('.'));
+  const dirSegments = isDirectory ? segments : segments.slice(0, -1);
 
   const allSubpaths: string[] = [];
   for (let depth = dirSegments.length; depth >= 1; depth -= 1) {
@@ -2849,8 +2876,7 @@ function buildParentSubpathPrefixes(finalUrl: string): string[] {
   if (allSubpaths.length <= 2) {
     return [...allSubpaths, ''];
   }
-  // Bound deep directory hierarchies to closest parent, top-level section, and origin
-  // so each level receives the primary fallback filenames within MAX_DISCOVERY_CANDIDATES.
+  // Bound deep directory hierarchies to closest parent, top-level section, and origin.
   return [allSubpaths[0], allSubpaths[allSubpaths.length - 1], ''];
 }
 
@@ -2860,18 +2886,10 @@ function buildFallbackDiscoveryCandidates(
     normalizedFinalHref: string;
     normalizedInitialHref: string;
     seenNormalizedUrls: Set<string>;
-    maxCandidates: number;
   },
 ): DiscoveryCandidate[] {
-  const {
-    normalizedFinalHref,
-    normalizedInitialHref,
-    seenNormalizedUrls,
-    maxCandidates,
-  } = options;
-  if (maxCandidates <= 0) {
-    return [];
-  }
+  const { normalizedFinalHref, normalizedInitialHref, seenNormalizedUrls } =
+    options;
 
   const fallbackOrigin = (() => {
     try {
@@ -2884,29 +2902,14 @@ function buildFallbackDiscoveryCandidates(
     return [];
   }
 
-  const prefixes = buildParentSubpathPrefixes(finalUrl);
-  if (prefixes.length === 0) {
-    return [];
-  }
-
-  const perPrefixLimit = Math.max(
-    1,
-    Math.min(
-      STANDARD_FALLBACK_FEED_PATHS.length,
-      Math.floor(maxCandidates / prefixes.length),
-    ),
-  );
   const candidates: DiscoveryCandidate[] = [];
 
-  for (const prefix of prefixes) {
-    let addedForPrefix = 0;
-    for (const path of STANDARD_FALLBACK_FEED_PATHS) {
-      if (
-        candidates.length >= maxCandidates ||
-        addedForPrefix >= perPrefixLimit
-      ) {
-        break;
-      }
+  for (const prefix of buildParentSubpathPrefixes(finalUrl)) {
+    // The origin always gets every standard path; subpaths only get the most common ones.
+    const paths = prefix
+      ? STANDARD_FALLBACK_FEED_PATHS.slice(0, SUBPATH_FALLBACK_PATH_COUNT)
+      : STANDARD_FALLBACK_FEED_PATHS;
+    for (const path of paths) {
       const candidate = safeHttpUrl(`${prefix}${path}`, fallbackOrigin);
       if (!candidate) continue;
       const normalizedCandidate = normalizeFeedSourceUrl(candidate);
@@ -2927,7 +2930,6 @@ function buildFallbackDiscoveryCandidates(
         url: candidate,
         mimeType: inferFallbackFeedMimeType(path),
       });
-      addedForPrefix += 1;
     }
   }
 
@@ -3864,6 +3866,7 @@ export async function fetchFeed(
         candidates.push(...headerDiscovery.candidates);
       }
 
+      let candidateGroups = [candidates];
       if (candidates.length === 0 && !sawAdvertisedLink) {
         const normalizedFinalHref = normalizeFeedSourceUrl(finalUrl);
         const normalizedInitialHref = normalizeFeedSourceUrl(parsedUrl.href);
@@ -3877,31 +3880,43 @@ export async function fetchFeed(
             maxCandidates: MAX_DISCOVERY_CANDIDATES,
           },
         );
-        candidates.push(...anchorCandidates);
+        const fallbackCandidates = buildFallbackDiscoveryCandidates(finalUrl, {
+          normalizedFinalHref,
+          normalizedInitialHref,
+          seenNormalizedUrls,
+        });
+        // Anchors are guesses, and off-origin ones often name someone else's feed, so the
+        // site's own conventional paths are tried before those.
+        const pageOrigin = new URL(finalUrl).origin;
+        const isSameOrigin = ({ url }: DiscoveryCandidate) =>
+          new URL(url).origin === pageOrigin;
+        candidateGroups = [
+          anchorCandidates.filter(isSameOrigin),
+          fallbackCandidates,
+          anchorCandidates.filter((candidate) => !isSameOrigin(candidate)),
+        ].filter((group) => group.length > 0);
+      }
 
-        if (candidates.length === 0) {
-          const fallbackCandidates = buildFallbackDiscoveryCandidates(
-            finalUrl,
-            {
-              normalizedFinalHref,
-              normalizedInitialHref,
-              seenNormalizedUrls,
-              maxCandidates: MAX_DISCOVERY_CANDIDATES,
-            },
-          );
-          candidates.push(...fallbackCandidates);
+      let discoveryResult: FetchResult | undefined;
+      for (const group of candidateGroups) {
+        const groupResult = await probeDiscoveryCandidates({
+          candidates: group,
+          sawAdvertisedLink,
+          discoveredPageIconUrl,
+          discoveredPageBlogrollUrl,
+        });
+        if (groupResult.success) {
+          return groupResult;
+        }
+        // Keep the first failure that asks the user to re-enter credentials elsewhere.
+        if (!discoveryResult?.crossOriginAuthTargetUrl) {
+          discoveryResult = groupResult;
         }
       }
-
-      const discoveryResult = await probeDiscoveryCandidates({
-        candidates,
+      discoveryResult ??= await probeDiscoveryCandidates({
+        candidates: [],
         sawAdvertisedLink,
-        discoveredPageIconUrl,
-        discoveredPageBlogrollUrl,
       });
-      if (discoveryResult.success) {
-        return discoveryResult;
-      }
 
       if (mf2LinkCandidates.length > 0) {
         const mf2DiscoveryResult = await probeDiscoveryCandidates({
