@@ -14,6 +14,7 @@ export const NO_REFERRER_POLICY = 'no-referrer';
 
 const ALLOWLISTED_READ_API_PATHS = new Set<string>([
   '/api/articles',
+  '/api/articles/random',
   '/api/search',
   '/api/searches',
   '/api/digest',
