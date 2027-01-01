@@ -3550,6 +3550,152 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     );
   });
 
+  it('validates, persists, and renders per-feed max_unread_items via API and feed settings DOM', async () => {
+    const { createTestDb, insertTestFeed } =
+      await import('#lib/server/db/test-db.ts');
+    const { PATCH } = await import('../../api/feeds/[id]/+server');
+    const testDb = createTestDb('feed-detail-max-unread-');
+    try {
+      const db = testDb.db;
+      const now = Date.now();
+      const feedId = insertTestFeed(db, {
+        id: 'feed-cap-api-1',
+        url: 'https://firehose.example.com/rss.xml',
+        title: 'Tech News Wire',
+        enabled: 1,
+        now,
+      });
+
+      // PATCH API rejects invalid values with HTTP 400 and field: 'max_unread_items'
+      for (const badVal of [-1, 1.5, 1001, 'not-a-number']) {
+        const res = await PATCH({
+          params: { id: feedId },
+          locals: { sessionId: 'sess-1' },
+          request: new Request(`http://localhost/api/feeds/${feedId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ max_unread_items: badVal }),
+          }),
+        } as never);
+        expect(res.status).toBe(400);
+        const body = (await res.json()) as { field?: string };
+        expect(body.field).toBe('max_unread_items');
+      }
+
+      // PATCH API accepts 10, 1000, 0 (normalized to null), '' (null), and null
+      const expectedByInput: Array<[number | string | null, number | null]> = [
+        [10, 10],
+        [1000, 1000],
+        [0, null],
+        [25, 25],
+        ['', null],
+        [null, null],
+      ];
+      for (const [inputVal, expectedVal] of expectedByInput) {
+        const res = await PATCH({
+          params: { id: feedId },
+          locals: { sessionId: 'sess-1' },
+          request: new Request(`http://localhost/api/feeds/${feedId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ max_unread_items: inputVal }),
+          }),
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          feed: { max_unread_items: number | null };
+        };
+        expect(body.feed.max_unread_items).toBe(expectedVal);
+      }
+    } finally {
+      testDb.cleanup();
+    }
+
+    // DOM test: placeholder, helper text, dirty badge, client-side validation, and saving 25
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://alpha.example.com/rss.xml',
+          title: 'Alpha Feed',
+          category: 'Engineering',
+          enabled: 1,
+          error_count: 0,
+          max_unread_items: 25,
+        },
+        health: null,
+      }),
+    });
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/rss.xml',
+        title: 'Alpha Feed',
+        category: 'Engineering',
+        enabled: 1,
+        error_count: 0,
+        max_unread_items: null,
+      },
+    });
+
+    const settingsBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Settings'),
+    );
+    expect(settingsBtn).toBeDefined();
+    settingsBtn!.click();
+    await flushUi();
+
+    const capInput = target.querySelector<HTMLInputElement>(
+      '#feed-max-unread-items',
+    );
+    expect(capInput).not.toBeNull();
+    expect(capInput!.placeholder).toBe('Unlimited');
+    expect(
+      target
+        .querySelector('#feed-max-unread-items-help')
+        ?.textContent?.replace(/\s+/g, ' '),
+    ).toContain(
+      'marked read when new items arrive or during daily cleanup. Saved, snoozed, and boosted items are kept.',
+    );
+
+    // Invalid value > 1000 shows dirty badge and fails client-side validation
+    capInput!.value = '1500';
+    capInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(capInput!.closest('label')?.textContent).toContain('Modified');
+
+    const saveBtn = findButtonByText(target, 'Save Changes');
+    saveBtn.click();
+    await flushUi();
+    expect(capInput!.getAttribute('aria-invalid')).toBe('true');
+    expect(capInput!.getAttribute('aria-describedby')).toContain(
+      'feed-settings-error',
+    );
+    expect(target.querySelector('#feed-settings-error')?.textContent).toContain(
+      '0 to 1000',
+    );
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    // Valid value 25 clears error and submits PATCH { max_unread_items: 25 }
+    capInput!.value = '25';
+    capInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(capInput!.getAttribute('aria-invalid')).toBeNull();
+
+    saveBtn.click();
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ max_unread_items: 25 }),
+      }),
+    );
+  });
+
   it('validates, saves, and resets per-feed audio playback speed and intro/outro skip overrides via API and feed settings DOM', async () => {
     const { createTestDb, insertTestFeed } =
       await import('#lib/server/db/test-db.ts');

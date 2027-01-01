@@ -31,6 +31,7 @@ import {
   shouldRecordArticleRevision,
 } from '#lib/utils/article-diff.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { enforceFeedUnreadCap } from '#lib/server/article-state.ts';
 import { withReadingInterestSnapshot } from '#lib/server/reading-interests.ts';
 import {
   fetchFeed,
@@ -4707,6 +4708,15 @@ export function commitFetchedFeedResult(options: {
       }
 
       if (articlesNew > 0) {
+        try {
+          enforceFeedUnreadCap(feedId, commitTimestamp, db);
+        } catch (error) {
+          recordAppError({
+            source: 'feed.ingester.unread_cap',
+            error,
+            details: { feedId },
+          });
+        }
         broadcast('new_articles', {
           feedId,
           count: articlesNew,

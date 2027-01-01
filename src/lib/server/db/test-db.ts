@@ -120,6 +120,7 @@ export type InsertTestFeedOptions = {
   defaultSort?: string | null;
   dedupStrategy?: string;
   autoMarkReadDays?: number | null;
+  maxUnreadItems?: number | null;
   sourceType?: string;
   etag?: string | null;
   lastModifiedHeader?: string | null;
@@ -143,10 +144,10 @@ export function insertTestFeed(
   db.prepare(
     `INSERT INTO feeds (
       id, url, title, category, enabled, ignore_entry_updates, use_proxy, poll_interval_mins,
-      open_mode, default_sort, dedup_strategy, auto_mark_read_days, source_type, etag, last_modified_header,
+      open_mode, default_sort, dedup_strategy, auto_mark_read_days, max_unread_items, source_type, etag, last_modified_header,
       error_count, language, block_rules, keep_rules, mark_read_rules,
       auto_save_rules, auto_tag_rules, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     url,
@@ -160,6 +161,7 @@ export function insertTestFeed(
     options.defaultSort ?? null,
     options.dedupStrategy ?? 'default',
     options.autoMarkReadDays ?? null,
+    options.maxUnreadItems ?? null,
     options.sourceType ?? 'rss',
     options.etag ?? null,
     options.lastModifiedHeader ?? null,

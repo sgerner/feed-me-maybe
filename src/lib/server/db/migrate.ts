@@ -2878,6 +2878,13 @@ const migrations: Migration[] = [
       ensureColumn(db, 'articles', 'enclosure_transcript_type', 'TEXT');
     },
   },
+  {
+    version: 273,
+    name: 'feed_max_unread_items',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'max_unread_items', 'INTEGER');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
