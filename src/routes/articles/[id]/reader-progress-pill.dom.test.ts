@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { parseHTML } from 'linkedom';
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { READER_TYPOGRAPHY_STORAGE_KEY } from '#lib/reader-typography.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
+import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
 import { READER_FOCUS_CONTEXT_KEY } from '#lib/utils/sidebar-state.ts';
 
 const navMocks = vi.hoisted(() => ({
@@ -409,5 +412,112 @@ describe('Reader live progress pill (DOM)', () => {
       await tick();
       expect(pill.getAttribute('data-reader-surface-theme')).toBe(theme);
     }
+  });
+
+  it('restores focus to main content when hiding from the focused pill, but not on time-left to percent or More-menu hides', async () => {
+    const main = createMainScrollContainer(domEnv, 2000, 1000);
+    const focusMainContent = vi.fn(() => {
+      main.focus();
+    });
+    const context = new Map<unknown, unknown>([
+      [
+        SHORTCUT_SHELL_CONTEXT_KEY,
+        {
+          registerViewHandler: vi.fn(() => () => {}),
+          focusMainContent,
+        },
+      ],
+    ]);
+
+    mounted = mount(ArticlePage, {
+      target: main,
+      props: { data: makeArticleData({ reading_time_minutes: 8 }) as never },
+      context,
+    });
+    await settleMount();
+
+    let pill = main.querySelector<HTMLButtonElement>(
+      '[data-reader-progress-pill]',
+    )!;
+    expect(pill).not.toBeNull();
+    expect(pill.getAttribute('data-progress-mode')).toBe('time-left');
+
+    // Cycling time-left -> percent while focused keeps focus on the pill
+    pill.focus();
+    expect(domEnv.document.activeElement).toBe(pill);
+    pill.click();
+    flushSync();
+    await tick();
+
+    expect(pill.getAttribute('data-progress-mode')).toBe('percent');
+    expect(focusMainContent).not.toHaveBeenCalled();
+
+    // Cycling percent -> hidden while focused restores focus to main content
+    pill.focus();
+    expect(domEnv.document.activeElement).toBe(pill);
+    pill.click();
+    flushSync();
+    await tick();
+
+    expect(
+      main.querySelector<HTMLButtonElement>('[data-reader-progress-pill]'),
+    ).toBeNull();
+    expect(focusMainContent).toHaveBeenCalledTimes(1);
+
+    // Restore pill, then hide from #reader-more-actions — focus stays on the More-menu button
+    const percentOption = main.querySelector<HTMLButtonElement>(
+      '#reader-more-actions [data-reader-progress-option="percent"]',
+    )!;
+    expect(percentOption).not.toBeNull();
+    percentOption.click();
+    flushSync();
+    await tick();
+    pill = main.querySelector<HTMLButtonElement>(
+      '[data-reader-progress-pill]',
+    )!;
+    expect(pill).not.toBeNull();
+
+    focusMainContent.mockClear();
+    const hiddenOption = main.querySelector<HTMLButtonElement>(
+      '#reader-more-actions [data-reader-progress-option="hidden"]',
+    )!;
+    expect(hiddenOption).not.toBeNull();
+    hiddenOption.focus();
+    hiddenOption.click();
+    flushSync();
+    await tick();
+
+    expect(
+      main.querySelector<HTMLButtonElement>('[data-reader-progress-pill]'),
+    ).toBeNull();
+    expect(focusMainContent).not.toHaveBeenCalled();
+    expect(domEnv.document.activeElement).toBe(hiddenOption);
+  });
+
+  it('keeps the progress pill below overlays, clears top-right reader controls, and enforces 44px touch targets on coarse pointers in app.css', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+
+    const pillBlock = css.match(/\.reader-progress-pill\s*\{[^}]*\}/);
+    expect(pillBlock).not.toBeNull();
+    expect(pillBlock![0]).toContain('z-index: 35;');
+    expect(pillBlock![0]).not.toContain('z-index: 60;');
+
+    expect(css).toContain('--fmm-reader-progress-pill-clearance: 2.75rem;');
+    expect(css).toMatch(
+      /body:has\(\[data-reader-progress-pill\]\)\s*\[data-search-match-bar\]\s*\{[^}]*top:\s*calc\(\s*var\(--fmm-reader-progress-pill-clearance\)\s*\+\s*env\(safe-area-inset-top\)\s*\);/s,
+    );
+    expect(css).toMatch(
+      /body:has\(\[data-reader-progress-pill\]\)\s*\[data-reader-toolbar\]\s*\{[^}]*padding-top:\s*calc\(\s*var\(--fmm-reader-progress-pill-clearance\)\s*\+\s*env\(safe-area-inset-top\)\s*\);/s,
+    );
+
+    const coarseMediaStart = css.indexOf('@media (pointer: coarse) {');
+    expect(coarseMediaStart).toBeGreaterThan(-1);
+    const coarseBlock = css.slice(coarseMediaStart, coarseMediaStart + 1600);
+    expect(coarseBlock).toContain(
+      '--fmm-reader-progress-pill-clearance: 3.75rem;',
+    );
+    expect(coarseBlock).toContain('.reader-progress-pill,');
+    expect(coarseBlock).toContain('min-width: 2.75rem;');
+    expect(coarseBlock).toContain('min-height: 2.75rem;');
   });
 });
