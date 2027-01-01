@@ -25,6 +25,7 @@ import {
   filterReaderOutlineHeadings,
   findReaderFragmentTarget,
   focusOutlineHeadingLink,
+  getAnchoredHighlightIds,
   getReaderScrollBehavior,
   getUnmodifiedPrimaryClickTarget,
   hasNonCollapsedTextSelection,
@@ -42,6 +43,10 @@ import {
   resolveClickTargetElement,
   resolveFootnotePreview,
   resolveHeadingElements,
+  resolveHeadingStepTargetId,
+  resolveHighlightStepTargetId,
+  resolveReaderStepShortcut,
+  resolveSteppedTargetId,
   scrollElementIntoContainer,
   scrollElementTo,
   shouldShowResumeCheckpointBanner,
@@ -1416,5 +1421,378 @@ describe('footnote reference detection, preview extraction, and popover clamping
     expect(mobile.bottom).toBe(92);
     expect(mobile.left).toBe(12);
     expect(mobile.maxWidth).toBe(366);
+  });
+});
+
+describe('heading and highlight keyboard stepping helpers', () => {
+  it('filters unanchored highlights and preserves document order', () => {
+    expect(
+      getAnchoredHighlightIds(
+        ['hl-1', 'hl-2', 'hl-3', 'hl-2', 'hl-4'],
+        ['hl-2', 'hl-4'],
+      ),
+    ).toEqual(['hl-1', 'hl-3']);
+    expect(getAnchoredHighlightIds([], ['hl-1'])).toEqual([]);
+  });
+
+  it('resolves consecutive steps and clamps at list boundaries without wrapping', () => {
+    const ids = ['sec-1', 'sec-2', 'sec-3'];
+
+    expect(
+      resolveSteppedTargetId({ ids, direction: 1, currentId: 'sec-1' }),
+    ).toBe('sec-2');
+    expect(
+      resolveSteppedTargetId({ ids, direction: 1, currentId: 'sec-2' }),
+    ).toBe('sec-3');
+    expect(
+      resolveSteppedTargetId({ ids, direction: 1, currentId: 'sec-3' }),
+    ).toBeNull();
+
+    expect(
+      resolveSteppedTargetId({ ids, direction: -1, currentId: 'sec-3' }),
+    ).toBe('sec-2');
+    expect(
+      resolveSteppedTargetId({ ids, direction: -1, currentId: 'sec-1' }),
+    ).toBeNull();
+
+    expect(resolveSteppedTargetId({ ids: [], direction: 1 })).toBeNull();
+  });
+
+  it('resolves initial steps from visual positions relative to referenceTop', () => {
+    const ids = ['a', 'b', 'c'];
+    const positions = [
+      { id: 'a', top: -120 },
+      { id: 'b', top: 98 },
+      { id: 'c', top: 420 },
+    ];
+
+    expect(
+      resolveSteppedTargetId({
+        ids,
+        direction: 1,
+        currentId: null,
+        positions,
+        referenceTop: 96,
+      }),
+    ).toBe('c');
+
+    expect(
+      resolveSteppedTargetId({
+        ids,
+        direction: -1,
+        currentId: null,
+        positions,
+        referenceTop: 96,
+      }),
+    ).toBe('a');
+
+    // When all items are below referenceTop, stepping previous returns null.
+    expect(
+      resolveSteppedTargetId({
+        ids,
+        direction: -1,
+        currentId: null,
+        positions: [
+          { id: 'a', top: 200 },
+          { id: 'b', top: 500 },
+        ],
+        referenceTop: 96,
+      }),
+    ).toBeNull();
+  });
+
+  it('resolves heading step targets for intro scroll position, locked smooth scrolls, and single headings', () => {
+    const headings = [{ id: 'intro' }, { id: 'details' }, { id: 'conclusion' }];
+    const makeHeadingEl = (top: number) =>
+      ({
+        getBoundingClientRect: () => ({
+          top,
+          bottom: top + 32,
+          left: 0,
+          right: 400,
+          width: 400,
+          height: 32,
+        }),
+      }) as unknown as HTMLElement;
+    const mainEl = {
+      getBoundingClientRect: () =>
+        ({
+          top: 0,
+          bottom: 768,
+          left: 0,
+          right: 1024,
+          width: 1024,
+          height: 768,
+        }) as DOMRect,
+    };
+
+    // Scrolled above the first heading: '}' lands on first heading, '{' returns null
+    const aboveFirst = [
+      { id: 'intro', element: makeHeadingEl(260) },
+      { id: 'details', element: makeHeadingEl(680) },
+      { id: 'conclusion', element: makeHeadingEl(1120) },
+    ];
+    expect(
+      resolveHeadingStepTargetId({
+        headings,
+        direction: 1,
+        activeHeadingId: 'intro',
+        lockedHeadingId: '',
+        cachedHeadings: aboveFirst,
+        mainEl,
+      }),
+    ).toBe('intro');
+    expect(
+      resolveHeadingStepTargetId({
+        headings,
+        direction: -1,
+        activeHeadingId: 'intro',
+        lockedHeadingId: '',
+        cachedHeadings: aboveFirst,
+        mainEl,
+      }),
+    ).toBeNull();
+
+    // Consecutive step while locked during smooth scroll ignores stale rects
+    expect(
+      resolveHeadingStepTargetId({
+        headings,
+        direction: 1,
+        activeHeadingId: 'intro',
+        lockedHeadingId: 'intro',
+        cachedHeadings: aboveFirst,
+        mainEl,
+      }),
+    ).toBe('details');
+    expect(
+      resolveHeadingStepTargetId({
+        headings,
+        direction: 1,
+        activeHeadingId: 'conclusion',
+        lockedHeadingId: 'conclusion',
+        cachedHeadings: aboveFirst,
+        mainEl,
+      }),
+    ).toBeNull();
+
+    // Already at second heading: '}' -> conclusion, '{' -> intro
+    const atSecond = [
+      { id: 'intro', element: makeHeadingEl(-420) },
+      { id: 'details', element: makeHeadingEl(40) },
+      { id: 'conclusion', element: makeHeadingEl(500) },
+    ];
+    expect(
+      resolveHeadingStepTargetId({
+        headings,
+        direction: 1,
+        activeHeadingId: 'details',
+        cachedHeadings: atSecond,
+        mainEl,
+      }),
+    ).toBe('conclusion');
+    expect(
+      resolveHeadingStepTargetId({
+        headings,
+        direction: -1,
+        activeHeadingId: 'details',
+        cachedHeadings: atSecond,
+        mainEl,
+      }),
+    ).toBe('intro');
+
+    // Single-heading article where activeHeadingId is empty
+    const singleHeading = [{ id: 'only-section' }];
+    expect(
+      resolveHeadingStepTargetId({
+        headings: singleHeading,
+        direction: 1,
+        activeHeadingId: '',
+        cachedHeadings: [{ id: 'only-section', element: makeHeadingEl(240) }],
+        mainEl,
+      }),
+    ).toBe('only-section');
+    expect(
+      resolveHeadingStepTargetId({
+        headings: singleHeading,
+        direction: -1,
+        activeHeadingId: '',
+        cachedHeadings: [{ id: 'only-section', element: makeHeadingEl(-200) }],
+        mainEl,
+      }),
+    ).toBe('only-section');
+  });
+
+  it('skips unanchored highlights when resolving highlight step targets', () => {
+    const documentOrderIds = ['hl-1', 'hl-unanchored', 'hl-2', 'hl-3'];
+    const unanchoredIds = ['hl-unanchored'];
+
+    expect(
+      resolveHighlightStepTargetId({
+        documentOrderIds,
+        unanchoredIds,
+        direction: 1,
+        activeHighlightId: 'hl-1',
+      }),
+    ).toBe('hl-2');
+
+    expect(
+      resolveHighlightStepTargetId({
+        documentOrderIds,
+        unanchoredIds,
+        direction: -1,
+        activeHighlightId: 'hl-2',
+      }),
+    ).toBe('hl-1');
+
+    // When all highlights are unanchored, stepping returns null
+    expect(
+      resolveHighlightStepTargetId({
+        documentOrderIds: ['hl-unanchored'],
+        unanchoredIds: ['hl-unanchored'],
+        direction: 1,
+      }),
+    ).toBeNull();
+  });
+
+  it('enforces shortcut guards for heading and highlight stepping keys', () => {
+    const makeEvent = (
+      key: string,
+      overrides: Partial<{
+        shiftKey: boolean;
+        ctrlKey: boolean;
+        metaKey: boolean;
+        altKey: boolean;
+        repeat: boolean;
+        defaultPrevented: boolean;
+        isComposing: boolean;
+        target: unknown;
+      }> = {},
+    ) => ({
+      key,
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      repeat: false,
+      defaultPrevented: false,
+      isComposing: false,
+      target: null,
+      ...overrides,
+    });
+
+    const readerContext = {
+      isReaderMode: true,
+      lightboxOpen: false,
+      isShowingTranslation: false,
+      singleKeyShortcutsEnabled: true,
+      doc: null,
+    };
+
+    // Standard US layout sets shiftKey: true for '{' and '}'
+    expect(
+      resolveReaderStepShortcut(
+        makeEvent('{', { shiftKey: true }),
+        readerContext,
+      ),
+    ).toBe('heading-prev');
+    expect(
+      resolveReaderStepShortcut(
+        makeEvent('}', { shiftKey: true }),
+        readerContext,
+      ),
+    ).toBe('heading-next');
+
+    // Shift+J and Shift+K match only with shiftKey and no ctrl/meta/alt
+    expect(
+      resolveReaderStepShortcut(
+        makeEvent('J', { shiftKey: true }),
+        readerContext,
+      ),
+    ).toBe('highlight-next');
+    expect(
+      resolveReaderStepShortcut(
+        makeEvent('K', { shiftKey: true }),
+        readerContext,
+      ),
+    ).toBe('highlight-prev');
+    expect(resolveReaderStepShortcut(makeEvent('j'), readerContext)).toBeNull();
+    expect(resolveReaderStepShortcut(makeEvent('k'), readerContext)).toBeNull();
+
+    // Key repeat is allowed for smooth holding
+    expect(
+      resolveReaderStepShortcut(
+        makeEvent('}', { shiftKey: true, repeat: true }),
+        readerContext,
+      ),
+    ).toBe('heading-next');
+    expect(
+      resolveReaderStepShortcut(
+        makeEvent('J', { shiftKey: true, repeat: true }),
+        readerContext,
+      ),
+    ).toBe('highlight-next');
+
+    // Blocked in embedded mode, lightbox, or when single-key shortcuts are disabled
+    expect(
+      resolveReaderStepShortcut(makeEvent('}', { shiftKey: true }), {
+        ...readerContext,
+        isReaderMode: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveReaderStepShortcut(makeEvent('J', { shiftKey: true }), {
+        ...readerContext,
+        lightboxOpen: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveReaderStepShortcut(makeEvent('{', { shiftKey: true }), {
+        ...readerContext,
+        singleKeyShortcutsEnabled: false,
+      }),
+    ).toBeNull();
+
+    // Translation mode blocks highlight stepping but still allows heading stepping
+    expect(
+      resolveReaderStepShortcut(makeEvent('J', { shiftKey: true }), {
+        ...readerContext,
+        isShowingTranslation: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveReaderStepShortcut(makeEvent('}', { shiftKey: true }), {
+        ...readerContext,
+        isShowingTranslation: true,
+      }),
+    ).toBe('heading-next');
+
+    // Blocked with ctrl/meta/alt, editable target, or open modal
+    expect(
+      resolveReaderStepShortcut(
+        makeEvent('J', { shiftKey: true, ctrlKey: true }),
+        readerContext,
+      ),
+    ).toBeNull();
+    expect(
+      resolveReaderStepShortcut(
+        makeEvent('}', { shiftKey: true, metaKey: true }),
+        readerContext,
+      ),
+    ).toBeNull();
+    expect(
+      resolveReaderStepShortcut(
+        makeEvent('{', { shiftKey: true, target: { tagName: 'TEXTAREA' } }),
+        readerContext,
+      ),
+    ).toBeNull();
+    expect(
+      resolveReaderStepShortcut(makeEvent('J', { shiftKey: true }), {
+        ...readerContext,
+        doc: {
+          querySelector: (selector: string) =>
+            selector.includes('aria-modal') ? {} : null,
+        },
+      }),
+    ).toBeNull();
   });
 });
