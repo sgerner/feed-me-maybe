@@ -7566,4 +7566,275 @@ describe('article state foundation', () => {
       },
     ]);
   });
+
+  it('enforceFeedUnreadCap keeps newest N eligible unread items, exempts saved/snoozed/boosted, records history, and supports undo', async () => {
+    const {
+      enforceAllFeedUnreadCaps,
+      enforceFeedUnreadCap,
+      getServerStateRevision,
+      undoArticleState,
+    } = await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const now = 1_750_000_000_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, max_unread_items, created_at, updated_at)
+       VALUES
+         ('cap-feed', 'https://cap.example/rss', 'Capped Feed', 1, 2, ?, ?),
+         ('unlimited-null', 'https://unlimited-null.example/rss', 'Unlimited Null', 1, NULL, ?, ?),
+         ('unlimited-zero', 'https://unlimited-zero.example/rss', 'Unlimited Zero', 1, 0, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, published_at, fetched_at,
+        read, saved, snoozed_until, boosted, thumbs_up, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    // 4 regular eligible unread articles (2 newest should stay unread; 2 oldest marked read)
+    // Include tie on timestamp to verify id DESC ordering, and NULL published_at fallback to fetched_at
+    insertArt.run(
+      'art-newest-b',
+      'cap-feed',
+      'g1',
+      'https://cap.example/1',
+      'Newest B',
+      now - 1_000,
+      now - 1_000,
+      0,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-newest-a',
+      'cap-feed',
+      'g2',
+      'https://cap.example/2',
+      'Newest A (same timestamp, lower id)',
+      now - 1_000,
+      now - 1_000,
+      0,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-older-fallback',
+      'cap-feed',
+      'g3',
+      'https://cap.example/3',
+      'Older (null published_at -> uses fetched_at)',
+      null,
+      now - 2_000,
+      0,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-oldest-expired-snooze',
+      'cap-feed',
+      'g4',
+      'https://cap.example/4',
+      'Oldest with expired snooze',
+      now - 5_000,
+      now - 5_000,
+      0,
+      0,
+      now - 100,
+      0,
+      0,
+      now,
+      now,
+    );
+
+    // 4 exempt unread articles (older than everything else, must NOT count toward cap and must stay unread)
+    insertArt.run(
+      'art-exempt-saved',
+      'cap-feed',
+      'g5',
+      'https://cap.example/5',
+      'Saved',
+      now - 10_000,
+      now - 10_000,
+      0,
+      1,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-exempt-snoozed',
+      'cap-feed',
+      'g6',
+      'https://cap.example/6',
+      'Actively Snoozed',
+      now - 10_000,
+      now - 10_000,
+      0,
+      0,
+      now + 60_000,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-exempt-boosted',
+      'cap-feed',
+      'g7',
+      'https://cap.example/7',
+      'Boosted',
+      now - 10_000,
+      now - 10_000,
+      0,
+      0,
+      null,
+      1,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-exempt-thumbs-up',
+      'cap-feed',
+      'g8',
+      'https://cap.example/8',
+      'Thumbs Up',
+      now - 10_000,
+      now - 10_000,
+      0,
+      0,
+      null,
+      0,
+      1,
+      now,
+      now,
+    );
+
+    // Unlimited feeds must not be touched
+    insertArt.run(
+      'art-null-1',
+      'unlimited-null',
+      'u1',
+      'https://unlimited-null.example/1',
+      'Null Feed 1',
+      now - 10_000,
+      now - 10_000,
+      0,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-zero-1',
+      'unlimited-zero',
+      'u2',
+      'https://unlimited-zero.example/1',
+      'Zero Feed 1',
+      now - 10_000,
+      now - 10_000,
+      0,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+
+    const revBeforeUnlimited = getServerStateRevision(db);
+    expect(enforceFeedUnreadCap('unlimited-null', now, db)).toEqual({
+      expiredCount: 0,
+      affectedArticleIds: [],
+      serverRevision: revBeforeUnlimited,
+    });
+    expect(enforceFeedUnreadCap('unlimited-zero', now, db)).toEqual({
+      expiredCount: 0,
+      affectedArticleIds: [],
+      serverRevision: revBeforeUnlimited,
+    });
+
+    const capRes = enforceFeedUnreadCap('cap-feed', now, db);
+    expect(capRes.expiredCount).toBe(2);
+    expect([...capRes.affectedArticleIds].sort()).toEqual([
+      'art-older-fallback',
+      'art-oldest-expired-snooze',
+    ]);
+    expect(capRes.serverRevision).toBe(revBeforeUnlimited + 1);
+
+    const readStates = db
+      .prepare(
+        "SELECT id, read FROM articles WHERE feed_id = 'cap-feed' ORDER BY id ASC",
+      )
+      .all() as Array<{ id: string; read: number }>;
+    expect(readStates).toEqual([
+      { id: 'art-exempt-boosted', read: 0 },
+      { id: 'art-exempt-saved', read: 0 },
+      { id: 'art-exempt-snoozed', read: 0 },
+      { id: 'art-exempt-thumbs-up', read: 0 },
+      { id: 'art-newest-a', read: 0 },
+      { id: 'art-newest-b', read: 0 },
+      { id: 'art-older-fallback', read: 1 },
+      { id: 'art-oldest-expired-snooze', read: 1 },
+    ]);
+
+    // History entries exist and undo restores unread state
+    const historyRows = db
+      .prepare(
+        `SELECT operation_id, idempotency_key, article_id, action
+         FROM article_state_history
+         WHERE idempotency_key LIKE 'unread-cap:%'
+         ORDER BY article_id ASC`,
+      )
+      .all() as Array<{
+      operation_id: string;
+      idempotency_key: string;
+      article_id: string;
+      action: string;
+    }>;
+    expect(historyRows).toHaveLength(2);
+    expect(historyRows.map((r) => r.article_id)).toEqual([
+      'art-older-fallback',
+      'art-oldest-expired-snooze',
+    ]);
+
+    const undoRes = undoArticleState(historyRows[0].operation_id);
+    expect(undoRes.alreadyUndone).toBe(false);
+    expect([...undoRes.restoredArticleIds].sort()).toEqual([
+      'art-older-fallback',
+      'art-oldest-expired-snooze',
+    ]);
+
+    // enforceAllFeedUnreadCaps re-enforces cap across all capped feeds without affecting unlimited feeds
+    const sweepRes = enforceAllFeedUnreadCaps(now, db);
+    expect(sweepRes.expiredCount).toBe(2);
+    expect([...sweepRes.affectedArticleIds].sort()).toEqual([
+      'art-older-fallback',
+      'art-oldest-expired-snooze',
+    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT read FROM articles WHERE id IN ('art-null-1', 'art-zero-1')",
+        )
+        .all(),
+    ).toEqual([{ read: 0 }, { read: 0 }]);
+  });
 });

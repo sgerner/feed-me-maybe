@@ -126,6 +126,11 @@
     createOpmlImportController,
     type OpmlImportPreviewState,
   } from '#lib/client/opml-import.ts';
+  import {
+    formatEmptyPickMessage,
+    type ArticlePickerScope,
+  } from '#lib/article-picker.ts';
+  import { pickRandomArticle } from '#lib/client/article-picker.ts';
   import type { QuickJumpCommandInput } from '#lib/utils/quick-jump.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
@@ -312,7 +317,10 @@
       proxyAvailable?: LayoutProps['data']['proxyAvailable'];
       globalSettings?: Omit<
         NonNullable<LayoutProps['data']['globalSettings']>,
-        'defaultArticleSort' | 'defaultFeedFilter' | 'markReadOnScroll'
+        | 'defaultArticleSort'
+        | 'defaultFeedFilter'
+        | 'markReadOnScroll'
+        | 'keywordSpotlights'
       > & {
         markReadOnScroll?: NonNullable<
           LayoutProps['data']['globalSettings']
@@ -323,6 +331,9 @@
         defaultFeedFilter?: NonNullable<
           LayoutProps['data']['globalSettings']
         >['defaultFeedFilter'];
+        keywordSpotlights?: NonNullable<
+          LayoutProps['data']['globalSettings']
+        >['keywordSpotlights'];
       };
     };
   } = $props();
@@ -3615,9 +3626,92 @@
       badge: '?',
       keywords: ['help', 'hotkeys', 'keys', 'cheatsheet', 'shortcuts'],
     },
+    {
+      id: 'surprise-saved',
+      label: 'Surprise me (Saved)',
+      subtitle: 'Command · Open a random saved article',
+      badge: 'Random',
+      keywords: ['random', 'shuffle', 'surprise', 'saved', 'bookmark', 'pick'],
+    },
+    {
+      id: 'surprise-unread',
+      label: 'Surprise me (Unread)',
+      subtitle: 'Command · Open a random unread article',
+      badge: 'Random',
+      keywords: ['random', 'shuffle', 'surprise', 'unread', 'inbox', 'pick'],
+    },
+    {
+      id: 'quick-read-5m',
+      label: 'Quick read (<= 5 min)',
+      subtitle: 'Command · Open a saved article of 5 min or less',
+      badge: '<= 5m',
+      keywords: [
+        'quick',
+        'short',
+        'fast',
+        '5 min',
+        'break',
+        'saved',
+        'pick',
+        'reading time',
+      ],
+    },
   ]);
 
-  function handleQuickJumpCommand(commandId: string) {
+  function getCurrentArticleIdForExclude(): string | undefined {
+    if (!isArticleView) return undefined;
+    const paramId = page.params?.id;
+    if (typeof paramId === 'string' && paramId.trim()) {
+      return paramId.trim();
+    }
+    const dataId = (page.data.article as { id?: unknown } | undefined)?.id;
+    if (typeof dataId === 'string' && dataId.trim()) {
+      return dataId.trim();
+    }
+    const match = page.url.pathname.match(/^\/articles\/([^/]+)/);
+    if (match?.[1]) {
+      try {
+        return decodeURIComponent(match[1]);
+      } catch {
+        return match[1];
+      }
+    }
+    return undefined;
+  }
+
+  let articlePickRequest = 0;
+
+  async function runQuickJumpArticlePicker(options: {
+    scope: ArticlePickerScope;
+    maxMinutes?: number;
+  }): Promise<void> {
+    const excludeId = getCurrentArticleIdForExclude();
+    const request = ++articlePickRequest;
+    const startedAt = page.url.href;
+    const result = await pickRandomArticle({
+      scope: options.scope,
+      ...(options.maxMinutes !== undefined
+        ? { maxMinutes: options.maxMinutes }
+        : {}),
+      ...(excludeId ? { excludeId } : {}),
+      userScope: userId,
+      offline: isOffline(),
+    });
+    // A slow pick must not override a newer pick or navigation.
+    if (request !== articlePickRequest || page.url.href !== startedAt) return;
+    if (result.article?.id) {
+      pendingQuickJumpFocus = true;
+      suppressQuickJumpCleanupFocus = true;
+      await goto(`/articles/${encodeURIComponent(result.article.id)}`);
+      return;
+    }
+    addToast(
+      result.error ?? formatEmptyPickMessage(options),
+      result.error ? 'error' : 'info',
+    );
+  }
+
+  async function handleQuickJumpCommand(commandId: string): Promise<void> {
     if (isMobileViewport && sidebarOpen) closeSidebar(false);
     switch (commandId) {
       case 'add-feed': {
@@ -3643,6 +3737,15 @@
         openShortcutsModal(previouslyFocused);
         break;
       }
+      case 'surprise-saved':
+        await runQuickJumpArticlePicker({ scope: 'saved' });
+        break;
+      case 'surprise-unread':
+        await runQuickJumpArticlePicker({ scope: 'unread' });
+        break;
+      case 'quick-read-5m':
+        await runQuickJumpArticlePicker({ scope: 'saved', maxMinutes: 5 });
+        break;
     }
   }
 

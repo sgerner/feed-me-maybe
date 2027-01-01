@@ -1174,4 +1174,200 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
     ).toBeNull();
     expect(env.document.activeElement).toBe(pageBtn);
   });
+
+  it('lists and executes random and quick-read picker commands online, on zero matches, and offline', async () => {
+    pageState.page.url = new URL('http://localhost/articles/art-current');
+    pageState.page.params = { id: 'art-current' };
+    (pageState.page as Record<string, unknown>).route = {
+      id: '/articles/[id]',
+    };
+    pageState.page.data = {
+      userId: 'admin',
+      sessionId: 'sess-live',
+      feeds: sampleFeeds,
+      pinnedSearches: [],
+      article: { id: 'art-current' },
+    };
+
+    const routeSnippet = createRawSnippet(() => ({
+      render: () => `<button id="reader-btn" type="button">Reader</button>`,
+    }));
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('/api/articles/random')) {
+          if (url.includes('maxMinutes=5')) {
+            return new Response(
+              JSON.stringify({ article: null, totalMatching: 0 }),
+              {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              },
+            );
+          }
+          if (url.includes('scope=unread')) {
+            return new Response(
+              JSON.stringify({
+                article: { id: 'unread-picked' },
+                totalMatching: 3,
+              }),
+              {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              article: { id: 'saved-picked' },
+              totalMatching: 2,
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+    try {
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          data: {
+            userId: 'admin',
+            sessionId: 'sess-live',
+            feeds: [],
+            totalFeeds: 0,
+            pausedFeeds: 0,
+            feedCategories: ['AI', 'Tech'],
+            savedSearches: [],
+            pinnedSearches: [],
+            globalSettings: {
+              articleOpenMode: 'app' as const,
+              hideOnOpen: false,
+            },
+          },
+          children: routeSnippet,
+        },
+      });
+      await settleFocus();
+
+      const readerBtn = env.document.getElementById(
+        'reader-btn',
+      ) as HTMLButtonElement;
+      readerBtn.focus();
+
+      // 1. Open Quick Jump and verify all 3 picker commands are listed
+      dispatchKey(readerBtn, 'k', { ctrlKey: true });
+      flushSync();
+      env.flushRaf();
+
+      const savedOpt = env.document.getElementById(
+        'quick-jump-opt-command%3Asurprise-saved',
+      ) as HTMLButtonElement | null;
+      const unreadOpt = env.document.getElementById(
+        'quick-jump-opt-command%3Asurprise-unread',
+      ) as HTMLButtonElement | null;
+      const quickOpt = env.document.getElementById(
+        'quick-jump-opt-command%3Aquick-read-5m',
+      ) as HTMLButtonElement | null;
+      expect(savedOpt?.textContent).toContain('Surprise me (Saved)');
+      expect(unreadOpt?.textContent).toContain('Surprise me (Unread)');
+      expect(quickOpt?.textContent).toContain('Quick read (<= 5 min)');
+
+      // Execute Surprise me (Saved) — forwards excludeId=art-current and navigates
+      savedOpt!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await settleFocus();
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/articles/random?scope=saved&excludeId=art-current',
+      );
+      expect(navMocks.goto).toHaveBeenCalledWith('/articles/saved-picked');
+
+      // 2. Execute Quick read (<= 5 min) — zero matches announces accessible toast status
+      navMocks.goto.mockClear();
+      dispatchKey(readerBtn, 'k', { ctrlKey: true });
+      flushSync();
+      env.flushRaf();
+      (
+        env.document.getElementById(
+          'quick-jump-opt-command%3Aquick-read-5m',
+        ) as HTMLButtonElement
+      ).click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await settleFocus();
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      expect(
+        getToasts().some((t) =>
+          t.message.includes('No saved articles of 5 min or less'),
+        ),
+      ).toBe(true);
+
+      // A pick that resolves after the reader moved on does not hijack them
+      const readerUrl = pageState.page.url;
+      dispatchKey(readerBtn, 'k', { ctrlKey: true });
+      flushSync();
+      env.flushRaf();
+      (
+        env.document.getElementById(
+          'quick-jump-opt-command%3Asurprise-saved',
+        ) as HTMLButtonElement
+      ).click();
+      pageState.page.url = new URL('http://localhost/history');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await settleFocus();
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      pageState.page.url = readerUrl;
+
+      // 3. Offline fallback samples cached OfflineArticle rows by reading_time_minutes
+      for (const t of [...getToasts()]) removeToast(t.id);
+      vi.stubGlobal('navigator', { onLine: false });
+      env.window.dispatchEvent(new Event('offline'));
+      flushSync();
+      offlineMocks.getCachedArticles.mockResolvedValue([
+        {
+          id: 'offline-long',
+          saved: true,
+          reading_time_minutes: 18,
+          hidden: false,
+          rejected: false,
+          thumbs_down: false,
+        },
+        {
+          id: 'offline-short',
+          saved: true,
+          reading_time_minutes: 4,
+          hidden: false,
+          rejected: false,
+          thumbs_down: false,
+        },
+      ] as never);
+
+      dispatchKey(readerBtn, 'k', { ctrlKey: true });
+      flushSync();
+      env.flushRaf();
+      (
+        env.document.getElementById(
+          'quick-jump-opt-command%3Aquick-read-5m',
+        ) as HTMLButtonElement
+      ).click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await settleFocus();
+      expect(navMocks.goto).toHaveBeenCalledWith('/articles/offline-short');
+    } finally {
+      fetchSpy.mockRestore();
+      vi.unstubAllGlobals();
+      offlineMocks.getCachedArticles.mockResolvedValue([]);
+      pageState.page.url = new URL('http://localhost/inbox');
+      pageState.page.params = {};
+      delete (pageState.page as Record<string, unknown>).route;
+    }
+  });
 });

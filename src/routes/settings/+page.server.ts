@@ -10,6 +10,7 @@ import {
 } from '#lib/server/feed/filter-rules.ts';
 import {
   getGlobalAutoMarkReadDays,
+  getGlobalKeywordSpotlights,
   getGlobalStreamDefaults,
   MAX_AUTO_MARK_READ_DAYS,
   MIN_AUTO_MARK_READ_DAYS,
@@ -36,6 +37,7 @@ export const load: PageServerLoad = async ({ locals }) => {
   const globalFilterRules = getGlobalFilterRules(db);
   const globalFilterRuleStats = getFilterRuleStats(db, { scope: 'global' });
   const autoMarkReadDays = getGlobalAutoMarkReadDays(db);
+  const keywordSpotlights = getGlobalKeywordSpotlights(db);
 
   return {
     pollInterval: parseInt(pollInterval?.value || '15', 10),
@@ -45,6 +47,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     autoMarkReadDays,
     defaultArticleSort: streamDefaults.defaultArticleSort,
     defaultFeedFilter: streamDefaults.defaultFeedFilter,
+    keywordSpotlights: keywordSpotlights.raw,
     globalBlockRules: globalFilterRules.blockRules,
     globalKeepRules: globalFilterRules.keepRules,
     globalMarkReadRules: globalFilterRules.markReadRules,

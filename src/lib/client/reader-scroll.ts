@@ -6,6 +6,11 @@ import {
   type ReaderHeading,
 } from '#lib/utils/format.ts';
 import {
+  canTriggerSingleKeyShortcut,
+  type DocumentLike,
+  type ShortcutKeyEvent,
+} from '#lib/utils/keyboard-shortcuts.ts';
+import {
   FOOTNOTE_BACKLINK_TEXT_RE,
   FOOTNOTE_BACKREF_HREF_RE,
 } from '#lib/utils/reader-tts.ts';
@@ -1281,4 +1286,299 @@ export function computeFootnotePopoverPosition(options: {
     maxWidth,
     maxHeight,
   };
+}
+
+export type SteppedTargetPosition = {
+  id: string;
+  top: number;
+};
+
+export type ReaderStepShortcutAction =
+  'heading-prev' | 'heading-next' | 'highlight-next' | 'highlight-prev';
+
+const STEP_POSITION_TOLERANCE_PX = 8;
+
+export function hasUsableElementRect(
+  rect: Pick<DOMRect, 'top' | 'bottom' | 'width' | 'height'>,
+): boolean {
+  return (
+    rect.width > 0 || rect.height > 0 || rect.top !== 0 || rect.bottom !== 0
+  );
+}
+
+export function getAnchoredHighlightIds(
+  documentOrderIds: readonly string[],
+  unanchoredIds: readonly string[],
+): string[] {
+  if (documentOrderIds.length === 0) return [];
+  const unanchoredSet = new Set(unanchoredIds);
+  const seen = new Set<string>();
+  const anchored: string[] = [];
+  for (const id of documentOrderIds) {
+    if (!id || unanchoredSet.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    anchored.push(id);
+  }
+  return anchored;
+}
+
+export function resolveSteppedTargetId(options: {
+  ids: readonly string[];
+  direction: 1 | -1;
+  currentId?: string | null;
+  positions?: readonly SteppedTargetPosition[] | null;
+  referenceTop?: number;
+  tolerancePx?: number;
+}): string | null {
+  const {
+    ids,
+    direction,
+    currentId,
+    positions,
+    referenceTop = 0,
+    tolerancePx = STEP_POSITION_TOLERANCE_PX,
+  } = options;
+  if (ids.length === 0) return null;
+
+  if (currentId) {
+    const currentIndex = ids.indexOf(currentId);
+    if (currentIndex !== -1) {
+      const nextIndex = currentIndex + direction;
+      if (nextIndex < 0 || nextIndex >= ids.length) {
+        return null;
+      }
+      return ids[nextIndex] ?? null;
+    }
+  }
+
+  if (positions && positions.length > 0) {
+    const topById = new Map<string, number>();
+    for (const entry of positions) {
+      if (entry.id && Number.isFinite(entry.top) && !topById.has(entry.id)) {
+        topById.set(entry.id, entry.top);
+      }
+    }
+    if (topById.size > 0) {
+      if (direction === 1) {
+        for (const id of ids) {
+          const top = topById.get(id);
+          if (top !== undefined && top > referenceTop + tolerancePx) {
+            return id;
+          }
+        }
+        return null;
+      }
+      for (let i = ids.length - 1; i >= 0; i--) {
+        const id = ids[i]!;
+        const top = topById.get(id);
+        if (top !== undefined && top < referenceTop - tolerancePx) {
+          return id;
+        }
+      }
+      return null;
+    }
+  }
+
+  return direction === 1 ? (ids[0] ?? null) : (ids[ids.length - 1] ?? null);
+}
+
+export function resolveHeadingStepTargetId(options: {
+  headings: readonly Pick<ReaderHeading, 'id'>[];
+  direction: 1 | -1;
+  activeHeadingId?: string | null;
+  lockedHeadingId?: string | null;
+  cachedHeadings?: readonly CachedHeadingEntry[];
+  mainEl?: Pick<HTMLElement, 'getBoundingClientRect'> | null;
+}): string | null {
+  const {
+    headings,
+    direction,
+    activeHeadingId,
+    lockedHeadingId,
+    cachedHeadings,
+    mainEl,
+  } = options;
+  const ids = headings.map((heading) => heading.id).filter(Boolean);
+  if (ids.length === 0) return null;
+
+  if (lockedHeadingId && ids.includes(lockedHeadingId)) {
+    return resolveSteppedTargetId({
+      ids,
+      direction,
+      currentId: lockedHeadingId,
+    });
+  }
+
+  const positions: SteppedTargetPosition[] = [];
+  if (cachedHeadings && cachedHeadings.length > 0) {
+    for (const entry of cachedHeadings) {
+      if (
+        !entry.element ||
+        typeof entry.element.getBoundingClientRect !== 'function'
+      ) {
+        continue;
+      }
+      const rect = entry.element.getBoundingClientRect();
+      if (hasUsableElementRect(rect)) {
+        positions.push({ id: entry.id, top: rect.top });
+      }
+    }
+  }
+
+  if (positions.length > 0) {
+    const mainTop = mainEl?.getBoundingClientRect().top ?? 0;
+    const threshold = mainTop + ACTIVE_HEADING_OFFSET_PX;
+    const firstPosition = positions[0]!;
+    if (firstPosition.top > threshold + STEP_POSITION_TOLERANCE_PX) {
+      return resolveSteppedTargetId({
+        ids,
+        direction,
+        currentId: null,
+        positions,
+        referenceTop: threshold,
+      });
+    }
+    if (activeHeadingId && ids.includes(activeHeadingId)) {
+      // Mid-section, "previous" means the start of the section being read.
+      const activeTop = positions.find(({ id }) => id === activeHeadingId)?.top;
+      if (
+        direction === -1 &&
+        activeTop !== undefined &&
+        activeTop < mainTop - STEP_POSITION_TOLERANCE_PX
+      ) {
+        return activeHeadingId;
+      }
+      return resolveSteppedTargetId({
+        ids,
+        direction,
+        currentId: activeHeadingId,
+      });
+    }
+    if (direction === 1) {
+      return resolveSteppedTargetId({
+        ids,
+        direction: 1,
+        currentId: null,
+        positions,
+        referenceTop: threshold,
+      });
+    }
+    // Single-heading or unlocked fallback: jump back to a heading scrolled past the top.
+    return resolveSteppedTargetId({
+      ids,
+      direction: -1,
+      currentId: null,
+      positions,
+      referenceTop: mainTop,
+    });
+  }
+
+  return resolveSteppedTargetId({
+    ids,
+    direction,
+    currentId: activeHeadingId,
+  });
+}
+
+export function resolveHighlightStepTargetId(options: {
+  documentOrderIds: readonly string[];
+  unanchoredIds: readonly string[];
+  direction: 1 | -1;
+  activeHighlightId?: string | null;
+  positions?: readonly SteppedTargetPosition[] | null;
+  referenceTop?: number;
+  tolerancePx?: number;
+}): string | null {
+  const anchoredIds = getAnchoredHighlightIds(
+    options.documentOrderIds,
+    options.unanchoredIds,
+  );
+  return resolveSteppedTargetId({
+    ids: anchoredIds,
+    direction: options.direction,
+    currentId: options.activeHighlightId,
+    positions: options.positions,
+    referenceTop: options.referenceTop,
+    tolerancePx: options.tolerancePx,
+  });
+}
+
+export function resolveReaderStepShortcut(
+  event: Pick<
+    ShortcutKeyEvent,
+    | 'key'
+    | 'shiftKey'
+    | 'altKey'
+    | 'ctrlKey'
+    | 'metaKey'
+    | 'isComposing'
+    | 'repeat'
+    | 'defaultPrevented'
+    | 'target'
+  > & { getModifierState?: (key: string) => boolean },
+  context: {
+    isReaderMode: boolean;
+    lightboxOpen: boolean;
+    isShowingTranslation?: boolean;
+    singleKeyShortcutsEnabled?: boolean;
+    doc?: DocumentLike | null;
+  },
+): ReaderStepShortcutAction | null {
+  if (!context.isReaderMode || context.lightboxOpen) {
+    return null;
+  }
+
+  let candidate: ReaderStepShortcutAction | null = null;
+  // Many layouts type braces with AltGr (Ctrl+Alt on Windows) or Option.
+  const isTypedBrace =
+    (event.key === '{' || event.key === '}') &&
+    !event.metaKey &&
+    (!event.ctrlKey || Boolean(event.getModifierState?.('AltGraph')));
+  if (isTypedBrace) {
+    candidate = event.key === '{' ? 'heading-prev' : 'heading-next';
+  } else if (
+    event.shiftKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey
+  ) {
+    const lowerKey = event.key.toLowerCase();
+    if (lowerKey === 'j') {
+      candidate = 'highlight-next';
+    } else if (lowerKey === 'k') {
+      candidate = 'highlight-prev';
+    }
+  }
+
+  if (!candidate) return null;
+
+  if (
+    (candidate === 'highlight-next' || candidate === 'highlight-prev') &&
+    context.isShowingTranslation
+  ) {
+    return null;
+  }
+
+  if (
+    !canTriggerSingleKeyShortcut(
+      // Copy fields by name: KeyboardEvent getters do not survive spreading.
+      isTypedBrace
+        ? {
+            defaultPrevented: event.defaultPrevented,
+            repeat: event.repeat,
+            isComposing: event.isComposing,
+            target: event.target,
+          }
+        : event,
+      {
+        allowRepeat: true,
+        enabled: context.singleKeyShortcutsEnabled,
+        doc: context.doc,
+      },
+    )
+  ) {
+    return null;
+  }
+
+  return candidate;
 }

@@ -942,6 +942,29 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
   }
 
+  if (body.max_unread_items !== undefined) {
+    if (body.max_unread_items === null || body.max_unread_items === '') {
+      updates.push('max_unread_items = ?');
+      values.push(null);
+    } else if (
+      typeof body.max_unread_items !== 'number' ||
+      !Number.isInteger(body.max_unread_items) ||
+      body.max_unread_items < 0 ||
+      body.max_unread_items > 1000
+    ) {
+      return Response.json(
+        {
+          error: 'max_unread_items must be an integer between 0 and 1000',
+          field: 'max_unread_items',
+        },
+        { status: 400 },
+      );
+    } else {
+      updates.push('max_unread_items = ?');
+      values.push(body.max_unread_items === 0 ? null : body.max_unread_items);
+    }
+  }
+
   if (body.audio_playback_rate !== undefined) {
     if (body.audio_playback_rate === null || body.audio_playback_rate === '') {
       updates.push('audio_playback_rate = ?');

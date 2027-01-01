@@ -92,6 +92,7 @@ import {
 import { wakePoller } from './poller.ts';
 import {
   MAX_AUTO_MARK_READ_DAYS,
+  MAX_MAX_UNREAD_ITEMS,
   MIN_AUTO_MARK_READ_DAYS,
 } from './settings.ts';
 import crypto from 'node:crypto';
@@ -118,6 +119,7 @@ type OpmlExportFeedRow = {
   dedup_strategy?: string | null;
   poll_interval_mins: number | null;
   auto_mark_read_days: number | null;
+  max_unread_items: number | null;
   custom_title: number | null;
   block_rules: string | null;
   keep_rules: string | null;
@@ -158,6 +160,7 @@ type ExistingOpmlFeedRow = {
   dedup_strategy?: string | null;
   poll_interval_mins: number | null;
   auto_mark_read_days: number | null;
+  max_unread_items: number | null;
   block_rules: string | null;
   keep_rules: string | null;
   mark_read_rules: string | null;
@@ -473,6 +476,11 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
     String(feed.auto_mark_read_days ?? ''),
   );
   attrs.push(`fmmAutoMarkReadDays="${autoMarkReadDays ?? ''}"`);
+  // Always emitted: blank means "unlimited" (clear on import), absent means "preserve".
+  const maxUnreadItems = parseOpmlMaxUnreadItems(
+    String(feed.max_unread_items ?? ''),
+  );
+  attrs.push(`fmmMaxUnreadItems="${maxUnreadItems ?? ''}"`);
   if (feed.custom_title !== undefined && feed.custom_title !== null) {
     attrs.push(
       `fmmCustomTitle="${Number(feed.custom_title) ? 'true' : 'false'}"`,
@@ -630,7 +638,7 @@ export function exportOpml(options: OpmlExportOptions = {}): string {
       `SELECT url, title, site_url, description, icon_url, category, source_type,
               source_metadata, enabled, use_proxy, fetch_full_text,
               css_selector, remove_selector, url_rewrite_rules, auth_username, user_agent, open_mode,
-              default_sort, dedup_strategy, poll_interval_mins, auto_mark_read_days, custom_title, block_rules,
+              default_sort, dedup_strategy, poll_interval_mins, auto_mark_read_days, max_unread_items, custom_title, block_rules,
               keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules, hide_globally,
               ignore_entry_updates, blogroll_url, poll_suspended_reason, redirected_from_url
        FROM feeds
@@ -728,6 +736,7 @@ export interface OpmlOutline {
   fmmEnabled?: string;
   fmmPollIntervalMins?: string;
   fmmAutoMarkReadDays?: string;
+  fmmMaxUnreadItems?: string;
   fmmCustomTitle?: string;
   fmmBlockRules?: string;
   fmmKeepRules?: string;
@@ -1311,6 +1320,7 @@ export function parseOpml(xml: string): OpmlOutline[] {
         const fmmEnabled = getAttr(child, 'fmmEnabled');
         const fmmPollIntervalMins = getAttr(child, 'fmmPollIntervalMins');
         const fmmAutoMarkReadDays = getAttr(child, 'fmmAutoMarkReadDays');
+        const fmmMaxUnreadItems = getAttr(child, 'fmmMaxUnreadItems');
         const fmmCustomTitle = getAttr(child, 'fmmCustomTitle');
         const fmmBlockRules = getAttr(child, 'fmmBlockRules');
         const fmmKeepRules = getAttr(child, 'fmmKeepRules');
@@ -1374,6 +1384,7 @@ export function parseOpml(xml: string): OpmlOutline[] {
           ...(fmmEnabled !== undefined ? { fmmEnabled } : {}),
           ...(fmmPollIntervalMins !== undefined ? { fmmPollIntervalMins } : {}),
           ...(fmmAutoMarkReadDays !== undefined ? { fmmAutoMarkReadDays } : {}),
+          ...(fmmMaxUnreadItems !== undefined ? { fmmMaxUnreadItems } : {}),
           ...(fmmCustomTitle !== undefined ? { fmmCustomTitle } : {}),
           ...(fmmBlockRules !== undefined ? { fmmBlockRules } : {}),
           ...(fmmKeepRules !== undefined ? { fmmKeepRules } : {}),
@@ -1453,6 +1464,21 @@ function parseOpmlAutoMarkReadDays(value: string | undefined): number | null {
     !Number.isInteger(parsed) ||
     parsed < MIN_AUTO_MARK_READ_DAYS ||
     parsed > MAX_AUTO_MARK_READ_DAYS
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
+function parseOpmlMaxUnreadItems(value: string | undefined): number | null {
+  if (value === undefined) return null;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (
+    !Number.isInteger(parsed) ||
+    parsed < 1 ||
+    parsed > MAX_MAX_UNREAD_ITEMS
   ) {
     return null;
   }
@@ -2067,7 +2093,7 @@ export function importOpml(
             category, source_type, source_metadata, enabled, use_proxy,
             fetch_full_text, css_selector, auth_username, auth_password,
             cookie_header, custom_headers, user_agent, remove_selector, url_rewrite_rules, open_mode,
-            default_sort, dedup_strategy, poll_interval_mins, auto_mark_read_days, block_rules, keep_rules,
+            default_sort, dedup_strategy, poll_interval_mins, auto_mark_read_days, max_unread_items, block_rules, keep_rules,
             mark_read_rules, auto_save_rules, auto_tag_rules, hide_globally, ignore_entry_updates, blogroll_url,
             error_count, last_error, last_http_status, last_fetch_status,
             poll_suspended_reason, redirected_from_url, updated_at, rowid AS _order
@@ -2080,11 +2106,11 @@ export function importOpml(
       source_type, source_metadata, enabled, use_proxy,
       fetch_full_text, css_selector, remove_selector, url_rewrite_rules,
       auth_username, auth_password, cookie_header, user_agent,
-      open_mode, default_sort, dedup_strategy, custom_title, poll_interval_mins, auto_mark_read_days,
+      open_mode, default_sort, dedup_strategy, custom_title, poll_interval_mins, auto_mark_read_days, max_unread_items,
       block_rules, keep_rules, mark_read_rules, auto_save_rules, auto_tag_rules,
       hide_globally, ignore_entry_updates, blogroll_url, poll_suspended_reason,
       redirected_from_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const updateStmtCache = new Map<string, Database.Statement>();
   const getUpdateFeedStmt = (updatesSql: string): Database.Statement => {
@@ -2538,6 +2564,25 @@ export function importOpml(
               }
             }
 
+            const existingMaxUnreadItems =
+              existing.max_unread_items != null && existing.max_unread_items > 0
+                ? existing.max_unread_items
+                : null;
+            let nextMaxUnreadItems = existingMaxUnreadItems;
+            if (outline.fmmMaxUnreadItems !== undefined) {
+              const trimmedMaxUnreadItems = outline.fmmMaxUnreadItems.trim();
+              if (!trimmedMaxUnreadItems || trimmedMaxUnreadItems === '0') {
+                nextMaxUnreadItems = null;
+              } else {
+                const parsedMaxUnreadItems = parseOpmlMaxUnreadItems(
+                  trimmedMaxUnreadItems,
+                );
+                if (parsedMaxUnreadItems !== null) {
+                  nextMaxUnreadItems = parsedMaxUnreadItems;
+                }
+              }
+            }
+
             const existingDefaultSort = existing.default_sort ?? null;
             let nextDefaultSort = existingDefaultSort;
             let defaultSortWarning: string | null = null;
@@ -2917,6 +2962,10 @@ export function importOpml(
               updates.push('auto_mark_read_days = ?');
               values.push(nextAutoMarkReadDays);
             }
+            if (nextMaxUnreadItems !== existingMaxUnreadItems) {
+              updates.push('max_unread_items = ?');
+              values.push(nextMaxUnreadItems);
+            }
             if (nextBlockRules !== existingBlockRules) {
               updates.push('block_rules = ?');
               values.push(nextBlockRules);
@@ -3074,6 +3123,7 @@ export function importOpml(
               dedup_strategy: nextDedupStrategy,
               poll_interval_mins: nextPollIntervalMins,
               auto_mark_read_days: nextAutoMarkReadDays,
+              max_unread_items: nextMaxUnreadItems,
               block_rules: nextBlockRules,
               keep_rules: nextKeepRules,
               mark_read_rules: nextMarkReadRules,
@@ -3207,6 +3257,9 @@ export function importOpml(
           const autoMarkReadDays = parseOpmlAutoMarkReadDays(
             outline.fmmAutoMarkReadDays,
           );
+          const maxUnreadItems = parseOpmlMaxUnreadItems(
+            outline.fmmMaxUnreadItems,
+          );
           const hideGlobally = parseOpmlBoolean(outline.fmmHideGlobally, false);
           const ignoreEntryUpdates =
             outline.fmmIgnoreEntryUpdates !== undefined
@@ -3334,6 +3387,7 @@ export function importOpml(
               customTitle,
               pollIntervalMins,
               autoMarkReadDays,
+              maxUnreadItems,
               blockRules,
               keepRules,
               markReadRules,
@@ -3376,6 +3430,7 @@ export function importOpml(
             dedup_strategy: dedupStrategy,
             poll_interval_mins: pollIntervalMins,
             auto_mark_read_days: autoMarkReadDays,
+            max_unread_items: maxUnreadItems,
             block_rules: blockRules,
             keep_rules: keepRules,
             mark_read_rules: markReadRules,
@@ -3578,6 +3633,8 @@ export function importOpml(
           (initial.poll_interval_mins ?? null) ||
         (final.auto_mark_read_days ?? null) !==
           (initial.auto_mark_read_days ?? null) ||
+        (final.max_unread_items ?? null) !==
+          (initial.max_unread_items ?? null) ||
         (final.block_rules ?? '') !== (initial.block_rules ?? '') ||
         (final.keep_rules ?? '') !== (initial.keep_rules ?? '') ||
         (final.mark_read_rules ?? '') !== (initial.mark_read_rules ?? '') ||

@@ -1817,4 +1817,148 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
     flushSync();
     expect(env.container.querySelector('[data-saved-import-modal]')).toBeNull();
   });
+
+  it('renders Pick for me disclosure menu outside .stream-sort-row, forwards active filters, handles zero matches, and supports offline fallback', async () => {
+    pageState.page.url = new URL('http://localhost/saved?unread=1&tag=systems');
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('/api/articles/random')) {
+          if (url.includes('maxMinutes=5')) {
+            return new Response(
+              JSON.stringify({ article: null, totalMatching: 0 }),
+              {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              article: { id: 'picked-saved-15' },
+              totalMatching: 1,
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ tags: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+    try {
+      mounted = mount(SavedPage, {
+        target: mainEl,
+        props: {
+          data: {
+            articles: [],
+            savedArticleIds: [],
+            page: 1,
+            totalPages: 1,
+            totalArticles: 0,
+            initialHasMore: false,
+            nextCursor: null,
+            unreadOnly: true,
+            activeTag: 'systems',
+            snapshotAt: Date.now(),
+          },
+        },
+      });
+      flushSync();
+
+      const pickMenu = env.container.querySelector(
+        '[data-saved-pick-menu]',
+      ) as HTMLDetailsElement | null;
+      const pickTrigger = env.container.querySelector(
+        '[data-saved-pick-trigger]',
+      ) as HTMLElement | null;
+      expect(pickMenu).toBeTruthy();
+      expect(pickTrigger?.textContent).toContain('Pick for me');
+      expect(pickMenu?.closest('[data-stream-sort-row]')).toBeNull();
+
+      // Click Medium read (<= 15 min) — forwards unread=1 and tag=systems
+      const mediumBtn = env.container.querySelector(
+        '[data-saved-pick-option="medium-15"]',
+      ) as HTMLButtonElement | null;
+      expect(mediumBtn).toBeTruthy();
+      mediumBtn!.click();
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/articles/random?scope=saved&maxMinutes=15&tag=systems&unread=1',
+      );
+      expect(navMocks.goto).toHaveBeenCalledWith('/articles/picked-saved-15');
+
+      // Click Quick read (<= 5 min) — shows inline accessible status message on zero matches
+      navMocks.goto.mockClear();
+      const quickBtn = env.container.querySelector(
+        '[data-saved-pick-option="quick-5"]',
+      ) as HTMLButtonElement | null;
+      quickBtn!.click();
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      const feedback = env.container.querySelector(
+        '[data-saved-pick-feedback="empty"]',
+      );
+      expect(feedback?.parentElement?.getAttribute('role')).toBe('status');
+      expect(feedback?.textContent).toContain(
+        'No saved articles of 5 min or less match the active filters.',
+      );
+      // The menu hands focus back to its trigger instead of dropping it.
+      expect(env.document.activeElement).toBe(pickTrigger);
+
+      // A pick that resolves after the reader moved on does not hijack them
+      const savedUrl = pageState.page.url;
+      mediumBtn!.click();
+      pageState.page.url = new URL('http://localhost/history');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      pageState.page.url = savedUrl;
+
+      // Offline fallback samples cached OfflineArticle rows
+      await cacheArticles('reader', [
+        makeSavedArticle('cached-short-sys', {
+          title: 'Cached Short Systems',
+          saved: true,
+          read: false,
+          hidden: false,
+          rejected: false,
+          thumbs_down: false,
+          reading_time_minutes: 4,
+          user_tags: ['systems'],
+        }),
+      ]);
+      Object.defineProperty(env.window.navigator, 'onLine', {
+        configurable: true,
+        value: false,
+      });
+      env.window.dispatchEvent(new env.window.Event('offline'));
+      flushSync();
+
+      quickBtn!.click();
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+
+      expect(navMocks.goto).toHaveBeenCalledWith('/articles/cached-short-sys');
+    } finally {
+      fetchSpy.mockRestore();
+      pageState.page.url = new URL('http://localhost/saved');
+      Object.defineProperty(env.window.navigator, 'onLine', {
+        configurable: true,
+        value: true,
+      });
+    }
+  });
 });

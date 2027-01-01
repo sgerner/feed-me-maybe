@@ -120,6 +120,7 @@ export type InsertTestFeedOptions = {
   defaultSort?: string | null;
   dedupStrategy?: string;
   autoMarkReadDays?: number | null;
+  maxUnreadItems?: number | null;
   sourceType?: string;
   etag?: string | null;
   lastModifiedHeader?: string | null;
@@ -143,10 +144,10 @@ export function insertTestFeed(
   db.prepare(
     `INSERT INTO feeds (
       id, url, title, category, enabled, ignore_entry_updates, use_proxy, poll_interval_mins,
-      open_mode, default_sort, dedup_strategy, auto_mark_read_days, source_type, etag, last_modified_header,
+      open_mode, default_sort, dedup_strategy, auto_mark_read_days, max_unread_items, source_type, etag, last_modified_header,
       error_count, language, block_rules, keep_rules, mark_read_rules,
       auto_save_rules, auto_tag_rules, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     url,
@@ -160,6 +161,7 @@ export function insertTestFeed(
     options.defaultSort ?? null,
     options.dedupStrategy ?? 'default',
     options.autoMarkReadDays ?? null,
+    options.maxUnreadItems ?? null,
     options.sourceType ?? 'rss',
     options.etag ?? null,
     options.lastModifiedHeader ?? null,
@@ -193,6 +195,8 @@ export type InsertTestArticleOptions = {
   enclosureDurationSeconds?: number | null;
   enclosureChaptersUrl?: string | null;
   enclosureChaptersType?: string | null;
+  enclosureTranscriptUrl?: string | null;
+  enclosureTranscriptType?: string | null;
   externalUrl?: string;
   commentsUrl?: string;
   language?: string | null;
@@ -226,10 +230,11 @@ export function insertTestArticle(
       id, feed_id, guid, url, title, author, summary, content, image_url,
       enclosure_url, enclosure_type, enclosure_kind, enclosure_length, enclosure_duration_seconds,
       enclosure_chapters_url, enclosure_chapters_type,
+      enclosure_transcript_url, enclosure_transcript_type,
       external_url, comments_url, language, categories, published_at, fetched_at, read, saved, hidden,
       cleared_at, thumbs_up, boosted, thumbs_down, rejected, state_version,
       heuristic_score, jev_score, combined_score, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     options.feedId,
@@ -247,6 +252,8 @@ export function insertTestArticle(
     options.enclosureDurationSeconds ?? null,
     options.enclosureChaptersUrl ?? null,
     options.enclosureChaptersType ?? null,
+    options.enclosureTranscriptUrl ?? null,
+    options.enclosureTranscriptType ?? null,
     options.externalUrl ?? '',
     options.commentsUrl ?? '',
     options.language ?? null,

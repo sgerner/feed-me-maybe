@@ -3,6 +3,7 @@ import {
   extractPositiveHighlightTerms,
   foldSearchDiacritics,
 } from '#lib/search-query.ts';
+import { decodeHtmlEntities } from '#lib/utils/format.ts';
 
 const SKIP_HIGHLIGHT_TAGS = new Set([
   'code',
@@ -21,6 +22,7 @@ const SKIP_HIGHLIGHT_TAGS = new Set([
 
 export const READER_HIGHLIGHT_ATTR = 'data-reader-highlight';
 export const READER_HIGHLIGHT_ACTIVE_ATTR = 'data-reader-highlight-active';
+export const KEYWORD_SPOTLIGHT_ATTR = 'data-keyword-spotlight';
 
 export type DomSearchHighlightResult = {
   cleanup: () => void;
@@ -116,6 +118,29 @@ function buildPhraseRegex(terms: readonly string[]): RegExp | null {
   );
 }
 
+// Scripts written without spaces between words, where whole-word bounds never match.
+const SPACELESS_SCRIPTS = '\\p{scx=Han}\\p{scx=Hira}\\p{scx=Kana}\\p{scx=Thai}';
+const BOUNDED_CHAR = `(?![${SPACELESS_SCRIPTS}])[\\p{L}\\p{N}]`;
+const BOUNDED_EDGE = new RegExp(BOUNDED_CHAR, 'u');
+
+/** Spotlight terms are literal text: "C++" and ".NET" keep their punctuation. */
+function buildSpotlightRegex(terms: readonly string[]): RegExp | null {
+  const patterns = terms
+    .map((term) => foldSearchDiacritics(term).trim())
+    .filter(Boolean)
+    .sort((left, right) => right.length - left.length)
+    .map((term) => {
+      const chars = Array.from(term);
+      const before = BOUNDED_EDGE.test(chars[0]!) ? `(?<!${BOUNDED_CHAR})` : '';
+      const after = BOUNDED_EDGE.test(chars.at(-1)!)
+        ? `(?!${BOUNDED_CHAR})`
+        : '';
+      const body = term.split(/\s+/).map(escapeRegExp).join('[\\s\\p{Pd}]+');
+      return `${before}${body}${after}`;
+    });
+  return patterns.length > 0 ? new RegExp(patterns.join('|'), 'giu') : null;
+}
+
 function collectEligibleTextNodes(root: ParentNode): Text[] {
   const collected: Text[] = [];
 
@@ -134,7 +159,8 @@ function collectEligibleTextNodes(root: ParentNode): Text[] {
       const tag = el.tagName.toLowerCase();
       if (
         SKIP_HIGHLIGHT_TAGS.has(tag) ||
-        el.hasAttribute(READER_HIGHLIGHT_ATTR)
+        el.hasAttribute(READER_HIGHLIGHT_ATTR) ||
+        el.hasAttribute(KEYWORD_SPOTLIGHT_ATTR)
       ) {
         return;
       }
@@ -160,16 +186,15 @@ function resolveOwnerDocument(root: ParentNode): Document | null {
   return node.ownerDocument ?? null;
 }
 
-export function clearDomSearchHighlights(
+function clearDomHighlightsByAttribute(
   root: ParentNode | null | undefined,
+  attributeName: string,
 ): void {
   if (!root || typeof root.querySelectorAll !== 'function') return;
   const doc = resolveOwnerDocument(root);
   if (!doc) return;
 
-  const marks = Array.from(
-    root.querySelectorAll(`mark[${READER_HIGHLIGHT_ATTR}]`),
-  );
+  const marks = Array.from(root.querySelectorAll(`mark[${attributeName}]`));
   const touchedParents = new Set<Node>();
   for (const mark of marks) {
     const parent = mark.parentNode;
@@ -180,6 +205,18 @@ export function clearDomSearchHighlights(
   for (const parent of touchedParents) {
     parent.normalize?.();
   }
+}
+
+export function clearDomSearchHighlights(
+  root: ParentNode | null | undefined,
+): void {
+  clearDomHighlightsByAttribute(root, READER_HIGHLIGHT_ATTR);
+}
+
+export function clearDomKeywordSpotlights(
+  root: ParentNode | null | undefined,
+): void {
+  clearDomHighlightsByAttribute(root, KEYWORD_SPOTLIGHT_ATTR);
 }
 
 export function setActiveDomSearchHighlight(
@@ -199,14 +236,45 @@ export function setActiveDomSearchHighlight(
   return activeMatch;
 }
 
-export function applyDomSearchHighlightsWithMatches(
+function findFoldedMatchRanges(
+  rawText: string,
+  regex: RegExp,
+): Array<{ start: number; end: number }> {
+  const { folded, startOffsets, endOffsets } =
+    buildFoldedStringWithMap(rawText);
+  if (!folded) return [];
+
+  regex.lastIndex = 0;
+  const ranges: Array<{ start: number; end: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(folded)) !== null) {
+    if (match[0].length === 0) {
+      regex.lastIndex += 1;
+      continue;
+    }
+    const foldedStart = match.index;
+    const foldedEnd = match.index + match[0].length - 1;
+    const origStart = startOffsets[foldedStart];
+    const origEnd = endOffsets[foldedEnd];
+    if (
+      origStart !== undefined &&
+      origEnd !== undefined &&
+      origEnd > origStart
+    ) {
+      ranges.push({ start: origStart, end: origEnd });
+    }
+  }
+  return ranges;
+}
+
+function applyDomHighlightsByAttribute(
   root: ParentNode | null | undefined,
-  terms: readonly string[],
+  regex: RegExp | null,
+  attributeName: string,
 ): DomSearchHighlightResult {
   if (!root) return { cleanup: () => {}, matches: [], count: 0 };
-  clearDomSearchHighlights(root);
+  clearDomHighlightsByAttribute(root, attributeName);
 
-  const regex = buildPhraseRegex(terms);
   if (!regex) return { cleanup: () => {}, matches: [], count: 0 };
 
   const doc = resolveOwnerDocument(root);
@@ -220,31 +288,7 @@ export function applyDomSearchHighlightsWithMatches(
     const parent = textNode.parentNode;
     if (!parent) continue;
 
-    const { folded, startOffsets, endOffsets } =
-      buildFoldedStringWithMap(rawText);
-    if (!folded) continue;
-
-    regex.lastIndex = 0;
-    const ranges: Array<{ start: number; end: number }> = [];
-    let match: RegExpExecArray | null;
-    while ((match = regex.exec(folded)) !== null) {
-      if (match[0].length === 0) {
-        regex.lastIndex += 1;
-        continue;
-      }
-      const foldedStart = match.index;
-      const foldedEnd = match.index + match[0].length - 1;
-      const origStart = startOffsets[foldedStart];
-      const origEnd = endOffsets[foldedEnd];
-      if (
-        origStart !== undefined &&
-        origEnd !== undefined &&
-        origEnd > origStart
-      ) {
-        ranges.push({ start: origStart, end: origEnd });
-      }
-    }
-
+    const ranges = findFoldedMatchRanges(rawText, regex);
     if (ranges.length === 0) continue;
 
     const fragment = doc.createDocumentFragment();
@@ -257,7 +301,7 @@ export function applyDomSearchHighlightsWithMatches(
         );
       }
       const mark = doc.createElement('mark');
-      mark.setAttribute(READER_HIGHLIGHT_ATTR, 'true');
+      mark.setAttribute(attributeName, 'true');
       mark.appendChild(
         doc.createTextNode(rawText.slice(range.start, range.end)),
       );
@@ -273,11 +317,22 @@ export function applyDomSearchHighlightsWithMatches(
 
   return {
     cleanup: () => {
-      clearDomSearchHighlights(root);
+      clearDomHighlightsByAttribute(root, attributeName);
     },
     matches,
     count: matches.length,
   };
+}
+
+export function applyDomSearchHighlightsWithMatches(
+  root: ParentNode | null | undefined,
+  terms: readonly string[],
+): DomSearchHighlightResult {
+  return applyDomHighlightsByAttribute(
+    root,
+    buildPhraseRegex(terms),
+    READER_HIGHLIGHT_ATTR,
+  );
 }
 
 export function applyDomSearchHighlights(
@@ -285,4 +340,124 @@ export function applyDomSearchHighlights(
   terms: readonly string[],
 ): () => void {
   return applyDomSearchHighlightsWithMatches(root, terms).cleanup;
+}
+
+export function applyDomKeywordSpotlights(
+  root: ParentNode | null | undefined,
+  terms: readonly string[],
+): () => void {
+  return applyDomHighlightsByAttribute(
+    root,
+    buildSpotlightRegex(terms),
+    KEYWORD_SPOTLIGHT_ATTR,
+  ).cleanup;
+}
+
+function escapeHtmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function highlightTextSegmentWithRegex(rawText: string, regex: RegExp): string {
+  const ranges = findFoldedMatchRanges(rawText, regex);
+  if (ranges.length === 0) return escapeHtmlText(rawText);
+
+  let html = '';
+  let cursor = 0;
+  for (const range of ranges) {
+    if (range.start < cursor) continue;
+    if (range.start > cursor) {
+      html += escapeHtmlText(rawText.slice(cursor, range.start));
+    }
+    html += `<mark ${KEYWORD_SPOTLIGHT_ATTR}="true">${escapeHtmlText(
+      rawText.slice(range.start, range.end),
+    )}</mark>`;
+    cursor = range.end;
+  }
+  if (cursor < rawText.length) {
+    html += escapeHtmlText(rawText.slice(cursor));
+  }
+  return html;
+}
+
+export function highlightKeywordSpotlightsInText(
+  text: string,
+  terms: readonly string[],
+): string {
+  if (!text) return '';
+  const regex = buildSpotlightRegex(terms);
+  if (!regex) return escapeHtmlText(text);
+  return highlightTextSegmentWithRegex(text, regex);
+}
+
+function highlightHtmlTextChunk(chunk: string, regex: RegExp): string {
+  if (!chunk || chunk.trim().length === 0) return chunk;
+  // Decode references so terms match across them ("AT&amp;T"); any we cannot
+  // decode are emitted verbatim.
+  let out = '';
+  let decoded = '';
+  const parts = chunk.split(/(&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);)/);
+  for (let idx = 0; idx < parts.length; idx += 1) {
+    const part = parts[idx]!;
+    const text = idx % 2 === 1 ? decodeHtmlEntities(part) : part;
+    if (idx % 2 === 1 && text === part) {
+      out += highlightTextSegmentWithRegex(decoded, regex) + part;
+      decoded = '';
+    } else {
+      decoded += text;
+    }
+  }
+  return out + highlightTextSegmentWithRegex(decoded, regex);
+}
+
+export function highlightKeywordSpotlightsInHtml(
+  html: string,
+  terms: readonly string[],
+): string {
+  if (!html) return '';
+  const regex = buildSpotlightRegex(terms);
+  if (!regex) return html;
+
+  const tokenRe = /(<\/?[a-zA-Z][^>]*>|<!--[\s\S]*?-->)/g;
+  let result = '';
+  let lastIndex = 0;
+  let skipDepth = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenRe.exec(html)) !== null) {
+    const textChunk = html.slice(lastIndex, match.index);
+    if (textChunk) {
+      result +=
+        skipDepth > 0 ? textChunk : highlightHtmlTextChunk(textChunk, regex);
+    }
+
+    const token = match[0];
+    result += token;
+    lastIndex = match.index + token.length;
+
+    if (token.startsWith('<!--')) continue;
+    const tagMatch = /^<(\/)?([a-zA-Z][a-zA-Z0-9:-]*)/.exec(token);
+    if (!tagMatch) continue;
+    const isClosing = Boolean(tagMatch[1]);
+    const tagName = tagMatch[2].toLowerCase();
+    const isSelfClosing = token.endsWith('/>');
+    if (SKIP_HIGHLIGHT_TAGS.has(tagName) && !isSelfClosing) {
+      if (isClosing) {
+        skipDepth = Math.max(0, skipDepth - 1);
+      } else {
+        skipDepth += 1;
+      }
+    }
+  }
+
+  if (lastIndex < html.length) {
+    const tail = html.slice(lastIndex);
+    result += skipDepth > 0 ? tail : highlightHtmlTextChunk(tail, regex);
+  }
+
+  return result;
 }

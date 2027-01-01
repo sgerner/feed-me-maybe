@@ -18,7 +18,10 @@ import {
   getGlobalPollIntervalMins,
   recoverFeedsWithRestoredCredentials,
 } from '#lib/server/feed-management.ts';
-import { expireAgingUnreadArticles } from '#lib/server/article-state.ts';
+import {
+  enforceAllFeedUnreadCaps,
+  expireAgingUnreadArticles,
+} from '#lib/server/article-state.ts';
 import {
   pruneOperationalHistory,
   recordAppError,
@@ -295,6 +298,11 @@ async function runPollCycle(
       expireAgingUnreadArticles(now);
     } catch (error) {
       recordAppError({ source: 'poller.unread-retention', error });
+    }
+    try {
+      enforceAllFeedUnreadCaps(now);
+    } catch (error) {
+      recordAppError({ source: 'poller.unread-cap', error });
     }
   }
   const globalIntervalMins = getGlobalPollIntervalMins();

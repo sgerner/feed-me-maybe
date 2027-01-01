@@ -115,6 +115,7 @@ vi.mock('#lib/offline/index.ts', () => ({
   refreshCachedSnapshot: offlineMocks.refreshCachedSnapshot,
 }));
 
+import { createReactiveProps } from '#lib/test-utils/reactive-props.svelte.ts';
 import SettingsGeneralPage from './+page.svelte';
 import SettingsMemoryPage from './memory/+page.svelte';
 
@@ -2117,5 +2118,140 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     );
 
     clearSessionExpired();
+  });
+
+  it('saves keyword spotlights via /api/settings, shows inline validation errors on 400, and calls invalidateAll on success', async () => {
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          pollInterval: 15,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          keywordSpotlights: 'SQLite',
+          globalBlockRules: '',
+          globalKeepRules: '',
+          globalMarkReadRules: '',
+          globalAutoSaveRules: '',
+          globalAutoTagRules: '',
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const textarea = domEnv.container.querySelector<HTMLTextAreaElement>(
+      '#keyword-spotlights',
+    )!;
+    const saveBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#save-keyword-spotlights-trigger',
+    )!;
+    expect(textarea.value).toBe('SQLite');
+    expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+
+    // Invalid input shows inline error and keeps button enabled
+    textarea.value = 'a';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(saveBtn.getAttribute('aria-disabled')).toBe('false');
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          success: false,
+          message: 'Spotlight terms must be at least 2 characters.',
+        },
+        { status: 400 },
+      ),
+    );
+
+    saveBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        domEnv.container.querySelector('#keyword-spotlights-error')
+          ?.textContent,
+      ).toContain('at least 2 characters');
+    });
+    expect(textarea.getAttribute('aria-invalid')).toBe('true');
+    expect(navMocks.invalidateAll).not.toHaveBeenCalled();
+
+    // Valid input saves normalized text and invalidates layout data
+    textarea.value = '  local-first  \nSQLite\nsqlite\nSvelteKit';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(
+      domEnv.container.querySelector('#keyword-spotlights-error'),
+    ).toBeNull();
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        keywordSpotlights: 'local-first\nSQLite\nSvelteKit',
+        keywordSpotlightTerms: ['local-first', 'SQLite', 'SvelteKit'],
+        message: 'Keyword spotlights saved.',
+      }),
+    );
+
+    saveBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        domEnv.container.querySelector('#keyword-spotlights-status')
+          ?.textContent,
+      ).toContain('Keyword spotlights saved.');
+    });
+
+    expect(textarea.value).toBe('local-first\nSQLite\nSvelteKit');
+    expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(navMocks.invalidateAll).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps unsaved drafts when saving another section reloads page data', async () => {
+    const data = {
+      pollInterval: 15,
+      articleOpenMode: 'app',
+      hideOnOpen: false,
+      keywordSpotlights: 'SQLite',
+      globalBlockRules: 'Sponsored',
+    };
+    const props = createReactiveProps({ data: data as never, form: null });
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props,
+    });
+    flushSync();
+    await tick();
+
+    const block = domEnv.container.querySelector<HTMLTextAreaElement>(
+      '#global-block-rules',
+    )!;
+    const spotlights = domEnv.container.querySelector<HTMLTextAreaElement>(
+      '#keyword-spotlights',
+    )!;
+    const type = (el: HTMLTextAreaElement, value: string) => {
+      el.value = value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
+    };
+
+    // Reload after saving spotlights must not wipe a rule draft.
+    type(block, 'Sponsored\ntitle:Draft');
+    props.data = { ...data, keywordSpotlights: 'Svelte' } as never;
+    flushSync();
+    expect(spotlights.value).toBe('Svelte');
+    expect(block.value).toBe('Sponsored\ntitle:Draft');
+
+    // And reload after saving rules must not wipe a spotlight draft.
+    type(spotlights, 'Svelte\nDraft');
+    props.data = {
+      ...data,
+      keywordSpotlights: 'Svelte',
+      globalBlockRules: 'Ads',
+    } as never;
+    flushSync();
+    expect(block.value).toBe('Ads');
+    expect(spotlights.value).toBe('Svelte\nDraft');
   });
 });

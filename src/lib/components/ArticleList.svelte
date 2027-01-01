@@ -236,6 +236,10 @@
     shouldRemoveArticleFromStream,
     shouldRemoveOfflineUpdatedArticle,
   } from '#lib/search-query.ts';
+  import {
+    highlightKeywordSpotlightsInHtml,
+    highlightKeywordSpotlightsInText,
+  } from '#lib/utils/search-highlights.ts';
 
   type InteractionType = TriageAction;
   const MAX_VISIBLE_ARTICLE_IDS = 30;
@@ -598,6 +602,7 @@
     emptyCtaHref,
     emptyCtaLabel,
     emptyCtaAction,
+    keywordSpotlights = undefined,
   }: {
     articles: Article[];
     totalPages?: number;
@@ -648,6 +653,7 @@
           },
         ) => void)
       | null;
+    keywordSpotlights?: readonly string[];
   } = $props();
 
   const openCachedArticle = getContext<
@@ -928,9 +934,20 @@
     return html.replace(/<\/?a\b[^>]*>/gi, '');
   }
 
+  const effectiveKeywordSpotlights = $derived<readonly string[]>(
+    keywordSpotlights ??
+      pageStore.data?.globalSettings?.keywordSpotlights ??
+      [],
+  );
+  const spotlightTermsKey = $derived(effectiveKeywordSpotlights.join('\n'));
+
   const summaryCache = new WeakMap<
     Article,
     { source: string; title: string; formatted: string }
+  >();
+  const spotlightSummaryCache = new WeakMap<
+    Article,
+    { source: string; title: string; termsKey: string; highlighted: string }
   >();
 
   function getFormattedSummary(article: Article): string {
@@ -949,6 +966,38 @@
     );
     summaryCache.set(article, { source, title, formatted });
     return formatted;
+  }
+
+  function getSpotlightedSummary(article: Article): string {
+    const formatted = getFormattedSummary(article);
+    if (!formatted || effectiveKeywordSpotlights.length === 0) {
+      return formatted;
+    }
+    const source = article.summary ?? '';
+    const title = article.title ?? '';
+    const cached = spotlightSummaryCache.get(article);
+    if (
+      cached?.source === source &&
+      cached.title === title &&
+      cached.termsKey === spotlightTermsKey
+    ) {
+      return cached.highlighted;
+    }
+    const highlighted = highlightKeywordSpotlightsInHtml(
+      formatted,
+      effectiveKeywordSpotlights,
+    );
+    spotlightSummaryCache.set(article, {
+      source,
+      title,
+      termsKey: spotlightTermsKey,
+      highlighted,
+    });
+    return highlighted;
+  }
+
+  function getSpotlightedTitleHtml(title: string): string {
+    return highlightKeywordSpotlightsInText(title, effectiveKeywordSpotlights);
   }
 
   function getHighlightedExcerpt(article: Article): string {
@@ -6093,7 +6142,7 @@
       {@const highlightedSummary = getHighlightedExcerpt(article)}
       {@const formattedSummary =
         highlightedSummary ||
-        (article.summary ? getFormattedSummary(article) : '')}
+        (article.summary ? getSpotlightedSummary(article) : '')}
       {@const overflowPlacement = overflowMenuPlacements[article.id] ?? 'up'}
       {@const overflowMaxHeight = overflowMenuMaxHeights[article.id] ?? null}
       {@const isOverflowOpen = openOverflowArticleId === article.id}
@@ -6570,6 +6619,9 @@
                       {#if article.title_highlight}
                         <!-- eslint-disable-next-line svelte/no-at-html-tags -->
                         {@html sanitizeHtml(article.title_highlight)}
+                      {:else if effectiveKeywordSpotlights.length > 0}
+                        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                        {@html getSpotlightedTitleHtml(article.title)}
                       {:else}
                         {article.title}
                       {/if}
@@ -7009,6 +7061,9 @@
                       {#if article.title_highlight}
                         <!-- eslint-disable-next-line svelte/no-at-html-tags -->
                         {@html sanitizeHtml(article.title_highlight)}
+                      {:else if effectiveKeywordSpotlights.length > 0}
+                        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                        {@html getSpotlightedTitleHtml(article.title)}
                       {:else}
                         {article.title}
                       {/if}

@@ -31,6 +31,7 @@ import {
   shouldRecordArticleRevision,
 } from '#lib/utils/article-diff.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { enforceFeedUnreadCap } from '#lib/server/article-state.ts';
 import { withReadingInterestSnapshot } from '#lib/server/reading-interests.ts';
 import {
   fetchFeed,
@@ -72,6 +73,7 @@ import {
 } from '#lib/server/normalization.ts';
 import { estimateReadingTimeMinutes } from '#lib/server/reading-time.ts';
 import { isSupportedChaptersMimeType } from '#lib/utils/podcast-chapters.ts';
+import { isSupportedTranscriptMimeType } from '#lib/utils/podcast-transcript.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { withScoreHistorySuppressed } from '#lib/server/score-history.ts';
 import * as webhooksMod from '#lib/server/webhooks.ts';
@@ -1689,6 +1691,12 @@ export function commitFetchedFeedResult(options: {
   const supportsEnclosureChaptersType = hasArticleColumn(
     'enclosure_chapters_type',
   );
+  const supportsEnclosureTranscriptUrl = hasArticleColumn(
+    'enclosure_transcript_url',
+  );
+  const supportsEnclosureTranscriptType = hasArticleColumn(
+    'enclosure_transcript_type',
+  );
   const supportsContentUpdatedAt = hasArticleColumn('content_updated_at');
   const supportsRevisionCount = hasArticleColumn('revision_count');
   const supportsArticleRevisions =
@@ -1891,6 +1899,8 @@ export function commitFetchedFeedResult(options: {
         enclosure_duration_seconds: number | null;
         enclosure_chapters_url: string | null;
         enclosure_chapters_type: string | null;
+        enclosure_transcript_url: string | null;
+        enclosure_transcript_type: string | null;
         revision_count: number;
       };
 
@@ -1923,6 +1933,8 @@ export function commitFetchedFeedResult(options: {
                  ${supportsEnclosureDurationSeconds ? 'enclosure_duration_seconds' : 'NULL AS enclosure_duration_seconds'},
                  ${supportsEnclosureChaptersUrl ? 'enclosure_chapters_url' : 'NULL AS enclosure_chapters_url'},
                  ${supportsEnclosureChaptersType ? 'enclosure_chapters_type' : 'NULL AS enclosure_chapters_type'},
+                 ${supportsEnclosureTranscriptUrl ? 'enclosure_transcript_url' : 'NULL AS enclosure_transcript_url'},
+                 ${supportsEnclosureTranscriptType ? 'enclosure_transcript_type' : 'NULL AS enclosure_transcript_type'},
                  ${supportsRevisionCount ? 'COALESCE(revision_count, 0)' : '0'} AS revision_count
           FROM articles WHERE feed_id = ?
         `,
@@ -3182,6 +3194,19 @@ export function commitFetchedFeedResult(options: {
         const normalizedEnclosureChaptersType = normalizedEnclosureChaptersUrl
           ? rawNormalizedChaptersType
           : null;
+        const rawNormalizedTranscriptUrl = safeEnclosureHttpUrl(
+          item.enclosureTranscriptUrl,
+        );
+        const rawNormalizedTranscriptType = rawNormalizedTranscriptUrl
+          ? normalizeEnclosureType(item.enclosureTranscriptType)
+          : null;
+        const normalizedEnclosureTranscriptUrl =
+          rawNormalizedTranscriptUrl &&
+          isSupportedTranscriptMimeType(rawNormalizedTranscriptType)
+            ? rawNormalizedTranscriptUrl
+            : null;
+        const normalizedEnclosureTranscriptType =
+          normalizedEnclosureTranscriptUrl ? rawNormalizedTranscriptType : null;
         if (normalizedEnclosureUrl) {
           const shouldUpdateEnclosureUrl =
             supportsEnclosureUrl &&
@@ -3271,6 +3296,37 @@ export function commitFetchedFeedResult(options: {
             articleUpdates.push('enclosure_chapters_type = ?');
             params.push(normalizedEnclosureChaptersType);
             existing.enclosure_chapters_type = normalizedEnclosureChaptersType;
+            needsUpdate = true;
+          }
+          if (
+            supportsEnclosureTranscriptUrl &&
+            enclosureUrlMatches &&
+            normalizedEnclosureTranscriptUrl !==
+              (existing.enclosure_transcript_url ?? null) &&
+            (normalizedEnclosureTranscriptUrl !== null ||
+              shouldUpdateEnclosureUrl ||
+              isAuthoritativeMatch)
+          ) {
+            articleUpdates.push('enclosure_transcript_url = ?');
+            params.push(normalizedEnclosureTranscriptUrl);
+            existing.enclosure_transcript_url =
+              normalizedEnclosureTranscriptUrl;
+            needsUpdate = true;
+          }
+          if (
+            supportsEnclosureTranscriptType &&
+            enclosureUrlMatches &&
+            normalizedEnclosureTranscriptType !==
+              (existing.enclosure_transcript_type ?? null) &&
+            (normalizedEnclosureTranscriptType !== null ||
+              shouldUpdateEnclosureUrl ||
+              isAuthoritativeMatch ||
+              normalizedEnclosureTranscriptUrl !== null)
+          ) {
+            articleUpdates.push('enclosure_transcript_type = ?');
+            params.push(normalizedEnclosureTranscriptType);
+            existing.enclosure_transcript_type =
+              normalizedEnclosureTranscriptType;
             needsUpdate = true;
           }
         }
@@ -3849,6 +3905,10 @@ export function commitFetchedFeedResult(options: {
           : []),
         ...(supportsEnclosureChaptersUrl ? ['enclosure_chapters_url'] : []),
         ...(supportsEnclosureChaptersType ? ['enclosure_chapters_type'] : []),
+        ...(supportsEnclosureTranscriptUrl ? ['enclosure_transcript_url'] : []),
+        ...(supportsEnclosureTranscriptType
+          ? ['enclosure_transcript_type']
+          : []),
         ...(supportsExternalUrl ? ['external_url'] : []),
         ...(supportsCommentsUrl ? ['comments_url'] : []),
         ...(supportsArticleLanguage ? ['language'] : []),
@@ -3961,6 +4021,19 @@ export function commitFetchedFeedResult(options: {
         const normalizedEnclosureChaptersType = normalizedEnclosureChaptersUrl
           ? rawNormalizedChaptersType
           : null;
+        const rawNormalizedTranscriptUrl = normalizedEnclosureUrl
+          ? safeEnclosureHttpUrl(item.enclosureTranscriptUrl)
+          : null;
+        const rawNormalizedTranscriptType = rawNormalizedTranscriptUrl
+          ? normalizeEnclosureType(item.enclosureTranscriptType)
+          : null;
+        const normalizedEnclosureTranscriptUrl =
+          rawNormalizedTranscriptUrl &&
+          isSupportedTranscriptMimeType(rawNormalizedTranscriptType)
+            ? rawNormalizedTranscriptUrl
+            : null;
+        const normalizedEnclosureTranscriptType =
+          normalizedEnclosureTranscriptUrl ? rawNormalizedTranscriptType : null;
         const normalizedExternalUrl = item.externalUrl
           ? normalizeArticleUrl(item.externalUrl)
           : '';
@@ -3993,6 +4066,12 @@ export function commitFetchedFeedResult(options: {
             : []),
           ...(supportsEnclosureChaptersType
             ? [normalizedEnclosureChaptersType]
+            : []),
+          ...(supportsEnclosureTranscriptUrl
+            ? [normalizedEnclosureTranscriptUrl]
+            : []),
+          ...(supportsEnclosureTranscriptType
+            ? [normalizedEnclosureTranscriptType]
             : []),
           ...(supportsExternalUrl ? [normalizedExternalUrl] : []),
           ...(supportsCommentsUrl ? [normalizedCommentsUrl] : []),
@@ -4060,6 +4139,8 @@ export function commitFetchedFeedResult(options: {
           enclosure_duration_seconds: normalizedEnclosureDurationSeconds,
           enclosure_chapters_url: normalizedEnclosureChaptersUrl,
           enclosure_chapters_type: normalizedEnclosureChaptersType,
+          enclosure_transcript_url: normalizedEnclosureTranscriptUrl,
+          enclosure_transcript_type: normalizedEnclosureTranscriptType,
           revision_count: 0,
         };
         existingById.set(articleId, inserted);
@@ -4627,6 +4708,15 @@ export function commitFetchedFeedResult(options: {
       }
 
       if (articlesNew > 0) {
+        try {
+          enforceFeedUnreadCap(feedId, commitTimestamp, db);
+        } catch (error) {
+          recordAppError({
+            source: 'feed.ingester.unread_cap',
+            error,
+            details: { feedId },
+          });
+        }
         broadcast('new_articles', {
           feedId,
           count: articlesNew,

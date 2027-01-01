@@ -116,6 +116,8 @@ export interface OfflineArticle {
   enclosure_duration_seconds?: number | null;
   enclosure_chapters_url?: string | null;
   enclosure_chapters_type?: string | null;
+  enclosure_transcript_url?: string | null;
+  enclosure_transcript_type?: string | null;
   language?: string | null;
   categories?: string | null;
   user_tags?: string[];

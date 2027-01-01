@@ -4,6 +4,8 @@
   import { goto, refreshAll } from '$app/navigation';
   import { page } from '$app/state';
   import { SvelteSet } from 'svelte/reactivity';
+  import { formatEmptyPickMessage } from '#lib/article-picker.ts';
+  import { pickRandomArticle } from '#lib/client/article-picker.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     clearSessionExpired,
@@ -584,6 +586,58 @@
     articleId?: string;
     articleTitle?: string;
   } | null>(null);
+  let pickingArticle = $state(false);
+  let savedPickFeedback = $state<{
+    kind: 'empty' | 'error';
+    message: string;
+  } | null>(null);
+
+  $effect(() => {
+    void currentUnreadOnly;
+    void currentInProgressOnly;
+    void currentTagKey;
+    savedPickFeedback = null;
+  });
+
+  async function handlePickSavedArticle(
+    options: {
+      maxMinutes?: number;
+    } = {},
+  ): Promise<void> {
+    if (pickingArticle) return;
+    pickingArticle = true;
+    savedPickFeedback = null;
+    try {
+      const scope = shellFeedState?.getUserId() || userId;
+      const query = {
+        scope: 'saved' as const,
+        ...(options.maxMinutes !== undefined
+          ? { maxMinutes: options.maxMinutes }
+          : {}),
+        ...(currentUnreadOnly ? { unread: true } : {}),
+        ...(currentInProgressOnly ? { inProgress: true } : {}),
+        ...(currentTag ? { tag: currentTag } : {}),
+      };
+      const startedAt = page.url.href;
+      const result = await pickRandomArticle({
+        ...query,
+        userScope: scope,
+        offline: isOffline,
+      });
+      // The reader moved on or changed filters while this was loading.
+      if (page.url.href !== startedAt) return;
+      if (result.article?.id) {
+        await goto(`/articles/${encodeURIComponent(result.article.id)}`);
+        return;
+      }
+      savedPickFeedback = {
+        kind: result.error ? 'error' : 'empty',
+        message: result.error ?? formatEmptyPickMessage(query),
+      };
+    } finally {
+      pickingArticle = false;
+    }
+  }
 
   function handleOpenImportModal(
     event: MouseEvent & { currentTarget: HTMLButtonElement },
@@ -1085,6 +1139,91 @@
 <div class="mx-auto max-w-4xl">
   <StreamHeader title="Saved">
     {#snippet actions()}
+      <details
+        data-saved-pick-menu
+        class="relative"
+        use:disclosureMenu={{
+          groupSelector: '[data-saved-pick-menu], [data-saved-export-menu]',
+        }}
+      >
+        <summary
+          data-saved-pick-trigger
+          class="btn preset-tonal inline-flex h-9 list-none items-center gap-1.5 px-3 text-xs"
+        >
+          <span>Pick for me</span>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </summary>
+        <div
+          data-saved-pick-options
+          role="group"
+          aria-label="Pick a saved article"
+          class="absolute left-0 top-full z-40 mt-1 flex min-w-60 flex-col gap-0.5 border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] p-1 whitespace-nowrap shadow-md"
+        >
+          <button
+            type="button"
+            data-saved-pick-option="random"
+            disabled={pickingArticle}
+            class="flex w-full items-center justify-between gap-4 rounded-none px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-[var(--fmm-focus-ring)] disabled:opacity-50"
+            onclick={(event) => {
+              closeDisclosureMenu(event.currentTarget);
+              void handlePickSavedArticle();
+            }}
+          >
+            <span class="font-medium text-[var(--fmm-ink)]">Random saved</span>
+            <span class="text-[11px] text-[var(--fmm-ink-muted)]">
+              Any length
+            </span>
+          </button>
+          <button
+            type="button"
+            data-saved-pick-option="quick-5"
+            disabled={pickingArticle}
+            class="flex w-full items-center justify-between gap-4 rounded-none px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-[var(--fmm-focus-ring)] disabled:opacity-50"
+            onclick={(event) => {
+              closeDisclosureMenu(event.currentTarget);
+              void handlePickSavedArticle({ maxMinutes: 5 });
+            }}
+          >
+            <span class="font-medium text-[var(--fmm-ink)]">Quick read</span>
+            <span class="text-[11px] text-[var(--fmm-ink-muted)]">
+              &lt;= 5 min
+            </span>
+          </button>
+          <button
+            type="button"
+            data-saved-pick-option="medium-15"
+            disabled={pickingArticle}
+            class="flex w-full items-center justify-between gap-4 rounded-none px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-[var(--fmm-focus-ring)] disabled:opacity-50"
+            onclick={(event) => {
+              closeDisclosureMenu(event.currentTarget);
+              void handlePickSavedArticle({ maxMinutes: 15 });
+            }}
+          >
+            <span class="font-medium text-[var(--fmm-ink)]">Medium read</span>
+            <span class="text-[11px] text-[var(--fmm-ink-muted)]">
+              &lt;= 15 min
+            </span>
+          </button>
+          <div
+            class="mt-1 border-t border-[var(--fmm-rule)] px-3 py-1.5 text-[11px] text-[var(--fmm-ink-muted)]"
+          >
+            Also available in Quick Jump (Cmd/Ctrl+K)
+          </div>
+        </div>
+      </details>
       <a
         bind:this={getFeedUrlLinkEl}
         href={savedFeedTokensHref}
@@ -1156,7 +1295,9 @@
         <details
           data-saved-export-menu
           class="relative"
-          use:disclosureMenu={{ groupSelector: '[data-saved-export-menu]' }}
+          use:disclosureMenu={{
+            groupSelector: '[data-saved-pick-menu], [data-saved-export-menu]',
+          }}
         >
           <summary
             data-saved-export-trigger
@@ -1271,6 +1412,30 @@
       </a>
     {/snippet}
   </StreamHeader>
+  <div role="status">
+    {#if savedPickFeedback}
+      <div
+        transition:slide={{ duration: 160 }}
+        data-saved-pick-feedback={savedPickFeedback.kind}
+        class={`mb-4 flex items-center justify-between gap-3 rounded-none border px-3.5 py-2 text-xs ${
+          savedPickFeedback.kind === 'error'
+            ? 'border-[var(--fmm-error-fg)]/30 bg-[var(--fmm-surface)] text-[var(--fmm-error-fg)]'
+            : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-secondary)]'
+        }`}
+      >
+        <span>{savedPickFeedback.message}</span>
+        <button
+          type="button"
+          data-saved-pick-dismiss
+          class="shrink-0 text-xs font-medium text-[var(--fmm-ink-muted)] hover:text-[var(--fmm-ink)]"
+          aria-label="Dismiss picker status"
+          onclick={() => (savedPickFeedback = null)}
+        >
+          Dismiss
+        </button>
+      </div>
+    {/if}
+  </div>
   <form
     data-save-url-form
     onsubmit={(event) => void handleSaveUrlSubmit(event)}

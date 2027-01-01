@@ -8,7 +8,10 @@ import {
   listSavedSearches,
   type SavedSearch,
 } from '#lib/server/saved-searches.ts';
-import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
+import {
+  getGlobalKeywordSpotlights,
+  getGlobalStreamDefaults,
+} from '#lib/server/settings.ts';
 import { getSpeechServerInfo } from '#lib/server/speech.ts';
 import type { LayoutServerLoad } from './$types';
 
@@ -145,6 +148,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     .prepare("SELECT value FROM app_settings WHERE key = 'mark_read_on_scroll'")
     .get() as { value: string } | undefined;
   const streamDefaults = getGlobalStreamDefaults(db);
+  const keywordSpotlights = getGlobalKeywordSpotlights(db);
   const setupCompleteSetting = db
     .prepare("SELECT value FROM app_settings WHERE key = 'setup_complete'")
     .get() as { value: string } | undefined;
@@ -172,6 +176,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       markReadOnScroll: markReadOnScroll?.value === 'true',
       defaultArticleSort: streamDefaults.defaultArticleSort,
       defaultFeedFilter: streamDefaults.defaultFeedFilter,
+      keywordSpotlights: keywordSpotlights.terms,
     },
   };
 };

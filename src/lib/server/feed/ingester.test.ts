@@ -9076,6 +9076,101 @@ describe('feed ingester identity and duplicate handling', () => {
     });
   });
 
+  it('persists and reconciles enclosure_transcript_url and enclosure_transcript_type across feed re-fetches', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-transcript-reconcile', 'https://podcast.example/transcript.xml', 'Transcript Show', 1, ?, ?)`,
+    ).run(now, now);
+
+    const first = commitFetchedFeedResult({
+      feedId: 'feed-transcript-reconcile',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'tr-ep-1',
+            url: 'https://podcast.example/tr-ep-1',
+            title: 'Episode 1',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/tr-ep-1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            enclosureTranscriptUrl: 'https://cdn.podcast.example/ep-1-v1.vtt',
+            enclosureTranscriptType: 'text/vtt',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(first.articlesNew).toBe(1);
+
+    commitFetchedFeedResult({
+      feedId: 'feed-transcript-reconcile',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'tr-ep-1',
+            url: 'https://podcast.example/tr-ep-1',
+            title: 'Episode 1',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/tr-ep-1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            enclosureTranscriptUrl: 'https://cdn.podcast.example/ep-1-v2.srt',
+            enclosureTranscriptType: 'application/x-subrip',
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT enclosure_transcript_url, enclosure_transcript_type FROM articles WHERE feed_id = ? AND guid = ?',
+        )
+        .get('feed-transcript-reconcile', 'tr-ep-1'),
+    ).toEqual({
+      enclosure_transcript_url: 'https://cdn.podcast.example/ep-1-v2.srt',
+      enclosure_transcript_type: 'application/x-subrip',
+    });
+
+    commitFetchedFeedResult({
+      feedId: 'feed-transcript-reconcile',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'tr-ep-1',
+            url: 'https://podcast.example/tr-ep-1',
+            title: 'Episode 1',
+            enclosureUrl: 'https://cdn.podcast.example/tr-ep-1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT enclosure_transcript_url, enclosure_transcript_type FROM articles WHERE feed_id = ? AND guid = ?',
+        )
+        .get('feed-transcript-reconcile', 'tr-ep-1'),
+    ).toEqual({
+      enclosure_transcript_url: null,
+      enclosure_transcript_type: null,
+    });
+  });
+
   it('queues article_crawl and defers AI for auto-saved summary items while protecting saved full and crawled bodies', async () => {
     const { commitFetchedFeedResult } = await import('./ingester');
     const { crawlAndSaveArticleFullText } = await import('./article-crawl');
@@ -10620,5 +10715,142 @@ describe('feed ingester identity and duplicate handling', () => {
         revision_count: 0,
       },
     ]);
+  });
+
+  it('enforces max_unread_items immediately after commitFetchedFeedResult while exempting saved, snoozed, and boosted items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const now = Date.now();
+    const feedId = 'feed-unread-cap-ingest';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, max_unread_items, created_at, updated_at)
+       VALUES (?, ?, 'Firehose Wire', 1, 10, ?, ?)`,
+    ).run(feedId, 'https://firehose-cap.example/rss.xml', now, now);
+
+    // Pre-existing older saved, snoozed, and boosted unread items must remain unread and not count against the cap
+    const insertExempt = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, published_at, fetched_at,
+        read, saved, snoozed_until, boosted, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+    );
+    insertExempt.run(
+      'exempt-saved',
+      feedId,
+      'exempt-saved',
+      'https://firehose-cap.example/saved',
+      'Saved Story',
+      now - 1_000_000,
+      now - 1_000_000,
+      1,
+      null,
+      0,
+      now - 1_000_000,
+      now - 1_000_000,
+    );
+    insertExempt.run(
+      'exempt-snoozed',
+      feedId,
+      'exempt-snoozed',
+      'https://firehose-cap.example/snoozed',
+      'Snoozed Story',
+      now - 1_000_000,
+      now - 1_000_000,
+      0,
+      now + 3_600_000,
+      0,
+      now - 1_000_000,
+      now - 1_000_000,
+    );
+    insertExempt.run(
+      'exempt-boosted',
+      feedId,
+      'exempt-boosted',
+      'https://firehose-cap.example/boosted',
+      'Boosted Story',
+      now - 1_000_000,
+      now - 1_000_000,
+      0,
+      null,
+      1,
+      now - 1_000_000,
+      now - 1_000_000,
+    );
+
+    const items = Array.from({ length: 25 }, (_, i) => ({
+      guid: `item-${String(i + 1).padStart(2, '0')}`,
+      url: `https://firehose-cap.example/story-${i + 1}`,
+      title: `Story ${i + 1}`,
+      summary: `Summary ${i + 1}`,
+      content: `<p>Body ${i + 1}</p>`,
+      publishedAt: new Date(now - (25 - i) * 60_000),
+      categories: [],
+    }));
+
+    const result = commitFetchedFeedResult({
+      feedId,
+      fetchResult: {
+        success: true,
+        title: 'Firehose Wire',
+        items,
+      },
+      now,
+    });
+    expect(result.success).toBe(true);
+    expect(result.articlesNew).toBe(25);
+
+    const unreadRegular = db
+      .prepare(
+        `SELECT guid FROM articles
+         WHERE feed_id = ? AND read = 0 AND saved = 0 AND snoozed_until IS NULL AND boosted = 0
+         ORDER BY guid ASC`,
+      )
+      .all(feedId) as Array<{ guid: string }>;
+    expect(unreadRegular.map((r) => r.guid)).toEqual([
+      'item-16',
+      'item-17',
+      'item-18',
+      'item-19',
+      'item-20',
+      'item-21',
+      'item-22',
+      'item-23',
+      'item-24',
+      'item-25',
+    ]);
+
+    const readRegular = db
+      .prepare(
+        `SELECT guid FROM articles
+         WHERE feed_id = ? AND read = 1
+         ORDER BY guid ASC`,
+      )
+      .all(feedId) as Array<{ guid: string }>;
+    expect(readRegular).toHaveLength(15);
+    expect(readRegular[0].guid).toBe('item-01');
+    expect(readRegular[14].guid).toBe('item-15');
+
+    const exemptUnread = db
+      .prepare(
+        `SELECT id, read FROM articles
+         WHERE id IN ('exempt-saved', 'exempt-snoozed', 'exempt-boosted')
+         ORDER BY id ASC`,
+      )
+      .all();
+    expect(exemptUnread).toEqual([
+      { id: 'exempt-boosted', read: 0 },
+      { id: 'exempt-saved', read: 0 },
+      { id: 'exempt-snoozed', read: 0 },
+    ]);
+
+    const historyCount = db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM article_state_history
+         WHERE idempotency_key LIKE 'unread-cap:%' AND action = 'read'`,
+      )
+      .get() as { count: number };
+    expect(historyCount.count).toBe(15);
   });
 });
