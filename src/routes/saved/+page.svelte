@@ -1139,46 +1139,6 @@
 <div class="mx-auto max-w-4xl">
   <StreamHeader title="Saved">
     {#snippet actions()}
-      <a
-        bind:this={getFeedUrlLinkEl}
-        href={savedFeedTokensHref}
-        data-get-saved-feed-url
-        class="btn preset-tonal inline-flex h-9 items-center gap-1.5 px-3 text-xs no-underline"
-      >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M6 5c7.18 0 13 5.82 13 13" />
-          <path d="M6 11a7 7 0 0 1 7 7" />
-          <circle cx="5" cy="18" r="1" />
-        </svg>
-        <span>
-          {currentInProgressOnly
-            ? currentTag
-              ? `Saved #${currentTag} feed URL`
-              : 'All saved feed URL'
-            : 'Get feed URL'}
-        </span>
-      </a>
-      {#if savedFeedUrl}
-        <button
-          type="button"
-          data-copy-saved-feed
-          class="btn preset-tonal h-9 px-3 text-xs"
-          onclick={() => void copySavedFeedUrl()}
-        >
-          {copiedSavedFeed ? 'Copied feed URL' : 'Copy feed URL'}
-        </button>
-      {/if}
       <details
         data-saved-pick-menu
         class="relative"
@@ -1210,7 +1170,7 @@
           data-saved-pick-options
           role="group"
           aria-label="Pick a saved article"
-          class="absolute left-0 top-full z-40 mt-1 flex min-w-60 flex-col gap-0.5 border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] p-1 whitespace-nowrap shadow-md sm:left-auto sm:right-0"
+          class="absolute left-0 top-full z-40 mt-1 flex min-w-60 flex-col gap-0.5 border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] p-1 whitespace-nowrap shadow-md"
         >
           <button
             type="button"
@@ -1264,6 +1224,46 @@
           </div>
         </div>
       </details>
+      <a
+        bind:this={getFeedUrlLinkEl}
+        href={savedFeedTokensHref}
+        data-get-saved-feed-url
+        class="btn preset-tonal inline-flex h-9 items-center gap-1.5 px-3 text-xs no-underline"
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M6 5c7.18 0 13 5.82 13 13" />
+          <path d="M6 11a7 7 0 0 1 7 7" />
+          <circle cx="5" cy="18" r="1" />
+        </svg>
+        <span>
+          {currentInProgressOnly
+            ? currentTag
+              ? `Saved #${currentTag} feed URL`
+              : 'All saved feed URL'
+            : 'Get feed URL'}
+        </span>
+      </a>
+      {#if savedFeedUrl}
+        <button
+          type="button"
+          data-copy-saved-feed
+          class="btn preset-tonal h-9 px-3 text-xs"
+          onclick={() => void copySavedFeedUrl()}
+        >
+          {copiedSavedFeed ? 'Copied feed URL' : 'Copy feed URL'}
+        </button>
+      {/if}
       <button
         bind:this={importTriggerEl}
         type="button"
