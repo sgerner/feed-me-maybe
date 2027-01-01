@@ -142,6 +142,7 @@
                     : 'Fetch full or archived text',
             },
             { key: '[', description: 'Toggle table of contents' },
+            { key: '{ / }', description: 'Previous / next heading' },
             { key: 'f', description: 'Toggle paragraph focus guide' },
             {
               key: '↑ / ↓',
@@ -152,6 +153,10 @@
               description: 'Focus next / previous paragraph',
             },
             { key: 'Shift+H', description: 'Highlight focused paragraph' },
+            {
+              key: 'Shift+J / Shift+K',
+              description: 'Next / previous saved highlight',
+            },
             { key: 'y', description: 'Copy focused paragraph as quote' },
             { key: 'n', description: 'Next search match' },
             { key: 'Shift+N', description: 'Previous search match' },

@@ -264,7 +264,11 @@
     READING_CHECKPOINT_DEBOUNCE_MS,
     resolveClickTargetElement,
     resolveFootnotePreview,
+    hasUsableElementRect,
     resolveHeadingElements,
+    resolveHeadingStepTargetId,
+    resolveHighlightStepTargetId,
+    resolveReaderStepShortcut,
     scrollElementIntoContainer,
     scrollElementTo,
     shouldShowResumeCheckpointBanner,
@@ -273,6 +277,7 @@
     type ReaderReturnSpot,
     type ReadingCheckpointData,
     type ScrollIntoContainerOptions,
+    type SteppedTargetPosition,
   } from '#lib/client/reader-scroll.ts';
   import {
     applyArticleHighlights,
@@ -6601,6 +6606,7 @@
   let lastPageDataHighlightsRef = untrack(() => pageData.highlights);
   let unanchoredHighlightIds = $state<string[]>([]);
   let highlightDocumentOrderIds = $state<string[]>([]);
+  let activeSteppedHighlightId: string | null = null;
   let highlightSaving = $state(false);
   let highlightMutationSeq = 0;
   let highlightNoteDraft = $state('');
@@ -6627,6 +6633,7 @@
       highlightNoteEditing = false;
       highlightNoteDraft = '';
       if (switchedArticle) {
+        activeSteppedHighlightId = null;
         highlightMutationSeq += 1;
         highlightSaving = false;
       }
@@ -7118,6 +7125,7 @@
     const main = getMainScrollContainer();
     highlightNoteDraft = highlight.note;
     highlightNoteEditing = false;
+    activeSteppedHighlightId = highlight.id;
     selectionPopover = {
       articleId: article.id,
       text: highlight.quoteText,
@@ -7861,6 +7869,124 @@
     }
   }
 
+  function stepReaderHeading(delta: 1 | -1): boolean {
+    if (!isReaderMode || outlineHeadings.length === 0) return false;
+    const targetHeadingId = resolveHeadingStepTargetId({
+      headings: outlineHeadings,
+      direction: delta,
+      activeHeadingId,
+      lockedHeadingId: lockedOutlineHeadingId,
+      cachedHeadings: cachedHeadingElements,
+      mainEl: getMainScrollContainer(),
+    });
+    if (!targetHeadingId) return false;
+    return scrollToReaderAnchor(targetHeadingId, {
+      fromOutline: true,
+      recordReturn: true,
+    });
+  }
+
+  function scrollHighlightMarkIntoView(targetEl: HTMLElement): boolean {
+    if (typeof document === 'undefined') return false;
+    openClosedDetailsAncestors(targetEl, readerArticleEl);
+    const behavior = getReaderScrollBehavior();
+    return scrollReaderElementIntoMain(targetEl, {
+      behavior,
+      fallbackBlock: 'center',
+      clampToMax: 'when-positive',
+      getTopOffset: (mainRect) =>
+        Math.max(72, Math.min(160, Math.round(mainRect.height * 0.25))),
+      beforeContainerScroll: (scrollMain, nextTop, _max, resolvedBehavior) => {
+        beginProgrammaticScroll(resolvedBehavior, nextTop, scrollMain);
+      },
+    });
+  }
+
+  function stepReaderHighlight(delta: 1 | -1): boolean {
+    if (!isReaderMode || !articleContentEl || isShowingTranslation) {
+      return false;
+    }
+    const firstMarkById: Record<string, HTMLElement> = Object.create(
+      null,
+    ) as Record<string, HTMLElement>;
+    let markCount = 0;
+    for (const markEl of Array.from(
+      articleContentEl.querySelectorAll<HTMLElement>('mark[data-highlight-id]'),
+    )) {
+      const highlightId = markEl.getAttribute('data-highlight-id');
+      if (highlightId && !firstMarkById[highlightId]) {
+        firstMarkById[highlightId] = markEl;
+        markCount += 1;
+      }
+    }
+    if (markCount === 0) return false;
+
+    let currentId: string | null =
+      activeSteppedHighlightId && firstMarkById[activeSteppedHighlightId]
+        ? activeSteppedHighlightId
+        : null;
+
+    if (!currentId && typeof document !== 'undefined') {
+      const activeEl = resolveClickTargetElement(document.activeElement);
+      const focusedMark = activeEl?.closest<HTMLElement>(
+        'mark[data-highlight-id]',
+      );
+      if (focusedMark && articleContentEl.contains(focusedMark)) {
+        const focusedId = focusedMark.getAttribute('data-highlight-id');
+        if (focusedId && firstMarkById[focusedId]) {
+          currentId = focusedId;
+        }
+      }
+    }
+
+    const mainRect = getMainScrollContainer()?.getBoundingClientRect();
+    const mainTop = mainRect?.top ?? 0;
+
+    // A highlight scrolled out of view is no longer the current position. A
+    // smooth step still in flight has not brought its target into view yet.
+    if (currentId && mainRect && !programmaticScroll) {
+      const rect = firstMarkById[currentId]!.getBoundingClientRect();
+      if (
+        hasUsableElementRect(rect) &&
+        (rect.bottom <= mainRect.top || rect.top >= mainRect.bottom)
+      ) {
+        currentId = null;
+      }
+    }
+
+    const positions: SteppedTargetPosition[] = [];
+    if (!currentId) {
+      for (const [id, markEl] of Object.entries(firstMarkById)) {
+        const rect = markEl.getBoundingClientRect();
+        if (hasUsableElementRect(rect)) {
+          positions.push({ id, top: rect.top });
+        }
+      }
+    }
+
+    const targetId = resolveHighlightStepTargetId({
+      documentOrderIds: highlightDocumentOrderIds,
+      unanchoredIds: unanchoredHighlightIds,
+      direction: delta,
+      activeHighlightId: currentId,
+      positions: positions.length > 0 ? positions : null,
+      referenceTop: mainTop + 96,
+    });
+    if (!targetId) return false;
+
+    const targetMark = firstMarkById[targetId];
+    if (!targetMark) return false;
+
+    if (selectionPopover) {
+      selectionPopover = null;
+      highlightNoteEditing = false;
+    }
+    activeSteppedHighlightId = targetId;
+    scrollHighlightMarkIntoView(targetMark);
+    targetMark.focus({ preventScroll: true });
+    return true;
+  }
+
   function clearSearchHighlights(): void {
     const focusWasInsideBar =
       typeof document !== 'undefined' &&
@@ -8386,6 +8512,28 @@
       }
       const delta = event.key === 'ArrowDown' ? 1 : -1;
       if (stepFocusedParagraph(delta, { activateIfUnfocused: true })) {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    }
+
+    const stepAction = resolveReaderStepShortcut(event, {
+      isReaderMode,
+      lightboxOpen,
+      isShowingTranslation,
+      singleKeyShortcutsEnabled: getSingleKeyShortcutsEnabled(),
+    });
+    if (stepAction) {
+      const stepped =
+        stepAction === 'heading-prev'
+          ? stepReaderHeading(-1)
+          : stepAction === 'heading-next'
+            ? stepReaderHeading(1)
+            : stepAction === 'highlight-next'
+              ? stepReaderHighlight(1)
+              : stepReaderHighlight(-1);
+      if (stepped) {
         event.preventDefault();
         return true;
       }
