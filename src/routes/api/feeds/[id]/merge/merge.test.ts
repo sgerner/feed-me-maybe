@@ -658,4 +658,342 @@ describe('POST /api/feeds/[id]/merge and mergeFeeds', () => {
       enclosure_chapters_type: 'application/json+chapters',
     });
   });
+
+  it('merges colliding articles sharing a unique GUID across migrated URLs and preserves user state', () => {
+    const now = Date.now();
+    const sourceId = insertTestFeed(testDb.db, {
+      id: 'feed-guid-old',
+      url: 'http://old.example/rss.xml',
+      title: 'Old Domain Feed',
+      now,
+    });
+    const targetId = insertTestFeed(testDb.db, {
+      id: 'feed-guid-new',
+      url: 'https://new.example/feed.xml',
+      title: 'New Domain Feed',
+      now,
+    });
+
+    const targetArticleId = insertTestArticle(testDb.db, {
+      id: 'art-guid-target',
+      feedId: targetId,
+      guid: 'urn:uuid:post-1',
+      url: 'https://new.example/articles/post-1',
+      title: 'Migrated Post',
+      read: 0,
+      saved: 0,
+      publishedAt: now - 5_000,
+      fetchedAt: now - 4_000,
+      now: now - 4_000,
+    });
+    testDb.db
+      .prepare('UPDATE articles SET note = ?, note_updated_at = ? WHERE id = ?')
+      .run('Target note', '2026-01-01T00:00:00.000Z', targetArticleId);
+
+    const sourceArticleId = insertTestArticle(testDb.db, {
+      id: 'art-guid-source',
+      feedId: sourceId,
+      guid: 'urn:uuid:post-1',
+      url: 'http://old.example/posts/post-1',
+      title: 'Migrated Post (Original)',
+      read: 1,
+      saved: 1,
+      thumbsUp: 1,
+      publishedAt: now - 10_000,
+      fetchedAt: now - 8_000,
+      now: now - 8_000,
+    });
+    testDb.db
+      .prepare(
+        `UPDATE articles
+         SET note = ?, note_updated_at = ?, read_at = ?, saved_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        'Source note',
+        '2026-01-02T00:00:00.000Z',
+        now - 2_000,
+        now - 1_000,
+        sourceArticleId,
+      );
+
+    testDb.db
+      .prepare(
+        `INSERT INTO article_highlights (id, article_id, quote_text, created_at, updated_at)
+         VALUES ('hl-guid-src', ?, 'Migrated quote', ?, ?)`,
+      )
+      .run(sourceArticleId, now, now);
+    testDb.db
+      .prepare(
+        `INSERT INTO article_tags (article_id, tag, normalized_tag, created_at)
+         VALUES (?, 'Migration', 'migration', ?)`,
+      )
+      .run(sourceArticleId, now);
+    testDb.db
+      .prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('ui-guid-src', ?, 'save', ?, '{}')`,
+      )
+      .run(sourceArticleId, now - 1_000);
+
+    const result = mergeFeeds(sourceId, targetId, testDb.db, now);
+
+    expect(result.movedArticles).toBe(0);
+    expect(result.mergedArticles).toBe(1);
+    expect(result.preservedHighlights).toBe(1);
+    expect(result.preservedTags).toBe(1);
+    expect(result.deletedArticleIds).toEqual([sourceArticleId]);
+
+    const survivingRows = testDb.db
+      .prepare(
+        `SELECT id, url, guid, read, saved, thumbs_up, note
+         FROM articles
+         WHERE feed_id = ?`,
+      )
+      .all(targetId) as Array<{
+      id: string;
+      url: string;
+      guid: string;
+      read: number;
+      saved: number;
+      thumbs_up: number;
+      note: string;
+    }>;
+    expect(survivingRows).toEqual([
+      {
+        id: targetArticleId,
+        url: 'https://new.example/articles/post-1',
+        guid: 'urn:uuid:post-1',
+        read: 1,
+        saved: 1,
+        thumbs_up: 1,
+        note: 'Target note\n\nSource note',
+      },
+    ]);
+
+    expect(
+      testDb.db
+        .prepare(
+          'SELECT COUNT(*) AS cnt FROM article_highlights WHERE article_id = ?',
+        )
+        .get(targetArticleId),
+    ).toEqual({ cnt: 1 });
+    expect(
+      testDb.db
+        .prepare(
+          'SELECT COUNT(*) AS cnt FROM article_tags WHERE article_id = ?',
+        )
+        .get(targetArticleId),
+    ).toEqual({ cnt: 1 });
+    expect(
+      testDb.db
+        .prepare(
+          'SELECT COUNT(*) AS cnt FROM user_interactions WHERE article_id = ?',
+        )
+        .get(targetArticleId),
+    ).toEqual({ cnt: 1 });
+  });
+
+  it('matches whitespace-padded unique GUIDs and treats whitespace-only GUIDs as empty', () => {
+    const now = Date.now();
+    const sourceId = insertTestFeed(testDb.db, {
+      id: 'feed-ws-src',
+      url: 'http://old.example/ws.xml',
+      title: 'Whitespace Source',
+      now,
+    });
+    const targetId = insertTestFeed(testDb.db, {
+      id: 'feed-ws-dst',
+      url: 'https://new.example/ws.xml',
+      title: 'Whitespace Target',
+      now,
+    });
+
+    // Whitespace-padded unique GUID across migrated URLs
+    const targetPaddedId = insertTestArticle(testDb.db, {
+      id: 'art-ws-target-guid',
+      feedId: targetId,
+      guid: '  urn:uuid:padded-1\t',
+      url: 'https://new.example/padded',
+      title: 'Padded GUID Story',
+      read: 0,
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-ws-source-guid',
+      feedId: sourceId,
+      guid: 'urn:uuid:padded-1',
+      url: 'http://old.example/padded',
+      title: 'Padded GUID Story',
+      read: 1,
+      saved: 1,
+      now,
+    });
+
+    // Whitespace-only GUIDs at distinct URLs must not collide on GUID
+    insertTestArticle(testDb.db, {
+      id: 'art-ws-target-distinct',
+      feedId: targetId,
+      guid: '   ',
+      url: 'https://new.example/distinct-target',
+      title: 'Distinct Target Blank GUID',
+      read: 0,
+      now,
+    });
+    const sourceDistinctBlankId = insertTestArticle(testDb.db, {
+      id: 'art-ws-source-distinct',
+      feedId: sourceId,
+      guid: '   ',
+      url: 'http://old.example/distinct-source',
+      title: 'Distinct Source Blank GUID',
+      read: 1,
+      now,
+    });
+
+    // Whitespace-only GUID treated as empty and matched via targetByNoGuidUrlTitle
+    const targetWithRealGuidId = insertTestArticle(testDb.db, {
+      id: 'art-ws-target-real-guid',
+      feedId: targetId,
+      guid: 'urn:uuid:real-guid',
+      url: 'https://shared.example/blank-guid',
+      title: 'Blank GUID Story',
+      saved: 1,
+      read: 0,
+      now,
+    });
+    const targetBlankGuidId = insertTestArticle(testDb.db, {
+      id: 'art-ws-target-blank',
+      feedId: targetId,
+      guid: '   ',
+      url: 'https://shared.example/blank-guid',
+      title: 'Blank GUID Story',
+      saved: 0,
+      read: 0,
+      now,
+    });
+    const sourceBlankGuidId = insertTestArticle(testDb.db, {
+      id: 'art-ws-source-blank',
+      feedId: sourceId,
+      guid: '\t  ',
+      url: 'https://shared.example/blank-guid',
+      title: 'blank guid story',
+      read: 1,
+      now,
+    });
+    // Give each row a distinct story_key so targetByStoryKey does not intercept
+    testDb.db
+      .prepare('UPDATE articles SET story_key = ? WHERE id = ?')
+      .run('story-real-guid', targetWithRealGuidId);
+    testDb.db
+      .prepare('UPDATE articles SET story_key = ? WHERE id = ?')
+      .run('story-target-blank', targetBlankGuidId);
+    testDb.db
+      .prepare('UPDATE articles SET story_key = ? WHERE id = ?')
+      .run('story-source-blank', sourceBlankGuidId);
+
+    const result = mergeFeeds(sourceId, targetId, testDb.db, now);
+
+    expect(result.movedArticles).toBe(1);
+    expect(result.mergedArticles).toBe(2);
+
+    const paddedRow = testDb.db
+      .prepare('SELECT read, saved FROM articles WHERE id = ?')
+      .get(targetPaddedId);
+    expect(paddedRow).toEqual({ read: 1, saved: 1 });
+
+    // Source blank-GUID article merged into targetBlankGuidId, not targetWithRealGuidId
+    expect(
+      testDb.db
+        .prepare('SELECT read FROM articles WHERE id = ?')
+        .get(targetBlankGuidId),
+    ).toEqual({ read: 1 });
+    expect(
+      testDb.db
+        .prepare('SELECT read FROM articles WHERE id = ?')
+        .get(targetWithRealGuidId),
+    ).toEqual({ read: 0 });
+    expect(
+      testDb.db
+        .prepare('SELECT feed_id FROM articles WHERE id = ?')
+        .get(sourceDistinctBlankId),
+    ).toEqual({ feed_id: targetId });
+  });
+
+  it('skips GUID matching when a normalized GUID is reused in either source or target feed', () => {
+    const now = Date.now();
+    const sourceId = insertTestFeed(testDb.db, {
+      id: 'feed-nonunique-src',
+      url: 'http://old.example/broken.xml',
+      title: 'Broken Source',
+      now,
+    });
+    const targetId = insertTestFeed(testDb.db, {
+      id: 'feed-nonunique-dst',
+      url: 'https://new.example/broken.xml',
+      title: 'Broken Target',
+      now,
+    });
+
+    // Case 1: GUID reused in source feed (including whitespace-padded duplicate)
+    insertTestArticle(testDb.db, {
+      id: 'art-nu-target-1',
+      feedId: targetId,
+      guid: 'urn:uuid:reused-in-source',
+      url: 'https://new.example/story-a',
+      title: 'Target Story A',
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-nu-source-1a',
+      feedId: sourceId,
+      guid: 'urn:uuid:reused-in-source',
+      url: 'http://old.example/story-a-1',
+      title: 'Source Story A1',
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-nu-source-1b',
+      feedId: sourceId,
+      guid: ' urn:uuid:reused-in-source ',
+      url: 'http://old.example/story-a-2',
+      title: 'Source Story A2',
+      now,
+    });
+
+    // Case 2: GUID reused in target feed
+    insertTestArticle(testDb.db, {
+      id: 'art-nu-target-2a',
+      feedId: targetId,
+      guid: 'urn:uuid:reused-in-target',
+      url: 'https://new.example/story-b-1',
+      title: 'Target Story B1',
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-nu-target-2b',
+      feedId: targetId,
+      guid: '  urn:uuid:reused-in-target  ',
+      url: 'https://new.example/story-b-2',
+      title: 'Target Story B2',
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-nu-source-2',
+      feedId: sourceId,
+      guid: 'urn:uuid:reused-in-target',
+      url: 'http://old.example/story-b',
+      title: 'Source Story B',
+      now,
+    });
+
+    const result = mergeFeeds(sourceId, targetId, testDb.db, now);
+
+    expect(result.mergedArticles).toBe(0);
+    expect(result.movedArticles).toBe(3);
+
+    const totalTargetRows = testDb.db
+      .prepare('SELECT COUNT(*) AS cnt FROM articles WHERE feed_id = ?')
+      .get(targetId) as { cnt: number };
+    expect(totalTargetRows.cnt).toBe(6);
+  });
 });

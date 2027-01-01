@@ -113,6 +113,10 @@ function normalizeUrlTitleKey(url: string, title: string): string {
   return `${url.trim()}\0${title.trim().toLowerCase()}`;
 }
 
+function normalizeGuid(value: string | null | undefined): string {
+  return String(value ?? '').trim();
+}
+
 function minNullable(a: number | null, b: number | null): number | null {
   if (a == null) return b;
   if (b == null) return a;
@@ -333,9 +337,33 @@ export function mergeFeeds(
         )
         .all(normalizedSourceId) as ArticleMergeRow[];
 
+      // Detect GUIDs reused within either feed so broken feeds do not collapse distinct stories
+      const nonUniqueGuids = new Set<string>();
+      const targetGuidCounts = new Map<string, number>();
+      for (const article of targetArticles) {
+        const normalizedGuid = normalizeGuid(article.guid);
+        if (!normalizedGuid) continue;
+        const nextCount = (targetGuidCounts.get(normalizedGuid) ?? 0) + 1;
+        targetGuidCounts.set(normalizedGuid, nextCount);
+        if (nextCount > 1) {
+          nonUniqueGuids.add(normalizedGuid);
+        }
+      }
+      const sourceGuidCounts = new Map<string, number>();
+      for (const article of sourceArticles) {
+        const normalizedGuid = normalizeGuid(article.guid);
+        if (!normalizedGuid) continue;
+        const nextCount = (sourceGuidCounts.get(normalizedGuid) ?? 0) + 1;
+        sourceGuidCounts.set(normalizedGuid, nextCount);
+        if (nextCount > 1) {
+          nonUniqueGuids.add(normalizedGuid);
+        }
+      }
+
       // Build deterministic collision lookup maps on the target feed
       const sortedTargets = [...targetArticles].sort(compareTargetCandidate);
       const targetByStoryKey = new Map<string, ArticleMergeRow>();
+      const targetByGuid = new Map<string, ArticleMergeRow>();
       const targetByUrlTitle = new Map<string, ArticleMergeRow>();
       const targetByNoGuidUrlTitle = new Map<string, ArticleMergeRow>();
 
@@ -343,14 +371,19 @@ export function mergeFeeds(
         if (article.story_key && !targetByStoryKey.has(article.story_key)) {
           targetByStoryKey.set(article.story_key, article);
         }
+        const normalizedGuid = normalizeGuid(article.guid);
+        if (
+          normalizedGuid &&
+          !nonUniqueGuids.has(normalizedGuid) &&
+          !targetByGuid.has(normalizedGuid)
+        ) {
+          targetByGuid.set(normalizedGuid, article);
+        }
         const urlTitleKey = normalizeUrlTitleKey(article.url, article.title);
         if (!targetByUrlTitle.has(urlTitleKey)) {
           targetByUrlTitle.set(urlTitleKey, article);
         }
-        if (
-          (!article.guid || article.guid === '') &&
-          !targetByNoGuidUrlTitle.has(urlTitleKey)
-        ) {
+        if (!normalizedGuid && !targetByNoGuidUrlTitle.has(urlTitleKey)) {
           targetByNoGuidUrlTitle.set(urlTitleKey, article);
         }
       }
@@ -366,11 +399,19 @@ export function mergeFeeds(
           sourceArticle.url,
           sourceArticle.title,
         );
-        const isNoGuid = !sourceArticle.guid || sourceArticle.guid === '';
+        const normalizedGuid = normalizeGuid(sourceArticle.guid);
+        const isNoGuid = normalizedGuid === '';
 
         let matchedTarget: ArticleMergeRow | undefined;
         if (sourceArticle.story_key) {
           matchedTarget = targetByStoryKey.get(sourceArticle.story_key);
+        }
+        if (
+          !matchedTarget &&
+          normalizedGuid &&
+          !nonUniqueGuids.has(normalizedGuid)
+        ) {
+          matchedTarget = targetByGuid.get(normalizedGuid);
         }
         if (!matchedTarget && isNoGuid) {
           matchedTarget = targetByNoGuidUrlTitle.get(urlTitleKey);
