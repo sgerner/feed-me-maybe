@@ -98,6 +98,8 @@ vi.mock('#lib/offline/index.ts', async (importOriginal) => {
     ) =>
       globalThis.__feedDetailTestMocks?.hasSyntheticOfflineFallback(...args) ??
       actual.hasSyntheticOfflineFallback(...args),
+    refreshCachedSnapshot: (...args: unknown[]) =>
+      globalThis.__feedDetailTestMocks?.refreshCachedSnapshot(...args),
     replayOfflineMutations: (...args: unknown[]) =>
       globalThis.__feedDetailTestMocks?.replayOfflineMutations(...args),
     syncOfflineFeedAction: (...args: unknown[]) =>
@@ -179,6 +181,7 @@ type FeedDetailMocks = {
   cancelFeedSync: Mock<(...args: any[]) => any>;
   getCachedArticles: Mock<(...args: any[]) => any>;
   hasSyntheticOfflineFallback: typeof hasSyntheticOfflineFallback;
+  refreshCachedSnapshot: Mock<(...args: any[]) => any>;
   replayOfflineMutations: Mock<(...args: any[]) => any>;
   syncOfflineFeedAction: Mock<(...args: any[]) => any>;
   addToast: Mock<(...args: any[]) => any>;
@@ -441,6 +444,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       cancelFeedSync: vi.fn(),
       getCachedArticles: vi.fn().mockResolvedValue([]),
       hasSyntheticOfflineFallback,
+      refreshCachedSnapshot: vi.fn().mockResolvedValue(true),
       replayOfflineMutations: vi.fn().mockResolvedValue({
         state: 'idle',
         synced: 0,
@@ -5746,12 +5750,35 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     )!;
     expect(applyBtn.disabled).toBe(false);
 
-    // Click Apply -> confirmation box shows scope 'this feed' and count 2
+    // Click Apply -> confirmation box shows scope 'this feed' and count 2, and moves focus to Confirm
+    applyBtn.focus();
     applyBtn.click();
     await flushUi();
     const confirmBox = target.querySelector('[data-apply-confirm-box]');
     expect(confirmBox?.textContent).toContain('this feed');
     expect(confirmBox?.textContent).toContain('2');
+    expect(dom.document.activeElement).toBe(
+      target.querySelector('[data-confirm-apply-filter-rules]'),
+    );
+
+    // Click Cancel -> confirmation closes and focus restores to Apply trigger
+    target
+      .querySelector<HTMLButtonElement>('[data-cancel-apply-filter-rules]')!
+      .click();
+    await flushUi();
+    expect(target.querySelector('[data-apply-confirm-box]')).toBeNull();
+    expect(dom.document.activeElement).toBe(
+      target.querySelector('[data-apply-filter-rules-trigger]'),
+    );
+
+    // Re-open confirmation -> focus moves to Confirm button again
+    target
+      .querySelector<HTMLButtonElement>('[data-apply-filter-rules-trigger]')!
+      .click();
+    await flushUi();
+    expect(dom.document.activeElement).toBe(
+      target.querySelector('[data-confirm-apply-filter-rules]'),
+    );
 
     // Confirm apply -> POST /api/feeds/feed-1/apply-rules
     mocks.fetchWithCsrf.mockResolvedValueOnce(
@@ -5799,11 +5826,21 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     await vi.waitFor(() => {
       svelteClient.flushSync();
       expect(target.querySelector('[data-apply-result-banner]')).not.toBeNull();
+      expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
     });
+    await flushUi();
 
     expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
       '/api/feeds/feed-1/apply-rules',
       expect.objectContaining({ method: 'POST' }),
+    );
+    expect(mocks.refreshCachedSnapshot).toHaveBeenCalledTimes(1);
+    expect(mocks.refreshCachedSnapshot).toHaveBeenCalledWith('reader', {
+      force: true,
+    });
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(dom.document.activeElement).toBe(
+      target.querySelector('[data-undo-apply-filter-rules]'),
     );
     expect(
       target.querySelector('[data-rule-stat-item="title:Sponsored"]')
@@ -5846,7 +5883,9 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     await vi.waitFor(() => {
       svelteClient.flushSync();
       expect(target.querySelector('[data-undo-result-banner]')).not.toBeNull();
+      expect(mocks.refreshAll).toHaveBeenCalledTimes(2);
     });
+    await flushUi();
 
     expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
       '/api/feeds/feed-1/apply-rules',
@@ -5855,9 +5894,191 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         body: JSON.stringify({ runId: 'run-feed-1' }),
       }),
     );
+    expect(mocks.refreshCachedSnapshot).toHaveBeenCalledTimes(2);
+    expect(mocks.refreshCachedSnapshot).toHaveBeenLastCalledWith('reader', {
+      force: true,
+    });
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(2);
+    expect(dom.document.activeElement).toBe(
+      target.querySelector('[data-undo-result-banner]'),
+    );
     expect(
       target.querySelector('[data-rule-stat-item="title:Sponsored"]')
         ?.textContent,
     ).toContain('2 hits');
+  });
+
+  it('skips post-apply refresh when zero articles are affected, focuses result banner fallback, and isolates refresh failures', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        title: 'Alpha Feed',
+        url: 'https://alpha.example.com/rss.xml',
+        category: 'Engineering',
+        enabled: 1,
+        hide_globally: 0,
+        snoozed_until: null,
+        error_count: 0,
+        block_rules: 'title:Sponsored',
+      },
+    } as never);
+
+    findButtonByText(target, 'Settings').click();
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        evaluatedCount: 4,
+        articleLimit: 200,
+        sampleLimit: 20,
+        totalMatched: 1,
+        counts: {
+          hiddenByBlock: 1,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 0,
+          unchanged: 3,
+        },
+        samples: [],
+        unreadPreview: {
+          evaluatedCount: 4,
+          articleLimit: 1000,
+          matchedCount: 1,
+          counts: {
+            hiddenByBlock: 1,
+            hiddenByKeep: 0,
+            autoSaved: 0,
+            markedRead: 0,
+            autoTagged: 0,
+            unchanged: 3,
+          },
+        },
+      }),
+    );
+
+    target
+      .querySelector<HTMLButtonElement>('#feed-test-filter-rules-trigger')!
+      .click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(
+        target.querySelector('[data-apply-filter-rules-trigger]'),
+      ).not.toBeNull();
+    });
+
+    // 1. affectedCount === 0: skip refreshCachedSnapshot & refreshAll, focus result banner fallback
+    target
+      .querySelector<HTMLButtonElement>('[data-apply-filter-rules-trigger]')!
+      .click();
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-zero',
+        scope: 'feed',
+        evaluatedCount: 4,
+        articleLimit: 1000,
+        affectedCount: 0,
+        counts: {
+          hiddenByBlock: 0,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 0,
+          unchanged: 4,
+        },
+        affectedArticleIds: [],
+      }),
+    );
+
+    target
+      .querySelector<HTMLButtonElement>('[data-confirm-apply-filter-rules]')!
+      .click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(target.querySelector('[data-apply-result-banner]')).not.toBeNull();
+    });
+    await flushUi();
+
+    expect(mocks.refreshCachedSnapshot).not.toHaveBeenCalled();
+    expect(mocks.refreshAll).not.toHaveBeenCalled();
+    expect(target.querySelector('[data-undo-apply-filter-rules]')).toBeNull();
+    const zeroBanner = target.querySelector('[data-apply-result-banner]');
+    expect(zeroBanner?.getAttribute('tabindex')).toBe('-1');
+    expect(dom.document.activeElement).toBe(zeroBanner);
+
+    // 2. Refresh failures on apply & undo are isolated and preserve inline banners
+    mocks.refreshCachedSnapshot.mockRejectedValue(new Error('offline db busy'));
+    mocks.refreshAll.mockRejectedValue(new Error('transient refresh error'));
+
+    target
+      .querySelector<HTMLButtonElement>('[data-apply-filter-rules-trigger]')!
+      .click();
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-fail-refresh',
+        scope: 'feed',
+        evaluatedCount: 4,
+        articleLimit: 1000,
+        affectedCount: 1,
+        counts: {
+          hiddenByBlock: 1,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 0,
+          unchanged: 3,
+        },
+        affectedArticleIds: ['a1'],
+      }),
+    );
+
+    target
+      .querySelector<HTMLButtonElement>('[data-confirm-apply-filter-rules]')!
+      .click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    });
+    await flushUi();
+
+    expect(mocks.refreshCachedSnapshot).toHaveBeenCalledTimes(1);
+    expect(target.querySelector('[data-apply-result-banner]')).not.toBeNull();
+    expect(
+      target.querySelector('#feed-filter-rules-preview-panel [role="alert"]'),
+    ).toBeNull();
+    expect(dom.document.activeElement).toBe(
+      target.querySelector('[data-undo-apply-filter-rules]'),
+    );
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-fail-refresh',
+        revertedCount: 1,
+        skippedCount: 0,
+        reverted: { unhidden: 1, unsaved: 0, unread: 0, untagged: 0 },
+      }),
+    );
+
+    target
+      .querySelector<HTMLButtonElement>('[data-undo-apply-filter-rules]')!
+      .click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(mocks.refreshAll).toHaveBeenCalledTimes(2);
+    });
+    await flushUi();
+
+    expect(mocks.refreshCachedSnapshot).toHaveBeenCalledTimes(2);
+    expect(target.querySelector('[data-undo-result-banner]')).not.toBeNull();
+    expect(
+      target.querySelector('#feed-filter-rules-preview-panel [role="alert"]'),
+    ).toBeNull();
+    expect(dom.document.activeElement).toBe(
+      target.querySelector('[data-undo-result-banner]'),
+    );
   });
 });

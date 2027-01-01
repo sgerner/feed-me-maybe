@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearSessionExpired,
   isSessionExpired,
+  markSessionExpired,
 } from '#lib/client/session-auth.ts';
 import {
   setInputValue,
@@ -1724,7 +1725,8 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     await tick();
     expect(applyBtn.disabled).toBe(false);
 
-    // 4. Clicking Apply opens explicit confirmation showing scope and capped unread count
+    // 4. Clicking Apply opens explicit confirmation showing scope and capped unread count, and moves focus
+    applyBtn.focus();
     applyBtn.click();
     flushSync();
     await tick();
@@ -1735,8 +1737,36 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     expect(confirmBox?.textContent).toContain('all active feeds (global)');
     expect(confirmBox?.textContent).toContain('1,000');
     expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1); // Only preview called so far
+    expect(document.activeElement).toBe(
+      domEnv.container.querySelector('[data-confirm-apply-filter-rules]'),
+    );
 
-    // 5. Confirming executes POST /api/settings/apply-rules and immediately updates stats
+    // 4b. Clicking Cancel closes confirmation and restores focus to Apply trigger
+    domEnv.container
+      .querySelector<HTMLButtonElement>('[data-cancel-apply-filter-rules]')!
+      .click();
+    flushSync();
+    await tick();
+    expect(
+      domEnv.container.querySelector('[data-apply-confirm-box]'),
+    ).toBeNull();
+    expect(document.activeElement).toBe(
+      domEnv.container.querySelector('[data-apply-filter-rules-trigger]'),
+    );
+
+    // Re-open confirmation before confirming
+    domEnv.container
+      .querySelector<HTMLButtonElement>('[data-apply-filter-rules-trigger]')!
+      .click();
+    flushSync();
+    await tick();
+    expect(document.activeElement).toBe(
+      domEnv.container.querySelector('[data-confirm-apply-filter-rules]'),
+    );
+
+    // 5. Confirming executes POST /api/settings/apply-rules, clears session expired, syncs offline cache, and focuses Undo
+    markSessionExpired();
+    expect(isSessionExpired()).toBe(true);
     csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
       Response.json({
         runId: 'run-global-1',
@@ -1785,11 +1815,21 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       expect(
         domEnv.container.querySelector('[data-apply-result-banner]'),
       ).not.toBeNull();
+      expect(offlineMocks.refreshCachedSnapshot).toHaveBeenCalledTimes(1);
     });
+    flushSync();
+    await tick();
 
     expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
       '/api/settings/apply-rules',
       expect.objectContaining({ method: 'POST' }),
+    );
+    expect(isSessionExpired()).toBe(false);
+    expect(offlineMocks.refreshCachedSnapshot).toHaveBeenCalledWith('admin', {
+      force: true,
+    });
+    expect(document.activeElement).toBe(
+      domEnv.container.querySelector('[data-undo-apply-filter-rules]'),
     );
     expect(
       domEnv.container.querySelector('[data-rule-stat-item="title:Sponsored"]')
@@ -1801,7 +1841,9 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       )?.textContent,
     ).toContain('1 hit');
 
-    // 6. Clicking Undo executes DELETE /api/settings/apply-rules and restores stats
+    // 6. Clicking Undo executes DELETE /api/settings/apply-rules, clears session expired, syncs offline cache, and focuses undo banner
+    markSessionExpired();
+    expect(isSessionExpired()).toBe(true);
     csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
       Response.json({
         runId: 'run-global-1',
@@ -1840,7 +1882,10 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       expect(
         domEnv.container.querySelector('[data-undo-result-banner]'),
       ).not.toBeNull();
+      expect(offlineMocks.refreshCachedSnapshot).toHaveBeenCalledTimes(2);
     });
+    flushSync();
+    await tick();
 
     expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
       '/api/settings/apply-rules',
@@ -1848,6 +1893,14 @@ describe('Settings inline feedback, memory archive controls, and status retry in
         method: 'DELETE',
         body: JSON.stringify({ runId: 'run-global-1' }),
       }),
+    );
+    expect(isSessionExpired()).toBe(false);
+    expect(offlineMocks.refreshCachedSnapshot).toHaveBeenLastCalledWith(
+      'admin',
+      { force: true },
+    );
+    expect(document.activeElement).toBe(
+      domEnv.container.querySelector('[data-undo-result-banner]'),
     );
     expect(
       domEnv.container.querySelector('[data-rule-stat-item="title:Sponsored"]')
@@ -1858,5 +1911,211 @@ describe('Settings inline feedback, memory archive controls, and status retry in
         '[data-rule-stat-item="security <= tag:cve"]',
       )?.textContent,
     ).toContain('0 hits');
+  });
+
+  it('skips offline refresh when zero global articles are affected, focuses result banner fallback, and isolates offline refresh failures', async () => {
+    const SettingsPage = (await import('./+page.svelte')).default;
+    mounted = mount(SettingsPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          userId: 'user-42',
+          pollInterval: 15,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          globalBlockRules: 'title:Sponsored',
+          globalKeepRules: '',
+          globalMarkReadRules: '',
+          globalAutoSaveRules: '',
+          globalAutoTagRules: '',
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        evaluatedCount: 5,
+        articleLimit: 200,
+        sampleLimit: 20,
+        totalMatched: 1,
+        counts: {
+          hiddenByBlock: 1,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 0,
+          unchanged: 4,
+        },
+        samples: [],
+        unreadPreview: {
+          evaluatedCount: 5,
+          articleLimit: 1000,
+          matchedCount: 1,
+          counts: {
+            hiddenByBlock: 1,
+            hiddenByKeep: 0,
+            autoSaved: 0,
+            markedRead: 0,
+            autoTagged: 0,
+            unchanged: 4,
+          },
+        },
+      }),
+    );
+
+    domEnv.container
+      .querySelector<HTMLButtonElement>('#test-global-filter-rules-trigger')!
+      .click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        domEnv.container.querySelector('[data-apply-filter-rules-trigger]'),
+      ).not.toBeNull();
+    });
+
+    // 1. affectedCount === 0: clears session expired, skips offline refresh, focuses apply result banner
+    markSessionExpired();
+    domEnv.container
+      .querySelector<HTMLButtonElement>('[data-apply-filter-rules-trigger]')!
+      .click();
+    flushSync();
+    await tick();
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-global-zero',
+        scope: 'global',
+        evaluatedCount: 5,
+        articleLimit: 1000,
+        affectedCount: 0,
+        counts: {
+          hiddenByBlock: 0,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 0,
+          unchanged: 5,
+        },
+        affectedArticleIds: [],
+      }),
+    );
+
+    domEnv.container
+      .querySelector<HTMLButtonElement>('[data-confirm-apply-filter-rules]')!
+      .click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        domEnv.container.querySelector('[data-apply-result-banner]'),
+      ).not.toBeNull();
+    });
+    flushSync();
+    await tick();
+
+    expect(isSessionExpired()).toBe(false);
+    expect(offlineMocks.refreshCachedSnapshot).not.toHaveBeenCalled();
+    expect(
+      domEnv.container.querySelector('[data-undo-apply-filter-rules]'),
+    ).toBeNull();
+    const zeroBanner = domEnv.container.querySelector(
+      '[data-apply-result-banner]',
+    );
+    expect(zeroBanner?.getAttribute('tabindex')).toBe('-1');
+    expect(document.activeElement).toBe(zeroBanner);
+
+    // 2. Offline refresh rejection is isolated on both apply and undo
+    offlineMocks.refreshCachedSnapshot.mockRejectedValue(
+      new Error('indexeddb unavailable'),
+    );
+
+    domEnv.container
+      .querySelector<HTMLButtonElement>('[data-apply-filter-rules-trigger]')!
+      .click();
+    flushSync();
+    await tick();
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-global-fail-offline',
+        scope: 'global',
+        evaluatedCount: 5,
+        articleLimit: 1000,
+        affectedCount: 1,
+        counts: {
+          hiddenByBlock: 1,
+          hiddenByKeep: 0,
+          autoSaved: 0,
+          markedRead: 0,
+          autoTagged: 0,
+          unchanged: 4,
+        },
+        affectedArticleIds: ['a1'],
+      }),
+    );
+
+    domEnv.container
+      .querySelector<HTMLButtonElement>('[data-confirm-apply-filter-rules]')!
+      .click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(offlineMocks.refreshCachedSnapshot).toHaveBeenCalledTimes(1);
+    });
+    flushSync();
+    await tick();
+
+    expect(offlineMocks.refreshCachedSnapshot).toHaveBeenCalledWith('user-42', {
+      force: true,
+    });
+    expect(
+      domEnv.container.querySelector('[data-apply-result-banner]'),
+    ).not.toBeNull();
+    expect(
+      domEnv.container.querySelector(
+        '#global-filter-rules-preview-panel [role="alert"]',
+      ),
+    ).toBeNull();
+    expect(document.activeElement).toBe(
+      domEnv.container.querySelector('[data-undo-apply-filter-rules]'),
+    );
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        runId: 'run-global-fail-offline',
+        revertedCount: 1,
+        skippedCount: 0,
+        reverted: { unhidden: 1, unsaved: 0, unread: 0, untagged: 0 },
+      }),
+    );
+
+    domEnv.container
+      .querySelector<HTMLButtonElement>('[data-undo-apply-filter-rules]')!
+      .click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(offlineMocks.refreshCachedSnapshot).toHaveBeenCalledTimes(2);
+    });
+    flushSync();
+    await tick();
+
+    expect(offlineMocks.refreshCachedSnapshot).toHaveBeenLastCalledWith(
+      'user-42',
+      { force: true },
+    );
+    expect(
+      domEnv.container.querySelector('[data-undo-result-banner]'),
+    ).not.toBeNull();
+    expect(
+      domEnv.container.querySelector(
+        '#global-filter-rules-preview-panel [role="alert"]',
+      ),
+    ).toBeNull();
+    expect(document.activeElement).toBe(
+      domEnv.container.querySelector('[data-undo-result-banner]'),
+    );
+
+    clearSessionExpired();
   });
 });
