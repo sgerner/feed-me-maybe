@@ -2426,6 +2426,30 @@ export function commitFetchedFeedResult(options: {
           (isPlaceholderTitle(prepared.item.title) &&
             !isPlaceholderTitle(existing.title)));
 
+      // Default dedup only: after republication adopts a new URL/GUID on the original
+      // deterministic row ID, a stale poll carrying the replaced URL still matches by ID.
+      // Skip reconciliation unless the URL still matches or both items share a GUID
+      // (including Reddit legacy/canonical GUID aliases).
+      const isStaleIdFallbackMatch = (
+        existing: ExistingArticle,
+        prepared: PreparedItem,
+      ): boolean => {
+        if (dedupStrategy !== 'default') return false;
+        if (normalizeArticleUrl(existing.url) === prepared.normalizedUrl) {
+          return false;
+        }
+        const existingGuid = normalizeGuid(existing.guid || undefined);
+        if (
+          prepared.guid &&
+          existingGuid &&
+          (existingGuid === prepared.guid ||
+            areRedditGuidAliases(existingGuid, prepared.guid))
+        ) {
+          return false;
+        }
+        return true;
+      };
+
       const findStrategyMatch = (
         prepared: PreparedItem,
         phase: 'initial' | 'deferred',
@@ -2574,6 +2598,9 @@ export function commitFetchedFeedResult(options: {
       const storedContentById = new Map<string, string | null>();
       const contentPreloadIds = new Set<string>();
       for (const { existing, prepared } of matchedPairs) {
+        if (isStaleIdFallbackMatch(existing, prepared)) {
+          continue;
+        }
         if (
           queueFullTextCrawl &&
           !isArticleBodyOrigin(existing.body_origin) &&
@@ -2675,6 +2702,9 @@ export function commitFetchedFeedResult(options: {
         existing: ExistingArticle,
         prepared: PreparedItem,
       ) => {
+        if (isStaleIdFallbackMatch(existing, prepared)) {
+          return;
+        }
         const { item, normalizedUrl, guid } = prepared;
         const rawBodies = getRawFetchedItemBodies(item);
         let needsUpdate = false;
