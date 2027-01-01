@@ -52,6 +52,7 @@ import {
   enqueueArticleCrawl,
   hasBlockingArticleCrawlJob,
   normalizeCrawlSettings,
+  resolveArticleCrawlTargetUrl,
   settleArticleCrawlJob,
 } from '#lib/server/feed/job-queue.ts';
 import {
@@ -495,6 +496,7 @@ async function resolveAppModeCrawl(
         ? article.feed_poll_suspended_reason
         : null,
   });
+  const articleUrl = resolveArticleCrawlTargetUrl(article);
   let cachedOrigin: ReturnType<typeof resolveArticleBodyOrigin> | undefined;
   const getOrigin = (): ReturnType<typeof resolveArticleBodyOrigin> => {
     if (cachedOrigin === undefined) {
@@ -540,6 +542,7 @@ async function resolveAppModeCrawl(
     const settingsMatch = doesCrawlPayloadMatchSettings(
       processingJob.payload,
       settings,
+      articleUrl,
     );
     inheritForce =
       processingPayload.force === true || processingPayload.force === 1;
@@ -570,6 +573,7 @@ async function resolveAppModeCrawl(
     const settingsMatch = doesCrawlPayloadMatchSettings(
       queuedJob.payload,
       settings,
+      articleUrl,
     );
     const deferForBackoff =
       settingsMatch &&
@@ -616,13 +620,19 @@ async function resolveAppModeCrawl(
     );
     const latestMatchesSettings = Boolean(
       latestSettled &&
-      doesCrawlPayloadMatchSettings(latestSettled.payload, settings),
+      doesCrawlPayloadMatchSettings(
+        latestSettled.payload,
+        settings,
+        articleUrl,
+      ),
     );
     if (latestSettled && latestMatchesSettings) {
       if (latestSettled.status === 'completed') {
         return { crawlStatus: 'idle', upgraded: false };
       }
-      if (hasBlockingArticleCrawlJob(articleId, settings, db, now)) {
+      if (
+        hasBlockingArticleCrawlJob(articleId, settings, db, now, articleUrl)
+      ) {
         return {
           crawlStatus: shouldExtractArticleFullText(article)
             ? 'failed'

@@ -11061,6 +11061,524 @@ describe('cached feed audio preferences', () => {
   });
 });
 
+describe('reconciling merged feeds', () => {
+  beforeEach(async () => {
+    memory.reset();
+    await activateOfflineUser('reader');
+  });
+
+  it('re-parents moved articles with target feed metadata, preserves their outbox mutations, and prunes only deleted duplicates', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'art-target-existing',
+        feed_id: 'feed-target',
+        feed_title: 'Target Dispatch',
+        feed_url: 'https://target.example/feed.xml',
+        feed_site_url: 'https://target.example',
+        feed_category: 'Tech',
+        feed_open_mode: 'reader',
+        feed_default_sort: 'newest',
+        feed_enabled: true,
+        feed_audio_playback_rate: 1.5,
+        url: 'https://target.example/posts/existing',
+        title: 'Target Existing Article',
+        read: false,
+      },
+      {
+        id: 'art-moved-saved',
+        feed_id: 'feed-source',
+        feed_title: 'Old Source',
+        feed_url: 'https://old.example/feed.xml',
+        feed_category: 'Legacy',
+        feed_enabled: false,
+        url: 'https://old.example/posts/saved',
+        title: 'Moved Saved Article',
+        saved: true,
+        read: false,
+      },
+      {
+        id: 'art-moved-unread',
+        feed_id: 'feed-source',
+        feed_title: 'Old Source',
+        feed_url: 'https://old.example/feed.xml',
+        feed_category: 'Legacy',
+        feed_enabled: false,
+        url: 'https://old.example/posts/unread',
+        title: 'Moved Unread Article',
+        read: false,
+      },
+      {
+        id: 'art-dup-deleted',
+        feed_id: 'feed-source',
+        feed_title: 'Old Source',
+        feed_url: 'https://old.example/feed.xml',
+        feed_category: 'Legacy',
+        url: 'https://target.example/posts/existing',
+        title: 'Colliding Duplicate',
+        read: false,
+      },
+    ]);
+
+    await memory.putRecords('outbox', [
+      {
+        id: 'mut-moved-saved',
+        scope: 'reader',
+        articleId: 'art-moved-saved',
+        type: 'save',
+        state: 'pending',
+        createdAt: 1_000,
+        sequence: 1,
+      },
+      {
+        id: 'mut-dup-deleted',
+        scope: 'reader',
+        articleId: 'art-dup-deleted',
+        type: 'read',
+        state: 'pending',
+        createdAt: 1_001,
+        sequence: 2,
+      },
+    ]);
+
+    await syncOfflineFeedAction('reader', ['feed-source'], {
+      type: 'merge',
+      targetFeedId: 'feed-target',
+      targetFeedTitle: 'Fallback Title',
+      targetFeedCategory: 'Fallback Cat',
+      deletedArticleIds: ['art-dup-deleted'],
+    });
+
+    const movedSaved = await getCachedArticleById('reader', 'art-moved-saved');
+    expect(movedSaved).toMatchObject({
+      id: 'art-moved-saved',
+      feed_id: 'feed-target',
+      feed_title: 'Target Dispatch',
+      feed_url: 'https://target.example/feed.xml',
+      feed_site_url: 'https://target.example',
+      feed_category: 'Tech',
+      feed_open_mode: 'reader',
+      feed_default_sort: 'newest',
+      feed_enabled: true,
+      feed_audio_playback_rate: 1.5,
+      saved: true,
+    });
+
+    const movedUnread = await getCachedArticleById(
+      'reader',
+      'art-moved-unread',
+    );
+    expect(movedUnread).toMatchObject({
+      id: 'art-moved-unread',
+      feed_id: 'feed-target',
+      feed_title: 'Target Dispatch',
+      feed_category: 'Tech',
+      feed_enabled: true,
+    });
+
+    expect(await getCachedArticleById('reader', 'art-dup-deleted')).toBeNull();
+    expect(
+      await getCachedArticleById('reader', 'art-target-existing'),
+    ).not.toBeNull();
+
+    const remainingOutbox = (await memory.getAllRecords('outbox')) as Array<{
+      id: string;
+      articleId: string;
+    }>;
+    expect(remainingOutbox.map((m) => m.id)).toEqual(['mut-moved-saved']);
+  });
+
+  it('falls back to cached layout summary and action metadata when target has no cached articles, and drops absorbed feed from layout summary', async () => {
+    await cacheLayoutFeedSummary('reader', {
+      totalFeeds: 2,
+      pausedFeeds: 1,
+      feedCategories: ['Legacy', 'Science'],
+      feeds: [
+        {
+          id: 'feed-src-empty',
+          title: 'Legacy Source',
+          url: 'https://legacy.example/rss.xml',
+          icon_url: null,
+          category: 'Legacy',
+          enabled: 0,
+          unread_count: 2,
+        },
+        {
+          id: 'feed-tgt-empty',
+          title: 'Science Daily',
+          url: 'https://science.example/rss.xml',
+          site_url: 'https://science.example',
+          icon_url: null,
+          category: 'Science',
+          enabled: 1,
+          default_sort: 'oldest',
+          unread_count: 0,
+        },
+      ],
+    });
+    await cacheArticles('reader', [
+      {
+        id: 'art-src-1',
+        feed_id: 'feed-src-empty',
+        feed_title: 'Legacy Source',
+        feed_category: 'Legacy',
+        feed_enabled: false,
+        url: 'https://legacy.example/1',
+        title: 'Source Article 1',
+      },
+    ]);
+
+    await syncOfflineFeedAction('reader', ['feed-src-empty'], {
+      type: 'merge',
+      targetFeedId: 'feed-tgt-empty',
+      targetFeedTitle: 'Action Title',
+      targetFeedCategory: 'Action Cat',
+    });
+
+    const moved = await getCachedArticleById('reader', 'art-src-1');
+    expect(moved).toMatchObject({
+      feed_id: 'feed-tgt-empty',
+      feed_title: 'Science Daily',
+      feed_url: 'https://science.example/rss.xml',
+      feed_site_url: 'https://science.example',
+      feed_category: 'Science',
+      feed_default_sort: 'oldest',
+      feed_enabled: true,
+    });
+
+    const summary = await getCachedLayoutFeedSummary('reader');
+    expect(summary).toMatchObject({
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      feedCategories: ['Science'],
+    });
+    expect(summary?.feeds?.map((f) => f.id)).toEqual(['feed-tgt-empty']);
+
+    // When neither target articles nor layout summary exist, fall back to action fields and keep all outbox mutations when deletedArticleIds is omitted.
+    await cacheArticles('reader', [
+      {
+        id: 'art-src-action-fallback',
+        feed_id: 'feed-src-no-summary',
+        feed_title: 'Old Title',
+        feed_category: 'Old Cat',
+        url: 'https://old.example/fallback',
+        title: 'Fallback Article',
+      },
+    ]);
+    await memory.putRecords('outbox', [
+      {
+        id: 'mut-keep-all',
+        scope: 'reader',
+        articleId: 'art-src-action-fallback',
+        type: 'read',
+        state: 'pending',
+        createdAt: 2_000,
+        sequence: 10,
+      },
+    ]);
+
+    await syncOfflineFeedAction('reader', ['feed-src-no-summary'], {
+      type: 'merge',
+      targetFeedId: 'feed-tgt-no-summary',
+      targetFeedTitle: 'Action Target Title',
+      targetFeedCategory: 'Action Target Cat',
+    });
+
+    expect(
+      await getCachedArticleById('reader', 'art-src-action-fallback'),
+    ).toMatchObject({
+      feed_id: 'feed-tgt-no-summary',
+      feed_title: 'Action Target Title',
+      feed_category: 'Action Target Cat',
+      feed_enabled: true,
+    });
+    const outboxAfter = (await memory.getAllRecords('outbox')) as Array<{
+      id: string;
+    }>;
+    expect(outboxAfter.map((m) => m.id)).toContain('mut-keep-all');
+  });
+
+  it('retains saved, history, and recovery articles when merging into a disabled or globally hidden target feed', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'art-disabled-target',
+        feed_id: 'feed-target-disabled',
+        feed_title: 'Paused Target',
+        feed_enabled: false,
+        feed_hide_globally: true,
+        url: 'https://paused.example/0',
+        title: 'Paused Target Article',
+        saved: true,
+      },
+      {
+        id: 'art-move-ordinary',
+        feed_id: 'feed-src-to-disabled',
+        feed_title: 'Active Source',
+        url: 'https://active.example/ordinary',
+        title: 'Ordinary Unread',
+        read: false,
+      },
+      {
+        id: 'art-move-saved',
+        feed_id: 'feed-src-to-disabled',
+        feed_title: 'Active Source',
+        url: 'https://active.example/saved',
+        title: 'Saved Item',
+        saved: true,
+      },
+      {
+        id: 'art-move-history',
+        feed_id: 'feed-src-to-disabled',
+        feed_title: 'Active Source',
+        url: 'https://active.example/history',
+        title: 'Read History Item',
+        read: true,
+        read_at: 10_000,
+      },
+      {
+        id: 'art-move-recovery',
+        feed_id: 'feed-src-to-disabled',
+        feed_title: 'Active Source',
+        url: 'https://active.example/recovery',
+        title: 'Hidden Recovery Item',
+        hidden: true,
+        hide_reason: 'manual_hide',
+      },
+    ]);
+
+    await syncOfflineFeedAction('reader', ['feed-src-to-disabled'], {
+      type: 'merge',
+      targetFeedId: 'feed-target-disabled',
+    });
+
+    expect(
+      await getCachedArticleById('reader', 'art-move-ordinary'),
+    ).toBeNull();
+    expect(
+      await getCachedArticleById('reader', 'art-move-saved'),
+    ).toMatchObject({
+      feed_id: 'feed-target-disabled',
+      feed_title: 'Paused Target',
+      feed_enabled: false,
+      feed_hide_globally: true,
+    });
+    expect(
+      await getCachedArticleById('reader', 'art-move-history'),
+    ).toMatchObject({
+      feed_id: 'feed-target-disabled',
+    });
+    expect(
+      await getCachedArticleById('reader', 'art-move-recovery'),
+    ).toMatchObject({
+      feed_id: 'feed-target-disabled',
+    });
+  });
+
+  it('reconciles cached digests by dropping deleted duplicates, re-pointing surviving articles and clusters, and removing source-scoped digests', async () => {
+    await cacheDigest('reader', {
+      id: 'briefing-unscoped-7',
+      generatedAt: 5_000,
+      payload: {
+        allArticles: [
+          {
+            id: 'art-digest-moved',
+            feed_id: 'feed-merge-src',
+            feed_title: 'Old Feed',
+            feed_category: 'Old',
+            title: 'Moved Story',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'art-digest-dup',
+            feed_id: 'feed-merge-src',
+            feed_title: 'Old Feed',
+            feed_category: 'Old',
+            title: 'Duplicate Story',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'art-digest-target',
+            feed_id: 'feed-merge-tgt',
+            feed_title: 'Target Feed',
+            feed_category: 'Tech',
+            title: 'Target Story',
+            read: false,
+            saved: false,
+          },
+        ],
+        clusters: [
+          {
+            representativeId: 'art-digest-moved',
+            articleIds: ['art-digest-moved', 'art-digest-dup'],
+            feedIds: ['feed-merge-src'],
+          },
+          {
+            representativeId: 'art-digest-target',
+            articleIds: ['art-digest-target'],
+            feedIds: ['feed-merge-tgt'],
+          },
+        ],
+        activeFeeds: [
+          { feedId: 'feed-merge-src', title: 'Old Feed', count: 2 },
+          { feedId: 'feed-merge-tgt', title: 'Target Feed', count: 1 },
+        ],
+      },
+    });
+    await cacheDigest('reader', {
+      id: 'briefing-feed-feed-merge-src-7',
+      generatedAt: 5_000,
+      payload: {
+        feedId: 'feed-merge-src',
+        allArticles: [
+          {
+            id: 'art-digest-moved',
+            feed_id: 'feed-merge-src',
+            feed_title: 'Old Feed',
+            title: 'Moved Story',
+          },
+        ],
+      },
+    });
+
+    await syncOfflineFeedAction('reader', ['feed-merge-src'], {
+      type: 'merge',
+      targetFeedId: 'feed-merge-tgt',
+      targetFeedTitle: 'Target Feed',
+      targetFeedCategory: 'Tech',
+      deletedArticleIds: ['art-digest-dup'],
+    });
+
+    const digests = await getCachedDigests('reader');
+    expect(digests.map((d) => d.id)).toEqual(['briefing-unscoped-7']);
+    const payload = digests[0].payload as {
+      allArticles: Array<Record<string, unknown>>;
+      clusters: Array<{ articleIds: string[]; feedIds: string[] }>;
+      activeFeeds: Array<{ feedId: string; title: string; count: number }>;
+    };
+    expect(payload.allArticles.map((a) => a.id)).toEqual([
+      'art-digest-moved',
+      'art-digest-target',
+    ]);
+    expect(payload.allArticles[0]).toMatchObject({
+      id: 'art-digest-moved',
+      feed_id: 'feed-merge-tgt',
+      feed_title: 'Target Feed',
+      feed_category: 'Tech',
+    });
+    expect(payload.clusters[0]).toMatchObject({
+      articleIds: ['art-digest-moved'],
+      feedIds: ['feed-merge-tgt'],
+    });
+    expect(payload.activeFeeds).toEqual([
+      { feedId: 'feed-merge-tgt', title: 'Target Feed', count: 2 },
+    ]);
+  });
+
+  it('removes merged articles from category digests when the target category differs and prunes their clusters', async () => {
+    const movingArticle = {
+      id: 'art-category-moving',
+      url: 'https://example.com/moving',
+      feed_id: 'feed-category-source',
+      feed_title: 'Old Category Source',
+      feed_category: 'Old',
+      title: 'Moving Story',
+    };
+    const remainingArticle = {
+      id: 'art-category-remaining',
+      url: 'https://example.com/remaining',
+      feed_id: 'feed-category-sibling',
+      feed_title: 'Old Category Sibling',
+      feed_category: 'Old',
+      title: 'Remaining Story',
+    };
+    await cacheArticles('reader', [
+      movingArticle,
+      remainingArticle,
+      {
+        id: 'art-category-target',
+        url: 'https://example.com/target',
+        title: 'Target Story',
+        feed_id: 'feed-category-target',
+        feed_title: 'Tech Target',
+        feed_category: 'Tech',
+      },
+    ]);
+    await cacheDigest('reader', {
+      id: 'briefing-cat-Old-7',
+      generatedAt: 6_000,
+      payload: {
+        days: 7,
+        category: 'Old',
+        allArticles: [movingArticle, remainingArticle],
+        topStories: [
+          { article: movingArticle, relatedArticleIds: [movingArticle.id] },
+          {
+            article: remainingArticle,
+            relatedArticleIds: [remainingArticle.id],
+            sourceCount: 2,
+          },
+        ],
+        clusters: [
+          {
+            representativeId: movingArticle.id,
+            articleIds: [movingArticle.id, remainingArticle.id],
+            feedIds: ['feed-category-source', 'feed-category-sibling'],
+          },
+        ],
+        activeFeeds: [
+          {
+            feedId: 'feed-category-source',
+            title: 'Old Category Source',
+            count: 1,
+          },
+          {
+            feedId: 'feed-category-sibling',
+            title: 'Old Category Sibling',
+            count: 1,
+          },
+        ],
+      },
+    });
+
+    await syncOfflineFeedAction('reader', ['feed-category-source'], {
+      type: 'merge',
+      targetFeedId: 'feed-category-target',
+      targetFeedTitle: 'Tech Target',
+      targetFeedCategory: 'Tech',
+    });
+
+    const [digest] = await getCachedDigests('reader');
+    expect(digest?.id).toBe('briefing-cat-Old-7');
+    expect(digest?.payload).toMatchObject({
+      allArticles: [
+        { id: remainingArticle.id, feed_id: 'feed-category-sibling' },
+      ],
+      topStories: [
+        {
+          article: { id: remainingArticle.id },
+          relatedArticleIds: [remainingArticle.id],
+          sourceCount: 1,
+        },
+      ],
+      clusters: [
+        {
+          representativeId: remainingArticle.id,
+          articleIds: [remainingArticle.id],
+          feedIds: ['feed-category-sibling'],
+        },
+      ],
+      activeFeeds: [
+        {
+          feedId: 'feed-category-sibling',
+          title: 'Old Category Sibling',
+          count: 1,
+        },
+      ],
+    });
+  });
+});
+
 describe('reader web storage cleanup', () => {
   it('removes the Up Next queue, whose podcast URLs can hold private tokens', () => {
     const removeItem = vi.fn();

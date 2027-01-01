@@ -5895,6 +5895,9 @@ describe('feed settings, refresh, and batch APIs', () => {
         expect(JSON.parse(raw)).toEqual({
           articleId: expect.stringMatching(/^art-rm-(0[1-9]|1\d|2[0-5])$/),
           feedId: 'feed-rm-30',
+          articleUrl: expect.stringMatching(
+            /^https:\/\/93\.184\.216\.34\/posts\/\d+$/,
+          ),
           cssSelector: '',
           removeSelector: '.sponsor-banner',
           urlRewriteRules: '',
@@ -7558,6 +7561,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(JSON.parse(recrawlJob.payload)).toEqual({
       articleId: 'art-rw-crawled',
       feedId: 'feed-rw-crawl',
+      articleUrl: 'https://www.npr.org/2026/story-1',
       cssSelector: '',
       removeSelector: '',
       urlRewriteRules: newRule,

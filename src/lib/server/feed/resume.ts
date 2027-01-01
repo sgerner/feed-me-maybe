@@ -22,6 +22,7 @@ import {
   getArticleCrawlBatchDelayMs,
   normalizeCrawlSettings,
   registerPendingFeedFollowUpJobs,
+  resolveArticleCrawlTargetUrl,
   type AiProcessJobPayload,
   type ArticleCrawlJobPayload,
   type FeedFetchJobPayload,
@@ -61,6 +62,8 @@ export type ResumeFeedsResult = {
 type ResumeArticleCandidateRow = {
   id: string;
   feed_id: string;
+  url: string;
+  external_url: string | null;
   read: number;
   saved: number;
   hidden: number;
@@ -208,6 +211,8 @@ export function reconcileResumedFeeds(
         )
         SELECT a.id,
                a.feed_id,
+               a.url,
+               a.external_url,
                COALESCE(a.read, 0) AS read,
                COALESCE(a.saved, 0) AS saved,
                COALESCE(a.hidden, 0) AS hidden,
@@ -344,6 +349,7 @@ export function reconcileResumedFeeds(
             payload: JSON.stringify({
               articleId: row.id,
               feedId: row.feed_id,
+              articleUrl: resolveArticleCrawlTargetUrl(row),
               cssSelector: crawlSettings.cssSelector,
               removeSelector: crawlSettings.removeSelector,
               urlRewriteRules: crawlSettings.urlRewriteRules,

@@ -8538,6 +8538,7 @@ describe('feed job queue', () => {
     expect(owJob?.payload).toEqual({
       articleId: 'art-jq-force-ow',
       feedId: 'feed-jq-rm',
+      articleUrl: 'https://jq-rm.example/1',
       cssSelector: '',
       removeSelector: '.sponsor-unit',
       urlRewriteRules: '',
@@ -8560,6 +8561,7 @@ describe('feed job queue', () => {
     expect(JSON.parse(settled.payload)).toEqual({
       articleId: 'art-jq-force-ow',
       feedId: 'feed-jq-rm',
+      articleUrl: 'https://jq-rm.example/1',
       cssSelector: '',
       removeSelector: '.sponsor-unit',
       urlRewriteRules: '',
@@ -8581,6 +8583,7 @@ describe('feed job queue', () => {
     expect(JSON.parse(settledFresh.payload)).toEqual({
       articleId: 'art-jq-stub',
       feedId: 'feed-jq-rm',
+      articleUrl: 'https://jq-rm.example/2',
       cssSelector: '',
       removeSelector: '.sponsor-unit',
       urlRewriteRules: '',
@@ -8603,6 +8606,7 @@ describe('feed job queue', () => {
     expect(JSON.parse(batchPayload)).toEqual({
       articleId: 'art-jq-batch',
       feedId: 'feed-jq-rm',
+      articleUrl: 'https://jq-rm.example/3',
       cssSelector: '',
       removeSelector: '.sponsor-unit',
       urlRewriteRules: '',
@@ -8648,6 +8652,7 @@ describe('feed job queue', () => {
     expect(JSON.parse(stubSample)).toEqual({
       articleId: 'art-jq-stub',
       feedId: 'feed-jq-rm',
+      articleUrl: 'https://jq-rm.example/2',
       cssSelector: '',
       removeSelector: '.sponsor-unit',
       urlRewriteRules: '',
@@ -8822,6 +8827,7 @@ describe('feed job queue', () => {
       {
         articleId: 'rm-crawl-fail',
         feedId: 'feed-rm-q',
+        articleUrl: 'https://rm-q.example/fail',
         cssSelector: '',
         removeSelector: '.ad-slot, .obit-banner',
         urlRewriteRules: '',
@@ -8831,6 +8837,7 @@ describe('feed job queue', () => {
       {
         articleId: 'rm-upgrade-ok',
         feedId: 'feed-rm-q',
+        articleUrl: 'https://rm-q.example/upgrade',
         cssSelector: '',
         removeSelector: '.ad-slot, .obit-banner',
         urlRewriteRules: '',
@@ -14505,5 +14512,239 @@ describe('feed job queue', () => {
       .pluck()
       .all();
     expect(queuedArticleIds).toEqual(['internal-saved-page-article']);
+  });
+
+  it('tracks articleUrl in crawl payloads, SQL eligibility, blocking checks, and resets retry backoff on URL change', async () => {
+    const {
+      doesCrawlPayloadMatchSettings,
+      enqueueArticleCrawl,
+      enqueueArticleCrawlBackfill,
+      enqueueArticleCrawlBatch,
+      hasBlockingArticleCrawlJob,
+      normalizeCrawlSettings,
+      resolveArticleCrawlTargetUrl,
+      settleArticleCrawlJob,
+    } = await import('./job-queue');
+    const { sqlArticleNeedsEligibleCrawl } = await import('./enrichment-sql');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const settings = normalizeCrawlSettings({});
+
+    expect(
+      resolveArticleCrawlTargetUrl({
+        url: ' https://example.com/a ',
+        external_url: '  ',
+      }),
+    ).toBe('https://example.com/a');
+    expect(
+      resolveArticleCrawlTargetUrl({
+        url: 'https://example.com/a',
+        external_url: ' https://publisher.example/ext ',
+      }),
+    ).toBe('https://publisher.example/ext');
+
+    const stampedPayload = {
+      articleId: 'a1',
+      articleUrl: 'https://example.com/old',
+      cssSelector: '',
+      removeSelector: '',
+      urlRewriteRules: '',
+      useProxy: false,
+    };
+    const legacyPayload = {
+      articleId: 'a1',
+      cssSelector: '',
+      removeSelector: '',
+      urlRewriteRules: '',
+      useProxy: false,
+    };
+    // 2-argument callers keep matching behavior; 3-argument callers detect URL mismatches while treating legacy unstamped payloads as matching.
+    expect(doesCrawlPayloadMatchSettings(stampedPayload, settings)).toBe(true);
+    expect(
+      doesCrawlPayloadMatchSettings(
+        stampedPayload,
+        settings,
+        'https://example.com/old',
+      ),
+    ).toBe(true);
+    expect(
+      doesCrawlPayloadMatchSettings(
+        stampedPayload,
+        settings,
+        'https://example.com/new',
+      ),
+    ).toBe(false);
+    expect(
+      doesCrawlPayloadMatchSettings(
+        legacyPayload,
+        settings,
+        'https://example.com/new',
+      ),
+    ).toBe(true);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-url-track', 'https://url-track.example/rss', 'URL Track', 1, 1, ?, ?)`,
+    ).run(now - 10_000, now - 10_000);
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, external_url, title, summary, content, body_origin,
+         read, saved, hidden, published_at, fetched_at, created_at, updated_at
+       ) VALUES
+         ('art-url-changed', 'feed-url-track', 'g-1', 'https://url-track.example/old', NULL, 'Changed', 'Teaser', '', 'summary', 0, 0, 0, ?, ?, ?, ?),
+         ('art-url-same', 'feed-url-track', 'g-2', 'https://url-track.example/same', NULL, 'Same', 'Teaser', '', 'summary', 0, 0, 0, ?, ?, ?, ?),
+         ('art-url-legacy', 'feed-url-track', 'g-3', 'https://url-track.example/legacy', NULL, 'Legacy', 'Teaser', '', 'summary', 0, 0, 0, ?, ?, ?, ?),
+         ('art-url-backoff', 'feed-url-track', 'g-4', 'https://url-track.example/retry-old', NULL, 'Backoff', 'Teaser', '', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+    );
+
+    settleArticleCrawlJob('art-url-changed', 'failed', {
+      feedId: 'feed-url-track',
+      httpStatus: 404,
+      retryable: false,
+      recordIfMissing: true,
+      now: now - 500,
+    });
+    settleArticleCrawlJob('art-url-same', 'failed', {
+      feedId: 'feed-url-track',
+      httpStatus: 404,
+      retryable: false,
+      recordIfMissing: true,
+      now: now - 500,
+    });
+    db.prepare(
+      `INSERT INTO jobs (
+         id, type, status, payload, result, error_message,
+         attempts, max_attempts, completed_at, created_at
+       ) VALUES ('job-legacy-url', 'article_crawl', 'failed', ?, '{"permanent":true,"retryable":false}', 'HTTP 404', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-url-legacy',
+        feedId: 'feed-url-track',
+        cssSelector: '',
+        removeSelector: '',
+        urlRewriteRules: '',
+        useProxy: false,
+      }),
+      now - 500,
+      now - 500,
+    );
+
+    // Update art-url-changed to a new URL via external_url.
+    db.prepare('UPDATE articles SET external_url = ? WHERE id = ?').run(
+      'https://publisher.example/new-external',
+      'art-url-changed',
+    );
+
+    expect(
+      hasBlockingArticleCrawlJob(
+        'art-url-changed',
+        settings,
+        db,
+        now,
+        'https://publisher.example/new-external',
+      ),
+    ).toBe(false);
+    expect(
+      hasBlockingArticleCrawlJob(
+        'art-url-same',
+        settings,
+        db,
+        now,
+        'https://url-track.example/same',
+      ),
+    ).toBe(true);
+    expect(
+      hasBlockingArticleCrawlJob(
+        'art-url-legacy',
+        settings,
+        db,
+        now,
+        'https://url-track.example/legacy',
+      ),
+    ).toBe(true);
+
+    const eligibleDefault = db
+      .prepare(
+        `SELECT a.id FROM articles a JOIN feeds f ON f.id = a.feed_id
+         WHERE a.id IN ('art-url-changed', 'art-url-same', 'art-url-legacy')
+           AND ${sqlArticleNeedsEligibleCrawl('a', 'f')}
+         ORDER BY a.id`,
+      )
+      .pluck()
+      .all();
+    expect(eligibleDefault).toEqual(['art-url-changed']);
+
+    const eligibleOptions = db
+      .prepare(
+        `SELECT a.id FROM articles a JOIN feeds f ON f.id = a.feed_id
+         WHERE a.id IN ('art-url-changed', 'art-url-same', 'art-url-legacy')
+           AND ${sqlArticleNeedsEligibleCrawl('a', 'f', {
+             requireArticleUrl: false,
+             authFingerprintExpr: '?',
+             transientFailureNowExpr: '?',
+           })}
+         ORDER BY a.id`,
+      )
+      .pluck()
+      .all(now, '');
+    expect(eligibleOptions).toEqual(['art-url-changed']);
+
+    // Queued retry job with backoff resets retry state when article URL changes.
+    db.prepare(
+      `INSERT INTO jobs (
+         id, type, status, payload, result, error_message,
+         attempts, max_attempts, scheduled_at, created_at
+       ) VALUES ('job-backoff-url', 'article_crawl', 'queued', ?, ?, 'HTTP 503', 2, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-url-backoff',
+        feedId: 'feed-url-track',
+        articleUrl: 'https://url-track.example/retry-old',
+        cssSelector: '',
+        removeSelector: '',
+        urlRewriteRules: '',
+        useProxy: false,
+      }),
+      JSON.stringify({ retryAt: now + 60_000 }),
+      now + 60_000,
+      now - 500,
+    );
+    db.prepare('UPDATE articles SET url = ? WHERE id = ?').run(
+      'https://url-track.example/retry-new',
+      'art-url-backoff',
+    );
+    const updatedRetry = enqueueArticleCrawl('art-url-backoff', { now });
+    expect(updatedRetry?.attempts).toBe(0);
+    expect(updatedRetry?.scheduledAt).toBe(now);
+    expect(
+      (updatedRetry?.payload as { articleUrl?: string } | undefined)
+        ?.articleUrl,
+    ).toBe('https://url-track.example/retry-new');
+
+    // Backfill queues only art-url-changed (art-url-same and art-url-legacy remain blocked; art-url-backoff is already queued).
+    expect(enqueueArticleCrawlBackfill({ now, limit: 10 })).toBe(1);
+    const batchSame = enqueueArticleCrawlBatch(
+      ['art-url-same', 'art-url-legacy'],
+      { now },
+    );
+    expect(batchSame).toBe(0);
   });
 });

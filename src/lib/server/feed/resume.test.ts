@@ -1806,6 +1806,7 @@ describe('synchronous feed resume reconciliation', () => {
     expect(JSON.parse(crawlRow.payload)).toEqual({
       articleId: 'art-resume-settings',
       feedId: 'feed-resume-settings',
+      articleUrl: 'https://resume-settings.example/post',
       cssSelector: 'article.story-body',
       removeSelector: '',
       urlRewriteRules: '',
@@ -1848,12 +1849,67 @@ describe('synchronous feed resume reconciliation', () => {
     expect(JSON.parse(afterOpen.payload)).toEqual({
       articleId: 'art-resume-settings',
       feedId: 'feed-resume-settings',
+      articleUrl: 'https://resume-settings.example/post',
       cssSelector: 'article.story-body',
       removeSelector: '',
       urlRewriteRules: '',
       useProxy: true,
       interactive: true,
     });
+  });
+
+  it('stamps the effective article crawl URL, preferring external_url and falling back to url', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-resume-target-url', 'https://target-url.example/rss', 'Target URL Feed', 1, 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, external_url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES
+        ('art-resume-external-url', 'feed-resume-target-url', 'https://target-url.example/redirect', ' https://publisher.example/story ', 'External URL Story', 'Short summary.', '<p>Short summary.</p>', ?, ?, ?),
+        ('art-resume-url-fallback', 'feed-resume-target-url', 'https://target-url.example/fallback', '', 'Fallback URL Story', 'Short summary.', '<p>Short summary.</p>', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const resumed = reconcileResumedFeeds(['feed-resume-target-url'], {
+      now,
+      enqueueFetch: false,
+      db,
+    });
+    expect(resumed.crawlJobsQueued).toBe(2);
+
+    const payloads = db
+      .prepare(
+        "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY json_extract(payload, '$.articleId')",
+      )
+      .pluck()
+      .all()
+      .map((raw) => JSON.parse(String(raw)));
+    expect(payloads).toEqual([
+      {
+        articleId: 'art-resume-external-url',
+        feedId: 'feed-resume-target-url',
+        articleUrl: 'https://publisher.example/story',
+        cssSelector: '',
+        removeSelector: '',
+        urlRewriteRules: '',
+        useProxy: false,
+      },
+      {
+        articleId: 'art-resume-url-fallback',
+        feedId: 'feed-resume-target-url',
+        articleUrl: 'https://target-url.example/fallback',
+        cssSelector: '',
+        removeSelector: '',
+        urlRewriteRules: '',
+        useProxy: false,
+      },
+    ]);
   });
 
   it('queues and executes a fresh forced fetch when a feed is paused mid-fetch and immediately resumed before the canceled processing job unwinds', async () => {
@@ -2316,6 +2372,7 @@ describe('synchronous feed resume reconciliation', () => {
     expect(JSON.parse(queuedJob.payload)).toEqual({
       articleId: 'art-rm-unread',
       feedId: 'feed-resume-rm',
+      articleUrl: 'https://resume-rm.example/1',
       cssSelector: '',
       removeSelector: '.sponsor-callout',
       urlRewriteRules: '',
@@ -2430,6 +2487,7 @@ describe('synchronous feed resume reconciliation', () => {
       {
         articleId: 'res-rm-unread-full',
         feedId: 'feed-resume-rm',
+        articleUrl: 'https://resume-rm.example/1',
         cssSelector: '',
         removeSelector: '.sponsor-obit',
         urlRewriteRules: '',

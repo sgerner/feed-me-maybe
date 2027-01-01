@@ -4018,9 +4018,24 @@
           type: 'delete_feeds',
           feedIds: [pageData.feedId],
         });
+        const targetFeedFromOptions = pageData.mergeTargetFeeds?.find(
+          (item) => item.id === trimmedTargetId,
+        );
+        const targetFeedFromBanner =
+          pageData.collidingFeed?.id === trimmedTargetId
+            ? pageData.collidingFeed
+            : null;
+        const targetFeedTitle =
+          targetFeedFromOptions?.title ?? targetFeedFromBanner?.title;
+        const targetFeedCategory = targetFeedFromOptions
+          ? targetFeedFromOptions.category
+          : undefined;
         await syncOfflineFeedAction(offlineScope, [pageData.feedId], {
-          type: 'delete',
-          ...(deletedArticleIds ? { articleIds: deletedArticleIds } : {}),
+          type: 'merge',
+          targetFeedId: trimmedTargetId,
+          ...(targetFeedTitle !== undefined ? { targetFeedTitle } : {}),
+          ...(targetFeedCategory !== undefined ? { targetFeedCategory } : {}),
+          ...(deletedArticleIds ? { deletedArticleIds } : {}),
         }).catch(() => undefined);
         const parts: string[] = [];
         if (movedCount > 0) {

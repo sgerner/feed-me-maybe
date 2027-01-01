@@ -5551,6 +5551,16 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         body: JSON.stringify({ targetFeedId: 'feed-surviving' }),
       }),
     );
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'reader',
+      ['feed-dup-src'],
+      {
+        type: 'merge',
+        targetFeedId: 'feed-surviving',
+        targetFeedTitle: 'Surviving Dispatch',
+        deletedArticleIds: ['art-dup-1', 'art-dup-2', 'art-dup-3'],
+      },
+    );
     expect(mocks.goto).toHaveBeenCalledWith('/feeds/feed-surviving');
     expect(mocks.refreshAll).toHaveBeenCalled();
   });
@@ -5645,6 +5655,17 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         method: 'POST',
         body: JSON.stringify({ targetFeedId: 'feed-target-b' }),
       }),
+    );
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'reader',
+      ['feed-manual-src'],
+      {
+        type: 'merge',
+        targetFeedId: 'feed-target-b',
+        targetFeedTitle: 'Beta News',
+        targetFeedCategory: 'News',
+        deletedArticleIds: ['art-dup-b'],
+      },
     );
     expect(mocks.goto).toHaveBeenCalledWith('/feeds/feed-target-b');
     expect(mocks.refreshAll).toHaveBeenCalled();
