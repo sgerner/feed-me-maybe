@@ -3,6 +3,7 @@ import {
   extractPositiveHighlightTerms,
   foldSearchDiacritics,
 } from '#lib/search-query.ts';
+import { decodeHtmlEntities } from '#lib/utils/format.ts';
 
 const SKIP_HIGHLIGHT_TAGS = new Set([
   'code',
@@ -115,6 +116,29 @@ function buildPhraseRegex(terms: readonly string[]): RegExp | null {
     `(?<![\\p{L}\\p{N}])(?:${uniquePatterns.join('|')})(?![\\p{L}\\p{N}])`,
     'giu',
   );
+}
+
+// Scripts written without spaces between words, where whole-word bounds never match.
+const SPACELESS_SCRIPTS = '\\p{scx=Han}\\p{scx=Hira}\\p{scx=Kana}\\p{scx=Thai}';
+const BOUNDED_CHAR = `(?![${SPACELESS_SCRIPTS}])[\\p{L}\\p{N}]`;
+const BOUNDED_EDGE = new RegExp(BOUNDED_CHAR, 'u');
+
+/** Spotlight terms are literal text: "C++" and ".NET" keep their punctuation. */
+function buildSpotlightRegex(terms: readonly string[]): RegExp | null {
+  const patterns = terms
+    .map((term) => foldSearchDiacritics(term).trim())
+    .filter(Boolean)
+    .sort((left, right) => right.length - left.length)
+    .map((term) => {
+      const chars = Array.from(term);
+      const before = BOUNDED_EDGE.test(chars[0]!) ? `(?<!${BOUNDED_CHAR})` : '';
+      const after = BOUNDED_EDGE.test(chars.at(-1)!)
+        ? `(?!${BOUNDED_CHAR})`
+        : '';
+      const body = term.split(/\s+/).map(escapeRegExp).join('[\\s\\p{Pd}]+');
+      return `${before}${body}${after}`;
+    });
+  return patterns.length > 0 ? new RegExp(patterns.join('|'), 'giu') : null;
 }
 
 function collectEligibleTextNodes(root: ParentNode): Text[] {
@@ -245,13 +269,12 @@ function findFoldedMatchRanges(
 
 function applyDomHighlightsByAttribute(
   root: ParentNode | null | undefined,
-  terms: readonly string[],
+  regex: RegExp | null,
   attributeName: string,
 ): DomSearchHighlightResult {
   if (!root) return { cleanup: () => {}, matches: [], count: 0 };
   clearDomHighlightsByAttribute(root, attributeName);
 
-  const regex = buildPhraseRegex(terms);
   if (!regex) return { cleanup: () => {}, matches: [], count: 0 };
 
   const doc = resolveOwnerDocument(root);
@@ -305,7 +328,11 @@ export function applyDomSearchHighlightsWithMatches(
   root: ParentNode | null | undefined,
   terms: readonly string[],
 ): DomSearchHighlightResult {
-  return applyDomHighlightsByAttribute(root, terms, READER_HIGHLIGHT_ATTR);
+  return applyDomHighlightsByAttribute(
+    root,
+    buildPhraseRegex(terms),
+    READER_HIGHLIGHT_ATTR,
+  );
 }
 
 export function applyDomSearchHighlights(
@@ -319,8 +346,11 @@ export function applyDomKeywordSpotlights(
   root: ParentNode | null | undefined,
   terms: readonly string[],
 ): () => void {
-  return applyDomHighlightsByAttribute(root, terms, KEYWORD_SPOTLIGHT_ATTR)
-    .cleanup;
+  return applyDomHighlightsByAttribute(
+    root,
+    buildSpotlightRegex(terms),
+    KEYWORD_SPOTLIGHT_ATTR,
+  ).cleanup;
 }
 
 function escapeHtmlText(value: string): string {
@@ -359,85 +389,29 @@ export function highlightKeywordSpotlightsInText(
   terms: readonly string[],
 ): string {
   if (!text) return '';
-  const regex = buildPhraseRegex(terms);
+  const regex = buildSpotlightRegex(terms);
   if (!regex) return escapeHtmlText(text);
   return highlightTextSegmentWithRegex(text, regex);
 }
 
-const DECODABLE_HTML_ENTITIES: Record<string, string> = {
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-  nbsp: '\u00a0',
-  ndash: '\u2013',
-  mdash: '\u2014',
-  lsquo: '\u2018',
-  rsquo: '\u2019',
-  ldquo: '\u201c',
-  rdquo: '\u201d',
-  hellip: '\u2026',
-};
-
-function decodeKnownHtmlEntities(value: string): string {
-  return value.replace(
-    /&(?:#(\d+)|#x([0-9a-fA-F]+)|([a-zA-Z]+));/g,
-    (
-      full,
-      dec: string | undefined,
-      hex: string | undefined,
-      named: string | undefined,
-    ) => {
-      if (dec !== undefined) {
-        const codePoint = Number.parseInt(dec, 10);
-        if (
-          Number.isFinite(codePoint) &&
-          codePoint > 0 &&
-          codePoint <= 0x10ffff
-        ) {
-          return String.fromCodePoint(codePoint);
-        }
-        return full;
-      }
-      if (hex !== undefined) {
-        const codePoint = Number.parseInt(hex, 16);
-        if (
-          Number.isFinite(codePoint) &&
-          codePoint > 0 &&
-          codePoint <= 0x10ffff
-        ) {
-          return String.fromCodePoint(codePoint);
-        }
-        return full;
-      }
-      if (named !== undefined) {
-        const mapped = DECODABLE_HTML_ENTITIES[named.toLowerCase()];
-        if (mapped !== undefined) return mapped;
-      }
-      return full;
-    },
-  );
-}
-
 function highlightHtmlTextChunk(chunk: string, regex: RegExp): string {
   if (!chunk || chunk.trim().length === 0) return chunk;
-  const parts = chunk.split(/(&[a-zA-Z][a-zA-Z0-9]+;)/g);
+  // Decode references so terms match across them ("AT&amp;T"); any we cannot
+  // decode are emitted verbatim.
   let out = '';
+  let decoded = '';
+  const parts = chunk.split(/(&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);)/);
   for (let idx = 0; idx < parts.length; idx += 1) {
-    const part = parts[idx];
-    if (!part) continue;
-    if (idx % 2 === 1) {
-      const entityName = part.slice(1, -1).toLowerCase();
-      if (!(entityName in DECODABLE_HTML_ENTITIES)) {
-        out += part;
-        continue;
-      }
+    const part = parts[idx]!;
+    const text = idx % 2 === 1 ? decodeHtmlEntities(part) : part;
+    if (idx % 2 === 1 && text === part) {
+      out += highlightTextSegmentWithRegex(decoded, regex) + part;
+      decoded = '';
+    } else {
+      decoded += text;
     }
-    const decoded = decodeKnownHtmlEntities(part);
-    out += highlightTextSegmentWithRegex(decoded, regex);
   }
-  return out;
+  return out + highlightTextSegmentWithRegex(decoded, regex);
 }
 
 export function highlightKeywordSpotlightsInHtml(
@@ -445,7 +419,7 @@ export function highlightKeywordSpotlightsInHtml(
   terms: readonly string[],
 ): string {
   if (!html) return '';
-  const regex = buildPhraseRegex(terms);
+  const regex = buildSpotlightRegex(terms);
   if (!regex) return html;
 
   const tokenRe = /(<\/?[a-zA-Z][^>]*>|<!--[\s\S]*?-->)/g;

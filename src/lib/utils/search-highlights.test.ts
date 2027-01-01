@@ -402,4 +402,40 @@ describe('reader DOM search highlights', () => {
       '<p>How <mark data-keyword-spotlight="true">local-first</mark> &amp; <strong><mark data-keyword-spotlight="true">SQLite</mark></strong> work with <code>SQLite</code> and <mark>SvelteKit</mark> in <mark data-keyword-spotlight="true">Café</mark>.</p>',
     );
   });
+
+  it('matches spotlight terms literally, including punctuation and spaceless scripts', () => {
+    const marked = (text: string, terms: string[]) =>
+      [
+        ...highlightKeywordSpotlightsInText(text, terms).matchAll(
+          /<mark[^>]*>(.*?)<\/mark>/g,
+        ),
+      ].map((match) => match[1]);
+
+    expect(marked('Plan C beats C++ and C#', ['C++'])).toEqual(['C++']);
+    expect(marked('Net gains for .NET', ['.NET'])).toEqual(['.NET']);
+    expect(marked('a <b> "q" (x|y) z', ['<b>', '"q"', '(x|y)'])).toEqual([
+      '&lt;b&gt;',
+      '&quot;q&quot;',
+      '(x|y)',
+    ]);
+    expect(marked('local-first and local first', ['local first'])).toEqual([
+      'local-first',
+      'local first',
+    ]);
+    expect(
+      marked('今日は機械学習の話。SQLiteの話', ['機械学習', 'SQLite']),
+    ).toEqual(['機械学習', 'SQLite']);
+    expect(marked('SQLiteX xSQLite', ['SQLite'])).toEqual([]);
+  });
+
+  it('matches across HTML entities and keeps unknown references verbatim', () => {
+    const mark = (text: string) =>
+      `<mark data-keyword-spotlight="true">${text}</mark>`;
+    expect(
+      highlightKeywordSpotlightsInHtml(
+        '<p>AT&amp;T don&rsquo;t &constructor; &zzz;</p>',
+        ['AT&T', 'don', 'constructor'],
+      ),
+    ).toBe(`<p>${mark('AT&amp;T')} ${mark('don')}’t &constructor; &zzz;</p>`);
+  });
 });

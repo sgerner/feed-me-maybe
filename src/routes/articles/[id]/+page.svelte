@@ -7955,12 +7955,18 @@
     const _searchTerms = readerHighlightTerms;
     const _searchDismissed = searchHighlightsDismissed;
     const _translation = isShowingTranslation;
+    const diffView = isShowingArticleChanges;
+    // The saved-highlight effect clears spotlights when these change.
+    const _audio = isAudioEnclosure;
+    const _duration = enclosureDurationSeconds;
     void rendered;
     void summaryFallback;
     void _highlights;
     void _searchTerms;
     void _searchDismissed;
     void _translation;
+    void _audio;
+    void _duration;
 
     if (!readerActive || terms.length === 0) {
       return;
@@ -7973,7 +7979,7 @@
     if (authorEl) {
       cleanups.push(applyDomKeywordSpotlights(authorEl, terms));
     }
-    if (contentEl && hasBodyOrSummary) {
+    if (contentEl && hasBodyOrSummary && !diffView) {
       cleanups.push(applyDomKeywordSpotlights(contentEl, terms));
     }
 
@@ -11219,7 +11225,7 @@
               {/if}
             {/if}
           </div>
-          {#key `${article.id}:${displayArticleTitle}`}
+          {#key `${article.id}:${displayArticleTitle}:${Boolean(titleDiffTokens)}`}
             <h1
               bind:this={articleTitleEl}
               tabindex="-1"
@@ -12584,7 +12590,7 @@
         >
           {#if isShowingTranslation && activeTranslation}
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html renderedArticleContent}
+            {@html `<!--s-->${renderedArticleContent}<!--e-->`}
           {:else if isShowingArticleChanges && bodyDiffParagraphs}
             <div class="reader-diff-view" data-article-diff-body>
               <div class="reader-diff-banner" data-tts-ignore>
@@ -12623,12 +12629,14 @@
               {/if}
             </div>
           {:else if activeBodyContent}
+            <!-- Comment sentinels keep Svelte's block boundaries intact when
+              highlights wrap or split a first/last top-level text node. -->
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html renderedArticleContent}
+            {@html `<!--s-->${renderedArticleContent}<!--e-->`}
           {:else if article.summary}
             <div class="leading-relaxed">
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html renderedSummaryFallback}
+              {@html `<!--s-->${renderedSummaryFallback}<!--e-->`}
             </div>
           {:else}
             <p

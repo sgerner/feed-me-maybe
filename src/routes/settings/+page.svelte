@@ -80,22 +80,31 @@
   } from '#lib/utils/reader-tts.ts';
 
   let { data, form } = $props();
-  let keywordSpotlights = $state('');
-  let savedKeywordSpotlights = $state('');
+  // Writable deriveds reset only when the server value changes, so reloading
+  // page data after one section saves keeps unsaved drafts in the others.
+  const serverKeywordSpotlights = $derived(data.keywordSpotlights ?? '');
+  const serverBlockRules = $derived(data.globalBlockRules ?? '');
+  const serverKeepRules = $derived(data.globalKeepRules ?? '');
+  const serverMarkReadRules = $derived(data.globalMarkReadRules ?? '');
+  const serverAutoSaveRules = $derived(data.globalAutoSaveRules ?? '');
+  const serverAutoTagRules = $derived(data.globalAutoTagRules ?? '');
+  let keywordSpotlights = $derived(serverKeywordSpotlights);
+  let savedKeywordSpotlights = $derived(serverKeywordSpotlights);
+  let globalBlockRules = $derived(serverBlockRules);
+  let savedGlobalBlockRules = $derived(serverBlockRules);
+  let globalKeepRules = $derived(serverKeepRules);
+  let savedGlobalKeepRules = $derived(serverKeepRules);
+  let globalMarkReadRules = $derived(serverMarkReadRules);
+  let savedGlobalMarkReadRules = $derived(serverMarkReadRules);
+  let globalAutoSaveRules = $derived(serverAutoSaveRules);
+  let savedGlobalAutoSaveRules = $derived(serverAutoSaveRules);
+  let globalAutoTagRules = $derived(serverAutoTagRules);
+  let savedGlobalAutoTagRules = $derived(serverAutoTagRules);
+  let globalFilterRuleStats = $derived(data.globalFilterRuleStats ?? null);
   let savingKeywordSpotlights = $state(false);
   let keywordSpotlightsMessage = $state('');
   let keywordSpotlightsError = $state('');
   let saveKeywordSpotlightsButtonEl = $state<HTMLButtonElement | null>(null);
-  let globalBlockRules = $state('');
-  let savedGlobalBlockRules = $state('');
-  let globalKeepRules = $state('');
-  let savedGlobalKeepRules = $state('');
-  let globalMarkReadRules = $state('');
-  let savedGlobalMarkReadRules = $state('');
-  let globalAutoSaveRules = $state('');
-  let savedGlobalAutoSaveRules = $state('');
-  let globalAutoTagRules = $state('');
-  let savedGlobalAutoTagRules = $state('');
   let savingGlobalFilterRules = $state(false);
   let globalFilterRulesMessage = $state('');
   let globalFilterRulesError = $state('');
@@ -115,7 +124,6 @@
   let globalFilterPreviewResult = $state<FilterRulePreviewResponse | null>(
     null,
   );
-  let globalFilterRuleStats = $state<FilterRuleStatsByCategory | null>(null);
   let globalFilterApplying = $state(false);
   let globalFilterApplyError = $state('');
   let globalFilterApplyResult =
@@ -151,28 +159,6 @@
       globalAutoSaveRules !== savedGlobalAutoSaveRules ||
       globalAutoTagRules !== savedGlobalAutoTagRules,
   );
-
-  $effect(() => {
-    const nextSpotlights = data.keywordSpotlights ?? '';
-    keywordSpotlights = nextSpotlights;
-    savedKeywordSpotlights = nextSpotlights;
-    const nextBlock = data.globalBlockRules ?? '';
-    const nextKeep = data.globalKeepRules ?? '';
-    const nextMarkRead = data.globalMarkReadRules ?? '';
-    const nextAutoSave = data.globalAutoSaveRules ?? '';
-    const nextAutoTag = data.globalAutoTagRules ?? '';
-    globalBlockRules = nextBlock;
-    savedGlobalBlockRules = nextBlock;
-    globalKeepRules = nextKeep;
-    savedGlobalKeepRules = nextKeep;
-    globalMarkReadRules = nextMarkRead;
-    savedGlobalMarkReadRules = nextMarkRead;
-    globalAutoSaveRules = nextAutoSave;
-    savedGlobalAutoSaveRules = nextAutoSave;
-    globalAutoTagRules = nextAutoTag;
-    savedGlobalAutoTagRules = nextAutoTag;
-    globalFilterRuleStats = data.globalFilterRuleStats ?? null;
-  });
 
   async function saveKeywordSpotlights(triggerEl?: HTMLElement | null) {
     if (savingKeywordSpotlights || !keywordSpotlightsDirty) return;

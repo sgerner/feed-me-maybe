@@ -115,6 +115,7 @@ vi.mock('#lib/offline/index.ts', () => ({
   refreshCachedSnapshot: offlineMocks.refreshCachedSnapshot,
 }));
 
+import { createReactiveProps } from '#lib/test-utils/reactive-props.svelte.ts';
 import SettingsGeneralPage from './+page.svelte';
 import SettingsMemoryPage from './memory/+page.svelte';
 
@@ -2205,5 +2206,52 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     expect(textarea.value).toBe('local-first\nSQLite\nSvelteKit');
     expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
     expect(navMocks.invalidateAll).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps unsaved drafts when saving another section reloads page data', async () => {
+    const data = {
+      pollInterval: 15,
+      articleOpenMode: 'app',
+      hideOnOpen: false,
+      keywordSpotlights: 'SQLite',
+      globalBlockRules: 'Sponsored',
+    };
+    const props = createReactiveProps({ data: data as never, form: null });
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props,
+    });
+    flushSync();
+    await tick();
+
+    const block = domEnv.container.querySelector<HTMLTextAreaElement>(
+      '#global-block-rules',
+    )!;
+    const spotlights = domEnv.container.querySelector<HTMLTextAreaElement>(
+      '#keyword-spotlights',
+    )!;
+    const type = (el: HTMLTextAreaElement, value: string) => {
+      el.value = value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
+    };
+
+    // Reload after saving spotlights must not wipe a rule draft.
+    type(block, 'Sponsored\ntitle:Draft');
+    props.data = { ...data, keywordSpotlights: 'Svelte' } as never;
+    flushSync();
+    expect(spotlights.value).toBe('Svelte');
+    expect(block.value).toBe('Sponsored\ntitle:Draft');
+
+    // And reload after saving rules must not wipe a spotlight draft.
+    type(spotlights, 'Svelte\nDraft');
+    props.data = {
+      ...data,
+      keywordSpotlights: 'Svelte',
+      globalBlockRules: 'Ads',
+    } as never;
+    flushSync();
+    expect(block.value).toBe('Ads');
+    expect(spotlights.value).toBe('Svelte\nDraft');
   });
 });

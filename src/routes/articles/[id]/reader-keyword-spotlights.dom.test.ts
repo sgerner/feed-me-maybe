@@ -171,4 +171,74 @@ describe('reader keyword spotlights coexistence', () => {
     expect(reader.querySelector('mark mark')).toBeNull();
     expect(reader.querySelector('code mark')).toBeNull();
   });
+
+  it('survives diff toggling when spotlights split top-level text nodes', async () => {
+    mounted = mount(Page, {
+      target: domEnv.container,
+      props: {
+        data: {
+          article: {
+            id: 'art-spot-2',
+            feed_id: 'feed-1',
+            feed_title: 'Local-First Weekly',
+            url: 'https://example.com/top-level-text',
+            title: 'SQLite ships today',
+            summary: '',
+            content: 'SQLite leads <em>and</em><br>ends with SQLite',
+            published_at: Date.now() - 60_000,
+            fetched_at: Date.now() - 30_000,
+            read: false,
+            saved: false,
+            hidden: false,
+            body_origin: 'feed',
+            revision_count: 1,
+            latest_revision: {
+              id: 'rev-1',
+              title: 'SQLite ships soon',
+              summary: '',
+              content: 'Old body',
+              captured_at: Date.now() - 40_000,
+            },
+          },
+          highlights: [],
+          neighbors: { previous: null, next: null },
+          relatedArticles: [],
+          articleNote: null,
+          userTags: [],
+          tagSuggestions: [],
+          aiSummary: null,
+          aiConfigured: false,
+          articleChanges: null,
+          speechConfig: { enabled: false },
+          globalSettings: pageState.page.data.globalSettings,
+        } as never,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const body = () => domEnv.container.querySelector('.reader-article')!;
+    const title = () => body().querySelector('h1')!.textContent?.trim();
+    const marks = () =>
+      body().querySelectorAll('mark[data-keyword-spotlight]').length;
+    const count = (needle: string) =>
+      body().textContent!.split(needle).length - 1;
+    expect(marks()).toBe(3);
+
+    const toggle = domEnv.container.querySelector<HTMLButtonElement>(
+      '[data-toggle-article-changes]',
+    )!;
+    toggle.click();
+    flushSync();
+    await tick();
+    expect(title()).not.toContain('SQLite ships today');
+    expect(count('ends with SQLite')).toBe(1); // diff only, no stale body
+
+    toggle.click();
+    flushSync();
+    await tick();
+    expect(title()).toBe('SQLite ships today');
+    expect(count('ends with')).toBe(1);
+    expect(marks()).toBe(3);
+  });
 });

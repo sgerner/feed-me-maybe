@@ -6829,8 +6829,10 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
 
     expect(toggle?.textContent?.trim()).toBe('Show changes');
     expect(mounted.target.querySelector('[data-article-diff-body]')).toBeNull();
-    expect(titleEl?.querySelector('ins')).toBeNull();
-    expect(titleEl?.textContent?.trim()).toBe(
+    // The heading is re-keyed when leaving the diff view, so query it again.
+    const restoredTitle = mounted.target.querySelector('h1');
+    expect(restoredTitle?.querySelector('ins')).toBeNull();
+    expect(restoredTitle?.textContent?.trim()).toBe(
       'City approves revised transit plan',
     );
 
