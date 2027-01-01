@@ -3657,7 +3657,9 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       target
         .querySelector('#feed-max-unread-items-help')
         ?.textContent?.replace(/\s+/g, ' '),
-    ).toContain('Saved, snoozed, and boosted items are kept.');
+    ).toContain(
+      'marked read when new items arrive or during daily cleanup. Saved, snoozed, and boosted items are kept.',
+    );
 
     // Invalid value > 1000 shows dirty badge and fails client-side validation
     capInput!.value = '1500';

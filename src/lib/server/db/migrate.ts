@@ -2871,7 +2871,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 272,
+    version: 273,
     name: 'feed_max_unread_items',
     apply: (db) => {
       ensureColumn(db, 'feeds', 'max_unread_items', 'INTEGER');

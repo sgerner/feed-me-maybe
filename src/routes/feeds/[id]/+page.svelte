@@ -5865,8 +5865,9 @@
             id="feed-max-unread-items-help"
             class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
           >
-            Leave blank or enter 0 for unlimited (1 to 1000 items). Saved,
-            snoozed, and boosted items are kept.
+            Leave blank or enter 0 for unlimited (1 to 1000 items). Older items
+            over the limit are marked read when new items arrive or during daily
+            cleanup. Saved, snoozed, and boosted items are kept.
           </span>
         </label>
         <label class="label">

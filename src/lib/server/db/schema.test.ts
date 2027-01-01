@@ -1133,17 +1133,17 @@ describe('Drizzle schema parity with runtime migrations', () => {
     }
   });
 
-  it('adds nullable feeds.max_unread_items column in migration 272 without altering existing rows and stays idempotent', async () => {
-    const runtimeHandle = createTestDb('feed-me-maybe-mig-272-');
+  it('adds nullable feeds.max_unread_items column in migration 273 without altering existing rows and stays idempotent', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-273-');
     try {
       const db = runtimeHandle.db;
       const now = Date.now();
       db.prepare(
         `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
-         VALUES ('f-272', 'https://example.com/272.xml', 'Mig 272 Feed', 1, ?, ?)`,
+         VALUES ('f-273', 'https://example.com/273.xml', 'Mig 273 Feed', 1, ?, ?)`,
       ).run(now, now);
 
-      db.prepare('DELETE FROM schema_migrations WHERE version = 272').run();
+      db.prepare('DELETE FROM schema_migrations WHERE version = 273').run();
       const { initializeDatabase } = await import('./migrate');
       initializeDatabase();
       initializeDatabase();
@@ -1160,28 +1160,28 @@ describe('Drizzle schema parity with runtime migrations', () => {
 
       const row = db
         .prepare('SELECT id, max_unread_items FROM feeds WHERE id = ?')
-        .get('f-272') as {
+        .get('f-273') as {
         id: string;
         max_unread_items: number | null;
       };
       expect(row).toEqual({
-        id: 'f-272',
+        id: 'f-273',
         max_unread_items: null,
       });
 
       db.prepare('UPDATE feeds SET max_unread_items = 25 WHERE id = ?').run(
-        'f-272',
+        'f-273',
       );
-      db.prepare('DELETE FROM schema_migrations WHERE version = 272').run();
+      db.prepare('DELETE FROM schema_migrations WHERE version = 273').run();
       initializeDatabase();
       expect(
         db
           .prepare('SELECT max_unread_items FROM feeds WHERE id = ?')
-          .get('f-272'),
+          .get('f-273'),
       ).toEqual({ max_unread_items: 25 });
 
       const recorded = db
-        .prepare('SELECT name FROM schema_migrations WHERE version = 272')
+        .prepare('SELECT name FROM schema_migrations WHERE version = 273')
         .get() as { name: string } | undefined;
       expect(recorded?.name).toBe('feed_max_unread_items');
     } finally {
