@@ -55,6 +55,13 @@
     type PodcastChapter,
   } from '#lib/utils/podcast-chapters.ts';
   import {
+    findActiveTranscriptCueIndex,
+    getCachedPodcastTranscript,
+    parsePodcastTranscriptApiPayload,
+    setCachedPodcastTranscript,
+    type PodcastTranscriptPayload,
+  } from '#lib/utils/podcast-transcript.ts';
+  import {
     clearAudioTimestampLinks,
     linkifyAudioTimestamps,
   } from '#lib/utils/podcast-timestamps.ts';
@@ -428,6 +435,8 @@
     enclosure_duration_seconds?: number | null;
     enclosure_chapters_url?: string | null;
     enclosure_chapters_type?: string | null;
+    enclosure_transcript_url?: string | null;
+    enclosure_transcript_type?: string | null;
     language?: string | null;
     feed_title?: string | null;
     feed_url?: string | null;
@@ -1539,6 +1548,176 @@
       controller.abort();
     };
   });
+
+  let podcastTranscript = $state<PodcastTranscriptPayload | null>(null);
+  let transcriptExpanded = $state(false);
+  let transcriptLoading = $state(false);
+  let transcriptError = $state<string | null>(null);
+  let transcriptSearchQuery = $state('');
+  let transcriptLoadedKey = $state('');
+  let transcriptFetchController: AbortController | null = null;
+
+  const transcriptArticleId = $derived(article.id);
+  const transcriptSourceUrl = $derived(
+    isAudioEnclosure ? (article.enclosure_transcript_url?.trim() ?? '') : '',
+  );
+  const normalizedTranscriptQuery = $derived(
+    transcriptSearchQuery.trim().toLowerCase(),
+  );
+  const activeTranscriptCueIndex = $derived(
+    isAudioEnclosure &&
+      podcastTranscript?.timed &&
+      podcastTranscript.cues.length > 0
+      ? findActiveTranscriptCueIndex(podcastTranscript.cues, displayedAudioTime)
+      : -1,
+  );
+  const filteredTranscriptCues = $derived.by(() => {
+    const cues = podcastTranscript?.cues ?? [];
+    if (!normalizedTranscriptQuery) {
+      return cues.map((cue, index) => ({ cue, index }));
+    }
+    const matches: Array<{
+      cue: PodcastTranscriptPayload['cues'][number];
+      index: number;
+    }> = [];
+    for (let index = 0; index < cues.length; index++) {
+      const cue = cues[index];
+      const speakerMatches =
+        cue.speaker?.toLowerCase().includes(normalizedTranscriptQuery) ?? false;
+      const textMatches = cue.text
+        .toLowerCase()
+        .includes(normalizedTranscriptQuery);
+      if (speakerMatches || textMatches) {
+        matches.push({ cue, index });
+      }
+    }
+    return matches;
+  });
+
+  $effect(() => {
+    const currentArticleId = transcriptArticleId;
+    const transcriptUrl = transcriptSourceUrl;
+    transcriptFetchController?.abort();
+    transcriptFetchController = null;
+    transcriptExpanded = false;
+    transcriptLoading = false;
+    transcriptError = null;
+    transcriptSearchQuery = '';
+
+    if (!currentArticleId || !transcriptUrl) {
+      podcastTranscript = null;
+      transcriptLoadedKey = '';
+      return;
+    }
+
+    const cacheKey = `${currentArticleId}:${transcriptUrl}`;
+    const cached = getCachedPodcastTranscript(cacheKey);
+    if (cached !== undefined) {
+      podcastTranscript = cached;
+      transcriptLoadedKey = cacheKey;
+    } else {
+      podcastTranscript = null;
+      transcriptLoadedKey = '';
+    }
+
+    return () => {
+      transcriptFetchController?.abort();
+      transcriptFetchController = null;
+    };
+  });
+
+  function loadPodcastTranscript(force = false): void {
+    const currentArticleId = transcriptArticleId;
+    const transcriptUrl = transcriptSourceUrl;
+    if (!currentArticleId || !transcriptUrl) return;
+
+    const cacheKey = `${currentArticleId}:${transcriptUrl}`;
+    if (!force && transcriptLoadedKey === cacheKey && podcastTranscript) {
+      return;
+    }
+
+    if (!force) {
+      const cached = getCachedPodcastTranscript(cacheKey);
+      if (cached !== undefined) {
+        podcastTranscript = cached;
+        transcriptLoadedKey = cacheKey;
+        transcriptError = null;
+        transcriptLoading = false;
+        return;
+      }
+    }
+
+    const browserOffline =
+      typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (isOfflineReader || browserOffline) {
+      transcriptLoading = false;
+      transcriptError = 'Transcript is unavailable while offline.';
+      return;
+    }
+
+    transcriptFetchController?.abort();
+    const controller = new AbortController();
+    transcriptFetchController = controller;
+    transcriptLoading = true;
+    transcriptError = null;
+
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/articles/${encodeURIComponent(currentArticleId)}/transcript`,
+          {
+            signal: controller.signal,
+            headers: { Accept: 'application/json' },
+          },
+        );
+        if (controller.signal.aborted) return;
+        if (res.status === 401) {
+          markSessionExpired();
+          transcriptLoading = false;
+          transcriptError =
+            'Session expired. Sign in again to load transcript.';
+          return;
+        }
+        if (!res.ok) {
+          transcriptLoading = false;
+          transcriptError = 'Unable to load transcript.';
+          return;
+        }
+        const payload: unknown = await res.json();
+        if (controller.signal.aborted) return;
+        const normalized = parsePodcastTranscriptApiPayload(payload);
+        if (!normalized) {
+          transcriptLoading = false;
+          transcriptError = 'Unable to parse transcript.';
+          return;
+        }
+        setCachedPodcastTranscript(cacheKey, normalized);
+        if (!controller.signal.aborted) {
+          podcastTranscript = normalized;
+          transcriptLoadedKey = cacheKey;
+          transcriptLoading = false;
+          transcriptError = null;
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          transcriptLoading = false;
+          transcriptError = 'Unable to load transcript.';
+        }
+      } finally {
+        if (transcriptFetchController === controller) {
+          transcriptFetchController = null;
+        }
+      }
+    })();
+  }
+
+  function handleToggleTranscript(): void {
+    const nextExpanded = !transcriptExpanded;
+    transcriptExpanded = nextExpanded;
+    if (nextExpanded) {
+      loadPodcastTranscript();
+    }
+  }
 
   $effect(() => {
     const currentArticleId = article.id;
@@ -2728,6 +2907,14 @@
         source.enclosure_chapters_type ??
         fallback?.enclosure_chapters_type ??
         null,
+      enclosure_transcript_url:
+        source.enclosure_transcript_url ??
+        fallback?.enclosure_transcript_url ??
+        null,
+      enclosure_transcript_type:
+        source.enclosure_transcript_type ??
+        fallback?.enclosure_transcript_type ??
+        null,
       language: source.language ?? fallback?.language ?? null,
       feed_title: source.feed_title ?? fallback?.feed_title ?? null,
       feed_url: source.feed_url ?? fallback?.feed_url ?? null,
@@ -2877,6 +3064,10 @@
             incomingArticle.enclosure_chapters_url ?? null,
           enclosure_chapters_type:
             incomingArticle.enclosure_chapters_type ?? null,
+          enclosure_transcript_url:
+            incomingArticle.enclosure_transcript_url ?? null,
+          enclosure_transcript_type:
+            incomingArticle.enclosure_transcript_type ?? null,
           language: incomingArticle.language ?? null,
           published_at: incomingArticle.published_at ?? null,
           fetched_at: incomingArticle.fetched_at ?? null,
@@ -3537,6 +3728,8 @@
       enclosure_duration_seconds: article.enclosure_duration_seconds ?? null,
       enclosure_chapters_url: article.enclosure_chapters_url ?? null,
       enclosure_chapters_type: article.enclosure_chapters_type ?? null,
+      enclosure_transcript_url: article.enclosure_transcript_url ?? null,
+      enclosure_transcript_type: article.enclosure_transcript_type ?? null,
       language: article.language ?? null,
       published_at: article.published_at,
       fetched_at: article.fetched_at,
@@ -12503,6 +12696,198 @@
               </div>
             {/if}
 
+            {#if isAudioEnclosure && transcriptSourceUrl}
+              <div
+                id="reader-enclosure-transcript"
+                class="mt-3 border-t pt-3"
+                style="border-color: var(--fmm-rule);"
+              >
+                <button
+                  id="reader-enclosure-transcript-toggle"
+                  type="button"
+                  aria-expanded={transcriptExpanded}
+                  aria-controls={transcriptExpanded
+                    ? 'reader-enclosure-transcript-panel'
+                    : undefined}
+                  class="flex w-full items-center justify-between gap-2 rounded-none px-1 py-1 text-left text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                  style="color: var(--fmm-ink);"
+                  onclick={handleToggleTranscript}
+                >
+                  <span
+                    class="shrink-0 uppercase tracking-wide"
+                    style="color: var(--fmm-ink-secondary);"
+                  >
+                    {#if podcastTranscript}
+                      {`Transcript (${podcastTranscript.cues.length} ${podcastTranscript.cues.length === 1 ? 'cue' : 'cues'})`}
+                    {:else}
+                      Transcript
+                    {/if}
+                  </span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                    class="shrink-0 transition-transform"
+                    style="color: var(--fmm-ink-muted); transform: rotate({transcriptExpanded
+                      ? '180deg'
+                      : '0deg'});"
+                  >
+                    <polyline points="6 9 12 15 18 9" />
+                  </svg>
+                </button>
+
+                {#if transcriptExpanded}
+                  <div
+                    id="reader-enclosure-transcript-panel"
+                    class="mt-2 border-t pt-2"
+                    style="border-color: var(--fmm-rule);"
+                  >
+                    {#if transcriptLoading}
+                      <p
+                        id="reader-enclosure-transcript-loading"
+                        role="status"
+                        class="px-1 py-2 text-xs"
+                        style="color: var(--fmm-ink-muted);"
+                      >
+                        Loading transcript...
+                      </p>
+                    {:else if transcriptError}
+                      <div
+                        id="reader-enclosure-transcript-error"
+                        role="alert"
+                        class="flex flex-wrap items-center justify-between gap-2 px-1 py-1.5 text-xs"
+                        style="color: var(--fmm-ink-secondary);"
+                      >
+                        <span>{transcriptError}</span>
+                        <button
+                          id="reader-enclosure-transcript-retry"
+                          type="button"
+                          class="rounded-none border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                          style="border-color: var(--fmm-rule); color: var(--fmm-ink);"
+                          onclick={() => loadPodcastTranscript(true)}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    {:else if !podcastTranscript || podcastTranscript.cues.length === 0}
+                      <p
+                        id="reader-enclosure-transcript-empty"
+                        class="px-1 py-2 text-xs"
+                        style="color: var(--fmm-ink-muted);"
+                      >
+                        No transcript cues available.
+                      </p>
+                    {:else}
+                      <div class="mb-2 flex items-center justify-between gap-3">
+                        <input
+                          id="reader-enclosure-transcript-search"
+                          type="search"
+                          bind:value={transcriptSearchQuery}
+                          placeholder="Search transcript..."
+                          aria-label="Search transcript"
+                          class="min-w-0 flex-1 rounded-none border bg-transparent px-2.5 py-1 text-xs focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                          style="border-color: var(--fmm-rule); color: var(--fmm-ink);"
+                        />
+                        <span
+                          id="reader-enclosure-transcript-match-count"
+                          role="status"
+                          class="shrink-0 font-mono text-[11px] tabular-nums"
+                          style="color: var(--fmm-ink-muted);"
+                        >
+                          {#if normalizedTranscriptQuery}
+                            {`${filteredTranscriptCues.length} ${filteredTranscriptCues.length === 1 ? 'match' : 'matches'}`}
+                          {/if}
+                        </span>
+                      </div>
+
+                      {#if filteredTranscriptCues.length === 0}
+                        <p
+                          id="reader-enclosure-transcript-no-matches"
+                          class="border-t px-1 py-3 text-xs"
+                          style="border-color: var(--fmm-rule); color: var(--fmm-ink-muted);"
+                        >
+                          No matching transcript lines.
+                        </p>
+                      {:else}
+                        <ol
+                          id="reader-enclosure-transcript-list"
+                          class="max-h-[260px] divide-y overflow-y-auto border-t pr-0.5"
+                          style="border-color: var(--fmm-rule); --tw-divide-color: var(--fmm-rule);"
+                        >
+                          {#each filteredTranscriptCues as entry (`${entry.cue.startTime ?? 'u'}:${entry.index}`)}
+                            {@const cue = entry.cue}
+                            {@const isActiveCue =
+                              podcastTranscript.timed &&
+                              entry.index === activeTranscriptCueIndex}
+                            <li style="border-color: var(--fmm-rule);">
+                              {#if cue.startTime !== null}
+                                {@const cueStartTime = cue.startTime}
+                                <button
+                                  type="button"
+                                  class="reader-transcript-row flex w-full items-baseline gap-3 rounded-none px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                                  class:is-active={isActiveCue}
+                                  aria-current={isActiveCue
+                                    ? 'true'
+                                    : undefined}
+                                  onclick={() =>
+                                    handleAudioSeekTo(cueStartTime)}
+                                >
+                                  <span
+                                    class="shrink-0 font-mono text-[11px] tabular-nums"
+                                    style="color: {isActiveCue
+                                      ? 'var(--fmm-accent-fg)'
+                                      : 'var(--fmm-ink-muted)'};"
+                                  >
+                                    {formatAudioTime(cueStartTime)}
+                                  </span>
+                                  <span class="min-w-0 flex-1 leading-relaxed">
+                                    {#if cue.speaker}
+                                      <strong class="mr-1 font-semibold">
+                                        {cue.speaker}:
+                                      </strong>
+                                    {/if}
+                                    {cue.text}
+                                  </span>
+                                  {#if isActiveCue && isCurrentAudioPlaying}
+                                    <span
+                                      class="shrink-0 text-[10px] font-semibold uppercase tracking-wide"
+                                      style="color: var(--fmm-accent-fg);"
+                                    >
+                                      Playing
+                                    </span>
+                                  {/if}
+                                </button>
+                              {:else}
+                                <div
+                                  class="reader-transcript-row flex w-full items-baseline gap-3 px-2.5 py-2 text-left text-xs"
+                                >
+                                  <span class="min-w-0 flex-1 leading-relaxed">
+                                    {#if cue.speaker}
+                                      <strong class="mr-1 font-semibold">
+                                        {cue.speaker}:
+                                      </strong>
+                                    {/if}
+                                    {cue.text}
+                                  </span>
+                                </div>
+                              {/if}
+                            </li>
+                          {/each}
+                        </ol>
+                      {/if}
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
             {#if hasEnclosurePlaybackError}
               <p
                 id="reader-enclosure-playback-error"
@@ -15407,6 +15792,19 @@
 
   .reader-chapter-row.is-active {
     border-color: var(--fmm-accent-border);
+    background: var(--fmm-surface-active);
+  }
+
+  .reader-transcript-row {
+    background: transparent;
+    color: var(--fmm-ink);
+  }
+
+  button.reader-transcript-row:hover {
+    background: var(--fmm-surface-hover);
+  }
+
+  .reader-transcript-row.is-active {
     background: var(--fmm-surface-active);
   }
 

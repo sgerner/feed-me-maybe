@@ -5657,6 +5657,80 @@ describe('Feed Fetcher', () => {
     expect(result.items[2]?.enclosureChaptersType).toBeUndefined();
   });
 
+  it('extracts Podcasting 2.0 <podcast:transcript> URL and MIME type with timed-format priority', async () => {
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+        <channel>
+          <title>Transcript Show</title>
+          <link>https://podcast.example/</link>
+          <item>
+            <guid>tr-1</guid>
+            <title>Episode preferring WebVTT over untimed text and HTML</title>
+            <link>https://podcast.example/ep-1</link>
+            <enclosure url="https://cdn.podcast.example/ep-1.mp3" type="audio/mpeg" length="1024" />
+            <podcast:transcript url="https://cdn.podcast.example/ep-1.html" type="text/html" />
+            <podcast:transcript url="https://cdn.podcast.example/ep-1.txt" type="text/plain" />
+            <podcast:transcript url="https://cdn.podcast.example/ep-1.vtt" type="text/vtt" />
+          </item>
+          <item>
+            <guid>tr-2</guid>
+            <title>Episode preferring SRT over JSON</title>
+            <link>https://podcast.example/episodes/ep-2</link>
+            <enclosure url="https://cdn.podcast.example/ep-2.mp3" type="audio/mpeg" length="2048" />
+            <podcast:transcript url="/transcripts/ep-2.json" type="application/json" />
+            <podcast:transcript url="/transcripts/ep-2.srt" type="application/x-subrip" />
+          </item>
+          <item>
+            <guid>tr-3</guid>
+            <title>Episode with JSON transcript over plain text</title>
+            <link>https://podcast.example/ep-3</link>
+            <enclosure url="https://cdn.podcast.example/ep-3.mp3" type="audio/mpeg" length="3072" />
+            <podcast:transcript url="https://cdn.podcast.example/ep-3.txt" type="text/plain" />
+            <podcast:transcript url="https://cdn.podcast.example/ep-3.json" type="application/json" />
+          </item>
+          <item>
+            <guid>tr-4</guid>
+            <title>Episode with unsupported transcript type</title>
+            <link>https://podcast.example/ep-4</link>
+            <enclosure url="https://cdn.podcast.example/ep-4.mp3" type="audio/mpeg" length="4096" />
+            <podcast:transcript url="https://cdn.podcast.example/ep-4.pdf" type="application/pdf" />
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+      ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed(
+      'https://podcast.example/transcript-rss.xml',
+    );
+    expect(result.success).toBe(true);
+    expect(result.items[0]?.enclosureTranscriptUrl).toBe(
+      'https://cdn.podcast.example/ep-1.vtt',
+    );
+    expect(result.items[0]?.enclosureTranscriptType).toBe('text/vtt');
+    expect(result.items[1]?.enclosureTranscriptUrl).toBe(
+      'https://podcast.example/transcripts/ep-2.srt',
+    );
+    expect(result.items[1]?.enclosureTranscriptType).toBe(
+      'application/x-subrip',
+    );
+    expect(result.items[2]?.enclosureTranscriptUrl).toBe(
+      'https://cdn.podcast.example/ep-3.json',
+    );
+    expect(result.items[2]?.enclosureTranscriptType).toBe('application/json');
+    expect(result.items[3]?.enclosureTranscriptUrl).toBeUndefined();
+    expect(result.items[3]?.enclosureTranscriptType).toBeUndefined();
+  });
+
   it('extracts RSS <source:blogroll> normalized against feed URL, strips credentials, and rejects private targets', async () => {
     const rssWithRelativeBlogroll = `<?xml version="1.0" encoding="UTF-8"?>
       <rss version="2.0" xmlns:source="http://source.scripting.com/">

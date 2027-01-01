@@ -46,6 +46,11 @@ import {
 import { extractHtmlIconUrl } from './favicon.ts';
 import { isSupportedChaptersMimeType } from '#lib/utils/podcast-chapters.ts';
 import {
+  getTranscriptMimePriority,
+  inferTranscriptMimeFromUrl,
+  isSupportedTranscriptMimeType,
+} from '#lib/utils/podcast-transcript.ts';
+import {
   parseMicroformatsFeed,
   type ParsedMicroformatsFeed,
 } from './microformats.ts';
@@ -120,6 +125,8 @@ export interface FetchedItem {
   enclosureDurationSeconds?: number;
   enclosureChaptersUrl?: string;
   enclosureChaptersType?: string;
+  enclosureTranscriptUrl?: string;
+  enclosureTranscriptType?: string;
   externalUrl?: string;
   commentsUrl?: string;
   language?: string;
@@ -223,6 +230,7 @@ const parser: FeedParser = new Parser({
       ['dc:language', 'dcLanguage'],
       ['itunes:duration', 'itunesDuration'],
       ['podcast:chapters', 'podcastChapters', { keepArray: true }],
+      ['podcast:transcript', 'podcastTranscript', { keepArray: true }],
     ],
   },
 });
@@ -620,6 +628,63 @@ function extractPodcastChapters(
   }
 
   return fallback ?? {};
+}
+
+function extractPodcastTranscript(
+  raw: unknown,
+  itemBase: string,
+): {
+  enclosureTranscriptUrl?: string;
+  enclosureTranscriptType?: string;
+} {
+  const entries = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  let best: {
+    priority: number;
+    enclosureTranscriptUrl: string;
+    enclosureTranscriptType: string;
+  } | null = null;
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const record = entry as {
+      $?: { url?: unknown; type?: unknown };
+      url?: unknown;
+      type?: unknown;
+    };
+    const rawUrl = record.$?.url ?? record.url;
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) continue;
+    const safeUrl = safeHttpUrl(rawUrl, itemBase);
+    if (!safeUrl) continue;
+
+    const rawType = record.$?.type ?? record.type;
+    const hasExplicitType =
+      typeof rawType === 'string' && rawType.trim().length > 0;
+    const normalizedType = hasExplicitType
+      ? normalizeEnclosureType(rawType)
+      : inferTranscriptMimeFromUrl(safeUrl);
+    if (!normalizedType || !isSupportedTranscriptMimeType(normalizedType)) {
+      continue;
+    }
+
+    const priority = getTranscriptMimePriority(normalizedType);
+    if (priority < 0) continue;
+
+    if (!best || priority < best.priority) {
+      best = {
+        priority,
+        enclosureTranscriptUrl: safeUrl,
+        enclosureTranscriptType: normalizedType,
+      };
+      if (priority === 0) break;
+    }
+  }
+
+  return best
+    ? {
+        enclosureTranscriptUrl: best.enclosureTranscriptUrl,
+        enclosureTranscriptType: best.enclosureTranscriptType,
+      }
+    : {};
 }
 
 function extractXmlLink(value: unknown): string {
@@ -4168,6 +4233,10 @@ export async function fetchFeed(
           item.podcastChapters ?? item['podcast:chapters'],
           itemBase,
         );
+        const podcastTranscript = extractPodcastTranscript(
+          item.podcastTranscript ?? item['podcast:transcript'],
+          itemBase,
+        );
         const externalUrl = safeHttpUrl(item.externalUrl, finalUrl);
         const resolvedExternalUrl =
           externalUrl && !areEquivalentTargetUrls(externalUrl, safeUrl)
@@ -4235,6 +4304,8 @@ export async function fetchFeed(
             enclosureDurationSeconds: primaryEnclosure.enclosureDurationSeconds,
             enclosureChaptersUrl: podcastChapters.enclosureChaptersUrl,
             enclosureChaptersType: podcastChapters.enclosureChaptersType,
+            enclosureTranscriptUrl: podcastTranscript.enclosureTranscriptUrl,
+            enclosureTranscriptType: podcastTranscript.enclosureTranscriptType,
             externalUrl: resolvedExternalUrl,
             commentsUrl: commentsUrl || undefined,
             language:

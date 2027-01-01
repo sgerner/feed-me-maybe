@@ -9076,6 +9076,101 @@ describe('feed ingester identity and duplicate handling', () => {
     });
   });
 
+  it('persists and reconciles enclosure_transcript_url and enclosure_transcript_type across feed re-fetches', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-transcript-reconcile', 'https://podcast.example/transcript.xml', 'Transcript Show', 1, ?, ?)`,
+    ).run(now, now);
+
+    const first = commitFetchedFeedResult({
+      feedId: 'feed-transcript-reconcile',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'tr-ep-1',
+            url: 'https://podcast.example/tr-ep-1',
+            title: 'Episode 1',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/tr-ep-1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            enclosureTranscriptUrl: 'https://cdn.podcast.example/ep-1-v1.vtt',
+            enclosureTranscriptType: 'text/vtt',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(first.articlesNew).toBe(1);
+
+    commitFetchedFeedResult({
+      feedId: 'feed-transcript-reconcile',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'tr-ep-1',
+            url: 'https://podcast.example/tr-ep-1',
+            title: 'Episode 1',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/tr-ep-1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            enclosureTranscriptUrl: 'https://cdn.podcast.example/ep-1-v2.srt',
+            enclosureTranscriptType: 'application/x-subrip',
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT enclosure_transcript_url, enclosure_transcript_type FROM articles WHERE feed_id = ? AND guid = ?',
+        )
+        .get('feed-transcript-reconcile', 'tr-ep-1'),
+    ).toEqual({
+      enclosure_transcript_url: 'https://cdn.podcast.example/ep-1-v2.srt',
+      enclosure_transcript_type: 'application/x-subrip',
+    });
+
+    commitFetchedFeedResult({
+      feedId: 'feed-transcript-reconcile',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'tr-ep-1',
+            url: 'https://podcast.example/tr-ep-1',
+            title: 'Episode 1',
+            enclosureUrl: 'https://cdn.podcast.example/tr-ep-1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT enclosure_transcript_url, enclosure_transcript_type FROM articles WHERE feed_id = ? AND guid = ?',
+        )
+        .get('feed-transcript-reconcile', 'tr-ep-1'),
+    ).toEqual({
+      enclosure_transcript_url: null,
+      enclosure_transcript_type: null,
+    });
+  });
+
   it('queues article_crawl and defers AI for auto-saved summary items while protecting saved full and crawled bodies', async () => {
     const { commitFetchedFeedResult } = await import('./ingester');
     const { crawlAndSaveArticleFullText } = await import('./article-crawl');

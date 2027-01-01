@@ -85,6 +85,7 @@ import {
   safeEnclosureHttpUrl,
 } from '#lib/utils/enclosure.ts';
 import { isSupportedChaptersMimeType } from '#lib/utils/podcast-chapters.ts';
+import { isSupportedTranscriptMimeType } from '#lib/utils/podcast-transcript.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
 function refreshArticleUpgradeState(
@@ -253,6 +254,28 @@ function buildClientArticlePayload(
       );
       return chaptersUrl && isSupportedChaptersMimeType(chaptersType)
         ? chaptersType
+        : null;
+    })(),
+    enclosure_transcript_url: (() => {
+      const transcriptUrl = safeEnclosureHttpUrl(
+        article.enclosure_transcript_url,
+      );
+      const transcriptType = normalizeEnclosureType(
+        article.enclosure_transcript_type,
+      );
+      return transcriptUrl && isSupportedTranscriptMimeType(transcriptType)
+        ? transcriptUrl
+        : null;
+    })(),
+    enclosure_transcript_type: (() => {
+      const transcriptUrl = safeEnclosureHttpUrl(
+        article.enclosure_transcript_url,
+      );
+      const transcriptType = normalizeEnclosureType(
+        article.enclosure_transcript_type,
+      );
+      return transcriptUrl && isSupportedTranscriptMimeType(transcriptType)
+        ? transcriptType
         : null;
     })(),
     language:
@@ -815,6 +838,14 @@ export const load: PageServerLoad = async ({
     db,
     'enclosure_chapters_type',
   );
+  const hasEnclosureTranscriptUrl = hasArticleColumn(
+    db,
+    'enclosure_transcript_url',
+  );
+  const hasEnclosureTranscriptType = hasArticleColumn(
+    db,
+    'enclosure_transcript_type',
+  );
   const hasNote = hasArticleColumn(db, 'note');
   const hasNoteUpdatedAt = hasArticleColumn(db, 'note_updated_at');
   const hasRevisionsTable = hasArticleRevisionsTable(db);
@@ -862,6 +893,12 @@ export const load: PageServerLoad = async ({
   const enclosureChaptersTypeExpr = hasEnclosureChaptersType
     ? 'a.enclosure_chapters_type'
     : 'NULL AS enclosure_chapters_type';
+  const enclosureTranscriptUrlExpr = hasEnclosureTranscriptUrl
+    ? 'a.enclosure_transcript_url'
+    : 'NULL AS enclosure_transcript_url';
+  const enclosureTranscriptTypeExpr = hasEnclosureTranscriptType
+    ? 'a.enclosure_transcript_type'
+    : 'NULL AS enclosure_transcript_type';
   const noteExpr = hasNote ? "COALESCE(a.note, '') AS note" : "'' AS note";
   const noteUpdatedAtExpr = hasNoteUpdatedAt
     ? 'a.note_updated_at'
@@ -886,6 +923,7 @@ export const load: PageServerLoad = async ({
            a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind,
            a.enclosure_length, a.enclosure_duration_seconds,
            ${enclosureChaptersUrlExpr}, ${enclosureChaptersTypeExpr},
+           ${enclosureTranscriptUrlExpr}, ${enclosureTranscriptTypeExpr},
            a.external_url, a.comments_url, a.language, a.categories,
            a.published_at, a.fetched_at, a.read, a.read_at, a.saved,
            a.hidden, a.cleared_at, a.snoozed_until, a.thumbs_up, a.boosted, a.thumbs_down,

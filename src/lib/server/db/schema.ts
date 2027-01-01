@@ -155,6 +155,8 @@ export const articles = sqliteTable(
     enclosureDurationSeconds: integer('enclosure_duration_seconds'),
     enclosureChaptersUrl: text('enclosure_chapters_url'),
     enclosureChaptersType: text('enclosure_chapters_type'),
+    enclosureTranscriptUrl: text('enclosure_transcript_url'),
+    enclosureTranscriptType: text('enclosure_transcript_type'),
     externalUrl: text('external_url').default(''),
     commentsUrl: text('comments_url').default(''),
     language: text('language'),
