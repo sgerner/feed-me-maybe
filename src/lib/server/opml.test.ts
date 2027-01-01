@@ -7359,6 +7359,137 @@ describe('previewOpml and selective importOpml', () => {
     expect(afterBlank.auto_mark_read_days).toBeNull();
   });
 
+  it('round-trips max_unread_items via fmmMaxUnreadItems, clears on blank or 0, ignores invalid values, and preserves when absent', () => {
+    const db = getDb();
+    const now = Date.now();
+    const urls = {
+      capped: 'https://max-unread-25.example/rss.xml',
+      max: 'https://max-unread-1000.example/rss.xml',
+      unlimitedNull: 'https://max-unread-null.example/rss.xml',
+      unlimitedZero: 'https://max-unread-zero.example/rss.xml',
+    };
+    for (const url of Object.values(urls)) {
+      db.prepare('DELETE FROM feeds WHERE url = ?').run(url);
+    }
+
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text,
+        custom_title, max_unread_items, created_at, updated_at
+      ) VALUES (?, ?, ?, '', 1, 0, 0, 0, ?, ?, ?)`,
+    );
+    insertFeed.run('feed-cap-25', urls.capped, 'Cap 25 Feed', 25, now, now);
+    insertFeed.run('feed-cap-1000', urls.max, 'Cap 1000 Feed', 1000, now, now);
+    insertFeed.run(
+      'feed-cap-null',
+      urls.unlimitedNull,
+      'Unlimited Null Feed',
+      null,
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-cap-zero',
+      urls.unlimitedZero,
+      'Unlimited Zero Feed',
+      0,
+      now,
+      now,
+    );
+
+    const exported = exportOpml({
+      feedIds: [
+        'feed-cap-25',
+        'feed-cap-1000',
+        'feed-cap-null',
+        'feed-cap-zero',
+      ],
+    });
+    const parsed = parseOpml(exported);
+    const byUrl = new Map(parsed.map((outline) => [outline.xmlUrl, outline]));
+
+    expect(byUrl.get(urls.capped)?.fmmMaxUnreadItems).toBe('25');
+    expect(byUrl.get(urls.max)?.fmmMaxUnreadItems).toBe('1000');
+    expect(byUrl.get(urls.unlimitedNull)?.fmmMaxUnreadItems).toBe('');
+    expect(byUrl.get(urls.unlimitedZero)?.fmmMaxUnreadItems).toBe('');
+
+    // Delete and restore from export
+    for (const url of Object.values(urls)) {
+      db.prepare('DELETE FROM feeds WHERE url = ?').run(url);
+    }
+    const restoreResult = importOpml(exported);
+    expect(restoreResult.imported).toBe(4);
+    expect(restoreResult.errors).toHaveLength(0);
+
+    const selectCap = db.prepare(
+      'SELECT max_unread_items FROM feeds WHERE url = ?',
+    );
+    expect(
+      (selectCap.get(urls.capped) as { max_unread_items: number | null })
+        .max_unread_items,
+    ).toBe(25);
+    expect(
+      (selectCap.get(urls.max) as { max_unread_items: number | null })
+        .max_unread_items,
+    ).toBe(1000);
+    expect(
+      (selectCap.get(urls.unlimitedNull) as { max_unread_items: number | null })
+        .max_unread_items,
+    ).toBeNull();
+    expect(
+      (selectCap.get(urls.unlimitedZero) as { max_unread_items: number | null })
+        .max_unread_items,
+    ).toBeNull();
+
+    // Absent fmmMaxUnreadItems preserves existing cap on update
+    const absentResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Cap 25 Feed" type="rss" xmlUrl="${urls.capped}"/>
+</body></opml>`);
+    expect(absentResult.updated).toBe(0);
+    expect(absentResult.unchanged).toBe(1);
+    expect(
+      (selectCap.get(urls.capped) as { max_unread_items: number | null })
+        .max_unread_items,
+    ).toBe(25);
+
+    // Invalid values are ignored and preserve existing cap
+    for (const badVal of ['-1', '1001', '7.5', 'abc']) {
+      const badRes = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Cap 25 Feed" type="rss" xmlUrl="${urls.capped}" fmmMaxUnreadItems="${badVal}"/>
+</body></opml>`);
+      expect(badRes.updated).toBe(0);
+      expect(badRes.errors).toHaveLength(0);
+      expect(
+        (selectCap.get(urls.capped) as { max_unread_items: number | null })
+          .max_unread_items,
+      ).toBe(25);
+    }
+
+    // Blank attribute clears existing cap to null
+    const blankRes = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Cap 25 Feed" type="rss" xmlUrl="${urls.capped}" fmmMaxUnreadItems="   "/>
+</body></opml>`);
+    expect(blankRes.updated).toBe(1);
+    expect(
+      (selectCap.get(urls.capped) as { max_unread_items: number | null })
+        .max_unread_items,
+    ).toBeNull();
+
+    // "0" also clears existing cap to null
+    const zeroRes = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Cap 1000 Feed" type="rss" xmlUrl="${urls.max}" fmmMaxUnreadItems="0"/>
+</body></opml>`);
+    expect(zeroRes.updated).toBe(1);
+    expect(
+      (selectCap.get(urls.max) as { max_unread_items: number | null })
+        .max_unread_items,
+    ).toBeNull();
+  });
+
   it('preserves auto_mark_read_days on third-party and legacy FMM imports including full exports that predate the attribute', () => {
     const db = getDb();
     const feedUrl = 'https://amr-clear-preserve.example/rss.xml';

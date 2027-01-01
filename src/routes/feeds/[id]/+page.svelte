@@ -155,6 +155,7 @@
     dedup_strategy?: string | null;
     poll_interval_mins?: number | null;
     auto_mark_read_days?: number | null;
+    max_unread_items?: number | null;
     audio_playback_rate?: number | null;
     audio_skip_intro_secs?: number | null;
     audio_skip_outro_secs?: number | null;
@@ -295,6 +296,7 @@
     dedupStrategy: DedupStrategy;
     pollInterval: string;
     autoMarkReadDays: string;
+    maxUnreadItems: string;
     audioPlaybackRate: string;
     audioSkipIntroSecs: string;
     audioSkipOutroSecs: string;
@@ -343,6 +345,10 @@
         sourceFeed?.auto_mark_read_days == null
           ? ''
           : String(sourceFeed.auto_mark_read_days),
+      maxUnreadItems:
+        sourceFeed?.max_unread_items == null || sourceFeed.max_unread_items <= 0
+          ? ''
+          : String(sourceFeed.max_unread_items),
       audioPlaybackRate:
         sourceFeed?.audio_playback_rate == null
           ? ''
@@ -570,6 +576,7 @@
     | 'url'
     | 'poll_interval_mins'
     | 'auto_mark_read_days'
+    | 'max_unread_items'
     | 'audio_playback_rate'
     | 'audio_skip_intro_secs'
     | 'audio_skip_outro_secs'
@@ -624,6 +631,9 @@
   );
   let autoMarkReadDays = $state<string | number | null>(
     initialBaseline.autoMarkReadDays,
+  );
+  let maxUnreadItems = $state<string | number | null>(
+    initialBaseline.maxUnreadItems,
   );
   const globalAutoMarkReadDays = $derived(pageData.globalAutoMarkReadDays ?? 0);
   let audioPlaybackRate = $state(initialBaseline.audioPlaybackRate);
@@ -800,6 +810,9 @@
   const autoMarkReadDaysDirty = $derived(
     String(autoMarkReadDays ?? '').trim() !== baseline.autoMarkReadDays.trim(),
   );
+  const maxUnreadItemsDirty = $derived(
+    String(maxUnreadItems ?? '').trim() !== baseline.maxUnreadItems.trim(),
+  );
   const audioPlaybackRateDirty = $derived(
     (audioPlaybackRate || '') !== (baseline.audioPlaybackRate || ''),
   );
@@ -895,6 +908,7 @@
       dedupStrategyDirty,
       pollIntervalDirty,
       autoMarkReadDaysDirty,
+      maxUnreadItemsDirty,
       audioPlaybackRateDirty,
       audioSkipIntroSecsDirty,
       audioSkipOutroSecsDirty,
@@ -1343,6 +1357,7 @@
       explicitField === 'default_sort' ||
       explicitField === 'poll_interval_mins' ||
       explicitField === 'auto_mark_read_days' ||
+      explicitField === 'max_unread_items' ||
       explicitField === 'audio_playback_rate' ||
       explicitField === 'audio_skip_intro_secs' ||
       explicitField === 'audio_skip_outro_secs' ||
@@ -1410,6 +1425,13 @@
       lower.includes('auto mark read')
     ) {
       return 'auto_mark_read_days';
+    }
+    if (
+      lower.includes('max_unread_items') ||
+      lower.includes('max unread') ||
+      lower.includes('unread cap')
+    ) {
+      return 'max_unread_items';
     }
     if (
       lower.includes('audio_playback_rate') ||
@@ -1864,6 +1886,7 @@
       dedupStrategy = nextBaseline.dedupStrategy;
       pollInterval = nextBaseline.pollInterval;
       autoMarkReadDays = nextBaseline.autoMarkReadDays;
+      maxUnreadItems = nextBaseline.maxUnreadItems;
       audioPlaybackRate = nextBaseline.audioPlaybackRate;
       audioSkipIntroSecs = nextBaseline.audioSkipIntroSecs;
       audioSkipOutroSecs = nextBaseline.audioSkipOutroSecs;
@@ -1920,6 +1943,9 @@
         if (!pollIntervalDirty) pollInterval = nextBaseline.pollInterval;
         if (!autoMarkReadDaysDirty) {
           autoMarkReadDays = nextBaseline.autoMarkReadDays;
+        }
+        if (!maxUnreadItemsDirty) {
+          maxUnreadItems = nextBaseline.maxUnreadItems;
         }
         if (!audioPlaybackRateDirty) {
           audioPlaybackRate = nextBaseline.audioPlaybackRate;
@@ -2071,6 +2097,7 @@
     dedupStrategy = nextBaseline.dedupStrategy;
     pollInterval = nextBaseline.pollInterval;
     autoMarkReadDays = nextBaseline.autoMarkReadDays;
+    maxUnreadItems = nextBaseline.maxUnreadItems;
     audioPlaybackRate = nextBaseline.audioPlaybackRate;
     audioSkipIntroSecs = nextBaseline.audioSkipIntroSecs;
     audioSkipOutroSecs = nextBaseline.audioSkipOutroSecs;
@@ -2744,6 +2771,10 @@
         feed.auto_mark_read_days == null
           ? null
           : Number(feed.auto_mark_read_days);
+      const existingMaxUnreadItems =
+        feed.max_unread_items == null || Number(feed.max_unread_items) <= 0
+          ? null
+          : Number(feed.max_unread_items);
       const existingAudioPlaybackRate =
         feed.audio_playback_rate == null
           ? null
@@ -2807,6 +2838,25 @@
           );
         }
         nextAutoMarkReadDays = parsedDays;
+      }
+
+      let nextMaxUnreadItems: number | null = null;
+      const trimmedMaxUnreadItems = String(maxUnreadItems ?? '').trim();
+      if (trimmedMaxUnreadItems !== '') {
+        const parsedMaxUnread = /^\d+$/.test(trimmedMaxUnreadItems)
+          ? Number(trimmedMaxUnreadItems)
+          : NaN;
+        if (
+          !Number.isInteger(parsedMaxUnread) ||
+          parsedMaxUnread < 0 ||
+          parsedMaxUnread > 1000
+        ) {
+          saveErrorField = 'max_unread_items';
+          throw new Error(
+            'Max unread items must be a whole number from 0 to 1000 (0 for Unlimited).',
+          );
+        }
+        nextMaxUnreadItems = parsedMaxUnread === 0 ? null : parsedMaxUnread;
       }
 
       let nextAudioPlaybackRate: number | null = null;
@@ -2896,6 +2946,9 @@
       }
       if (nextAutoMarkReadDays !== existingAutoMarkReadDays) {
         payload.auto_mark_read_days = nextAutoMarkReadDays;
+      }
+      if (nextMaxUnreadItems !== existingMaxUnreadItems) {
+        payload.max_unread_items = nextMaxUnreadItems;
       }
       if (nextAudioPlaybackRate !== existingAudioPlaybackRate) {
         payload.audio_playback_rate = nextAudioPlaybackRate;
@@ -5776,6 +5829,44 @@
             class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
           >
             Leave blank for global default, or enter 0 for Never (1–365 days).
+          </span>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            Max Unread Items{@render dirtyBadge(maxUnreadItemsDirty)}
+          </span>
+          <input
+            id="feed-max-unread-items"
+            class="input glass-input"
+            type="number"
+            min="0"
+            max="1000"
+            step="1"
+            bind:value={maxUnreadItems}
+            oninput={() => {
+              if (saveErrorField === 'max_unread_items') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="Unlimited"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'max_unread_items'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'max_unread_items' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-max-unread-items-help feed-settings-error'
+              : 'feed-max-unread-items-help'}
+          />
+          <span
+            id="feed-max-unread-items-help"
+            class="mt-1 block text-xs text-[var(--fmm-ink-muted)]"
+          >
+            Leave blank or enter 0 for unlimited (1 to 1000 items). Saved,
+            snoozed, and boosted items are kept.
           </span>
         </label>
         <label class="label">

@@ -2535,4 +2535,48 @@ describe('poller scheduling and startup reclaim', () => {
       importSpy.mockRestore();
     }
   });
+
+  it('enforces per-feed max_unread_items during the 24-hour maintenance pass', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds } = await import('./poller');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, poll_interval_mins, max_unread_items, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-poller-cap', 'https://poller-cap.example/rss', 'Poller Cap', 1, 60, 2, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, published_at, fetched_at, read, created_at, updated_at)
+       VALUES (?, 'feed-poller-cap', ?, ?, ?, ?, ?, 0, ?, ?)`,
+    );
+    for (let i = 1; i <= 5; i++) {
+      insertArt.run(
+        `poller-cap-art-${i}`,
+        `poller-cap-guid-${i}`,
+        `https://poller-cap.example/${i}`,
+        `Article ${i}`,
+        now - (6 - i) * 1_000,
+        now - (6 - i) * 1_000,
+        now,
+        now,
+      );
+    }
+
+    await pollFeeds(now);
+
+    const rows = db
+      .prepare(
+        "SELECT id, read FROM articles WHERE feed_id = 'feed-poller-cap' ORDER BY id ASC",
+      )
+      .all();
+    expect(rows).toEqual([
+      { id: 'poller-cap-art-1', read: 1 },
+      { id: 'poller-cap-art-2', read: 1 },
+      { id: 'poller-cap-art-3', read: 1 },
+      { id: 'poller-cap-art-4', read: 0 },
+      { id: 'poller-cap-art-5', read: 0 },
+    ]);
+  });
 });

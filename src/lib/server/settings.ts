@@ -838,6 +838,8 @@ function applyRestoredNegativePreferences(): void {
 
 export const MIN_AUTO_MARK_READ_DAYS = 0;
 export const MAX_AUTO_MARK_READ_DAYS = 365;
+export const MIN_MAX_UNREAD_ITEMS = 0;
+export const MAX_MAX_UNREAD_ITEMS = 1000;
 
 function normalizeAutoMarkReadDays(raw: unknown): number | null {
   if (typeof raw === 'number') {

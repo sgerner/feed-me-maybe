@@ -4165,15 +4165,82 @@ export type ExpireAgingUnreadResult = {
 const AUTO_EXPIRE_MS_PER_DAY = 86_400_000;
 const AUTO_EXPIRE_FEED_CHUNK_SIZE = 300;
 
+export type EnforceUnreadCapResult = ExpireAgingUnreadResult;
+
+function applyAutoExpireReadRows(
+  matchingRows: RawArticleState[],
+  idempotencyPrefix: string,
+  now: number,
+  db: Database.Database,
+): { changedIds: string[]; serverRevision: number } {
+  if (matchingRows.length === 0) {
+    return {
+      changedIds: [],
+      serverRevision: getServerStateRevision(db),
+    };
+  }
+
+  const operationId = crypto.randomUUID();
+  const idempotencyKey = `${idempotencyPrefix}:${operationId}`;
+
+  const planned: Array<{
+    articleId: string;
+    before: ArticleState;
+    next: ArticleState;
+  }> = [];
+  const pendingUpdates: ArticleStateUpdateRow[] = [];
+
+  for (const row of matchingRows) {
+    const before = toState(row);
+    const next = stateAfterAction(before, 'read', now);
+    if (sameState(before, next)) continue;
+    planned.push({ articleId: row.id, before, next });
+    pendingUpdates.push({
+      id: row.id,
+      state: next,
+      clearedAt: next.clearedAt ?? null,
+    });
+  }
+
+  if (planned.length === 0) {
+    return {
+      changedIds: [],
+      serverRevision: getServerStateRevision(db),
+    };
+  }
+
+  const ids = planned.map((item) => item.articleId);
+  batchUpdateArticles(pendingUpdates, now, db);
+
+  const afterStates = getStatesMap(ids, db);
+  const historyRows: HistoryInsertRow[] = planned.map((item) => {
+    const after = afterStates.get(item.articleId) ?? {
+      ...item.next,
+      stateVersion: item.before.stateVersion + 1,
+    };
+    return {
+      id: crypto.randomUUID(),
+      operationId,
+      idempotencyKey,
+      articleId: item.articleId,
+      action: 'read',
+      beforeState: JSON.stringify(item.before),
+      afterState: JSON.stringify(after),
+      createdAt: now,
+    };
+  });
+  batchInsertHistory(historyRows, db);
+  settlePendingAiMetadataIfIneligibleForArticles(ids, now, db);
+
+  const serverRevision = bumpServerStateRevision(db, now);
+  return { changedIds: ids, serverRevision };
+}
+
 export function expireAgingUnreadArticles(
   now = Date.now(),
   db: Database.Database = getDb(),
 ): ExpireAgingUnreadResult {
-  const operationId = crypto.randomUUID();
-  const idempotencyKey = `auto-expire:${operationId}`;
-  let serverRevision = 0;
-
-  const changedIds = db
+  const result = db
     .transaction(() => {
       const globalDays = getGlobalAutoMarkReadDays(db);
       const feedRows = db
@@ -4195,8 +4262,10 @@ export function expireAgingUnreadArticles(
       }
 
       if (eligibleFeedCutoffs.length === 0) {
-        serverRevision = getServerStateRevision(db);
-        return [] as string[];
+        return {
+          changedIds: [] as string[],
+          serverRevision: getServerStateRevision(db),
+        };
       }
 
       const matchingRows: RawArticleState[] = [];
@@ -4238,66 +4307,123 @@ export function expireAgingUnreadArticles(
         matchingRows.push(...chunkRows);
       }
 
-      if (matchingRows.length === 0) {
-        serverRevision = getServerStateRevision(db);
-        return [] as string[];
-      }
-
-      const planned: Array<{
-        articleId: string;
-        before: ArticleState;
-        next: ArticleState;
-      }> = [];
-      const pendingUpdates: ArticleStateUpdateRow[] = [];
-
-      for (const row of matchingRows) {
-        const before = toState(row);
-        const next = stateAfterAction(before, 'read', now);
-        if (sameState(before, next)) continue;
-        planned.push({ articleId: row.id, before, next });
-        pendingUpdates.push({
-          id: row.id,
-          state: next,
-          clearedAt: next.clearedAt ?? null,
-        });
-      }
-
-      if (planned.length === 0) {
-        serverRevision = getServerStateRevision(db);
-        return [] as string[];
-      }
-
-      const ids = planned.map((item) => item.articleId);
-      batchUpdateArticles(pendingUpdates, now, db);
-
-      const afterStates = getStatesMap(ids, db);
-      const historyRows: HistoryInsertRow[] = planned.map((item) => {
-        const after = afterStates.get(item.articleId) ?? {
-          ...item.next,
-          stateVersion: item.before.stateVersion + 1,
-        };
-        return {
-          id: crypto.randomUUID(),
-          operationId,
-          idempotencyKey,
-          articleId: item.articleId,
-          action: 'read',
-          beforeState: JSON.stringify(item.before),
-          afterState: JSON.stringify(after),
-          createdAt: now,
-        };
-      });
-      batchInsertHistory(historyRows, db);
-      settlePendingAiMetadataIfIneligibleForArticles(ids, now, db);
-
-      serverRevision = bumpServerStateRevision(db, now);
-      return ids;
+      return applyAutoExpireReadRows(matchingRows, 'auto-expire', now, db);
     })
     .immediate();
 
   return {
-    expiredCount: changedIds.length,
-    affectedArticleIds: changedIds,
-    serverRevision,
+    expiredCount: result.changedIds.length,
+    affectedArticleIds: result.changedIds,
+    serverRevision: result.serverRevision,
+  };
+}
+
+function selectExcessUnreadRowsForFeed(
+  feedId: string,
+  cap: number,
+  now: number,
+  db: Database.Database,
+): RawArticleState[] {
+  return db
+    .prepare(
+      `SELECT a.id, a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
+              a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.rejected_at,
+              a.cleared_at, a.snoozed_until, a.state_version
+       FROM articles a
+       WHERE a.feed_id = ?
+         AND a.read = 0
+         AND COALESCE(a.saved, 0) = 0
+         AND a.cleared_at IS NULL
+         AND a.hidden = 0
+         AND a.thumbs_down = 0
+         AND COALESCE(a.rejected, 0) = 0
+         AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?)
+         AND COALESCE(a.boosted, 0) = 0
+         AND COALESCE(a.thumbs_up, 0) = 0
+       ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC
+       LIMIT -1 OFFSET ?`,
+    )
+    .all(feedId, now, cap) as RawArticleState[];
+}
+
+export function enforceFeedUnreadCap(
+  feedId: string,
+  now = Date.now(),
+  db: Database.Database = getDb(),
+): EnforceUnreadCapResult {
+  const result = db
+    .transaction(() => {
+      const feed = db
+        .prepare('SELECT max_unread_items FROM feeds WHERE id = ?')
+        .get(feedId) as { max_unread_items: number | null } | undefined;
+
+      const cap =
+        typeof feed?.max_unread_items === 'number' &&
+        Number.isInteger(feed.max_unread_items) &&
+        feed.max_unread_items > 0
+          ? feed.max_unread_items
+          : 0;
+
+      if (cap <= 0) {
+        return {
+          changedIds: [] as string[],
+          serverRevision: getServerStateRevision(db),
+        };
+      }
+
+      const matchingRows = selectExcessUnreadRowsForFeed(feedId, cap, now, db);
+      return applyAutoExpireReadRows(matchingRows, 'unread-cap', now, db);
+    })
+    .immediate();
+
+  return {
+    expiredCount: result.changedIds.length,
+    affectedArticleIds: result.changedIds,
+    serverRevision: result.serverRevision,
+  };
+}
+
+export function enforceAllFeedUnreadCaps(
+  now = Date.now(),
+  db: Database.Database = getDb(),
+): EnforceUnreadCapResult {
+  const result = db
+    .transaction(() => {
+      const cappedFeeds = db
+        .prepare(
+          `SELECT id, max_unread_items
+           FROM feeds
+           WHERE max_unread_items IS NOT NULL AND max_unread_items > 0`,
+        )
+        .all() as Array<{ id: string; max_unread_items: number }>;
+
+      if (cappedFeeds.length === 0) {
+        return {
+          changedIds: [] as string[],
+          serverRevision: getServerStateRevision(db),
+        };
+      }
+
+      const matchingRows: RawArticleState[] = [];
+      for (const feed of cappedFeeds) {
+        if (!Number.isInteger(feed.max_unread_items)) continue;
+        matchingRows.push(
+          ...selectExcessUnreadRowsForFeed(
+            feed.id,
+            feed.max_unread_items,
+            now,
+            db,
+          ),
+        );
+      }
+
+      return applyAutoExpireReadRows(matchingRows, 'unread-cap', now, db);
+    })
+    .immediate();
+
+  return {
+    expiredCount: result.changedIds.length,
+    affectedArticleIds: result.changedIds,
+    serverRevision: result.serverRevision,
   };
 }
