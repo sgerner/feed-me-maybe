@@ -22,7 +22,10 @@
   } from '#lib/constants/article-sort.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { markSessionExpired } from '#lib/client/session-auth.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+  } from '#lib/client/session-auth.ts';
   import {
     createOpmlImportController,
     type OpmlImportPreviewState,
@@ -340,6 +343,8 @@
     ) {
       return;
     }
+    const scope = String(data.userId || 'admin');
+    let shouldRefreshOffline = false;
     globalFilterApplying = true;
     globalFilterApplyError = '';
     globalFilterUndoError = '';
@@ -363,19 +368,30 @@
           result?.error || 'Could not apply global filter rules.';
         return;
       }
+      clearSessionExpired();
       globalFilterApplyResult = result;
       if (result.stats) {
         globalFilterRuleStats = result.stats;
       }
+      shouldRefreshOffline = result.affectedCount > 0;
     } catch {
       globalFilterApplyError = 'Could not apply global filter rules.';
     } finally {
       globalFilterApplying = false;
     }
+    if (shouldRefreshOffline) {
+      try {
+        await refreshCachedSnapshot(scope, { force: true });
+      } catch {
+        // Isolate offline snapshot refresh errors.
+      }
+    }
   }
 
   async function undoGlobalFilterRulesApply(runId: string) {
     if (globalFilterUndoing || globalFilterApplying || !runId) return;
+    const scope = String(data.userId || 'admin');
+    let shouldRefreshOffline = false;
     globalFilterUndoing = true;
     globalFilterUndoError = '';
     try {
@@ -397,14 +413,23 @@
           result?.error || 'Could not undo retroactive apply.';
         return;
       }
+      clearSessionExpired();
       globalFilterUndoResult = result;
       if (result.stats) {
         globalFilterRuleStats = result.stats;
       }
+      shouldRefreshOffline = result.revertedCount > 0;
     } catch {
       globalFilterUndoError = 'Could not undo retroactive apply.';
     } finally {
       globalFilterUndoing = false;
+    }
+    if (shouldRefreshOffline) {
+      try {
+        await refreshCachedSnapshot(scope, { force: true });
+      } catch {
+        // Isolate offline snapshot refresh errors.
+      }
     }
   }
 
@@ -1466,12 +1491,8 @@
         undoing={globalFilterUndoing}
         undoError={globalFilterUndoError}
         undoResult={globalFilterUndoResult}
-        onApply={() => {
-          void applyGlobalFilterRulesRetroactively();
-        }}
-        onUndo={(runId) => {
-          void undoGlobalFilterRulesApply(runId);
-        }}
+        onApply={applyGlobalFilterRulesRetroactively}
+        onUndo={undoGlobalFilterRulesApply}
         onClose={() => {
           globalFilterPreviewOpen = false;
           testGlobalFilterRulesButtonEl?.focus();

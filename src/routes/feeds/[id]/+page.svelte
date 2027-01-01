@@ -89,6 +89,7 @@
   import {
     getCachedArticles,
     hasSyntheticOfflineFallback,
+    refreshCachedSnapshot,
     replayOfflineMutations,
     syncOfflineFeedAction,
   } from '#lib/offline/index.ts';
@@ -3759,6 +3760,8 @@
       return;
     }
     const request = filterPreviewRequest;
+    const scope = offlineScope;
+    let shouldRefresh = false;
     filterApplyLoading = true;
     filterApplyError = '';
     filterUndoError = '';
@@ -3791,6 +3794,7 @@
       if (data.stats) {
         feedFilterRuleStats = data.stats;
       }
+      shouldRefresh = data.affectedCount > 0;
     } catch {
       if (request !== filterPreviewRequest || unmounted) return;
       filterApplyError = 'Could not apply filter rules.';
@@ -3799,11 +3803,27 @@
         filterApplyLoading = false;
       }
     }
+    if (shouldRefresh && request === filterPreviewRequest && !unmounted) {
+      try {
+        await refreshCachedSnapshot(scope, { force: true });
+      } catch {
+        // Isolate offline snapshot refresh errors.
+      }
+      if (request === filterPreviewRequest && !unmounted) {
+        try {
+          await refreshAll();
+        } catch {
+          // Isolate post-apply refresh errors.
+        }
+      }
+    }
   }
 
   async function undoFeedFilterRulesApply(runId: string) {
     if (filterUndoLoading || filterApplyLoading || !runId) return;
     const request = filterPreviewRequest;
+    const scope = offlineScope;
+    let shouldRefresh = false;
     filterUndoLoading = true;
     filterUndoError = '';
     try {
@@ -3834,12 +3854,27 @@
       if (data.stats) {
         feedFilterRuleStats = data.stats;
       }
+      shouldRefresh = data.revertedCount > 0;
     } catch {
       if (request !== filterPreviewRequest || unmounted) return;
       filterUndoError = 'Could not undo retroactive apply.';
     } finally {
       if (request === filterPreviewRequest) {
         filterUndoLoading = false;
+      }
+    }
+    if (shouldRefresh && request === filterPreviewRequest && !unmounted) {
+      try {
+        await refreshCachedSnapshot(scope, { force: true });
+      } catch {
+        // Isolate offline snapshot refresh errors.
+      }
+      if (request === filterPreviewRequest && !unmounted) {
+        try {
+          await refreshAll();
+        } catch {
+          // Isolate post-undo refresh errors.
+        }
       }
     }
   }
@@ -7130,12 +7165,8 @@
             undoing={filterUndoLoading}
             undoError={filterUndoError}
             undoResult={filterUndoResult}
-            onApply={() => {
-              void applyFeedFilterRulesRetroactively();
-            }}
-            onUndo={(runId) => {
-              void undoFeedFilterRulesApply(runId);
-            }}
+            onApply={applyFeedFilterRulesRetroactively}
+            onUndo={undoFeedFilterRulesApply}
             onClose={() => {
               filterPreviewOpen = false;
               filterPreviewTriggerEl?.focus();

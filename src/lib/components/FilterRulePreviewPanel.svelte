@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import {
     FILTER_RULE_RETROACTIVE_APPLY_LIMIT,
     type FilterRulePreviewCounts,
@@ -7,6 +8,7 @@
     type FilterRuleRetroactiveApplyResponse,
     type FilterRuleRetroactiveUndoResponse,
   } from '#lib/filter-rule-preview.ts';
+  import { createFocusGuard } from '#lib/utils/focus.ts';
 
   type Props = {
     id: string;
@@ -25,8 +27,8 @@
     undoing?: boolean;
     undoError?: string;
     undoResult?: FilterRuleRetroactiveUndoResponse | null;
-    onApply?: () => void;
-    onUndo?: (runId: string) => void;
+    onApply?: () => void | Promise<void>;
+    onUndo?: (runId: string) => void | Promise<void>;
     onClose?: () => void;
   };
 
@@ -53,6 +55,61 @@
   }: Props = $props();
 
   let confirmingApply = $state(false);
+  let applyTriggerEl = $state<HTMLButtonElement | null>(null);
+  let confirmApplyButtonEl = $state<HTMLButtonElement | null>(null);
+  let undoApplyButtonEl = $state<HTMLButtonElement | null>(null);
+  let applyResultBannerEl = $state<HTMLDivElement | null>(null);
+  let undoResultBannerEl = $state<HTMLDivElement | null>(null);
+
+  async function openApplyConfirmation(): Promise<void> {
+    if (!canApply) return;
+    confirmingApply = true;
+    await tick();
+    confirmApplyButtonEl?.focus();
+  }
+
+  async function cancelApplyConfirmation(): Promise<void> {
+    if (applying) return;
+    confirmingApply = false;
+    await tick();
+    applyTriggerEl?.focus();
+  }
+
+  async function confirmApply(triggerEl?: HTMLElement | null): Promise<void> {
+    if (!onApply || applying) return;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? (() => confirmApplyButtonEl),
+    );
+    confirmingApply = false;
+    try {
+      await onApply();
+    } finally {
+      await tick();
+      focusGuard.restore([
+        () => undoApplyButtonEl,
+        () => applyResultBannerEl,
+        () => applyTriggerEl,
+      ]);
+    }
+  }
+
+  async function handleUndo(
+    runId: string,
+    triggerEl?: HTMLElement | null,
+  ): Promise<void> {
+    if (!onUndo || undoing) return;
+    const focusGuard = createFocusGuard(triggerEl ?? (() => undoApplyButtonEl));
+    try {
+      await onUndo(runId);
+    } finally {
+      await tick();
+      focusGuard.restore([
+        () => undoResultBannerEl,
+        () => undoApplyButtonEl,
+        () => applyTriggerEl,
+      ]);
+    }
+  }
 
   $effect(() => {
     if (hasUnsavedChanges || stale || !result || applying || applyResult) {
@@ -357,9 +414,9 @@
                 class="btn btn-sm preset-filled-primary-500 disabled:cursor-not-allowed disabled:opacity-50"
                 disabled={!canApply}
                 data-apply-filter-rules-trigger
+                bind:this={applyTriggerEl}
                 onclick={() => {
-                  if (!canApply) return;
-                  confirmingApply = true;
+                  void openApplyConfirmation();
                 }}
               >
                 {applying ? 'Applying…' : 'Apply to existing unread'}
@@ -412,9 +469,9 @@
                   class="btn btn-sm preset-filled-primary-500"
                   disabled={applying}
                   data-confirm-apply-filter-rules
-                  onclick={() => {
-                    confirmingApply = false;
-                    onApply();
+                  bind:this={confirmApplyButtonEl}
+                  onclick={(event) => {
+                    void confirmApply(event.currentTarget);
                   }}
                 >
                   {applying ? 'Applying…' : 'Confirm apply'}
@@ -425,7 +482,7 @@
                   disabled={applying}
                   data-cancel-apply-filter-rules
                   onclick={() => {
-                    confirmingApply = false;
+                    void cancelApplyConfirmation();
                   }}
                 >
                   Cancel
@@ -449,7 +506,9 @@
         style="border-color: var(--fmm-success-border); background: var(--fmm-success-bg); color: var(--fmm-success-fg);"
         role="status"
         aria-live="polite"
+        tabindex="-1"
         data-apply-result-banner
+        bind:this={applyResultBannerEl}
       >
         <div>
           <p class="font-medium">
@@ -469,7 +528,10 @@
             class="btn btn-sm preset-tonal"
             disabled={undoing}
             data-undo-apply-filter-rules
-            onclick={() => onUndo(applyResult.runId)}
+            bind:this={undoApplyButtonEl}
+            onclick={(event) => {
+              void handleUndo(applyResult.runId, event.currentTarget);
+            }}
           >
             {undoing ? 'Undoing…' : 'Undo'}
           </button>
@@ -489,7 +551,9 @@
         style="border-color: var(--fmm-rule); background: var(--fmm-canvas); color: var(--fmm-ink);"
         role="status"
         aria-live="polite"
+        tabindex="-1"
         data-undo-result-banner
+        bind:this={undoResultBannerEl}
       >
         <p class="font-medium">
           Undid retroactive apply for {undoResult.revertedCount}
