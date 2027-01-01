@@ -747,6 +747,9 @@ mark {
   [data-highlight-tag-chip],
   [data-load-more-highlights],
   [data-unsnooze-btn],
+  [data-saved-pick-trigger],
+  [data-saved-pick-option],
+  [data-saved-pick-dismiss],
   .article-image-placeholder {
     min-width: 2.75rem;
     min-height: 2.75rem;

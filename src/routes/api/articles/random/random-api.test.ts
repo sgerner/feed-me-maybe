@@ -417,6 +417,23 @@ describe('GET /api/articles/random', () => {
     expect(emptyBody).toEqual({ article: null, totalMatching: 0 });
   });
 
+  it('treats copies of one story as a single unread pick', async () => {
+    const db = getDb();
+    db.prepare(
+      `UPDATE articles SET url = 'https://one.example.com/same-story'
+       WHERE id IN ('saved-short-1', 'unread-visible-1')`,
+    ).run();
+
+    const res = await invokeRandom('?scope=unread&maxMinutes=5');
+    expect(await res.json()).toMatchObject({ totalMatching: 1 });
+
+    // Excluding one copy must not hand back its twin
+    const excluded = await invokeRandom(
+      '?scope=unread&maxMinutes=5&excludeId=saved-short-1',
+    );
+    expect(await excluded.json()).toEqual({ article: null, totalMatching: 0 });
+  });
+
   it('returns empty 200 safely when maxMinutes is requested and reading_time_minutes column is absent', async () => {
     const db = getDb();
     db.exec('ALTER TABLE articles DROP COLUMN reading_time_minutes');

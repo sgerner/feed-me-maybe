@@ -618,11 +618,14 @@
         ...(currentInProgressOnly ? { inProgress: true } : {}),
         ...(currentTag ? { tag: currentTag } : {}),
       };
+      const startedAt = page.url.href;
       const result = await pickRandomArticle({
         ...query,
         userScope: scope,
         offline: isOffline,
       });
+      // The reader moved on or changed filters while this was loading.
+      if (page.url.href !== startedAt) return;
       if (result.article?.id) {
         await goto(`/articles/${encodeURIComponent(result.article.id)}`);
         return;
@@ -1215,9 +1218,7 @@
             disabled={pickingArticle}
             class="flex w-full items-center justify-between gap-4 rounded-none px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-[var(--fmm-focus-ring)] disabled:opacity-50"
             onclick={(event) => {
-              closeDisclosureMenu(event.currentTarget, {
-                focusSummary: false,
-              });
+              closeDisclosureMenu(event.currentTarget);
               void handlePickSavedArticle();
             }}
           >
@@ -1232,9 +1233,7 @@
             disabled={pickingArticle}
             class="flex w-full items-center justify-between gap-4 rounded-none px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-[var(--fmm-focus-ring)] disabled:opacity-50"
             onclick={(event) => {
-              closeDisclosureMenu(event.currentTarget, {
-                focusSummary: false,
-              });
+              closeDisclosureMenu(event.currentTarget);
               void handlePickSavedArticle({ maxMinutes: 5 });
             }}
           >
@@ -1249,9 +1248,7 @@
             disabled={pickingArticle}
             class="flex w-full items-center justify-between gap-4 rounded-none px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-[var(--fmm-focus-ring)] disabled:opacity-50"
             onclick={(event) => {
-              closeDisclosureMenu(event.currentTarget, {
-                focusSummary: false,
-              });
+              closeDisclosureMenu(event.currentTarget);
               void handlePickSavedArticle({ maxMinutes: 15 });
             }}
           >
@@ -1415,29 +1412,30 @@
       </a>
     {/snippet}
   </StreamHeader>
-  {#if savedPickFeedback}
-    <div
-      transition:slide={{ duration: 160 }}
-      data-saved-pick-feedback={savedPickFeedback.kind}
-      role={savedPickFeedback.kind === 'error' ? 'alert' : 'status'}
-      aria-live="polite"
-      class={`mb-4 flex items-center justify-between gap-3 rounded-none border px-3.5 py-2 text-xs ${
-        savedPickFeedback.kind === 'error'
-          ? 'border-[var(--fmm-error-fg)]/30 bg-[var(--fmm-surface)] text-[var(--fmm-error-fg)]'
-          : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-secondary)]'
-      }`}
-    >
-      <span>{savedPickFeedback.message}</span>
-      <button
-        type="button"
-        class="shrink-0 text-xs font-medium text-[var(--fmm-ink-muted)] hover:text-[var(--fmm-ink)]"
-        aria-label="Dismiss picker status"
-        onclick={() => (savedPickFeedback = null)}
+  <div role="status">
+    {#if savedPickFeedback}
+      <div
+        transition:slide={{ duration: 160 }}
+        data-saved-pick-feedback={savedPickFeedback.kind}
+        class={`mb-4 flex items-center justify-between gap-3 rounded-none border px-3.5 py-2 text-xs ${
+          savedPickFeedback.kind === 'error'
+            ? 'border-[var(--fmm-error-fg)]/30 bg-[var(--fmm-surface)] text-[var(--fmm-error-fg)]'
+            : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] text-[var(--fmm-ink-secondary)]'
+        }`}
       >
-        Dismiss
-      </button>
-    </div>
-  {/if}
+        <span>{savedPickFeedback.message}</span>
+        <button
+          type="button"
+          data-saved-pick-dismiss
+          class="shrink-0 text-xs font-medium text-[var(--fmm-ink-muted)] hover:text-[var(--fmm-ink)]"
+          aria-label="Dismiss picker status"
+          onclick={() => (savedPickFeedback = null)}
+        >
+          Dismiss
+        </button>
+      </div>
+    {/if}
+  </div>
   <form
     data-save-url-form
     onsubmit={(event) => void handleSaveUrlSubmit(event)}

@@ -1310,6 +1310,22 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
         ),
       ).toBe(true);
 
+      // A pick that resolves after the reader moved on does not hijack them
+      const readerUrl = pageState.page.url;
+      dispatchKey(readerBtn, 'k', { ctrlKey: true });
+      flushSync();
+      env.flushRaf();
+      (
+        env.document.getElementById(
+          'quick-jump-opt-command%3Asurprise-saved',
+        ) as HTMLButtonElement
+      ).click();
+      pageState.page.url = new URL('http://localhost/history');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await settleFocus();
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      pageState.page.url = readerUrl;
+
       // 3. Offline fallback samples cached OfflineArticle rows by reading_time_minutes
       for (const t of [...getToasts()]) removeToast(t.id);
       vi.stubGlobal('navigator', { onLine: false });

@@ -1,4 +1,3 @@
-import { randomInt } from 'node:crypto';
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { normalizeArticleTagKey } from '#lib/article-tags.ts';
@@ -110,26 +109,35 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   if (excludeId) {
     whereParts.push('a.id != ?');
     params.push(excludeId);
+    if (scope === 'unread') {
+      // Another feed's copy of the excluded story is not a different article.
+      whereParts.push(
+        'a.story_key NOT IN (SELECT story_key FROM articles WHERE id = ?)',
+      );
+      params.push(excludeId);
+    }
   }
 
-  const whereClause = whereParts.join(' AND ');
-  const countResult = db
+  // The unread stream shows one card per story, so pick among stories there.
+  // Only ids pass through the random sort; the full row is read afterwards.
+  const picked = db
     .prepare(
       `
-      SELECT COUNT(*) AS count
+      SELECT a.id, COUNT(*) OVER () AS total
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
-      WHERE ${whereClause}
+      WHERE ${whereParts.join(' AND ')}
+      ${scope === 'unread' ? 'GROUP BY a.story_key' : ''}
+      ORDER BY random()
+      LIMIT 1
     `,
     )
-    .get(...params) as { count: number };
+    .get(...params) as { id: string; total: number } | undefined;
 
-  const totalMatching = Number(countResult?.count ?? 0);
-  if (totalMatching <= 0) {
+  if (!picked) {
     return Response.json({ article: null, totalMatching: 0 });
   }
 
-  const randomOffset = randomInt(totalMatching);
   const readingTimeExpr = readingTimeSelectExpression(db, 'a');
   const hideReasonExpr = buildOptionalHideReasonExpression('a');
   const stateChangedExpr = `CASE WHEN COALESCE(a.hidden, 0) = 1 OR COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ELSE NULL END`;
@@ -157,12 +165,10 @@ export const GET: RequestHandler = async ({ locals, url }) => {
              f.audio_skip_outro_secs as feed_audio_skip_outro_secs
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
-      WHERE ${whereClause}
-      ORDER BY a.id ASC
-      LIMIT 1 OFFSET ?
+      WHERE a.id = ?
     `,
     )
-    .get(...params, randomOffset) as RandomArticleRow | undefined;
+    .get(picked.id) as RandomArticleRow | undefined;
 
   if (!row) {
     return Response.json({ article: null, totalMatching: 0 });
@@ -171,6 +177,6 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   const [enriched] = attachUserTagsToArticles([row], db);
   return Response.json({
     article: enriched ?? row,
-    totalMatching,
+    totalMatching: picked.total,
   });
 };

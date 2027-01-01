@@ -1910,10 +1910,21 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
       const feedback = env.container.querySelector(
         '[data-saved-pick-feedback="empty"]',
       );
-      expect(feedback?.getAttribute('role')).toBe('status');
+      expect(feedback?.parentElement?.getAttribute('role')).toBe('status');
       expect(feedback?.textContent).toContain(
         'No saved articles of 5 min or less match the active filters.',
       );
+      // The menu hands focus back to its trigger instead of dropping it.
+      expect(env.document.activeElement).toBe(pickTrigger);
+
+      // A pick that resolves after the reader moved on does not hijack them
+      const savedUrl = pageState.page.url;
+      mediumBtn!.click();
+      pageState.page.url = new URL('http://localhost/history');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      pageState.page.url = savedUrl;
 
       // Offline fallback samples cached OfflineArticle rows
       await cacheArticles('reader', [

@@ -3673,11 +3673,15 @@
     return undefined;
   }
 
+  let articlePickRequest = 0;
+
   async function runQuickJumpArticlePicker(options: {
     scope: ArticlePickerScope;
     maxMinutes?: number;
   }): Promise<void> {
     const excludeId = getCurrentArticleIdForExclude();
+    const request = ++articlePickRequest;
+    const startedAt = page.url.href;
     const result = await pickRandomArticle({
       scope: options.scope,
       ...(options.maxMinutes !== undefined
@@ -3687,6 +3691,8 @@
       userScope: userId,
       offline: isOffline(),
     });
+    // A slow pick must not override a newer pick or navigation.
+    if (request !== articlePickRequest || page.url.href !== startedAt) return;
     if (result.article?.id) {
       pendingQuickJumpFocus = true;
       suppressQuickJumpCleanupFocus = true;
