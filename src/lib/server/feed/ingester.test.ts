@@ -6527,6 +6527,7 @@ describe('feed ingester identity and duplicate handling', () => {
       expect(JSON.parse(queuedJobsForNewFull[0]!.payload)).toEqual({
         articleId: newFullRow.id,
         feedId: 'feed-rm-ingest',
+        articleUrl: 'https://rm-ingest.example/new-full',
         cssSelector: '',
         removeSelector: '.obit-banner, .ad-box',
         urlRewriteRules: '',

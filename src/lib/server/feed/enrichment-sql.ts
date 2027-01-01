@@ -152,6 +152,18 @@ export function sqlArticleNeedsEligibleCrawl(
         ORDER BY COALESCE(crawl_latest.completed_at, crawl_latest.created_at) DESC, crawl_latest.rowid DESC
         LIMIT 1
       )
+        AND (
+          TRIM(COALESCE(
+            CASE WHEN json_valid(crawl_done.payload) = 1
+                 THEN json_extract(crawl_done.payload, '$.articleUrl') END,
+            ''
+          )) = ''
+          OR TRIM(COALESCE(
+            CASE WHEN json_valid(crawl_done.payload) = 1
+                 THEN json_extract(crawl_done.payload, '$.articleUrl') END,
+            ''
+          )) = TRIM(COALESCE(NULLIF(TRIM(${articleAlias}.external_url), ''), ${articleAlias}.url, ''))
+        )
         AND TRIM(COALESCE(
           CASE WHEN json_valid(crawl_done.payload) = 1
                THEN json_extract(crawl_done.payload, '$.cssSelector') END,
@@ -326,6 +338,19 @@ export function sqlArticleNeedsEligibleCrawl(
           OR crawl_done.status = 'completed'
         )
         ${authMatchClause}
+        AND (
+          TRIM(COALESCE(
+            CASE WHEN json_valid(crawl_done.payload) = 1
+                 THEN json_extract(crawl_done.payload, '$.articleUrl') END,
+            ''
+          )) = ''
+          OR TRIM(COALESCE(NULLIF(TRIM(${articleAlias}.external_url), ''), ${articleAlias}.url, '')) = ''
+          OR TRIM(COALESCE(
+            CASE WHEN json_valid(crawl_done.payload) = 1
+                 THEN json_extract(crawl_done.payload, '$.articleUrl') END,
+            ''
+          )) = TRIM(COALESCE(NULLIF(TRIM(${articleAlias}.external_url), ''), ${articleAlias}.url, ''))
+        )
         AND TRIM(COALESCE(
           CASE WHEN json_valid(crawl_done.payload) = 1
                THEN json_extract(crawl_done.payload, '$.cssSelector') END,

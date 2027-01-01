@@ -1211,6 +1211,7 @@ describe('/articles/[id]/+page.server load', () => {
       expect(JSON.parse(settledJob.payload)).toEqual({
         articleId: 'art-app-rm-full',
         feedId: 'feed-app-rm',
+        articleUrl: 'https://rm-reader.example/posts/1',
         cssSelector: '',
         removeSelector: '.newsletter-cta',
         urlRewriteRules: '',

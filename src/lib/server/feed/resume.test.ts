@@ -1848,6 +1848,7 @@ describe('synchronous feed resume reconciliation', () => {
     expect(JSON.parse(afterOpen.payload)).toEqual({
       articleId: 'art-resume-settings',
       feedId: 'feed-resume-settings',
+      articleUrl: 'https://resume-settings.example/post',
       cssSelector: 'article.story-body',
       removeSelector: '',
       urlRewriteRules: '',
