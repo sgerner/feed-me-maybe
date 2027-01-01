@@ -7172,4 +7172,342 @@ describe('Feed Fetcher', () => {
       expect(unsafeRes.nextPageUrl).toBeUndefined();
     });
   });
+
+  describe('HTML anchor and parent-subpath feed discovery', () => {
+    it('discovers feeds from HTML anchors via explicit type/rel, feed paths, and feed-specific link text when head links are omitted', async () => {
+      const html = `<!doctype html>
+        <html>
+          <head><title>Static Blog</title></head>
+          <body>
+            <nav>
+              <a href="/about">About</a>
+              <a href="/blog/how-rss-works">How to build an RSS reader</a>
+            </nav>
+            <footer>
+              <a href="/blog/explicit.xml" type="application/rss+xml">Main Updates</a>
+              <a href="/blog/atom.xml">Subscribe</a>
+              <a href="/syndicate">RSS Feed</a>
+              <a href="/releases" aria-label="JSON Feed">Releases</a>
+            </footer>
+          </body>
+        </html>`;
+      const requestedUrls: string[] = [];
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => {
+          const target = String(input);
+          requestedUrls.push(target);
+          if (target === 'https://static-blog.example/') {
+            return new Response(html, {
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            });
+          }
+          if (target === 'https://static-blog.example/blog/explicit.xml') {
+            return new Response(
+              '<rss version="2.0"><channel><title>Explicit Anchor RSS</title></channel></rss>',
+              { headers: { 'content-type': 'application/rss+xml' } },
+            );
+          }
+          if (target === 'https://static-blog.example/blog/atom.xml') {
+            return new Response(
+              '<feed xmlns="http://www.w3.org/2005/Atom"><title>Path Anchor Atom</title></feed>',
+              { headers: { 'content-type': 'application/atom+xml' } },
+            );
+          }
+          if (target === 'https://static-blog.example/syndicate') {
+            return new Response(
+              '<rss version="2.0"><channel><title>Text Anchor RSS</title></channel></rss>',
+              { headers: { 'content-type': 'application/rss+xml' } },
+            );
+          }
+          if (target === 'https://static-blog.example/releases') {
+            return Response.json({
+              version: 'https://jsonfeed.org/version/1.1',
+              title: 'Aria Anchor JSON',
+              items: [],
+            });
+          }
+          throw new Error(`Unexpected fetch: ${target}`);
+        }),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://static-blog.example/', {
+        discover: true,
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.subscriptionUrl).toBe(
+        'https://static-blog.example/blog/explicit.xml',
+      );
+      expect(
+        result.discoveredFeeds?.map((feed) => ({
+          url: feed.url,
+          format: feed.format,
+        })),
+      ).toEqual([
+        { url: 'https://static-blog.example/blog/explicit.xml', format: 'rss' },
+        { url: 'https://static-blog.example/blog/atom.xml', format: 'atom' },
+        { url: 'https://static-blog.example/syndicate', format: 'rss' },
+        { url: 'https://static-blog.example/releases', format: 'json' },
+      ]);
+      expect(requestedUrls).not.toContain('https://static-blog.example/about');
+      expect(requestedUrls).not.toContain(
+        'https://static-blog.example/blog/how-rss-works',
+      );
+    });
+
+    it('skips non-HTTP schemes, oEmbed, wp-json, non-feed assets, private SSRF anchors, and duplicate normalized URLs', async () => {
+      const html = `<!doctype html>
+        <html>
+          <head><title>Anchor Filtering</title></head>
+          <body>
+            <a href="mailto:rss@example.com">RSS</a>
+            <a href="javascript:void(0)">RSS Feed</a>
+            <a href="#rss">RSS</a>
+            <a href="https://anchor-filter.example/">RSS Feed</a>
+            <a href="/wp-json/wp/v2/posts" type="application/json">RSS</a>
+            <a href="/?rest_route=/wp/v2/posts">RSS Feed</a>
+            <a href="/oembed?url=https://anchor-filter.example/" type="application/json+oembed">RSS</a>
+            <a href="/sitemap.xml">XML Feed</a>
+            <a href="/manifest.json">JSON Feed</a>
+            <a href="/about-rss.html">RSS Feed</a>
+            <a href="/icons/rss.svg">RSS</a>
+            <a href="http://127.0.0.1/private.xml" type="application/rss+xml">Local RSS</a>
+            <a href="http://10.0.0.5/internal/feed.xml">Internal Feed</a>
+            <a href="/feed.xml">RSS</a>
+            <a href="https://anchor-filter.example/feed.xml#footer">Subscribe via RSS</a>
+          </body>
+        </html>`;
+      const requestedUrls: string[] = [];
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => {
+          const target = String(input);
+          requestedUrls.push(target);
+          if (target === 'https://anchor-filter.example/') {
+            return new Response(html, {
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            });
+          }
+          if (target === 'https://anchor-filter.example/feed.xml') {
+            return new Response(
+              '<rss version="2.0"><channel><title>Filtered Anchor RSS</title></channel></rss>',
+              { headers: { 'content-type': 'application/rss+xml' } },
+            );
+          }
+          throw new Error(`Unexpected fetch: ${target}`);
+        }),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://anchor-filter.example/', {
+        discover: true,
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.subscriptionUrl).toBe(
+        'https://anchor-filter.example/feed.xml',
+      );
+      expect(requestedUrls).toEqual([
+        'https://anchor-filter.example/',
+        'https://anchor-filter.example/feed.xml',
+      ]);
+    });
+
+    it('caps anchor discovery candidates at 12 and bounds concurrency to 4', async () => {
+      const anchors = Array.from({ length: 15 }, (_, idx) => {
+        const n = idx + 1;
+        return `<a href="/feed-${n}.xml">Feed ${n}</a>`;
+      }).join('');
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const requestedUrls: string[] = [];
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => {
+          const target = String(input);
+          requestedUrls.push(target);
+          if (target === 'https://anchor-cap.example/') {
+            return new Response(
+              `<!doctype html><html><body>${anchors}</body></html>`,
+              { headers: { 'content-type': 'text/html' } },
+            );
+          }
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          inFlight -= 1;
+          if (target === 'https://anchor-cap.example/feed-12.xml') {
+            return new Response(
+              '<rss version="2.0"><channel><title>Twelfth Anchor Feed</title></channel></rss>',
+              { headers: { 'content-type': 'application/rss+xml' } },
+            );
+          }
+          return new Response('Not Found', { status: 404 });
+        }),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://anchor-cap.example/', {
+        discover: true,
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.subscriptionUrl).toBe(
+        'https://anchor-cap.example/feed-12.xml',
+      );
+      // 1 HTML fetch + at most 12 anchor candidate probes
+      expect(requestedUrls).toHaveLength(13);
+      expect(requestedUrls).not.toContain(
+        'https://anchor-cap.example/feed-13.xml',
+      );
+      expect(requestedUrls).not.toContain(
+        'https://anchor-cap.example/feed-15.xml',
+      );
+      expect(maxInFlight).toBeLessThanOrEqual(4);
+    });
+
+    it('probes parent directory subpaths from closest section up to site origin within the 12-candidate cap', async () => {
+      const requestedUrls: string[] = [];
+      let inFlight = 0;
+      let maxInFlight = 0;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => {
+          const target = String(input);
+          requestedUrls.push(target);
+          if (target === 'https://sections.example/blog/2026/post') {
+            return new Response(
+              '<!doctype html><html><body><article><h1>Post</h1></article></body></html>',
+              { headers: { 'content-type': 'text/html; charset=utf-8' } },
+            );
+          }
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          inFlight -= 1;
+          if (target === 'https://sections.example/blog/atom.xml') {
+            return new Response(
+              '<feed xmlns="http://www.w3.org/2005/Atom"><title>Blog Section Atom</title></feed>',
+              { headers: { 'content-type': 'application/atom+xml' } },
+            );
+          }
+          if (target === 'https://sections.example/blog/feed.xml') {
+            return new Response(
+              '<rss version="2.0"><channel><title>Blog Section RSS</title></channel></rss>',
+              { headers: { 'content-type': 'application/rss+xml' } },
+            );
+          }
+          if (target === 'https://sections.example/feed') {
+            return new Response(
+              '<rss version="2.0"><channel><title>Site Root RSS</title></channel></rss>',
+              { headers: { 'content-type': 'application/rss+xml' } },
+            );
+          }
+          return new Response('Not Found', { status: 404 });
+        }),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed(
+        'https://sections.example/blog/2026/post',
+        {
+          discover: true,
+        },
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.subscriptionUrl).toBe(
+        'https://sections.example/blog/atom.xml',
+      );
+      expect(result.discoveredFeeds?.map((feed) => feed.url)).toEqual([
+        'https://sections.example/blog/atom.xml',
+        'https://sections.example/blog/feed.xml',
+        'https://sections.example/feed',
+      ]);
+      // 1 HTML fetch + at most 12 fallback probes
+      expect(requestedUrls.length).toBeLessThanOrEqual(13);
+      expect(maxInFlight).toBeLessThanOrEqual(4);
+      // Closest subpath probes start before parent /blog probes, which precede origin probes
+      const firstYearIdx = requestedUrls.indexOf(
+        'https://sections.example/blog/2026/feed',
+      );
+      const firstBlogIdx = requestedUrls.indexOf(
+        'https://sections.example/blog/feed',
+      );
+      const firstOriginIdx = requestedUrls.indexOf(
+        'https://sections.example/feed',
+      );
+      expect(firstYearIdx).toBeGreaterThan(0);
+      expect(firstBlogIdx).toBeGreaterThan(firstYearIdx);
+      expect(firstOriginIdx).toBeGreaterThan(firstBlogIdx);
+    });
+
+    it('preserves head link tag and HTTP Link header priority without scanning anchors or fallback subpaths', async () => {
+      const requestedUrls: string[] = [];
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => {
+          const target = String(input);
+          requestedUrls.push(target);
+          if (target === 'https://advertised.example/blog/2026/post') {
+            return new Response(
+              `<!doctype html>
+              <html>
+                <head>
+                  <link rel="alternate" type="application/rss+xml" title="Head Feed" href="/head.xml">
+                </head>
+                <body>
+                  <a href="/anchor.xml" type="application/rss+xml">Anchor Feed</a>
+                </body>
+              </html>`,
+              {
+                headers: {
+                  'content-type': 'text/html',
+                  link: '</header.atom>; rel="alternate"; type="application/atom+xml"',
+                },
+              },
+            );
+          }
+          if (target === 'https://advertised.example/head.xml') {
+            return new Response(
+              '<rss version="2.0"><channel><title>Head Feed</title></channel></rss>',
+              { headers: { 'content-type': 'application/rss+xml' } },
+            );
+          }
+          if (target === 'https://advertised.example/header.atom') {
+            return new Response(
+              '<feed xmlns="http://www.w3.org/2005/Atom"><title>Header Feed</title></feed>',
+              { headers: { 'content-type': 'application/atom+xml' } },
+            );
+          }
+          throw new Error(`Unexpected fetch: ${target}`);
+        }),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed(
+        'https://advertised.example/blog/2026/post',
+        { discover: true },
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.discoveredFeeds?.map((feed) => feed.url)).toEqual([
+        'https://advertised.example/head.xml',
+        'https://advertised.example/header.atom',
+      ]);
+      expect(requestedUrls).not.toContain(
+        'https://advertised.example/anchor.xml',
+      );
+      expect(requestedUrls).not.toContain(
+        'https://advertised.example/blog/feed.xml',
+      );
+    });
+  });
 });

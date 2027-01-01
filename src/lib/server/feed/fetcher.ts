@@ -2519,6 +2519,421 @@ function isIgnoredDiscoveryLink(
   }
 }
 
+const EXPLICIT_FEED_ANCHOR_MIME_TYPES = new Set([
+  'application/rss+xml',
+  'application/atom+xml',
+  'application/feed+json',
+  'application/rdf+xml',
+]);
+
+const NON_FEED_ASSET_EXTENSION_RE =
+  /\.(?:html?|pdf|png|jpe?g|gif|webp|avif|svg|ico|css|m?js|zip|gz|tar|bz2|xz|mp3|mp4|wav|ogg|webm|woff2?|ttf|eot|docx?|xlsx?|pptx?)$/i;
+
+const IGNORED_FEED_XML_FILENAMES = new Set([
+  'sitemap.xml',
+  'sitemap_index.xml',
+  'sitemap-index.xml',
+  'opensearch.xml',
+  'browserconfig.xml',
+  'crossdomain.xml',
+  'manifest.xml',
+]);
+
+const IGNORED_FEED_JSON_FILENAMES = new Set([
+  'manifest.json',
+  'package.json',
+  'openapi.json',
+  'swagger.json',
+  'search.json',
+  'config.json',
+]);
+
+const FEED_XML_FILENAMES = new Set([
+  'feed.xml',
+  'rss.xml',
+  'rss2.xml',
+  'atom.xml',
+  'index.xml',
+  'posts.xml',
+  'blog.xml',
+  'news.xml',
+  'articles.xml',
+  'updates.xml',
+  'podcast.xml',
+]);
+
+const FEED_JSON_FILENAMES = new Set([
+  'feed.json',
+  'rss.json',
+  'atom.json',
+  'index.json',
+]);
+
+const FEED_QUERY_FORMAT_VALUES = new Set([
+  'rss',
+  'rss2',
+  'atom',
+  'feed',
+  'jsonfeed',
+  'rdf',
+]);
+
+const CONSERVATIVE_FEED_ANCHOR_TEXT_RE =
+  /^(?:(?:subscribe(?:\s+(?:via|to|with))?\s+)?(?:rss(?:\s*2(?:\.0)?)?|atom(?:\s*1(?:\.0)?)?|json\s+feed|xml\s+feed|web\s+feed|news\s+feed|blog\s+feed|site\s+feed|posts?\s+feed|podcast\s+feed|syndication(?:\s+feed)?)(?:\s+feed)?|(?:rss|atom)\s*(?:\/|&|\+|or)\s*(?:rss|atom)(?:\s+feed)?|subscribe\s*\((?:rss|atom|json\s+feed)\))$/i;
+
+const SHORT_FEED_SUFFIX_TEXT_RE = /\b(?:rss|atom|json)\s+feed$/i;
+
+function inferFallbackFeedMimeType(urlOrPath: string): string {
+  const lower = urlOrPath.toLowerCase();
+  let pathPart = lower;
+  try {
+    pathPart = new URL(urlOrPath).pathname.toLowerCase();
+  } catch {
+    // Use raw path string when urlOrPath is a relative path.
+  }
+  if (pathPart.endsWith('.json')) {
+    return 'application/feed+json';
+  }
+  if (pathPart.endsWith('.atom') || pathPart.endsWith('atom.xml')) {
+    return 'application/atom+xml';
+  }
+  return 'application/rss+xml';
+}
+
+function isNonFeedAssetPath(parsed: URL): boolean {
+  const lowerPath = parsed.pathname.toLowerCase();
+  if (NON_FEED_ASSET_EXTENSION_RE.test(lowerPath)) {
+    return true;
+  }
+  const segments = lowerPath.split('/').filter(Boolean);
+  const lastSegment = segments[segments.length - 1] ?? '';
+  if (
+    IGNORED_FEED_XML_FILENAMES.has(lastSegment) ||
+    IGNORED_FEED_JSON_FILENAMES.has(lastSegment) ||
+    /^sitemap[^/]*\.xml$/i.test(lastSegment) ||
+    /^opensearch[^/]*\.xml$/i.test(lastSegment)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isFeedAnchorPath(parsed: URL): boolean {
+  if (isNonFeedAssetPath(parsed)) {
+    return false;
+  }
+  const lowerPath = parsed.pathname.toLowerCase();
+  const segments = lowerPath.split('/').filter(Boolean);
+  const lastSegment = segments[segments.length - 1] ?? '';
+
+  if (
+    lastSegment.endsWith('.rss') ||
+    lastSegment.endsWith('.atom') ||
+    lastSegment.endsWith('.rdf')
+  ) {
+    return true;
+  }
+  if (lastSegment.endsWith('.xml')) {
+    if (FEED_XML_FILENAMES.has(lastSegment)) {
+      return true;
+    }
+    const baseName = lastSegment.slice(0, -4);
+    if (/(?:^|[-_.])(?:rss2?|atom|feed)(?:$|[-_.])/.test(baseName)) {
+      return true;
+    }
+  }
+  if (lastSegment.endsWith('.json')) {
+    if (FEED_JSON_FILENAMES.has(lastSegment)) {
+      return true;
+    }
+    const baseName = lastSegment.slice(0, -5);
+    if (/(?:^|[-_.])(?:rss2?|atom|feed)(?:$|[-_.])/.test(baseName)) {
+      return true;
+    }
+  }
+  if (/^(?:feed|rss2?|atom)(?:\.php)?$/.test(lastSegment)) {
+    return true;
+  }
+  if (
+    segments.length >= 2 &&
+    segments[segments.length - 2] === 'feed' &&
+    /^(?:rss2?|atom|json|xml)$/.test(lastSegment)
+  ) {
+    return true;
+  }
+  if (
+    segments.length >= 3 &&
+    segments[segments.length - 3] === 'feeds' &&
+    segments[segments.length - 2] === 'posts' &&
+    lastSegment === 'default'
+  ) {
+    return true;
+  }
+
+  for (const [rawKey, rawValue] of parsed.searchParams.entries()) {
+    const key = rawKey.toLowerCase();
+    const value = rawValue.toLowerCase().trim();
+    if (key === 'feed' && value !== '') {
+      return true;
+    }
+    if (
+      (key === 'format' || key === 'type' || key === 'alt') &&
+      FEED_QUERY_FORMAT_VALUES.has(value)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isFeedAnchorText(rawText: string): boolean {
+  const normalized = rawText.replace(/\s+/g, ' ').trim();
+  if (!normalized || normalized.length > 48) {
+    return false;
+  }
+  if (CONSERVATIVE_FEED_ANCHOR_TEXT_RE.test(normalized)) {
+    return true;
+  }
+  if (normalized.length <= 40 && SHORT_FEED_SUFFIX_TEXT_RE.test(normalized)) {
+    return true;
+  }
+  return false;
+}
+
+function extractAnchorDiscoveryCandidates(
+  document: Document,
+  base: string,
+  options: {
+    normalizedFinalHref: string;
+    normalizedInitialHref: string;
+    seenNormalizedUrls: Set<string>;
+    maxCandidates: number;
+  },
+): DiscoveryCandidate[] {
+  const {
+    normalizedFinalHref,
+    normalizedInitialHref,
+    seenNormalizedUrls,
+    maxCandidates,
+  } = options;
+  if (maxCandidates <= 0) {
+    return [];
+  }
+
+  const matchedByNormalized = new Map<
+    string,
+    { tier: 1 | 2 | 3; candidate: DiscoveryCandidate }
+  >();
+
+  for (const anchor of document.querySelectorAll('a')) {
+    const attrs = Object.fromEntries(
+      Array.from(anchor.attributes, ({ name, value }) => [
+        name.toLowerCase(),
+        value,
+      ]),
+    );
+    const rawHref = attrs.href?.trim() || '';
+    if (!rawHref || rawHref.startsWith('#')) continue;
+
+    const candidate = safeHttpUrl(rawHref, base);
+    if (!candidate) continue;
+
+    const rel = (attrs.rel || '').toLowerCase().split(/\s+/).filter(Boolean);
+    const type = (attrs.type || '').toLowerCase().split(';')[0].trim();
+    if (isDiscoveryBlogrollLink(rel, type)) continue;
+    if (isIgnoredDiscoveryLink(type, candidate, rel)) continue;
+
+    let parsedCandidate: URL;
+    try {
+      parsedCandidate = new URL(candidate);
+    } catch {
+      continue;
+    }
+
+    const anchorText = (anchor.textContent || '').replace(/\s+/g, ' ').trim();
+    const titleAttr = attrs.title?.trim() || '';
+    const ariaLabel = attrs['aria-label']?.trim() || '';
+
+    let tier: 1 | 2 | 3 | null = null;
+    if (
+      EXPLICIT_FEED_ANCHOR_MIME_TYPES.has(type) ||
+      isDiscoveryFeedLink(rel, type)
+    ) {
+      tier = 1;
+    } else if (isFeedAnchorPath(parsedCandidate)) {
+      tier = 2;
+    } else if (
+      !isNonFeedAssetPath(parsedCandidate) &&
+      (isFeedAnchorText(anchorText) ||
+        isFeedAnchorText(titleAttr) ||
+        isFeedAnchorText(ariaLabel))
+    ) {
+      tier = 3;
+    }
+
+    if (tier === null) continue;
+
+    const normalizedCandidate = normalizeFeedSourceUrl(candidate);
+    if (
+      normalizedCandidate === normalizedFinalHref ||
+      normalizedCandidate === normalizedInitialHref ||
+      seenNormalizedUrls.has(normalizedCandidate)
+    ) {
+      continue;
+    }
+
+    try {
+      validatePublicUrl(candidate);
+    } catch {
+      continue;
+    }
+
+    const existing = matchedByNormalized.get(normalizedCandidate);
+    if (existing && existing.tier <= tier) {
+      continue;
+    }
+
+    const linkTitle = titleAttr || anchorText || ariaLabel || undefined;
+    const mimeType = DISCOVERY_LINK_MIME_TYPES.has(type)
+      ? type
+      : inferFallbackFeedMimeType(candidate);
+    matchedByNormalized.set(normalizedCandidate, {
+      tier,
+      candidate: {
+        url: candidate,
+        linkTitle,
+        mimeType,
+      },
+    });
+  }
+
+  const orderedEntries: Array<[string, DiscoveryCandidate]> = [];
+  for (const targetTier of [1, 2, 3] as const) {
+    for (const [normalizedUrl, entry] of matchedByNormalized.entries()) {
+      if (entry.tier === targetTier) {
+        orderedEntries.push([normalizedUrl, entry.candidate]);
+      }
+    }
+  }
+
+  const result: DiscoveryCandidate[] = [];
+  for (const [normalizedUrl, candidate] of orderedEntries) {
+    if (result.length >= maxCandidates) break;
+    seenNormalizedUrls.add(normalizedUrl);
+    result.push(candidate);
+  }
+  return result;
+}
+
+function buildParentSubpathPrefixes(finalUrl: string): string[] {
+  let parsed: URL;
+  try {
+    parsed = new URL(finalUrl);
+  } catch {
+    return [];
+  }
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  const hasTrailingSlash = parsed.pathname.endsWith('/');
+  const dirSegments = hasTrailingSlash ? segments : segments.slice(0, -1);
+
+  const allSubpaths: string[] = [];
+  for (let depth = dirSegments.length; depth >= 1; depth -= 1) {
+    allSubpaths.push(`/${dirSegments.slice(0, depth).join('/')}`);
+  }
+
+  if (allSubpaths.length === 0) {
+    return [''];
+  }
+  if (allSubpaths.length <= 2) {
+    return [...allSubpaths, ''];
+  }
+  // Bound deep directory hierarchies to closest parent, top-level section, and origin
+  // so each level receives the primary fallback filenames within MAX_DISCOVERY_CANDIDATES.
+  return [allSubpaths[0], allSubpaths[allSubpaths.length - 1], ''];
+}
+
+function buildFallbackDiscoveryCandidates(
+  finalUrl: string,
+  options: {
+    normalizedFinalHref: string;
+    normalizedInitialHref: string;
+    seenNormalizedUrls: Set<string>;
+    maxCandidates: number;
+  },
+): DiscoveryCandidate[] {
+  const {
+    normalizedFinalHref,
+    normalizedInitialHref,
+    seenNormalizedUrls,
+    maxCandidates,
+  } = options;
+  if (maxCandidates <= 0) {
+    return [];
+  }
+
+  const fallbackOrigin = (() => {
+    try {
+      return new URL(finalUrl).origin;
+    } catch {
+      return '';
+    }
+  })();
+  if (!fallbackOrigin) {
+    return [];
+  }
+
+  const prefixes = buildParentSubpathPrefixes(finalUrl);
+  if (prefixes.length === 0) {
+    return [];
+  }
+
+  const perPrefixLimit = Math.max(
+    1,
+    Math.min(
+      STANDARD_FALLBACK_FEED_PATHS.length,
+      Math.floor(maxCandidates / prefixes.length),
+    ),
+  );
+  const candidates: DiscoveryCandidate[] = [];
+
+  for (const prefix of prefixes) {
+    let addedForPrefix = 0;
+    for (const path of STANDARD_FALLBACK_FEED_PATHS) {
+      if (
+        candidates.length >= maxCandidates ||
+        addedForPrefix >= perPrefixLimit
+      ) {
+        break;
+      }
+      const candidate = safeHttpUrl(`${prefix}${path}`, fallbackOrigin);
+      if (!candidate) continue;
+      const normalizedCandidate = normalizeFeedSourceUrl(candidate);
+      if (
+        normalizedCandidate === normalizedFinalHref ||
+        normalizedCandidate === normalizedInitialHref ||
+        seenNormalizedUrls.has(normalizedCandidate)
+      ) {
+        continue;
+      }
+      try {
+        validatePublicUrl(candidate);
+      } catch {
+        continue;
+      }
+      seenNormalizedUrls.add(normalizedCandidate);
+      candidates.push({
+        url: candidate,
+        mimeType: inferFallbackFeedMimeType(path),
+      });
+      addedForPrefix += 1;
+    }
+  }
+
+  return candidates;
+}
+
 function extractRssChannelSelfUrl(
   xml: string,
   baseUrl: string,
@@ -3450,42 +3865,31 @@ export async function fetchFeed(
       }
 
       if (candidates.length === 0 && !sawAdvertisedLink) {
-        const fallbackOrigin = (() => {
-          try {
-            return new URL(finalUrl).origin;
-          } catch {
-            return '';
-          }
-        })();
         const normalizedFinalHref = normalizeFeedSourceUrl(finalUrl);
         const normalizedInitialHref = normalizeFeedSourceUrl(parsedUrl.href);
-        if (fallbackOrigin) {
-          for (const path of STANDARD_FALLBACK_FEED_PATHS) {
-            const candidate = safeHttpUrl(path, fallbackOrigin);
-            if (!candidate) continue;
-            const normalizedCandidate = normalizeFeedSourceUrl(candidate);
-            if (
-              normalizedCandidate === normalizedFinalHref ||
-              normalizedCandidate === normalizedInitialHref ||
-              seenNormalizedUrls.has(normalizedCandidate)
-            ) {
-              continue;
-            }
-            try {
-              validatePublicUrl(candidate);
-            } catch {
-              continue;
-            }
-            seenNormalizedUrls.add(normalizedCandidate);
-            candidates.push({
-              url: candidate,
-              mimeType: path.endsWith('.json')
-                ? 'application/feed+json'
-                : path.endsWith('atom.xml')
-                  ? 'application/atom+xml'
-                  : 'application/rss+xml',
-            });
-          }
+        const anchorCandidates = extractAnchorDiscoveryCandidates(
+          document,
+          base,
+          {
+            normalizedFinalHref,
+            normalizedInitialHref,
+            seenNormalizedUrls,
+            maxCandidates: MAX_DISCOVERY_CANDIDATES,
+          },
+        );
+        candidates.push(...anchorCandidates);
+
+        if (candidates.length === 0) {
+          const fallbackCandidates = buildFallbackDiscoveryCandidates(
+            finalUrl,
+            {
+              normalizedFinalHref,
+              normalizedInitialHref,
+              seenNormalizedUrls,
+              maxCandidates: MAX_DISCOVERY_CANDIDATES,
+            },
+          );
+          candidates.push(...fallbackCandidates);
         }
       }
 
