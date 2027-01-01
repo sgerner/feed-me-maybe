@@ -94,6 +94,7 @@ describe('articles republished at a new URL', () => {
     // Later polls match by GUID, and a stale cached feed cannot bring the old copy back.
     expect(ingest(feedId, later + HOUR, story(NEW_URL, later))).toBe(0);
     expect(ingest(feedId, later + 2 * HOUR, story(OLD_URL, T0))).toBe(0);
+    expect(stored(feedId)).toEqual(expected);
     expect(ingest(feedId, later + 3 * HOUR, story(NEW_URL, later))).toBe(0);
     expect(stored(feedId)).toEqual(expected);
   });
@@ -106,6 +107,95 @@ describe('articles republished at a new URL', () => {
       ingest(feedId, now, story(url, now, { guid: undefined }));
     });
     expect(stored(feedId).map((row) => row.url)).toEqual([urls[2]]);
+  });
+
+  it('ignores stale cached polls for republished guidless articles', () => {
+    const feedId = addFeed();
+    ingest(feedId, T0, story(OLD_URL, T0, { guid: undefined }));
+    const [original] = stored(feedId);
+
+    const later = T0 + 2 * HOUR;
+    expect(
+      ingest(feedId, later, story(NEW_URL, later, { guid: undefined })),
+    ).toBe(0);
+    const expected = [
+      {
+        id: original!.id,
+        url: NEW_URL,
+        guid: '',
+        published_at: later,
+        story_key: `url:${NEW_URL}`,
+        read: 0,
+        saved: 0,
+      },
+    ];
+    expect(stored(feedId)).toEqual(expected);
+
+    expect(
+      ingest(feedId, later + HOUR, story(OLD_URL, T0, { guid: undefined })),
+    ).toBe(0);
+    expect(stored(feedId)).toEqual(expected);
+  });
+
+  it('ignores stale guidless polls after a guidless article adopts a new URL and GUID', () => {
+    const feedId = addFeed();
+    ingest(feedId, T0, story(OLD_URL, T0, { guid: undefined }));
+    const [original] = stored(feedId);
+
+    const later = T0 + 2 * HOUR;
+    expect(
+      ingest(feedId, later, story(NEW_URL, later, { guid: NEW_URL })),
+    ).toBe(0);
+    const expected = [
+      {
+        id: original!.id,
+        url: NEW_URL,
+        guid: NEW_URL,
+        published_at: later,
+        story_key: `url:${NEW_URL}`,
+        read: 0,
+        saved: 0,
+      },
+    ];
+    expect(stored(feedId)).toEqual(expected);
+
+    expect(
+      ingest(feedId, later + HOUR, story(OLD_URL, T0, { guid: undefined })),
+    ).toBe(0);
+    expect(stored(feedId)).toEqual(expected);
+  });
+
+  it('reconciles NEW_URL normally while ignoring OLD_URL when both appear after republication', () => {
+    const feedId = addFeed();
+    ingest(feedId, T0, story(OLD_URL, T0));
+    const [original] = stored(feedId);
+
+    const later = T0 + 2 * HOUR;
+    expect(ingest(feedId, later, story(NEW_URL, later))).toBe(0);
+
+    expect(
+      ingest(
+        feedId,
+        later + HOUR,
+        story(OLD_URL, T0, { title: 'Stale Headline' }),
+        story(NEW_URL, later, { title: 'Updated Headline' }),
+      ),
+    ).toBe(0);
+
+    const [updated] = stored(feedId);
+    expect(updated).toEqual({
+      id: original!.id,
+      url: NEW_URL,
+      guid: NEW_URL,
+      published_at: later,
+      story_key: `url:${NEW_URL}`,
+      read: 0,
+      saved: 0,
+    });
+    const row = testDb.db
+      .prepare('SELECT title FROM articles WHERE id = ?')
+      .get(original!.id) as { title: string };
+    expect(row.title).toBe('Updated Headline');
   });
 
   it('does not replace the article when the feed ignores entry updates', () => {
