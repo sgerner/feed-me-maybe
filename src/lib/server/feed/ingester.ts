@@ -99,6 +99,7 @@ import {
   FEED_FETCH_JOB_TYPE,
   normalizeCrawlSettings,
   queueFallbackScoringAfterTerminalCrawl,
+  resolveArticleCrawlTargetUrl,
 } from '#lib/server/feed/job-queue.ts';
 import {
   hasStoredFullArticleBody,
@@ -2020,6 +2021,23 @@ export function commitFetchedFeedResult(options: {
          AND COALESCE(json_extract(payload, '$.force'), 0) NOT IN (1, true)
          AND COALESCE(json_extract(payload, '$.forceOverwrite'), 0) NOT IN (1, true)`,
       );
+      const stampLegacySettledCrawlUrlStmt = db.prepare(
+        `UPDATE jobs
+       SET payload = json_set(payload, '$.articleUrl', ?)
+       WHERE type = 'article_crawl'
+         AND status IN ('completed', 'failed')
+         AND json_valid(payload) = 1
+         AND json_extract(payload, '$.articleId') = ?
+         AND TRIM(COALESCE(json_extract(payload, '$.articleUrl'), '')) = ''`,
+      );
+      const stampLegacySettledCrawlUrl = (
+        articleId: string,
+        previousUrl: string,
+      ): void => {
+        const trimmed = previousUrl.trim();
+        if (!trimmed) return;
+        stampLegacySettledCrawlUrlStmt.run(trimmed, articleId);
+      };
       const normalizeTitleKey = (value: string | null | undefined): string =>
         (value || '').trim().toLowerCase();
       const titlesMatch = (
@@ -2732,6 +2750,7 @@ export function commitFetchedFeedResult(options: {
           isUnverified && urlsInFetch.has(normalizeArticleUrl(existing.url));
         const existingGuidBefore = normalizeGuid(existing.guid || undefined);
         const effectiveGuid = existingGuidBefore || guid;
+        const prevCrawlTargetUrl = resolveArticleCrawlTargetUrl(existing);
         if (existing.url !== normalizedUrl && !keepsIdentity) {
           const urlCollision = effectiveGuid
             ? undefined
@@ -3096,6 +3115,14 @@ export function commitFetchedFeedResult(options: {
           params.push(normalizedExternalUrl);
           existing.external_url = normalizedExternalUrl;
           needsUpdate = true;
+        }
+        const nextCrawlTargetUrl = resolveArticleCrawlTargetUrl(existing);
+        if (
+          prevCrawlTargetUrl &&
+          nextCrawlTargetUrl &&
+          prevCrawlTargetUrl !== nextCrawlTargetUrl
+        ) {
+          stampLegacySettledCrawlUrl(existing.id, prevCrawlTargetUrl);
         }
 
         const normalizedCommentsUrl = item.commentsUrl
@@ -3760,6 +3787,7 @@ export function commitFetchedFeedResult(options: {
         { normalizedUrl, guid }: PreparedItem,
         publishedAt: number | null,
       ) => {
+        const prevCrawlTargetUrl = resolveArticleCrawlTargetUrl(existing);
         db.prepare(
           'UPDATE articles SET url = ?, guid = ?, published_at = ?, updated_at = ? WHERE id = ?',
         ).run(normalizedUrl, guid, publishedAt, batchFetchedAt, existing.id);
@@ -3772,6 +3800,14 @@ export function commitFetchedFeedResult(options: {
         existing.guid = guid;
         addToUrlIndex(normalizedUrl, existing);
         if (guid) existingByGuid.set(guid, existing);
+        const nextCrawlTargetUrl = resolveArticleCrawlTargetUrl(existing);
+        if (
+          prevCrawlTargetUrl &&
+          nextCrawlTargetUrl &&
+          prevCrawlTargetUrl !== nextCrawlTargetUrl
+        ) {
+          stampLegacySettledCrawlUrl(existing.id, prevCrawlTargetUrl);
+        }
       };
 
       const deferredItems: PreparedItem[] = [];

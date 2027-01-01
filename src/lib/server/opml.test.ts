@@ -4391,6 +4391,9 @@ describe('parseOpml', () => {
       expect(JSON.parse(raw)).toEqual({
         articleId: expect.stringMatching(/^opml-art-(0[1-9]|1\d|2[0-5])$/),
         feedId: 'opml-rm-feed',
+        articleUrl: expect.stringMatching(
+          /^https:\/\/opml-selectors\.example\/posts\/\d+$/,
+        ),
         cssSelector: 'article.new-body',
         removeSelector: '.sponsor-unit, aside.promo',
         urlRewriteRules: '',
