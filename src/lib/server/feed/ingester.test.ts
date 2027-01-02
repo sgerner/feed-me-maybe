@@ -10853,4 +10853,229 @@ describe('feed ingester identity and duplicate handling', () => {
       .get() as { count: number };
     expect(historyCount.count).toBe(15);
   });
+
+  it('enforces max_unread_items before queuing crawl/AI jobs and article.ingested webhooks for both fetch_full_text=1 and fetch_full_text=0', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const db = getDb();
+    const now = 1_760_000_000_000;
+
+    const aiConfigSpy = vi
+      .spyOn(aiRuntime, 'isAiProcessingConfigured')
+      .mockReturnValue(true);
+
+    try {
+      db.prepare(
+        `INSERT INTO webhooks (id, name, url, events, enabled, created_at, updated_at)
+         VALUES ('hook-cap-ingested', 'Cap Hook', 'https://1.1.1.1/cap', ?, 1, ?, ?)`,
+      ).run(JSON.stringify(['article.ingested']), now, now);
+
+      // 1) fetch_full_text = 1 with cap = 5, ingesting 15 teaser items + pre-existing exempt items
+      const crawlFeedId = 'feed-cap-crawl-only';
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, max_unread_items, created_at, updated_at)
+         VALUES (?, 'https://cap-crawl.example/rss.xml', 'Cap Crawl Wire', 1, 1, 5, ?, ?)`,
+      ).run(crawlFeedId, now, now);
+
+      // Pre-existing older regular article with queued background crawl & AI jobs, plus a forced crawl
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, guid, url, title, summary, content, published_at, fetched_at,
+          read, saved, snoozed_until, boosted, thumbs_up, created_at, updated_at
+        ) VALUES
+          ('old-regular-pushed', ?, 'old-reg', 'https://cap-crawl.example/old-reg', 'Old Regular', 'Teaser', '', ?, ?, 0, 0, NULL, 0, 0, ?, ?),
+          ('old-exempt-thumbs', ?, 'old-thumbs', 'https://cap-crawl.example/thumbs', 'Thumbs Up', 'Teaser', '', ?, ?, 0, 0, NULL, 0, 1, ?, ?)`,
+      ).run(
+        crawlFeedId,
+        now - 1_000_000,
+        now - 1_000_000,
+        now - 1_000_000,
+        now - 1_000_000,
+        crawlFeedId,
+        now - 1_000_000,
+        now - 1_000_000,
+        now - 1_000_000,
+        now - 1_000_000,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+         VALUES
+           ('pre-bg-crawl', 'article_crawl', 'queued', ?, 0, 3, ?, ?),
+           ('pre-forced-crawl', 'article_crawl', 'queued', ?, 0, 3, ?, ?),
+           ('pre-bg-ai', 'ai_process', 'queued', ?, 0, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'old-regular-pushed',
+          feedId: crawlFeedId,
+        }),
+        now - 1_000_000,
+        now - 1_000_000,
+        JSON.stringify({
+          articleId: 'old-regular-pushed',
+          feedId: crawlFeedId,
+          force: true,
+        }),
+        now - 1_000_000,
+        now - 1_000_000,
+        JSON.stringify({
+          articleId: 'old-regular-pushed',
+          feedId: crawlFeedId,
+        }),
+        now - 1_000_000,
+        now - 1_000_000,
+      );
+
+      vi.mocked(dispatchWebhookEvent).mockClear();
+      const crawlItems = Array.from({ length: 15 }, (_, i) => ({
+        guid: `crawl-item-${String(i + 1).padStart(2, '0')}`,
+        url: `https://cap-crawl.example/story-${i + 1}`,
+        title: `Crawl Story ${i + 1}`,
+        summary: `Short teaser ${i + 1}.`,
+        content: `<p>Short teaser ${i + 1}.</p>`,
+        publishedAt: new Date(now - (15 - i) * 60_000),
+        categories: [],
+      }));
+
+      const crawlCommit = commitFetchedFeedResult({
+        feedId: crawlFeedId,
+        fetchResult: {
+          success: true,
+          title: 'Cap Crawl Wire',
+          items: crawlItems,
+        },
+        now,
+      });
+      expect(crawlCommit.success).toBe(true);
+      expect(crawlCommit.articlesNew).toBe(15);
+
+      const survivingCrawlArticles = db
+        .prepare(
+          `SELECT id, guid FROM articles
+           WHERE feed_id = ? AND read = 0 AND thumbs_up = 0
+           ORDER BY guid ASC`,
+        )
+        .all(crawlFeedId) as Array<{ id: string; guid: string }>;
+      expect(survivingCrawlArticles.map((r) => r.guid)).toEqual([
+        'crawl-item-11',
+        'crawl-item-12',
+        'crawl-item-13',
+        'crawl-item-14',
+        'crawl-item-15',
+      ]);
+
+      // Only the 5 surviving items got new article_crawl jobs (plus preserved pre-forced-crawl)
+      const queuedCrawlJobs = db
+        .prepare(
+          `SELECT id, json_extract(payload, '$.articleId') AS article_id
+           FROM jobs
+           WHERE type = 'article_crawl' AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = ?
+           ORDER BY article_id ASC`,
+        )
+        .all(crawlFeedId) as Array<{ id: string; article_id: string }>;
+      expect(
+        queuedCrawlJobs
+          .filter((j) => j.id !== 'pre-forced-crawl')
+          .map((j) => j.article_id)
+          .sort(),
+      ).toEqual(survivingCrawlArticles.map((r) => r.id).sort());
+      // Pre-existing background crawl and AI jobs on pushed-out article were cancelled; forced crawl survived
+      expect(
+        db
+          .prepare(
+            "SELECT id FROM jobs WHERE id IN ('pre-bg-crawl', 'pre-forced-crawl', 'pre-bg-ai') ORDER BY id ASC",
+          )
+          .all(),
+      ).toEqual([{ id: 'pre-forced-crawl' }]);
+
+      // Only the 5 surviving items dispatched article.ingested webhooks
+      const crawlWebhookCalls = vi.mocked(dispatchWebhookEvent).mock.calls;
+      expect(crawlWebhookCalls).toHaveLength(5);
+      expect(
+        crawlWebhookCalls.map((call) => call[0]?.payload.article.url).sort(),
+      ).toEqual([
+        'https://cap-crawl.example/story-11',
+        'https://cap-crawl.example/story-12',
+        'https://cap-crawl.example/story-13',
+        'https://cap-crawl.example/story-14',
+        'https://cap-crawl.example/story-15',
+      ]);
+
+      // Thumbs-up exempt article stayed unread
+      expect(
+        db
+          .prepare("SELECT read FROM articles WHERE id = 'old-exempt-thumbs'")
+          .get(),
+      ).toEqual({ read: 0 });
+
+      // 2) fetch_full_text = 0 with cap = 5, ingesting 15 items
+      const aiFeedId = 'feed-cap-ai-only';
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, max_unread_items, created_at, updated_at)
+         VALUES (?, 'https://cap-ai.example/rss.xml', 'Cap AI Wire', 1, 0, 5, ?, ?)`,
+      ).run(aiFeedId, now, now);
+
+      vi.mocked(dispatchWebhookEvent).mockClear();
+      const aiItems = Array.from({ length: 15 }, (_, i) => ({
+        guid: `ai-item-${String(i + 1).padStart(2, '0')}`,
+        url: `https://cap-ai.example/story-${i + 1}`,
+        title: `AI Story ${i + 1}`,
+        summary: `Detailed summary for story ${i + 1}.`,
+        content: `<p>Full inline story body ${i + 1} with enough analysis text to qualify for AI processing.</p>`,
+        publishedAt: new Date(now - (15 - i) * 60_000),
+        categories: [],
+      }));
+
+      const aiCommit = commitFetchedFeedResult({
+        feedId: aiFeedId,
+        fetchResult: { success: true, title: 'Cap AI Wire', items: aiItems },
+        now,
+      });
+      expect(aiCommit.success).toBe(true);
+      expect(aiCommit.articlesNew).toBe(15);
+
+      const survivingAiArticles = db
+        .prepare(
+          `SELECT id, guid FROM articles
+           WHERE feed_id = ? AND read = 0
+           ORDER BY guid ASC`,
+        )
+        .all(aiFeedId) as Array<{ id: string; guid: string }>;
+      expect(survivingAiArticles.map((r) => r.guid)).toEqual([
+        'ai-item-11',
+        'ai-item-12',
+        'ai-item-13',
+        'ai-item-14',
+        'ai-item-15',
+      ]);
+
+      const queuedAiJobs = db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs
+           WHERE type = 'ai_process' AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = ?`,
+        )
+        .all(aiFeedId) as Array<{ article_id: string }>;
+      expect(queuedAiJobs.map((j) => j.article_id).sort()).toEqual(
+        survivingAiArticles.map((r) => r.id).sort(),
+      );
+
+      const aiWebhookCalls = vi.mocked(dispatchWebhookEvent).mock.calls;
+      expect(aiWebhookCalls).toHaveLength(5);
+      expect(
+        aiWebhookCalls.map((call) => call[0]?.payload.article.url).sort(),
+      ).toEqual([
+        'https://cap-ai.example/story-11',
+        'https://cap-ai.example/story-12',
+        'https://cap-ai.example/story-13',
+        'https://cap-ai.example/story-14',
+        'https://cap-ai.example/story-15',
+      ]);
+    } finally {
+      aiConfigSpy.mockRestore();
+    }
+  });
 });

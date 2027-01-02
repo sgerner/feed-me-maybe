@@ -4164,6 +4164,7 @@ export function commitFetchedFeedResult(options: {
 
       flushPendingInserts();
 
+      const capExpiredIds = new Set<string>();
       if (newArticleIds.length > 0) {
         let filterAutoSavedIds = new Set<string>();
         let filterMarkedReadIds = new Set<string>();
@@ -4298,6 +4299,24 @@ export function commitFetchedFeedResult(options: {
           }
         }
 
+        try {
+          const capResult = enforceFeedUnreadCap(feedId, batchFetchedAt, db);
+          for (const expiredId of capResult.affectedArticleIds) {
+            capExpiredIds.add(expiredId);
+            deferredBodyPrefIds.delete(expiredId);
+            const existingEntry = existingById.get(expiredId);
+            if (existingEntry) {
+              existingEntry.read = 1;
+            }
+          }
+        } catch (error) {
+          recordAppError({
+            source: 'feed.ingester.unread_cap',
+            error,
+            details: { feedId },
+          });
+        }
+
         const visibleNewArticleIds: string[] = [];
         for (const {
           articleId,
@@ -4321,7 +4340,7 @@ export function commitFetchedFeedResult(options: {
           if (existingEntry && !isVisible) {
             existingEntry.hidden = 1;
           }
-          if (isVisible) {
+          if (isVisible && !capExpiredIds.has(articleId)) {
             visibleNewArticleIds.push(articleId);
             if (!archiveMode && !filterSuppressedReadIds.has(articleId)) {
               if (shouldCrawl) {
@@ -4353,8 +4372,12 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
-      if (!archiveMode && crawlCandidateIds.length > 0) {
-        enqueueArticleCrawlBatch(crawlCandidateIds, {
+      const eligibleCrawlIds =
+        capExpiredIds.size > 0
+          ? crawlCandidateIds.filter((id) => !capExpiredIds.has(id))
+          : crawlCandidateIds;
+      if (!archiveMode && eligibleCrawlIds.length > 0) {
+        enqueueArticleCrawlBatch(eligibleCrawlIds, {
           feedId,
           now: batchFetchedAt,
           db,
@@ -4424,7 +4447,9 @@ export function commitFetchedFeedResult(options: {
 
       const eligibleAiIds = aiCandidateIds.filter(
         (id) =>
-          !crawlPendingArticleIds.has(id) && !postDeferredHiddenIds.has(id),
+          !capExpiredIds.has(id) &&
+          !crawlPendingArticleIds.has(id) &&
+          !postDeferredHiddenIds.has(id),
       );
       if (!archiveMode && eligibleAiIds.length > 0) {
         aiJobsQueued += enqueueAiProcessBatch(eligibleAiIds, {
@@ -4708,15 +4733,6 @@ export function commitFetchedFeedResult(options: {
       }
 
       if (articlesNew > 0) {
-        try {
-          enforceFeedUnreadCap(feedId, commitTimestamp, db);
-        } catch (error) {
-          recordAppError({
-            source: 'feed.ingester.unread_cap',
-            error,
-            details: { feedId },
-          });
-        }
         broadcast('new_articles', {
           feedId,
           count: articlesNew,

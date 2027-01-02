@@ -1088,4 +1088,180 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
       undefined,
     );
   });
+
+  it('blocks background crawls for unread-cap and auto-expire history reads while preserving interactive crawls, saved rows, undo restore, and newer open/unread interactions', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { crawlAndSaveArticleFullText, isArticleBlockedForBackgroundCrawl } =
+      await import('./article-crawl');
+    const {
+      enforceFeedUnreadCap,
+      expireAgingUnreadArticles,
+      undoArticleState,
+    } = await import('#lib/server/article-state.ts');
+    const db = getDb();
+    const now = 1_760_000_000_000;
+    const dayMs = 86_400_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, max_unread_items, auto_mark_read_days, created_at, updated_at)
+       VALUES
+         ('feed-uc-crawl', 'https://auto-expire.example/uc-rss', 'Unread Cap Crawl', 1, 1, 1, NULL, ?, ?),
+         ('feed-ae-crawl', 'https://auto-expire.example/ae-rss', 'Auto Expire Crawl', 1, 1, NULL, 7, ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, summary, content, read, saved, hidden,
+         published_at, fetched_at, created_at, updated_at
+       ) VALUES
+         ('art-uc-keep', 'feed-uc-crawl', 'g-uc-keep', 'https://auto-expire.example/uc-keep', 'Keep', 'Short teaser.', '', 0, 0, 0, ?, ?, ?, ?),
+         ('art-unread-cap', 'feed-uc-crawl', 'g-uc', 'https://auto-expire.example/uc', 'Unread Cap', 'Short teaser.', '', 0, 0, 0, ?, ?, ?, ?),
+         ('art-auto-expire', 'feed-ae-crawl', 'g-ae', 'https://auto-expire.example/ae', 'Auto Expire', 'Short teaser.', '', 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      now,
+      now,
+      now,
+      now,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10 * dayMs,
+      now - 10 * dayMs,
+      now - 10 * dayMs,
+      now - 10 * dayMs,
+    );
+
+    expect(
+      enforceFeedUnreadCap('feed-uc-crawl', now, db).affectedArticleIds,
+    ).toEqual(['art-unread-cap']);
+    expect(expireAgingUnreadArticles(now, db).affectedArticleIds).toEqual([
+      'art-auto-expire',
+    ]);
+    const ucOp = db
+      .prepare(
+        `SELECT operation_id FROM article_state_history
+         WHERE article_id = 'art-unread-cap' AND idempotency_key LIKE 'unread-cap:%' LIMIT 1`,
+      )
+      .get() as { operation_id: string };
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValue({
+      title: 'Full Publisher Body',
+      content: `<p>${'Extracted publisher body content. '.repeat(25)}</p>`,
+    });
+
+    // Both unread-cap and auto-expire rows are blocked for background crawl without touching publisher
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-unread-cap',
+        read: 1,
+        saved: 0,
+        hidden: 0,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(true);
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-auto-expire',
+        read: 1,
+        saved: 0,
+        hidden: 0,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(true);
+
+    const bgCapOutcome = await crawlAndSaveArticleFullText('art-unread-cap');
+    const bgAgeOutcome = await crawlAndSaveArticleFullText('art-auto-expire');
+    expect(bgCapOutcome).toMatchObject({
+      status: 'skipped',
+      reason: 'article_hidden',
+    });
+    expect(bgAgeOutcome).toMatchObject({
+      status: 'skipped',
+      reason: 'article_hidden',
+    });
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+
+    // Saved rows remain unblocked even with an unread-cap history entry
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-unread-cap',
+        read: 1,
+        saved: 1,
+        hidden: 0,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(false);
+
+    // Interactive/manual crawls bypass background block and fetch publisher content
+    const interactiveOutcome = await crawlAndSaveArticleFullText(
+      'art-unread-cap',
+      { interactive: true, force: true },
+    );
+    expect(interactiveOutcome.status).toBe('upgraded');
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
+
+    // Older open interaction before auto-expire does not unblock background crawl
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-old-open', 'art-auto-expire', 'open', ?, '{}')`,
+    ).run(now - 5_000);
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-auto-expire',
+        read: 1,
+        saved: 0,
+        hidden: 0,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(true);
+
+    // Newer user open/unread interaction unblocks background crawl (even if followed by a manual read)
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('ui-new-unread', 'art-auto-expire', 'unread', ?, '{}'),
+         ('ui-manual-read', 'art-auto-expire', 'read', ?, '{"auto":false}')`,
+    ).run(now + 1_000, now + 2_000);
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-auto-expire',
+        read: 1,
+        saved: 0,
+        hidden: 0,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(false);
+
+    // Undoing the unread-cap operation marks undone_at and unblocks background crawl
+    const undoRes = undoArticleState(ucOp.operation_id);
+    expect(undoRes.alreadyUndone).toBe(false);
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-unread-cap',
+        read: 1,
+        saved: 0,
+        hidden: 0,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(false);
+  });
 });

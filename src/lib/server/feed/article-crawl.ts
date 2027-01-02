@@ -486,7 +486,8 @@ export function getArticleCrawlRow(
 }
 
 function hasAutomatedMarkRead(articleId: string): boolean {
-  const state = getDb()
+  const db = getDb();
+  const state = db
     .prepare(
       `
         SELECT interaction_type,
@@ -513,7 +514,55 @@ function hasAutomatedMarkRead(articleId: string): boolean {
     )
     .get(articleId) as
     { interaction_type: string; is_auto: number | boolean | null } | undefined;
-  return state?.interaction_type === 'read' && Number(state.is_auto) === 1;
+  if (state?.interaction_type === 'read' && Number(state.is_auto) === 1) {
+    return true;
+  }
+
+  const autoExpireRow = db
+    .prepare(
+      `
+        SELECT created_at
+        FROM article_state_history
+        WHERE article_id = ?
+          AND action = 'read'
+          AND undone_at IS NULL
+          AND (
+            idempotency_key LIKE 'unread-cap:%'
+            OR idempotency_key LIKE 'auto-expire:%'
+          )
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 1
+      `,
+    )
+    .get(articleId) as { created_at: number } | undefined;
+  if (!autoExpireRow) {
+    return false;
+  }
+
+  const latestUserOpenOrUnread = db
+    .prepare(
+      `
+        SELECT timestamp
+        FROM user_interactions
+        WHERE article_id = ?
+          AND interaction_type IN ('open', 'unread')
+          AND COALESCE(
+            json_extract(
+              CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+              '$.undone_at'
+            ),
+            0
+          ) = 0
+        ORDER BY timestamp DESC, rowid DESC
+        LIMIT 1
+      `,
+    )
+    .get(articleId) as { timestamp: number } | undefined;
+
+  return (
+    !latestUserOpenOrUnread ||
+    autoExpireRow.created_at > latestUserOpenOrUnread.timestamp
+  );
 }
 
 export function isArticleBlockedForBackgroundCrawl(
