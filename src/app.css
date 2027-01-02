@@ -723,6 +723,10 @@ mark {
   #reader-enclosure-chapters-toggle,
   .reader-chapter-row,
   .reader-chapter-link,
+  #reader-enclosure-transcript-toggle,
+  #reader-enclosure-transcript-retry,
+  #reader-enclosure-transcript-search,
+  button.reader-transcript-row,
   .audio-mini-player-btn,
   .audio-mini-player-speed,
   .reader-diff-toggle,
@@ -753,6 +757,10 @@ mark {
   .article-image-placeholder {
     min-width: 2.75rem;
     min-height: 2.75rem;
+  }
+
+  #reader-enclosure-transcript-search {
+    font-size: 1rem;
   }
 }
 

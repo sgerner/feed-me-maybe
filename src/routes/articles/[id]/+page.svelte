@@ -1561,6 +1561,9 @@
   let transcriptSearchQuery = $state('');
   let transcriptLoadedKey = $state('');
   let transcriptFetchController: AbortController | null = null;
+  let transcriptToggleEl = $state<HTMLButtonElement | null>(null);
+  let transcriptRetryButtonEl = $state<HTMLButtonElement | null>(null);
+  let transcriptSearchInputEl = $state<HTMLInputElement | null>(null);
 
   const transcriptArticleId = $derived(article.id);
   const transcriptSourceUrl = $derived(
@@ -1631,7 +1634,10 @@
     };
   });
 
-  function loadPodcastTranscript(force = false): void {
+  function loadPodcastTranscript(
+    force = false,
+    trigger?: HTMLElement | null,
+  ): void {
     const currentArticleId = transcriptArticleId;
     const transcriptUrl = transcriptSourceUrl;
     if (!currentArticleId || !transcriptUrl) return;
@@ -1660,6 +1666,10 @@
       return;
     }
 
+    const focusGuard = force
+      ? createFocusGuard(trigger ?? transcriptRetryButtonEl)
+      : null;
+
     transcriptFetchController?.abort();
     const controller = new AbortController();
     transcriptFetchController = controller;
@@ -1667,6 +1677,7 @@
     transcriptError = null;
 
     void (async () => {
+      let settled = false;
       try {
         const res = await fetch(
           `/api/articles/${encodeURIComponent(currentArticleId)}/transcript`,
@@ -1681,11 +1692,13 @@
           transcriptLoading = false;
           transcriptError =
             'Session expired. Sign in again to load transcript.';
+          settled = true;
           return;
         }
         if (!res.ok) {
           transcriptLoading = false;
           transcriptError = 'Unable to load transcript.';
+          settled = true;
           return;
         }
         const payload: unknown = await res.json();
@@ -1694,6 +1707,7 @@
         if (!normalized) {
           transcriptLoading = false;
           transcriptError = 'Unable to parse transcript.';
+          settled = true;
           return;
         }
         setCachedPodcastTranscript(cacheKey, normalized);
@@ -1702,15 +1716,31 @@
           transcriptLoadedKey = cacheKey;
           transcriptLoading = false;
           transcriptError = null;
+          settled = true;
         }
       } catch {
         if (!controller.signal.aborted) {
           transcriptLoading = false;
           transcriptError = 'Unable to load transcript.';
+          settled = true;
         }
       } finally {
         if (transcriptFetchController === controller) {
           transcriptFetchController = null;
+        }
+        if (settled && !controller.signal.aborted && focusGuard?.hadFocus) {
+          await tick();
+          if (
+            !controller.signal.aborted &&
+            readerComponentMounted &&
+            focusGuard.shouldRestore()
+          ) {
+            focusGuard.restore([
+              () => transcriptSearchInputEl,
+              () => transcriptRetryButtonEl,
+              () => transcriptToggleEl,
+            ]);
+          }
         }
       }
     })();
@@ -12760,6 +12790,7 @@
                 style="border-color: var(--fmm-rule);"
               >
                 <button
+                  bind:this={transcriptToggleEl}
                   id="reader-enclosure-transcript-toggle"
                   type="button"
                   aria-expanded={transcriptExpanded}
@@ -12824,11 +12855,13 @@
                       >
                         <span>{transcriptError}</span>
                         <button
+                          bind:this={transcriptRetryButtonEl}
                           id="reader-enclosure-transcript-retry"
                           type="button"
                           class="rounded-none border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
                           style="border-color: var(--fmm-rule); color: var(--fmm-ink);"
-                          onclick={() => loadPodcastTranscript(true)}
+                          onclick={(event) =>
+                            loadPodcastTranscript(true, event.currentTarget)}
                         >
                           Retry
                         </button>
@@ -12844,6 +12877,7 @@
                     {:else}
                       <div class="mb-2 flex items-center justify-between gap-3">
                         <input
+                          bind:this={transcriptSearchInputEl}
                           id="reader-enclosure-transcript-search"
                           type="search"
                           bind:value={transcriptSearchQuery}
@@ -12904,7 +12938,9 @@
                                   >
                                     {formatAudioTime(cueStartTime)}
                                   </span>
-                                  <span class="min-w-0 flex-1 leading-relaxed">
+                                  <span
+                                    class="min-w-0 flex-1 break-words [overflow-wrap:anywhere] leading-relaxed"
+                                  >
                                     {#if cue.speaker}
                                       <strong class="mr-1 font-semibold">
                                         {cue.speaker}:
@@ -12925,7 +12961,9 @@
                                 <div
                                   class="reader-transcript-row flex w-full items-baseline gap-3 px-2.5 py-2 text-left text-xs"
                                 >
-                                  <span class="min-w-0 flex-1 leading-relaxed">
+                                  <span
+                                    class="min-w-0 flex-1 break-words [overflow-wrap:anywhere] leading-relaxed"
+                                  >
                                     {#if cue.speaker}
                                       <strong class="mr-1 font-semibold">
                                         {cue.speaker}:
