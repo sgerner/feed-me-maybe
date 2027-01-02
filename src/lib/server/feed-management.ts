@@ -13,6 +13,7 @@ import {
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
   fetchFeed,
+  shouldRetryDiscoveryWithProxy,
   type FeedFormat,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
@@ -1634,7 +1635,12 @@ export async function discoverAndValidateFeedSource(input: {
           : overallDeadline,
       ...authFetchOptions,
     });
-    if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
+    if (
+      !result.success &&
+      canFallbackToProxy &&
+      !overallDeadline.aborted &&
+      (!discover || shouldRetryDiscoveryWithProxy(result))
+    ) {
       const proxied = await fetchFeed(url, {
         discover,
         proxyBaseUrl: effectiveProxyBaseUrl,
