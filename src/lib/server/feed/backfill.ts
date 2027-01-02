@@ -9,7 +9,6 @@ import {
   redactUrlCredentials,
   resolveStoredFeedOutboundHeaders,
 } from '#lib/server/feed-auth.ts';
-import type { SafeFetchError } from '#lib/server/network.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { isSavedPagesFeedRow } from '#lib/server/saved-pages.ts';
 import {
@@ -18,7 +17,7 @@ import {
 } from '#lib/server/settings.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
 import { isWebhookFeedRow } from '#lib/server/webhook-ingest.ts';
-import { fetchFeed } from './fetcher.ts';
+import { fetchFeed, type FetchResult } from './fetcher.ts';
 import { commitFetchedFeedResult } from './ingester.ts';
 
 export const DEFAULT_BACKFILL_MAX_PAGES = 3;
@@ -52,7 +51,7 @@ export type BackfillFeedResult =
       status: number;
       error: string;
       reason?: string;
-      errorCode?: SafeFetchError['code'];
+      errorCode?: FetchResult['errorCode'];
       pagesFetched?: number;
       articlesFound?: number;
       articlesNew?: number;

@@ -2460,4 +2460,168 @@ describe('feed management', () => {
       nextDueAt: null,
     });
   });
+
+  it('skips redundant outer proxied discovery retries after a clean 200 HTML miss while preserving retries for blocks, transport errors, and bot challenges', async () => {
+    const { vi } = await import('vitest');
+    const dnsMod = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dnsMod.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+
+    const requestedUrls: string[] = [];
+    const validRss =
+      '<rss version="2.0"><channel><title>Proxied Site</title><item><title>Entry</title><link>https://proxied.example/1</link></item></channel></rss>';
+    const cleanHtml =
+      '<!doctype html><html><head><title>Plain Page</title></head><body><p>Hello world</p></body></html>';
+    const challengeHtml =
+      '<!doctype html><html><head><title>Just a moment...</title></head><body><div id="cf-browser-verification">Checking your browser</div></body></html>';
+
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const target = String(input);
+      requestedUrls.push(target);
+
+      // 1. Clean 200 HTML page with no feeds anywhere
+      if (target === 'https://clean-miss.example/section/article') {
+        return new Response(cleanHtml, {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (target.startsWith('https://clean-miss.example/')) {
+        return new Response('Not Found', { status: 404 });
+      }
+
+      // 2. Direct 403 block -> proxied homepage advertises a valid feed
+      if (target === 'https://blocked-site.example/') {
+        return new Response('Forbidden', { status: 403 });
+      }
+      if (
+        target ===
+        'https://proxy.example.workers.dev/?url=https%3A%2F%2Fblocked-site.example%2F'
+      ) {
+        return new Response(
+          '<!doctype html><html><head><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head></html>',
+          { status: 200, headers: { 'content-type': 'text/html' } },
+        );
+      }
+      if (
+        target ===
+        'https://proxy.example.workers.dev/?url=https%3A%2F%2Fblocked-site.example%2Ffeed.xml'
+      ) {
+        return new Response(validRss, {
+          status: 200,
+          headers: { 'content-type': 'application/rss+xml' },
+        });
+      }
+
+      // 3. Direct transport error -> proxied retry succeeds
+      if (target === 'https://net-error.example/') {
+        throw new TypeError('fetch failed');
+      }
+      if (
+        target ===
+        'https://proxy.example.workers.dev/?url=https%3A%2F%2Fnet-error.example%2F'
+      ) {
+        return new Response(validRss, {
+          status: 200,
+          headers: { 'content-type': 'application/rss+xml' },
+        });
+      }
+
+      // 4. Direct 200 HTML bot challenge -> outer proxied retry succeeds
+      if (target === 'https://challenge-site.example/') {
+        return new Response(challengeHtml, {
+          status: 200,
+          headers: {
+            'content-type': 'text/html',
+            'cf-mitigated': 'challenge',
+          },
+        });
+      }
+      if (target.startsWith('https://challenge-site.example/')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (
+        target ===
+        'https://proxy.example.workers.dev/?url=https%3A%2F%2Fchallenge-site.example%2F'
+      ) {
+        return new Response(
+          '<!doctype html><html><head><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head></html>',
+          { status: 200, headers: { 'content-type': 'text/html' } },
+        );
+      }
+      if (
+        target ===
+        'https://proxy.example.workers.dev/?url=https%3A%2F%2Fchallenge-site.example%2Ffeed.xml'
+      ) {
+        return new Response(validRss, {
+          status: 200,
+          headers: { 'content-type': 'application/rss+xml' },
+        });
+      }
+
+      return new Response('Not Found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const { discoverAndValidateFeedSource } =
+        await import('./feed-management');
+
+      // Clean 200 HTML miss: zero proxied requests
+      requestedUrls.length = 0;
+      const cleanMiss = await discoverAndValidateFeedSource({
+        url: 'https://clean-miss.example/section/article',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+      expect(cleanMiss.ok).toBe(false);
+      expect(
+        requestedUrls.filter((u) =>
+          u.startsWith('https://proxy.example.workers.dev/'),
+        ),
+      ).toEqual([]);
+
+      // Direct 403 block: outer proxied discovery succeeds
+      requestedUrls.length = 0;
+      const blocked = await discoverAndValidateFeedSource({
+        url: 'https://blocked-site.example/',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+      expect(blocked).toMatchObject({
+        ok: true,
+        normalizedUrl: 'https://blocked-site.example/feed.xml',
+        useProxy: true,
+        autoEnabledProxy: true,
+      });
+
+      // Direct transport error: outer proxied retry succeeds
+      requestedUrls.length = 0;
+      const netErr = await discoverAndValidateFeedSource({
+        url: 'https://net-error.example/',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+      expect(netErr).toMatchObject({
+        ok: true,
+        normalizedUrl: 'https://net-error.example/',
+        useProxy: true,
+        autoEnabledProxy: true,
+      });
+
+      // Direct 200 HTML bot challenge: outer proxied discovery succeeds
+      requestedUrls.length = 0;
+      const challenged = await discoverAndValidateFeedSource({
+        url: 'https://challenge-site.example/',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+      expect(challenged).toMatchObject({
+        ok: true,
+        normalizedUrl: 'https://challenge-site.example/feed.xml',
+        useProxy: true,
+        autoEnabledProxy: true,
+      });
+    } finally {
+      dnsSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
 });

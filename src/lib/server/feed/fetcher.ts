@@ -83,6 +83,8 @@ export interface DiscoveredFeedLinkResult {
   usedSensitiveAuthHeaders?: boolean;
 }
 
+export type FetchErrorCode = SafeFetchError['code'] | 'timeout';
+
 export interface FetchResult {
   success: boolean;
   subscriptionUrl?: string;
@@ -103,7 +105,9 @@ export interface FetchResult {
   httpStatus?: number;
   retryAt?: number;
   permanentFailure?: boolean;
-  errorCode?: SafeFetchError['code'];
+  errorCode?: FetchErrorCode;
+  challengeDetected?: boolean;
+  htmlDiscoveryMiss?: boolean;
   etag?: string;
   lastModified?: string;
   notModified?: boolean;
@@ -982,9 +986,279 @@ export function populateRedditAtomLinks(items: FetchedItem[]): void {
   }
 }
 
+const MAX_CHALLENGE_VISIBLE_TEXT_LENGTH = 1500;
+
+const CHALLENGE_STRUCTURAL_MARKERS = [
+  'cf-browser-verification',
+  'cf-challenge-running',
+  'cf-im-under-attack',
+  '__cf_chl_jschl_tk__',
+  'cdn-cgi/challenge-platform',
+  'challenge-form',
+] as const;
+
+const HIGH_CONFIDENCE_CHALLENGE_TITLE_PREFIXES = [
+  'just a moment',
+  'attention required',
+  'one more step',
+  'checking your browser',
+  'ddos-guard',
+] as const;
+
+const SECONDARY_CHALLENGE_TITLE_PREFIXES = [
+  'security check',
+  'access denied',
+  'please wait',
+] as const;
+
+const CHALLENGE_PROSE_INDICATORS = [
+  'checking your browser',
+  'enable javascript and cookies to continue',
+  'verify you are a human',
+  'please complete the security check',
+  'checking if the site connection is secure',
+  'ddos protection by cloudflare',
+  'why do i have to complete a captcha',
+  'performing security verification',
+] as const;
+
+const CHALLENGE_TITLE_BODY_CUES = [
+  'just a moment',
+  'security check',
+  'verify',
+  'captcha',
+  'robot',
+  'javascript',
+  'cookies',
+  'cloudflare',
+  'browser',
+  'human',
+  'challenge',
+  'ray id',
+  'please wait',
+] as const;
+
+const HIDDEN_CHALLENGE_TAG_NAMES = ['script', 'style', 'noscript'] as const;
+
+function hasChallengeResponseHeader(headers: Headers): boolean {
+  const cfMitigated = headers.get('cf-mitigated');
+  if (!cfMitigated) return false;
+  return cfMitigated
+    .split(',')
+    .some((token) => token.trim().toLowerCase() === 'challenge');
+}
+
+function stripHiddenChallengeElements(html: string, lowerHtml: string): string {
+  let cursor = 0;
+  let searchFrom = 0;
+  let parts: string[] | null = null;
+
+  while (searchFrom < lowerHtml.length) {
+    const tagStart = lowerHtml.indexOf('<', searchFrom);
+    if (tagStart === -1) break;
+
+    let matchedTag: (typeof HIDDEN_CHALLENGE_TAG_NAMES)[number] | null = null;
+    for (const tagName of HIDDEN_CHALLENGE_TAG_NAMES) {
+      if (!lowerHtml.startsWith(tagName, tagStart + 1)) continue;
+      const boundaryChar = lowerHtml[tagStart + 1 + tagName.length];
+      if (
+        boundaryChar === '>' ||
+        boundaryChar === '/' ||
+        boundaryChar === undefined ||
+        isHtmlWhitespace(boundaryChar)
+      ) {
+        matchedTag = tagName;
+        break;
+      }
+    }
+
+    if (!matchedTag) {
+      searchFrom = tagStart + 1;
+      continue;
+    }
+
+    const openTagEnd = lowerHtml.indexOf('>', tagStart + 1 + matchedTag.length);
+    if (openTagEnd === -1) break;
+
+    const closeNeedle = `</${matchedTag}`;
+    let closeStart = lowerHtml.indexOf(closeNeedle, openTagEnd + 1);
+    let closeEnd = lowerHtml.length;
+    while (closeStart !== -1) {
+      const afterName = lowerHtml[closeStart + closeNeedle.length];
+      if (
+        afterName === '>' ||
+        afterName === undefined ||
+        isHtmlWhitespace(afterName)
+      ) {
+        const gt = lowerHtml.indexOf('>', closeStart + closeNeedle.length);
+        closeEnd = gt === -1 ? lowerHtml.length : gt + 1;
+        break;
+      }
+      closeStart = lowerHtml.indexOf(closeNeedle, closeStart + 1);
+    }
+
+    parts ??= [];
+    if (tagStart > cursor) {
+      parts.push(html.slice(cursor, tagStart));
+    }
+    cursor = closeEnd;
+    searchFrom = closeEnd;
+  }
+
+  if (!parts) return html;
+  if (cursor < html.length) {
+    parts.push(html.slice(cursor));
+  }
+  return parts.join(' ');
+}
+
+function extractFirstClosedTitleText(html: string, lowerHtml: string): string {
+  let pos = 0;
+  while (pos < lowerHtml.length) {
+    const start = lowerHtml.indexOf('<title', pos);
+    if (start === -1) return '';
+    const boundary = lowerHtml[start + 6];
+    if (
+      boundary !== '>' &&
+      boundary !== '/' &&
+      boundary !== undefined &&
+      !isHtmlWhitespace(boundary)
+    ) {
+      pos = start + 6;
+      continue;
+    }
+    const openEnd = lowerHtml.indexOf('>', start + 6);
+    if (openEnd === -1) return '';
+    const closeStart = lowerHtml.indexOf('</title', openEnd + 1);
+    if (closeStart === -1) return '';
+    return decodeHtmlEntities(stripHtml(html.slice(openEnd + 1, closeStart)))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+  return '';
+}
+
+function matchesChallengeTitlePrefix(
+  normalizedTitle: string,
+  prefixes: readonly string[],
+): boolean {
+  if (!normalizedTitle) return false;
+  for (const prefix of prefixes) {
+    if (!normalizedTitle.startsWith(prefix)) continue;
+    const nextChar = normalizedTitle[prefix.length];
+    if (
+      nextChar === undefined ||
+      nextChar === ' ' ||
+      nextChar === '.' ||
+      nextChar === '!' ||
+      nextChar === '|' ||
+      nextChar === '-' ||
+      nextChar === ':'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isBotChallengeHtml(html: string): boolean {
+  const withoutComments = stripHtmlComments(html);
+  const lowerWithoutComments = withoutComments.toLowerCase();
+  const normalizedTitle = extractFirstClosedTitleText(
+    withoutComments,
+    lowerWithoutComments,
+  );
+
+  const hasHighConfidenceTitle = matchesChallengeTitlePrefix(
+    normalizedTitle,
+    HIGH_CONFIDENCE_CHALLENGE_TITLE_PREFIXES,
+  );
+  const hasSecondaryChallengeTitle = matchesChallengeTitlePrefix(
+    normalizedTitle,
+    SECONDARY_CHALLENGE_TITLE_PREFIXES,
+  );
+  const hasChallengeTitle =
+    hasHighConfidenceTitle || hasSecondaryChallengeTitle;
+
+  const visibleHtml = stripHiddenChallengeElements(
+    withoutComments,
+    lowerWithoutComments,
+  );
+  const visibleText = decodeHtmlEntities(stripHtml(visibleHtml))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const isShortPage = visibleText.length <= MAX_CHALLENGE_VISIBLE_TEXT_LENGTH;
+
+  if (isShortPage || hasChallengeTitle) {
+    for (const marker of CHALLENGE_STRUCTURAL_MARKERS) {
+      if (lowerWithoutComments.includes(marker)) {
+        return true;
+      }
+    }
+  }
+
+  if (!isShortPage) {
+    return false;
+  }
+
+  for (const indicator of CHALLENGE_PROSE_INDICATORS) {
+    if (visibleText.includes(indicator)) {
+      return true;
+    }
+  }
+
+  if (hasChallengeTitle) {
+    if (hasHighConfidenceTitle && visibleText.length === 0) {
+      return true;
+    }
+    for (const cue of CHALLENGE_TITLE_BODY_CUES) {
+      if (visibleText.includes(cue)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function isTimeoutOrAbortError(err: unknown): boolean {
+  const candidates = [err, err instanceof Error ? err.cause : undefined];
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const name = (candidate as { name?: unknown }).name;
+    if (name === 'TimeoutError' || name === 'AbortError') {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function shouldRetryDiscoveryWithProxy(result: FetchResult): boolean {
+  if (result.challengeDetected) {
+    return true;
+  }
+  if (result.htmlDiscoveryMiss) {
+    return false;
+  }
+  if (result.errorCode) {
+    return result.errorCode === 'dns_failure' || result.errorCode === 'timeout';
+  }
+  if (result.httpStatus !== undefined) {
+    return (
+      result.httpStatus === 403 ||
+      result.httpStatus === 429 ||
+      (result.httpStatus >= 500 && result.httpStatus < 600)
+    );
+  }
+  return true;
+}
+
 export async function buildHttpErrorFetchResult(
   response: Response,
 ): Promise<FetchResult> {
+  const challengeDetected = hasChallengeResponseHeader(response.headers);
   await response.body?.cancel();
   return {
     success: false,
@@ -992,6 +1266,7 @@ export async function buildHttpErrorFetchResult(
     error: `HTTP error ${response.status}`,
     httpStatus: response.status,
     retryAt: readRetryAt(response.headers.get('retry-after')),
+    ...(challengeDetected ? { challengeDetected: true } : {}),
     ...(response.status === 410 ? { permanentFailure: true } : {}),
   };
 }
@@ -1015,7 +1290,9 @@ export function buildCaughtFetchErrorResult(
             ? { permanentRedirectUrl: err.permanentRedirectUrl }
             : {}),
         }
-      : {}),
+      : isTimeoutOrAbortError(err)
+        ? { errorCode: 'timeout' as const }
+        : {}),
     ...(isPermanentSafeFetchError(err) ? { permanentFailure: true } : {}),
   };
 }
@@ -3575,6 +3852,22 @@ export async function fetchFeed(
       allowMicroformats?: boolean;
     }): Promise<FetchResult> => {
       if (candidates.length === 0) {
+        if (overallDeadline.aborted) {
+          return {
+            success: false,
+            items: [],
+            errorCode: 'timeout',
+            error:
+              'Feed discovery timed out before all candidates could be checked.',
+            ...(permanentRedirect
+              ? { subscriptionUrl, permanentRedirect }
+              : {}),
+            ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
+            ...(hasParentSensitiveHeaders && crossOriginPermanentRedirectUrl
+              ? { crossOriginAuthTargetUrl: crossOriginPermanentRedirectUrl }
+              : {}),
+          };
+        }
         return {
           success: false,
           items: [],
@@ -3649,8 +3942,7 @@ export async function fetchFeed(
             options.fallbackProxyBaseUrl &&
             !candidateHasSensitiveHeaders &&
             !overallDeadline.aborted &&
-            candidateResult.errorCode !== 'invalid_url' &&
-            candidateResult.errorCode !== 'private_network'
+            shouldRetryDiscoveryWithProxy(candidateResult)
           ) {
             const proxyDeadline = AbortSignal.any([
               overallDeadline,
@@ -3783,6 +4075,24 @@ export async function fetchFeed(
         (primaryAuthFailure?.isPermanentRedirect
           ? primaryAuthFailure.url
           : undefined) ?? permanentRedirectUrl;
+      if (overallDeadline.aborted) {
+        return {
+          success: false,
+          items: [],
+          errorCode: 'timeout',
+          error:
+            'Feed discovery timed out before all candidates could be checked.',
+          ...(effectivePermanentRedirectUrl
+            ? { permanentRedirectUrl: effectivePermanentRedirectUrl }
+            : {}),
+          ...(fallbackCrossOriginTarget
+            ? { crossOriginAuthTargetUrl: fallbackCrossOriginTarget }
+            : {}),
+          ...(primaryAuthFailure?.httpStatus
+            ? { httpStatus: primaryAuthFailure.httpStatus }
+            : {}),
+        };
+      }
       return {
         success: false,
         items: [],
@@ -3811,6 +4121,9 @@ export async function fetchFeed(
     let result: ParsedFeedResult;
     let discoveredFallbackBlogrollUrl: string | undefined;
     const isHtmlResponse = isHtmlFeedResponse(responseContentType, xml);
+    const responseChallengeDetected =
+      hasChallengeResponseHeader(response.headers) ||
+      (isHtmlResponse && isBotChallengeHtml(xml));
     let directFeed: { result: ParsedFeedResult; format: FeedFormat } | null =
       null;
 
@@ -3973,6 +4286,20 @@ export async function fetchFeed(
 
       let discoveryResult: FetchResult | undefined;
       for (const group of candidateGroups) {
+        if (overallDeadline.aborted) {
+          discoveryResult = {
+            success: false,
+            items: [],
+            errorCode: 'timeout',
+            error:
+              'Feed discovery timed out before all candidates could be checked.',
+            ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
+            ...(hasParentSensitiveHeaders && crossOriginPermanentRedirectUrl
+              ? { crossOriginAuthTargetUrl: crossOriginPermanentRedirectUrl }
+              : {}),
+          };
+          break;
+        }
         const groupResult = await probeDiscoveryCandidates({
           candidates: group,
           sawAdvertisedLink,
@@ -3981,6 +4308,10 @@ export async function fetchFeed(
         });
         if (groupResult.success) {
           return groupResult;
+        }
+        if (groupResult.errorCode === 'timeout' || overallDeadline.aborted) {
+          discoveryResult = groupResult;
+          break;
         }
         // Keep the first failure that asks the user to re-enter credentials elsewhere.
         if (!discoveryResult?.crossOriginAuthTargetUrl) {
@@ -3992,7 +4323,11 @@ export async function fetchFeed(
         sawAdvertisedLink,
       });
 
-      if (mf2LinkCandidates.length > 0) {
+      if (
+        mf2LinkCandidates.length > 0 &&
+        !overallDeadline.aborted &&
+        discoveryResult.errorCode !== 'timeout'
+      ) {
         const mf2DiscoveryResult = await probeDiscoveryCandidates({
           candidates: mf2LinkCandidates,
           sawAdvertisedLink: true,
@@ -4003,11 +4338,19 @@ export async function fetchFeed(
         if (mf2DiscoveryResult.success) {
           return mf2DiscoveryResult;
         }
+        if (mf2DiscoveryResult.errorCode === 'timeout') {
+          discoveryResult = mf2DiscoveryResult;
+        }
       }
 
       const hfeed = parseMicroformatsFeed(document, finalUrl);
       if (!hfeed) {
-        return discoveryResult;
+        if (discoveryResult.errorCode === 'timeout') {
+          return discoveryResult;
+        }
+        return responseChallengeDetected
+          ? { ...discoveryResult, challengeDetected: true }
+          : { ...discoveryResult, htmlDiscoveryMiss: true };
       }
       result = toMicroformatsFeedResult(hfeed, base, discoveredPageIconUrl);
       format = 'hfeed';
@@ -4104,6 +4447,12 @@ export async function fetchFeed(
               discoveredPageBlogrollUrl: headerDiscovery.blogrollUrl,
             });
           }
+        }
+        if (responseChallengeDetected) {
+          return {
+            ...buildCaughtFetchErrorResult(parseError, 'Unknown fetch error'),
+            challengeDetected: true,
+          };
         }
         throw parseError;
       }
