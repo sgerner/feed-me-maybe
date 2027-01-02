@@ -7704,5 +7704,92 @@ describe('Feed Fetcher', () => {
         'https://comments.example/comments/feed',
       );
     });
+
+    it('ranks same-origin anchors ahead of off-origin anchors before the 12-candidate cap', async () => {
+      const blogroll = Array.from(
+        { length: 12 },
+        (_, idx) =>
+          `<a href="https://friend${idx + 1}.example/feed.xml">Friend ${idx + 1}</a>`,
+      ).join('');
+      const body = `
+        <header><a href="/syndicate">RSS Feed</a></header>
+        <aside>${blogroll}</aside>
+        <footer><a href="/custom/posts.xml">Subscribe</a></footer>
+      `;
+
+      const { result, requestedUrls } = await discover(
+        'https://own-blog.example/',
+        body,
+        [
+          'https://friend1.example/feed.xml',
+          'https://own-blog.example/syndicate',
+          'https://own-blog.example/custom/posts.xml',
+        ],
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.subscriptionUrl).toBe(
+        'https://own-blog.example/custom/posts.xml',
+      );
+      expect(result.discoveredFeeds?.map((feed) => feed.url)).toEqual([
+        'https://own-blog.example/custom/posts.xml',
+        'https://own-blog.example/syndicate',
+      ]);
+      expect(requestedUrls).not.toContain('https://friend1.example/feed.xml');
+    });
+
+    it('keeps a header same-origin tier-3 anchor when 12+ off-origin tier-2 anchors are present and fills remaining slots up to 12', async () => {
+      const blogroll = Array.from(
+        { length: 13 },
+        (_, idx) =>
+          `<a href="https://friend${idx + 1}.example/feed.xml">Friend ${idx + 1}</a>`,
+      ).join('');
+      const body = `
+        <header><a href="/syndicate">RSS Feed</a></header>
+        <aside>${blogroll}</aside>
+        <footer><a href="/custom/posts.xml">Subscribe</a></footer>
+      `;
+
+      // When only the header Tier 3 same-origin anchor resolves, it is still discovered.
+      const tier3 = await discover('https://tier3-blog.example/', body, [
+        'https://friend1.example/feed.xml',
+        'https://tier3-blog.example/syndicate',
+      ]);
+
+      expect(tier3.result.success).toBe(true);
+      expect(tier3.result.subscriptionUrl).toBe(
+        'https://tier3-blog.example/syndicate',
+      );
+      expect(tier3.requestedUrls).not.toContain(
+        'https://friend1.example/feed.xml',
+      );
+
+      // When same-origin anchors and conventional fallbacks 404, off-origin anchors
+      // still fill the remaining 10 slots (2 same-origin + 10 off-origin = 12 total).
+      const fallback = await discover('https://offorigin-fill.example/', body, [
+        'https://friend10.example/feed.xml',
+        'https://friend11.example/feed.xml',
+      ]);
+
+      expect(fallback.result.success).toBe(true);
+      expect(fallback.result.subscriptionUrl).toBe(
+        'https://friend10.example/feed.xml',
+      );
+      expect(fallback.requestedUrls).toContain(
+        'https://offorigin-fill.example/custom/posts.xml',
+      );
+      expect(fallback.requestedUrls).toContain(
+        'https://offorigin-fill.example/syndicate',
+      );
+      expect(fallback.requestedUrls).toContain(
+        'https://friend10.example/feed.xml',
+      );
+      expect(fallback.requestedUrls).not.toContain(
+        'https://friend11.example/feed.xml',
+      );
+      expect(fallback.requestedUrls).not.toContain(
+        'https://friend13.example/feed.xml',
+      );
+    });
   });
 });

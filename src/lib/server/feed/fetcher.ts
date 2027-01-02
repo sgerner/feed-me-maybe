@@ -2792,6 +2792,7 @@ function extractAnchorDiscoveryCandidates(
   document: Document,
   base: string,
   options: {
+    pageOrigin: string;
     normalizedFinalHref: string;
     normalizedInitialHref: string;
     seenNormalizedUrls: Set<string>;
@@ -2799,6 +2800,7 @@ function extractAnchorDiscoveryCandidates(
   },
 ): DiscoveryCandidate[] {
   const {
+    pageOrigin,
     normalizedFinalHref,
     normalizedInitialHref,
     seenNormalizedUrls,
@@ -2810,7 +2812,7 @@ function extractAnchorDiscoveryCandidates(
 
   const matchedByNormalized = new Map<
     string,
-    { tier: 1 | 2 | 3; candidate: DiscoveryCandidate }
+    { tier: 1 | 2 | 3; isSameOrigin: boolean; candidate: DiscoveryCandidate }
   >();
 
   for (const anchor of document.querySelectorAll('a')) {
@@ -2889,6 +2891,7 @@ function extractAnchorDiscoveryCandidates(
       : inferFallbackFeedMimeType(candidate);
     matchedByNormalized.set(normalizedCandidate, {
       tier,
+      isSameOrigin: parsedCandidate.origin === pageOrigin,
       candidate: {
         url: candidate,
         linkTitle,
@@ -2898,10 +2901,15 @@ function extractAnchorDiscoveryCandidates(
   }
 
   const orderedEntries: Array<[string, DiscoveryCandidate]> = [];
-  for (const targetTier of [1, 2, 3] as const) {
-    for (const [normalizedUrl, entry] of matchedByNormalized.entries()) {
-      if (entry.tier === targetTier) {
-        orderedEntries.push([normalizedUrl, entry.candidate]);
+  for (const targetSameOrigin of [true, false] as const) {
+    for (const targetTier of [1, 2, 3] as const) {
+      for (const [normalizedUrl, entry] of matchedByNormalized.entries()) {
+        if (
+          entry.isSameOrigin === targetSameOrigin &&
+          entry.tier === targetTier
+        ) {
+          orderedEntries.push([normalizedUrl, entry.candidate]);
+        }
       }
     }
   }
@@ -3935,10 +3943,12 @@ export async function fetchFeed(
       if (candidates.length === 0 && !sawAdvertisedLink) {
         const normalizedFinalHref = normalizeFeedSourceUrl(finalUrl);
         const normalizedInitialHref = normalizeFeedSourceUrl(parsedUrl.href);
+        const pageOrigin = new URL(finalUrl).origin;
         const anchorCandidates = extractAnchorDiscoveryCandidates(
           document,
           base,
           {
+            pageOrigin,
             normalizedFinalHref,
             normalizedInitialHref,
             seenNormalizedUrls,
@@ -3952,7 +3962,6 @@ export async function fetchFeed(
         });
         // Anchors are guesses, and off-origin ones often name someone else's feed, so the
         // site's own conventional paths are tried before those.
-        const pageOrigin = new URL(finalUrl).origin;
         const isSameOrigin = ({ url }: DiscoveryCandidate) =>
           new URL(url).origin === pageOrigin;
         candidateGroups = [
