@@ -9118,6 +9118,60 @@ export function cancelQueuedArticleWorkForFeeds(
   return deletedJobs;
 }
 
+export function cancelQueuedBackgroundWorkForArticles(
+  articleIds: readonly string[],
+  db = getDb(),
+): number {
+  const uniqueIds = [
+    ...new Set(articleIds.map((id) => id.trim()).filter(Boolean)),
+  ];
+  if (uniqueIds.length === 0) return 0;
+
+  const serializedIds = JSON.stringify(uniqueIds);
+  const result = db
+    .prepare(
+      `
+        DELETE FROM jobs
+        WHERE status IN ('queued', 'processing')
+          AND +status = 'queued'
+          AND type IN (?, ?)
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END IN (
+            SELECT value FROM json_each(?)
+          )
+          AND (
+            type = ?
+            OR (
+              type = ?
+              AND COALESCE(
+                CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.force') END,
+                0
+              ) NOT IN (1, true)
+              AND COALESCE(
+                CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.forceOverwrite') END,
+                0
+              ) NOT IN (1, true)
+              AND COALESCE(
+                CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.interactive') END,
+                0
+              ) NOT IN (1, true)
+            )
+          )
+      `,
+    )
+    .run(
+      AI_PROCESS_JOB_TYPE,
+      ARTICLE_CRAWL_JOB_TYPE,
+      serializedIds,
+      AI_PROCESS_JOB_TYPE,
+      ARTICLE_CRAWL_JOB_TYPE,
+    );
+  return result.changes;
+}
+
 export function cancelQueuedWorkForClearedArticles(
   feedId: string,
   db = getDb(),
