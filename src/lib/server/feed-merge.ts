@@ -1,4 +1,8 @@
 import type Database from 'better-sqlite3';
+import {
+  canAnalyzeExistingArticle,
+  settlePendingAiMetadataIfIneligibleForArticles,
+} from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { deleteJobsForFeeds } from '#lib/server/feed/job-queue.ts';
 import { parseJsonTextArray } from '#lib/server/normalization.ts';
@@ -94,6 +98,17 @@ interface ArticleMergeRow {
 interface AiMetadataRow {
   id: string;
   analysis_status: string;
+  processed_at: number | null;
+}
+
+function isFreshReadyAiMetadata(row: AiMetadataRow): boolean {
+  return row.analysis_status === 'ready' && row.processed_at != null;
+}
+
+function getAiMetadataRank(row: AiMetadataRow): number {
+  if (isFreshReadyAiMetadata(row)) return 2;
+  if (row.analysis_status === 'ready') return 1;
+  return 0;
 }
 
 const ARTICLE_SELECT_COLUMNS = `
@@ -422,6 +437,23 @@ export function mergeFeeds(
         movedArticles += 1;
       }
 
+      if (nonCollidingIds.length > 0) {
+        db.prepare(
+          `UPDATE jobs
+           SET payload = json_set(payload, '$.feedId', ?)
+           WHERE type IN ('article_crawl', 'ai_process')
+             AND json_valid(payload) = 1
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.feedId') END = ?
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.articleId') END IN (SELECT value FROM json_each(?))`,
+        ).run(
+          normalizedTargetId,
+          normalizedSourceId,
+          JSON.stringify(nonCollidingIds),
+        );
+      }
+
       // Prepared statements for merging colliding articles
       const updateTargetArticleStmt = db.prepare(`
         UPDATE articles
@@ -526,7 +558,7 @@ export function mergeFeeds(
         'UPDATE article_translations SET article_id = ? WHERE article_id = ?',
       );
       const selectAiMetadataStmt = db.prepare(
-        'SELECT id, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        'SELECT id, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
       );
       const deleteAiMetadataByArticleStmt = db.prepare(
         'DELETE FROM article_ai_metadata WHERE article_id = ?',
@@ -534,11 +566,19 @@ export function mergeFeeds(
       const reassignAiMetadataStmt = db.prepare(
         'UPDATE article_ai_metadata SET article_id = ? WHERE article_id = ?',
       );
+      const deleteQueuedAiJobsForArticleStmt = db.prepare(
+        `DELETE FROM jobs
+         WHERE type = 'ai_process'
+           AND status = 'queued'
+           AND CASE WHEN json_valid(payload) = 1
+                    THEN json_extract(payload, '$.articleId') END = ?`,
+      );
       const reassignScoreHistoryStmt = db.prepare(
         'UPDATE article_score_history SET article_id = ? WHERE article_id = ?',
       );
 
       let mergedArticles = 0;
+      let cancelledJobs = 0;
       const deletedArticleIds: string[] = [];
 
       // 2. Merge colliding source articles into their surviving target articles
@@ -808,14 +848,21 @@ export function mergeFeeds(
         if (sourceAi) {
           const targetAi = selectAiMetadataStmt.get(target.id) as
             AiMetadataRow | undefined;
+          let adoptedSourceAi = false;
           if (!targetAi) {
             reassignAiMetadataStmt.run(target.id, source.id);
+            adoptedSourceAi = true;
           } else if (
-            targetAi.analysis_status !== 'completed' &&
-            sourceAi.analysis_status === 'completed'
+            getAiMetadataRank(sourceAi) > getAiMetadataRank(targetAi)
           ) {
             deleteAiMetadataByArticleStmt.run(target.id);
             reassignAiMetadataStmt.run(target.id, source.id);
+            adoptedSourceAi = true;
+          }
+          if (adoptedSourceAi && isFreshReadyAiMetadata(sourceAi)) {
+            cancelledJobs += deleteQueuedAiJobsForArticleStmt.run(
+              target.id,
+            ).changes;
           }
         }
 
@@ -839,14 +886,41 @@ export function mergeFeeds(
       }
 
       // 4. Delete jobs for absorbed feed (and its remaining colliding articles)
-      const cancelledJobs = deleteJobsForFeeds([normalizedSourceId], db);
+      cancelledJobs += deleteJobsForFeeds([normalizedSourceId], db);
 
       // 5. Delete absorbed feed row (cascades remaining colliding source articles and fetch logs)
       db.prepare(`DELETE FROM feeds WHERE id = ? AND ${excludeSavedPages}`).run(
         normalizedSourceId,
       );
 
-      // 6. Bump server state revision
+      // 6. Cancel queued AI jobs and settle pending AI metadata for newly ineligible articles
+      const affectedArticleIds = [
+        ...new Set([
+          ...nonCollidingIds,
+          ...collidingPairs.map(({ target }) => target.id),
+        ]),
+      ];
+      if (affectedArticleIds.length > 0) {
+        for (const articleId of affectedArticleIds) {
+          if (
+            !canAnalyzeExistingArticle(articleId, {
+              interactive: false,
+              now,
+              db,
+            })
+          ) {
+            cancelledJobs +=
+              deleteQueuedAiJobsForArticleStmt.run(articleId).changes;
+          }
+        }
+        settlePendingAiMetadataIfIneligibleForArticles(
+          affectedArticleIds,
+          now,
+          db,
+        );
+      }
+
+      // 7. Bump server state revision
       const serverRevision = bumpServerStateRevision(db, now);
 
       return {
