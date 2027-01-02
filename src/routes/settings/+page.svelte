@@ -7,6 +7,7 @@
     MAX_KEYWORD_SPOTLIGHT_LENGTH,
     MAX_KEYWORD_SPOTLIGHT_TERMS,
     MIN_KEYWORD_SPOTLIGHT_LENGTH,
+    parseStoredKeywordSpotlights,
   } from '#lib/utils/keyword-spotlights.ts';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
   import BatchUrlImportPanel from '#lib/components/BatchUrlImportPanel.svelte';
@@ -44,6 +45,7 @@
     getScheduledHeroImagePrefetchPromise,
     OFFLINE_ARTICLES_CHANGED_EVENT,
     OFFLINE_OUTBOX_CHANGED_EVENT,
+    persistOfflineGlobalSettings,
     refreshCachedSnapshot,
     type OfflineStorageSummary,
   } from '#lib/offline/index.ts';
@@ -202,6 +204,10 @@
           : keywordSpotlights;
       keywordSpotlights = savedKeywordSpotlights;
       keywordSpotlightsMessage = result.message || 'Keyword spotlights saved.';
+      await persistOfflineGlobalSettings(String(data.userId || 'admin'), {
+        keywordSpotlights: parseStoredKeywordSpotlights(savedKeywordSpotlights)
+          .terms,
+      }).catch(() => undefined);
       await invalidateAll();
     } catch {
       keywordSpotlightsError = 'Could not save keyword spotlights.';

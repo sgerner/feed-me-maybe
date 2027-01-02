@@ -1560,7 +1560,7 @@ describe('offline article cache', () => {
     expect(await getCachedLayoutFeedSummary('reader')).toBeNull();
   });
 
-  it('persists defaultArticleSort, defaultFeedFilter, and markReadOnScroll in offline global settings and layout summary', async () => {
+  it('persists defaultArticleSort, defaultFeedFilter, markReadOnScroll, and keywordSpotlights in offline global settings and layout summary', async () => {
     await activateOfflineUser('reader');
     expect(await getOfflineGlobalSettings('reader')).toEqual({
       articleOpenMode: 'app',
@@ -1568,6 +1568,7 @@ describe('offline article cache', () => {
       markReadOnScroll: false,
       defaultArticleSort: 'ranked',
       defaultFeedFilter: 'all',
+      keywordSpotlights: [],
     });
 
     await persistOfflineGlobalSettings('reader', {
@@ -1576,6 +1577,7 @@ describe('offline article cache', () => {
       markReadOnScroll: true,
       defaultArticleSort: 'newest',
       defaultFeedFilter: 'unread',
+      keywordSpotlights: [' local-first ', 'SQLite', 'sqlite', 'a'],
     });
 
     expect(await getOfflineGlobalSettings('reader')).toEqual({
@@ -1584,7 +1586,36 @@ describe('offline article cache', () => {
       markReadOnScroll: true,
       defaultArticleSort: 'newest',
       defaultFeedFilter: 'unread',
+      keywordSpotlights: ['local-first', 'SQLite'],
     });
+    expect(memory.meta.get('keyword-spotlights:reader')).toBe(
+      JSON.stringify(['local-first', 'SQLite']),
+    );
+
+    // Partial updates preserve existing keywordSpotlights; explicit [] clears them.
+    await persistOfflineGlobalSettings('reader', { hideOnOpen: true });
+    expect(
+      (await getOfflineGlobalSettings('reader')).keywordSpotlights,
+    ).toEqual(['local-first', 'SQLite']);
+
+    await persistOfflineGlobalSettings('reader', { keywordSpotlights: [] });
+    expect(
+      (await getOfflineGlobalSettings('reader')).keywordSpotlights,
+    ).toEqual([]);
+    expect(memory.meta.get('keyword-spotlights:reader')).toBe('[]');
+
+    // Malformed or non-array metadata values normalize safely to [].
+    memory.meta.set('keyword-spotlights:reader', '{not-valid-json');
+    expect(
+      (await getOfflineGlobalSettings('reader')).keywordSpotlights,
+    ).toEqual([]);
+    memory.meta.set(
+      'keyword-spotlights:reader',
+      JSON.stringify({ term: 'SQLite' }),
+    );
+    expect(
+      (await getOfflineGlobalSettings('reader')).keywordSpotlights,
+    ).toEqual([]);
 
     await cacheLayoutFeedSummary('reader', {
       totalFeeds: 2,
@@ -1596,6 +1627,7 @@ describe('offline article cache', () => {
         markReadOnScroll: true,
         defaultArticleSort: 'newest',
         defaultFeedFilter: 'unread',
+        keywordSpotlights: ['SvelteKit', 'sveltekit', 'local-first'],
       },
     });
 
@@ -1609,6 +1641,7 @@ describe('offline article cache', () => {
         markReadOnScroll: true,
         defaultArticleSort: 'newest',
         defaultFeedFilter: 'unread',
+        keywordSpotlights: ['SvelteKit', 'local-first'],
       },
     });
   });

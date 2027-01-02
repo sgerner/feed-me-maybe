@@ -686,6 +686,88 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       offlineFallback: true,
     });
 
+    // Stored keyword-spotlights metadata overrides layoutSummary and normalizes terms.
+    workerMocks.meta.set(
+      'keyword-spotlights:admin',
+      JSON.stringify([' local-first ', 'SQLite', 'sqlite', 'x']),
+    );
+    const withSpotlightsRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
+      ),
+      url: new URL(
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
+      ),
+    });
+    const withSpotlightsJson = (await withSpotlightsRes.json()) as {
+      nodes: Array<{ data: unknown[] }>;
+    };
+    expect(devalue.unflatten(withSpotlightsJson.nodes[0].data)).toMatchObject({
+      globalSettings: {
+        keywordSpotlights: ['local-first', 'SQLite'],
+      },
+    });
+
+    // Explicit empty array metadata overrides stale layoutSummary terms.
+    workerMocks.meta.set('keyword-spotlights:admin', '[]');
+    workerMocks.meta.set(
+      'layout-feed-summary:admin',
+      JSON.stringify({
+        totalFeeds: 3,
+        pausedFeeds: 0,
+        feedCategories: ['AI', 'Systems'],
+        globalSettings: {
+          articleOpenMode: 'app',
+          hideOnOpen: true,
+          defaultArticleSort: 'newest',
+          defaultFeedFilter: 'unread',
+          keywordSpotlights: ['StaleTerm'],
+        },
+      }),
+    );
+    const clearedSpotlightsRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
+      ),
+      url: new URL(
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
+      ),
+    });
+    const clearedSpotlightsJson = (await clearedSpotlightsRes.json()) as {
+      nodes: Array<{ data: unknown[] }>;
+    };
+    expect(
+      devalue.unflatten(clearedSpotlightsJson.nodes[0].data),
+    ).toMatchObject({
+      globalSettings: {
+        keywordSpotlights: [],
+      },
+    });
+
+    // Malformed metadata normalizes safely to [] without breaking envelope synthesis.
+    workerMocks.meta.set('keyword-spotlights:admin', '{bad-json');
+    const malformedSpotlightsRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
+      ),
+      url: new URL(
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
+      ),
+    });
+    const malformedSpotlightsJson = (await malformedSpotlightsRes.json()) as {
+      nodes: Array<{ data: unknown[] }>;
+    };
+    expect(
+      devalue.unflatten(malformedSpotlightsJson.nodes[0].data),
+    ).toMatchObject({
+      globalSettings: {
+        keywordSpotlights: [],
+      },
+    });
+
+    // Restore metadata for subsequent assertions in this test.
+    workerMocks.meta.delete('keyword-spotlights:admin');
+
     const bareFeedRes = await runDataHandler({
       request: new Request(
         'https://reader.example.com/feeds/f-1/__data.json?x-sveltekit-invalidated=01',

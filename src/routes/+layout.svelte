@@ -3275,6 +3275,9 @@
       markReadOnScroll: Boolean(data.globalSettings.markReadOnScroll),
       defaultArticleSort,
       defaultFeedFilter,
+      ...(data.globalSettings.keywordSpotlights !== undefined
+        ? { keywordSpotlights: data.globalSettings.keywordSpotlights }
+        : {}),
     }).catch(() => undefined);
   });
 

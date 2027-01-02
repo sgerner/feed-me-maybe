@@ -118,6 +118,7 @@ export {
   matchesOfflineVisibility,
   parseStoredArticleSort,
   parseStoredFeedFilter,
+  parseStoredKeywordSpotlightsSetting,
   parseStoredHideOnOpen,
   resolveOfflineHideReason,
   shouldIgnoreStaleOfflineFallback,

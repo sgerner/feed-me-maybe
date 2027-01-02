@@ -2,6 +2,10 @@ import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 
+const offlineStoreMocks = vi.hoisted(() => ({
+  getCachedOfflineGlobalSettings: vi.fn<() => unknown>(() => undefined),
+}));
+
 const pageState = vi.hoisted(() => ({
   page: {
     url: new URL(
@@ -14,7 +18,7 @@ const pageState = vi.hoisted(() => ({
         articleOpenMode: 'app',
         hideOnOpen: false,
         keywordSpotlights: ['local-first', 'SQLite', 'SvelteKit'],
-      },
+      } as Record<string, unknown>,
     },
   },
 }));
@@ -26,6 +30,14 @@ vi.mock('$app/navigation', () => ({
   invalidate: vi.fn(async () => undefined),
   refreshAll: vi.fn(async () => undefined),
 }));
+vi.mock('#lib/offline/store.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/store.ts')>();
+  return {
+    ...actual,
+    getCachedOfflineGlobalSettings:
+      offlineStoreMocks.getCachedOfflineGlobalSettings,
+  };
+});
 
 import Page from './+page.svelte';
 
@@ -59,6 +71,15 @@ describe('reader keyword spotlights coexistence', () => {
 
   beforeEach(() => {
     domEnv = setupDomTestEnv();
+    offlineStoreMocks.getCachedOfflineGlobalSettings.mockReturnValue(undefined);
+    pageState.page.url = new URL(
+      'http://localhost/articles/art-spot-1?from=%2Fsearch%3Fq%3DSvelteKit',
+    );
+    pageState.page.data.globalSettings = {
+      articleOpenMode: 'app',
+      hideOnOpen: false,
+      keywordSpotlights: ['local-first', 'SQLite', 'SvelteKit'],
+    };
     vi.stubGlobal('localStorage', createMemoryStorage());
     vi.stubGlobal('sessionStorage', createMemoryStorage());
     vi.stubGlobal(
@@ -240,5 +261,114 @@ describe('reader keyword spotlights coexistence', () => {
     expect(title()).toBe('SQLite ships today');
     expect(count('ends with')).toBe(1);
     expect(marks()).toBe(3);
+  });
+
+  it('falls back to cached offline globalSettings when page globalSettings.keywordSpotlights is undefined, but respects explicit empty []', async () => {
+    pageState.page.url = new URL('http://localhost/articles/art-spot-offline');
+    pageState.page.data.globalSettings = {
+      articleOpenMode: 'app',
+      hideOnOpen: false,
+    };
+    offlineStoreMocks.getCachedOfflineGlobalSettings.mockReturnValue({
+      articleOpenMode: 'app',
+      hideOnOpen: false,
+      markReadOnScroll: false,
+      defaultArticleSort: 'ranked',
+      defaultFeedFilter: 'all',
+      keywordSpotlights: ['local-first', 'SQLite'],
+    });
+
+    mounted = mount(Page, {
+      target: domEnv.container,
+      props: {
+        data: {
+          article: {
+            id: 'art-spot-offline',
+            feed_id: 'feed-1',
+            feed_title: 'Local-First Weekly',
+            url: 'https://example.com/offline-reader',
+            title: 'Offline local-first reader',
+            summary: '',
+            content: '<p>Cached SQLite article body.</p>',
+            published_at: Date.now() - 60_000,
+            fetched_at: Date.now() - 30_000,
+            read: false,
+            saved: false,
+            hidden: false,
+            body_origin: 'feed',
+          },
+          highlights: [],
+          neighbors: { previous: null, next: null },
+          relatedArticles: [],
+          articleNote: null,
+          userTags: [],
+          tagSuggestions: [],
+          aiSummary: null,
+          aiConfigured: false,
+          articleChanges: null,
+          speechConfig: { enabled: false },
+          globalSettings: pageState.page.data.globalSettings,
+        } as never,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const reader = domEnv.container.querySelector('.reader-article')!;
+    expect(
+      Array.from(
+        reader.querySelectorAll('mark[data-keyword-spotlight="true"]'),
+      ).map((m) => m.textContent),
+    ).toEqual(['local-first', 'SQLite']);
+
+    await unmount(mounted);
+    mounted = null;
+
+    // Explicit empty [] must NOT fall back to stale cached terms.
+    pageState.page.data.globalSettings = {
+      articleOpenMode: 'app',
+      hideOnOpen: false,
+      keywordSpotlights: [],
+    };
+    mounted = mount(Page, {
+      target: domEnv.container,
+      props: {
+        data: {
+          article: {
+            id: 'art-spot-cleared',
+            feed_id: 'feed-1',
+            feed_title: 'Local-First Weekly',
+            url: 'https://example.com/offline-cleared',
+            title: 'Offline local-first reader',
+            summary: '',
+            content: '<p>Cached SQLite article body.</p>',
+            published_at: Date.now() - 60_000,
+            fetched_at: Date.now() - 30_000,
+            read: false,
+            saved: false,
+            hidden: false,
+            body_origin: 'feed',
+          },
+          highlights: [],
+          neighbors: { previous: null, next: null },
+          relatedArticles: [],
+          articleNote: null,
+          userTags: [],
+          tagSuggestions: [],
+          aiSummary: null,
+          aiConfigured: false,
+          articleChanges: null,
+          speechConfig: { enabled: false },
+          globalSettings: pageState.page.data.globalSettings,
+        } as never,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const clearedReader = domEnv.container.querySelector('.reader-article')!;
+    expect(
+      clearedReader.querySelectorAll('mark[data-keyword-spotlight="true"]'),
+    ).toHaveLength(0);
   });
 });

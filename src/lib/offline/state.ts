@@ -1,6 +1,7 @@
 import { isArticleSnoozed } from '#lib/article-snooze.ts';
 import { normalizeCategoryKey } from '#lib/category.ts';
 import { isFeedSnoozed } from '#lib/feed-snooze.ts';
+import { parseStoredKeywordSpotlights } from '#lib/utils/keyword-spotlights.ts';
 import type {
   OfflineArticle,
   OfflineArticleSort,
@@ -28,6 +29,7 @@ export const DEFAULT_OFFLINE_GLOBAL_SETTINGS: OfflineGlobalSettings = {
   markReadOnScroll: false,
   defaultArticleSort: 'ranked',
   defaultFeedFilter: 'all',
+  keywordSpotlights: [],
 };
 
 export function parseStoredHideOnOpen(
@@ -68,6 +70,32 @@ export function parseStoredFeedFilter(
   return value === 'unread'
     ? 'unread'
     : DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultFeedFilter;
+}
+
+export function parseStoredKeywordSpotlightsSetting(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    const rawLines = value
+      .filter((item): item is string => typeof item === 'string')
+      .join('\n');
+    return parseStoredKeywordSpotlights(rawLines).terms;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return [];
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        const rawLines = parsed
+          .filter((item): item is string => typeof item === 'string')
+          .join('\n');
+        return parseStoredKeywordSpotlights(rawLines).terms;
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
 }
 
 export interface OfflineFallbackDataCandidate {

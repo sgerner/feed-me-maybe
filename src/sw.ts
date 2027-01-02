@@ -35,6 +35,7 @@ import {
   parseStoredArticleSort,
   parseStoredFeedFilter,
   parseStoredHideOnOpen,
+  parseStoredKeywordSpotlightsSetting,
 } from './lib/offline/state';
 
 declare let self: ServiceWorkerGlobalScope &
@@ -143,8 +144,15 @@ async function buildOfflineDataFallbackResponse(
   const openModeKey = `article-open-mode:${activeScope}`;
   const defaultSortKey = `default-article-sort:${activeScope}`;
   const defaultFilterKey = `default-feed-filter:${activeScope}`;
+  const keywordSpotlightsKey = `keyword-spotlights:${activeScope}`;
   const metaKeys = includeLayoutMeta
-    ? [hideOnOpenKey, openModeKey, defaultSortKey, defaultFilterKey]
+    ? [
+        hideOnOpenKey,
+        openModeKey,
+        defaultSortKey,
+        defaultFilterKey,
+        keywordSpotlightsKey,
+      ]
     : [defaultSortKey, defaultFilterKey];
   const [layoutSummary, metaValues, cachedArticle] = await Promise.all([
     includeLayoutMeta || isFeedDetailRoute
@@ -165,6 +173,9 @@ async function buildOfflineDataFallbackResponse(
     : undefined;
   const storedDefaultSort = metaValues.get(defaultSortKey);
   const storedDefaultFilter = metaValues.get(defaultFilterKey);
+  const storedKeywordSpotlights = includeLayoutMeta
+    ? metaValues.get(keywordSpotlightsKey)
+    : undefined;
   return buildOfflineSvelteKitDataResponse(url, {
     scope: activeScope,
     layoutSummary,
@@ -191,6 +202,14 @@ async function buildOfflineDataFallbackResponse(
             storedDefaultFilter as string | number | boolean | null,
           )
         : (layoutSummary?.globalSettings?.defaultFeedFilter ?? 'all'),
+    keywordSpotlights:
+      storedKeywordSpotlights !== undefined
+        ? parseStoredKeywordSpotlightsSetting(storedKeywordSpotlights)
+        : layoutSummary?.globalSettings?.keywordSpotlights !== undefined
+          ? parseStoredKeywordSpotlightsSetting(
+              layoutSummary.globalSettings.keywordSpotlights,
+            )
+          : undefined,
   });
 }
 
