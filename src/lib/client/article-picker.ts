@@ -15,10 +15,13 @@ import {
 import {
   getCachedArticles,
   isArticleInProgress,
+  isTransientHttpStatus,
   isTransientNetworkError,
   matchesOfflineVisibility,
   type OfflineArticle,
 } from '#lib/offline/index.ts';
+
+const ARTICLE_PICKER_TIMEOUT_MS = 12_000;
 
 export interface ArticlePickerResult {
   article: OfflineArticle | null;
@@ -148,7 +151,15 @@ export async function pickRandomArticle(
 
   const fetchFn = options.fetchImpl ?? fetch;
   try {
-    const response = await fetchFn(buildRandomArticleApiUrl(options));
+    const requestInit: RequestInit | undefined =
+      typeof AbortSignal !== 'undefined' &&
+      typeof AbortSignal.timeout === 'function'
+        ? { signal: AbortSignal.timeout(ARTICLE_PICKER_TIMEOUT_MS) }
+        : undefined;
+    const response =
+      requestInit !== undefined
+        ? await fetchFn(buildRandomArticleApiUrl(options), requestInit)
+        : await fetchFn(buildRandomArticleApiUrl(options));
     if (response.status === 401) {
       markSessionExpired();
       return {
@@ -159,6 +170,12 @@ export async function pickRandomArticle(
       };
     }
     if (!response.ok) {
+      if (isTransientHttpStatus(response.status)) {
+        const cachedOutcome = await pickFromOfflineCache(options);
+        if (cachedOutcome.article) {
+          return cachedOutcome;
+        }
+      }
       return {
         article: null,
         totalMatching: 0,

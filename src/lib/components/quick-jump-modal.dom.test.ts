@@ -1288,6 +1288,9 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
       await settleFocus();
       expect(fetchSpy).toHaveBeenCalledWith(
         '/api/articles/random?scope=saved&excludeId=art-current',
+        expect.objectContaining({
+          signal: expect.any(AbortSignal),
+        }),
       );
       expect(navMocks.goto).toHaveBeenCalledWith('/articles/saved-picked');
 

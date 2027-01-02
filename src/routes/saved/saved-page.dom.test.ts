@@ -1893,6 +1893,9 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
 
       expect(fetchSpy).toHaveBeenCalledWith(
         '/api/articles/random?scope=saved&maxMinutes=15&tag=systems&unread=1',
+        expect.objectContaining({
+          signal: expect.any(AbortSignal),
+        }),
       );
       expect(navMocks.goto).toHaveBeenCalledWith('/articles/picked-saved-15');
 
@@ -1915,6 +1918,20 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
         'No saved articles of 5 min or less match the active filters.',
       );
       // The menu hands focus back to its trigger instead of dropping it.
+      expect(env.document.activeElement).toBe(pickTrigger);
+
+      // Dismissing picker feedback restores focus to [data-saved-pick-trigger]
+      const dismissBtn = env.container.querySelector(
+        '[data-saved-pick-dismiss]',
+      ) as HTMLButtonElement | null;
+      expect(dismissBtn).toBeTruthy();
+      dismissBtn!.focus();
+      expect(env.document.activeElement).toBe(dismissBtn);
+      dismissBtn!.click();
+      flushSync();
+      expect(
+        env.container.querySelector('[data-saved-pick-feedback]'),
+      ).toBeNull();
       expect(env.document.activeElement).toBe(pickTrigger);
 
       // A pick that resolves after the reader moved on does not hijack them
@@ -1951,6 +1968,34 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       flushSync();
 
+      expect(navMocks.goto).toHaveBeenCalledWith('/articles/cached-short-sys');
+
+      // Online 503 and TimeoutError also fall back to cached articles
+      Object.defineProperty(env.window.navigator, 'onLine', {
+        configurable: true,
+        value: true,
+      });
+      env.window.dispatchEvent(new env.window.Event('online'));
+      flushSync();
+
+      navMocks.goto.mockClear();
+      fetchSpy.mockImplementationOnce(async () => {
+        return new Response('Service Unavailable', { status: 503 });
+      });
+      quickBtn!.click();
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+      expect(navMocks.goto).toHaveBeenCalledWith('/articles/cached-short-sys');
+
+      navMocks.goto.mockClear();
+      fetchSpy.mockImplementationOnce(async () => {
+        throw new DOMException('Request timed out', 'TimeoutError');
+      });
+      quickBtn!.click();
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
       expect(navMocks.goto).toHaveBeenCalledWith('/articles/cached-short-sys');
     } finally {
       fetchSpy.mockRestore();
