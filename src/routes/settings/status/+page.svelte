@@ -530,7 +530,9 @@
   </div>
   <ul class="glass-card divide-y divide-[var(--fmm-rule)] px-3">
     {#each pageData.failingFeeds as feed (feed.id)}
-      {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
+      {const displayErrorCount = $derived(
+        Math.max(1, Number(feed.error_count || 0)),
+      )}
       <li class="flex items-center justify-between gap-3 py-3 text-sm">
         <div class="min-w-0 break-words">
           <a
@@ -973,37 +975,41 @@
   </h3>
   <div class="space-y-2">
     {#each pageData.recentErrors ?? [] as errorRow, i (errorRow.id ?? `${errorRow.created_at}-${errorRow.source}-${i}`)}
-      {@const badges = resolveErrorBadges(errorRow)}
-      {@const diagnostics = resolveErrorDiagnostics(errorRow)}
-      {@const feedRef =
+      {const badges = $derived(resolveErrorBadges(errorRow))}
+      {const diagnostics = $derived(resolveErrorDiagnostics(errorRow))}
+      {const feedRef = $derived(
         errorRow.context?.feed ??
-        (typeof errorRow.details?.feedId === 'string' && errorRow.details.feedId
-          ? {
-              id: errorRow.details.feedId,
-              title: errorRow.details.feedId,
-              linked: true,
-            }
-          : null)}
-      {@const articleRef =
+          (typeof errorRow.details?.feedId === 'string' &&
+          errorRow.details.feedId
+            ? {
+                id: errorRow.details.feedId,
+                title: errorRow.details.feedId,
+                linked: true,
+              }
+            : null),
+      )}
+      {const articleRef = $derived(
         errorRow.context?.article ??
-        (typeof errorRow.details?.articleId === 'string' &&
-        errorRow.details.articleId
-          ? {
-              id: errorRow.details.articleId,
-              title: errorRow.details.articleId,
-              linked: true,
-            }
-          : null)}
-      {@const webhookRef =
+          (typeof errorRow.details?.articleId === 'string' &&
+          errorRow.details.articleId
+            ? {
+                id: errorRow.details.articleId,
+                title: errorRow.details.articleId,
+                linked: true,
+              }
+            : null),
+      )}
+      {const webhookRef = $derived(
         errorRow.context?.webhook ??
-        (typeof errorRow.details?.webhookId === 'string' &&
-        errorRow.details.webhookId
-          ? {
-              id: errorRow.details.webhookId,
-              name: errorRow.details.webhookId,
-              linked: true,
-            }
-          : null)}
+          (typeof errorRow.details?.webhookId === 'string' &&
+          errorRow.details.webhookId
+            ? {
+                id: errorRow.details.webhookId,
+                name: errorRow.details.webhookId,
+                linked: true,
+              }
+            : null),
+      )}
       <div
         class="glass-card flex flex-col gap-2 p-3 text-xs"
         in:fly={{ y: 8, duration: 250, delay: Math.min(i * 40, 300) }}

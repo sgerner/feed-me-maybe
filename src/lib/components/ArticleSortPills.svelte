@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { tick } from 'svelte';
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -254,15 +255,17 @@
   {#each ARTICLE_SORT_OPTIONS as option (option.value)}
     <button
       type="button"
-      class="feed-sort-tab max-[21rem]:px-1.5!"
-      class:feed-sort-tab-active={sort === option.value}
+      class={[
+        'feed-sort-tab max-[21rem]:px-1.5!',
+        { 'feed-sort-tab-active': sort === option.value },
+      ]}
       aria-pressed={sort === option.value}
       onclick={() => setSort(option.value)}
     >
       {option.label}
     </button>
   {/each}
-  <details data-ranking-explanation use:disclosureMenu>
+  <details data-ranking-explanation {@attach fromAction(disclosureMenu)}>
     <summary
       class="feed-sort-tab min-w-9 list-none"
       aria-label="How ranking works"

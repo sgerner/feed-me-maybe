@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { getContext, tick, untrack } from 'svelte';
   import { slide } from 'svelte/transition';
   import { goto, refreshAll } from '$app/navigation';
@@ -1148,9 +1149,9 @@
       <details
         data-saved-pick-menu
         class="relative"
-        use:disclosureMenu={{
+        {@attach fromAction(disclosureMenu, () => ({
           groupSelector: '[data-saved-pick-menu], [data-saved-export-menu]',
-        }}
+        }))}
       >
         <summary
           bind:this={savedPickTriggerEl}
@@ -1302,9 +1303,9 @@
         <details
           data-saved-export-menu
           class="relative"
-          use:disclosureMenu={{
+          {@attach fromAction(disclosureMenu, () => ({
             groupSelector: '[data-saved-pick-menu], [data-saved-export-menu]',
-          }}
+          }))}
         >
           <summary
             data-saved-export-trigger
@@ -1504,9 +1505,13 @@
       <button
         type="button"
         bind:this={allFilterButtonEl}
-        class="feed-sort-tab"
-        class:feed-sort-tab-active={!currentUnreadOnly &&
-          !currentInProgressOnly}
+        class={[
+          'feed-sort-tab',
+          {
+            'feed-sort-tab-active':
+              !currentUnreadOnly && !currentInProgressOnly,
+          },
+        ]}
         aria-pressed={!currentUnreadOnly && !currentInProgressOnly}
         onclick={() => setSavedFilter('all')}
       >
@@ -1514,8 +1519,12 @@
       </button>
       <button
         type="button"
-        class="feed-sort-tab"
-        class:feed-sort-tab-active={currentUnreadOnly && !currentInProgressOnly}
+        class={[
+          'feed-sort-tab',
+          {
+            'feed-sort-tab-active': currentUnreadOnly && !currentInProgressOnly,
+          },
+        ]}
         aria-pressed={currentUnreadOnly && !currentInProgressOnly}
         onclick={() => setSavedFilter('unread')}
       >
@@ -1523,8 +1532,10 @@
       </button>
       <button
         type="button"
-        class="feed-sort-tab"
-        class:feed-sort-tab-active={currentInProgressOnly}
+        class={[
+          'feed-sort-tab',
+          { 'feed-sort-tab-active': currentInProgressOnly },
+        ]}
         aria-pressed={currentInProgressOnly}
         onclick={() => setSavedFilter('inProgress')}
       >
@@ -1572,7 +1583,7 @@
         All tags
       </button>
       {#each savedTags as tagItem (tagItem.normalizedTag)}
-        {@const isActive = currentTagKey === tagItem.normalizedTag}
+        {const isActive = $derived(currentTagKey === tagItem.normalizedTag)}
         <button
           type="button"
           data-saved-tag-chip={tagItem.tag}

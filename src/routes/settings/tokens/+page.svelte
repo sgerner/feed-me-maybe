@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { refreshAll } from '$app/navigation';
   import { page } from '$app/state';
   import { tick, untrack } from 'svelte';
@@ -1022,7 +1023,7 @@
                   class="flex flex-wrap items-center gap-2"
                   role="group"
                   aria-label={`Confirm revoking token ${token.name}`}
-                  use:escapeDismiss={{
+                  {@attach fromAction(escapeDismiss, () => ({
                     enabled: revokingId !== token.id,
                     onEscape: () => {
                       if (
@@ -1033,7 +1034,7 @@
                       }
                       void cancelRevoke(token.id);
                     },
-                  }}
+                  }))}
                 >
                   <SpinnerButton
                     data-token-confirm-revoke={token.id}

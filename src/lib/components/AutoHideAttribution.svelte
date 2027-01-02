@@ -50,10 +50,14 @@
       Related preferences
     </span>
     {#each features as feature (`${feature.type}|${feature.label}|${feature.id}`)}
-      {@const typeLabel = formatPreferenceType(feature.type, 'negative')}
-      {@const displayLabel = formatPreferenceLabel(feature.label, feature.type)}
-      {@const isArchiving = archivingPrefId === feature.id}
-      {@const isDisabled = isArchiving || offline}
+      {const typeLabel = $derived(
+        formatPreferenceType(feature.type, 'negative'),
+      )}
+      {const displayLabel = $derived(
+        formatPreferenceLabel(feature.label, feature.type),
+      )}
+      {const isArchiving = $derived(archivingPrefId === feature.id)}
+      {const isDisabled = $derived(isArchiving || offline)}
       <span
         data-attribution-chip
         data-attribution-active={feature.active ? 'true' : 'false'}

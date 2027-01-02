@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { onMount, tick } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import type { AiProvider, AiModel } from '#lib/server/ai/types.ts';
@@ -1062,11 +1063,11 @@
                 id="preferred-reading-language"
                 data-preferred-reading-language
                 class="select w-full max-w-xs text-sm"
-                use:syncSelectElementValue={{
+                {@attach fromAction(syncSelectElementValue, () => ({
                   value: customLanguageMode
                     ? '__custom__'
                     : preferredReadingLanguage,
-                }}
+                }))}
                 onchange={handlePreferredLanguageSelect}
               >
                 {#each PREFERRED_READING_LANGUAGE_OPTIONS as option (option.code)}
@@ -1198,10 +1199,10 @@
               class="mt-3.5 flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] px-3.5 py-3"
               role="region"
               aria-label="Confirm replacing unreadable AI credentials"
-              use:escapeDismiss={{
+              {@attach fromAction(escapeDismiss, () => ({
                 enabled: !saving,
                 onEscape: () => cancelReplaceUnreadableSave(),
-              }}
+              }))}
             >
               <p class="text-sm text-[var(--fmm-ink)]">
                 Atomically remove unreadable stored credentials for {unreadableProvidersLabel}
@@ -1535,10 +1536,10 @@
         class="glass-card flex flex-wrap items-center justify-between gap-4 border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] p-4"
         role="region"
         aria-label="Confirm clearing saved AI configuration"
-        use:escapeDismiss={{
+        {@attach fromAction(escapeDismiss, () => ({
           enabled: !saving,
           onEscape: () => cancelClearSelectedModel(),
-        }}
+        }))}
       >
         <p class="text-sm text-[var(--fmm-ink)]">
           Clear the saved AI provider configuration and stored credentials?
@@ -1904,10 +1905,10 @@
             class="flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] p-4"
             role="region"
             aria-label="Confirm replacing unreadable AI credentials"
-            use:escapeDismiss={{
+            {@attach fromAction(escapeDismiss, () => ({
               enabled: !saving,
               onEscape: () => cancelReplaceUnreadableSave(),
-            }}
+            }))}
           >
             <p class="text-sm text-[var(--fmm-ink)]">
               Atomically remove unreadable stored credentials for {unreadableProvidersLabel}

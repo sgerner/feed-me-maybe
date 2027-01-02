@@ -36,8 +36,10 @@
       {#each COLOR_MODES as mode (mode)}
         <button
           type="button"
-          class="feed-sort-tab"
-          class:feed-sort-tab-active={themeStore.mode === mode}
+          class={[
+            'feed-sort-tab',
+            { 'feed-sort-tab-active': themeStore.mode === mode },
+          ]}
           aria-pressed={themeStore.mode === mode}
           onclick={() => themeStore.setMode(mode)}
         >

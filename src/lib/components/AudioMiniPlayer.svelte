@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { onMount } from 'svelte';
   import {
     ENCLOSURE_PLAYBACK_RATES,
@@ -247,8 +248,10 @@
 {#if showPlayer}
   <aside
     id="audio-mini-player"
-    class="audio-mini-player"
-    class:audio-mini-player-queue-only={!audioState.track}
+    class={[
+      'audio-mini-player',
+      { 'audio-mini-player-queue-only': !audioState.track },
+    ]}
     aria-label="Audio player"
     {inert}
   >
@@ -386,13 +389,15 @@
               data-feed-speed-override={isFeedSpeedOverride
                 ? 'true'
                 : undefined}
-              use:syncSelectElementValue={{
+              {@attach fromAction(syncSelectElementValue, () => ({
                 value: String(audioState.playbackRate),
                 count: ENCLOSURE_PLAYBACK_RATES.length,
-              }}
+              }))}
               onchange={handleSpeedChange}
-              class="audio-mini-player-speed"
-              class:audio-mini-player-speed-override={isFeedSpeedOverride}
+              class={[
+                'audio-mini-player-speed',
+                { 'audio-mini-player-speed-override': isFeedSpeedOverride },
+              ]}
             >
               {#each ENCLOSURE_PLAYBACK_RATES as rate (rate)}
                 <option
@@ -422,8 +427,10 @@
               id="audio-mini-player-sleep-toggle"
               bind:this={sleepTimerToggleBtn}
               type="button"
-              class="audio-mini-player-btn audio-mini-player-sleep-toggle"
-              class:audio-mini-player-sleep-active={isSleepTimerActive}
+              class={[
+                'audio-mini-player-btn audio-mini-player-sleep-toggle',
+                { 'audio-mini-player-sleep-active': isSleepTimerActive },
+              ]}
               aria-expanded={sleepTimerOpen}
               aria-controls="audio-mini-player-sleep-popover"
               aria-label={sleepTimerButtonAriaLabel}
@@ -502,9 +509,13 @@
                     id="audio-mini-player-sleep-end-of-episode"
                     type="button"
                     data-sleep-preset="end_of_episode"
-                    class="audio-mini-player-sleep-preset audio-mini-player-sleep-preset-full"
-                    class:audio-mini-player-sleep-preset-active={audioState.sleepTimerMode ===
-                      'end_of_episode'}
+                    class={[
+                      'audio-mini-player-sleep-preset audio-mini-player-sleep-preset-full',
+                      {
+                        'audio-mini-player-sleep-preset-active':
+                          audioState.sleepTimerMode === 'end_of_episode',
+                      },
+                    ]}
                     aria-pressed={audioState.sleepTimerMode ===
                       'end_of_episode'}
                     onclick={() => {

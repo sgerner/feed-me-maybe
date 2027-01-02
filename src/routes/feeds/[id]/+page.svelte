@@ -4389,7 +4389,7 @@
     {/snippet}
     {#snippet badges()}
       {#if feed.source_type === 'reddit'}
-        {@const meta = parseRedditMeta(feed.source_metadata)}
+        {const meta = $derived(parseRedditMeta(feed.source_metadata))}
         {#if meta}
           <div
             class="mt-1 flex flex-wrap items-center gap-2 text-xs"
@@ -4569,7 +4569,9 @@
         </div>
       {/if}
       {#if !showRedirectBanner && !showSuspensionBanner && (feed.error_count > 0 || feed.last_fetch_status === 'error')}
-        {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
+        {const displayErrorCount = $derived(
+          Math.max(1, Number(feed.error_count || 0)),
+        )}
         <div
           class="mt-3 flex flex-wrap items-start justify-between gap-2 text-sm text-[var(--fmm-error-fg)]"
         >
@@ -4805,8 +4807,9 @@
       {:else}
         <ul class="mt-3 divide-y divide-[var(--fmm-rule)]">
           {#each recentFetchLogs as log (log.id)}
-            {@const logTimestamp =
-              log.completedAt ?? log.startedAt ?? log.createdAt}
+            {const logTimestamp = $derived(
+              log.completedAt ?? log.startedAt ?? log.createdAt,
+            )}
             <li class="py-2.5 first:pt-1 last:pb-0.5">
               <div
                 class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1"
@@ -5047,12 +5050,13 @@
   {/if}
 
   {#if showSuspensionBanner}
-    {@const isGone410 = feed.poll_suspended_reason === 'gone_410'}
-    {@const isCredentialsUnreadable =
+    {const isGone410 = $derived(feed.poll_suspended_reason === 'gone_410')}
+    {const isCredentialsUnreadable = $derived(
       feed.poll_suspended_reason === 'credentials_unreadable' ||
-      Boolean(feed.auth_password_unreadable) ||
-      Boolean(feed.cookie_header_unreadable) ||
-      Boolean(feed.custom_headers_unreadable)}
+        Boolean(feed.auth_password_unreadable) ||
+        Boolean(feed.cookie_header_unreadable) ||
+        Boolean(feed.custom_headers_unreadable),
+    )}
     <section
       aria-labelledby="feed-suspension-banner-heading"
       class="mb-6 rounded-none border px-5 py-4 shadow-sm {isGone410
@@ -5114,7 +5118,9 @@
               in Settings, or restore the matching <code>APP_SECRET</code>.
             </p>
           {:else}
-            {@const attempts = Math.max(1, Number(feed.error_count || 0))}
+            {const attempts = $derived(
+              Math.max(1, Number(feed.error_count || 0)),
+            )}
             <p class="text-xs leading-relaxed text-amber-100/85">
               Automatic background polling paused after {attempts} failed {attempts ===
               1
@@ -5420,8 +5426,12 @@
                 Select a feed stream
               </legend>
               {#each urlCandidates as candidate (candidate.url)}
-                {@const isSelected = selectedCandidateUrl === candidate.url}
-                {@const isSubscribed = Boolean(candidate.alreadySubscribed)}
+                {const isSelected = $derived(
+                  selectedCandidateUrl === candidate.url,
+                )}
+                {const isSubscribed = $derived(
+                  Boolean(candidate.alreadySubscribed),
+                )}
                 <label
                   class="flex items-start gap-3 rounded-none border p-3 transition {isSubscribed
                     ? 'cursor-not-allowed border-[var(--fmm-rule)] bg-[var(--fmm-surface)] opacity-60'
@@ -7588,8 +7598,10 @@
     <div class="feed-sort-tabs" role="group" aria-label="Filter feed articles">
       <button
         type="button"
-        class="feed-sort-tab"
-        class:feed-sort-tab-active={!currentUnreadOnly}
+        class={[
+          'feed-sort-tab',
+          { 'feed-sort-tab-active': !currentUnreadOnly },
+        ]}
         aria-pressed={!currentUnreadOnly}
         onclick={() => setUnreadFilter(false)}
       >
@@ -7597,8 +7609,7 @@
       </button>
       <button
         type="button"
-        class="feed-sort-tab"
-        class:feed-sort-tab-active={currentUnreadOnly}
+        class={['feed-sort-tab', { 'feed-sort-tab-active': currentUnreadOnly }]}
         aria-pressed={currentUnreadOnly}
         onclick={() => setUnreadFilter(true)}
       >

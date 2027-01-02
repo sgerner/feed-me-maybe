@@ -503,8 +503,7 @@
       fill="none"
       stroke="currentColor"
       stroke-width="2.5"
-      class="transition-transform duration-200"
-      class:rotate-180={expanded}
+      class={['transition-transform duration-200', { 'rotate-180': expanded }]}
       style="color: var(--color-surface-300);"
     >
       <path d="m6 9 6 6 6-6" />
@@ -522,11 +521,13 @@
         aria-label="Sort Reddit comments"
       >
         {#each SORT_OPTIONS as option (option.value)}
-          {@const isSortLoading = loading && sort === option.value}
+          {const isSortLoading = $derived(loading && sort === option.value)}
           <button
             type="button"
-            class="feed-sort-tab !min-h-8 !px-2.5 !text-xs"
-            class:feed-sort-tab-active={sort === option.value}
+            class={[
+              'feed-sort-tab !min-h-8 !px-2.5 !text-xs',
+              { 'feed-sort-tab-active': sort === option.value },
+            ]}
             aria-pressed={sort === option.value}
             aria-disabled={isSortLoading ? 'true' : undefined}
             aria-busy={isSortLoading ? 'true' : undefined}
@@ -640,17 +641,20 @@
     role="list"
   >
     {#each items as comment (comment.id)}
-      {@const commentState = getCommentState(comment, depth)}
-      {@const isCollapsed = commentState.collapsed}
-      {@const allReplies = comment.replies ?? []}
-      {@const totalReplies = allReplies.length}
-      {@const visibleReplies = allReplies.slice(0, commentState.visibleReplies)}
-      {@const remainingRepliesCount = Math.max(
-        0,
-        totalReplies - visibleReplies.length,
+      {const commentState = $derived(getCommentState(comment, depth))}
+      {const isCollapsed = $derived(commentState.collapsed)}
+      {const allReplies = $derived(comment.replies ?? [])}
+      {const totalReplies = $derived(allReplies.length)}
+      {const visibleReplies = $derived(
+        allReplies.slice(0, commentState.visibleReplies),
       )}
-      {@const bodyId = `${commentsId}-body-${comment.id}`}
-      {@const continuationHref = comment.permalink || effectiveThreadUrl}
+      {const remainingRepliesCount = $derived(
+        Math.max(0, totalReplies - visibleReplies.length),
+      )}
+      {const bodyId = $derived(`${commentsId}-body-${comment.id}`)}
+      {const continuationHref = $derived(
+        comment.permalink || effectiveThreadUrl,
+      )}
       <li
         id="{commentsId}-comment-{comment.id}"
         tabindex="-1"
@@ -738,14 +742,14 @@
             {@render commentList(visibleReplies, depth + 1)}
           {/if}
           {#if remainingRepliesCount > 0}
-            {@const nextBatchCount = Math.min(
-              REPLY_PAGE_SIZE,
-              remainingRepliesCount,
+            {const nextBatchCount = $derived(
+              Math.min(REPLY_PAGE_SIZE, remainingRepliesCount),
             )}
-            {@const replyButtonText =
+            {const replyButtonText = $derived(
               visibleReplies.length === 0
                 ? `Show ${nextBatchCount} ${nextBatchCount === 1 ? 'reply' : 'replies'}`
-                : `Show ${nextBatchCount} more ${nextBatchCount === 1 ? 'reply' : 'replies'}`}
+                : `Show ${nextBatchCount} more ${nextBatchCount === 1 ? 'reply' : 'replies'}`,
+            )}
             <div
               class={depth + 1 <= MAX_VISUAL_INDENT_DEPTH ? 'ml-2 sm:ml-3' : ''}
             >

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { onMount, tick } from 'svelte';
   import { enhance } from '$app/forms';
   import { invalidateAll } from '$app/navigation';
@@ -881,7 +882,7 @@
     <form
       method="POST"
       action="?/updateArticleSettings"
-      use:enhance={({ formData, cancel }) => {
+      {@attach fromAction(enhance, () => ({ formData, cancel }) => {
         if (savingArticleSettings) {
           cancel();
           return;
@@ -922,7 +923,7 @@
             focusGuard.retain();
           }
         };
-      }}
+      })}
       class="space-y-4"
       aria-describedby={form?.action === 'updateArticleSettings' && form?.error
         ? 'article-settings-error'
@@ -1140,8 +1141,10 @@
           {#each STREAM_DENSITY_OPTIONS as option (option.value)}
             <button
               type="button"
-              class="feed-sort-tab min-h-11"
-              class:feed-sort-tab-active={streamDensity === option.value}
+              class={[
+                'feed-sort-tab min-h-11',
+                { 'feed-sort-tab-active': streamDensity === option.value },
+              ]}
               aria-pressed={streamDensity === option.value}
               data-settings-stream-density-option={option.value}
               onclick={() => handleSettingsStreamDensityChange(option.value)}
@@ -1175,10 +1178,10 @@
             id="speech-voice-select"
             data-settings-speech-voice
             class="select glass-input min-h-11 text-sm"
-            use:syncSelectElementValue={{
+            {@attach fromAction(syncSelectElementValue, () => ({
               value: selectedSpeechVoice,
               count: speechVoices.length,
-            }}
+            }))}
             onchange={handleSettingsVoiceChange}
           >
             <option value="" selected={selectedSpeechVoice === ''}>
@@ -1195,7 +1198,9 @@
             {#each groupedSpeechVoices as group (group.lang)}
               <optgroup label={group.label}>
                 {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
-                  {@const voiceOptionValue = voice.voiceURI || voice.name}
+                  {const voiceOptionValue = $derived(
+                    voice.voiceURI || voice.name,
+                  )}
                   <option
                     value={voiceOptionValue}
                     selected={selectedSpeechVoice === voiceOptionValue}
@@ -1835,10 +1840,10 @@
         class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-none border border-[var(--fmm-warning-border)] bg-[var(--fmm-warning-bg)] p-3 text-xs text-[var(--fmm-ink-secondary)]"
         role="group"
         aria-label="Confirm clearing offline cache"
-        use:escapeDismiss={{
+        {@attach fromAction(escapeDismiss, () => ({
           enabled: !clearingOfflineCache,
           onEscape: () => void cancelClearOfflineCache(),
-        }}
+        }))}
       >
         <span>
           Clear downloaded articles, weekly digests, and cached hero images on
@@ -1941,7 +1946,7 @@
       <form
         method="POST"
         action="?/updatePolling"
-        use:enhance={({ cancel }) => {
+        {@attach fromAction(enhance, () => ({ cancel }) => {
           if (savingPolling) {
             cancel();
             return;
@@ -1961,7 +1966,7 @@
               focusGuard.retain();
             }
           };
-        }}
+        })}
         class="flex flex-col gap-4 sm:flex-row sm:items-end"
         aria-describedby={form?.action === 'updatePolling' && form?.error
           ? 'poll-interval-error'

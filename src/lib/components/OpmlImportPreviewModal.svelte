@@ -291,7 +291,7 @@
               class="divide-y divide-[var(--fmm-rule)] border-y border-[var(--fmm-rule)]"
             >
               {#each preview.new as entry (entry.url)}
-                {@const checked = selectedUrls.has(entry.url)}
+                {const checked = $derived(selectedUrls.has(entry.url))}
                 <li class="px-2 py-2.5">
                   <label class="flex cursor-pointer items-start gap-3">
                     <input
@@ -347,7 +347,7 @@
               class="divide-y divide-[var(--fmm-rule)] border-y border-[var(--fmm-rule)]"
             >
               {#each preview.existing as entry (entry.url)}
-                {@const checked = selectedUrls.has(entry.url)}
+                {const checked = $derived(selectedUrls.has(entry.url))}
                 <li class="px-2 py-2.5">
                   <label class="flex cursor-pointer items-start gap-3">
                     <input

@@ -1114,8 +1114,10 @@
       {#each HISTORY_DATE_RANGE_OPTIONS as option (option.value)}
         <button
           type="button"
-          class="feed-sort-tab"
-          class:feed-sort-tab-active={currentRange === option.value}
+          class={[
+            'feed-sort-tab',
+            { 'feed-sort-tab-active': currentRange === option.value },
+          ]}
           aria-pressed={currentRange === option.value}
           onclick={() => handleRangeChange(option.value)}
         >
@@ -1145,8 +1147,10 @@
         {#each HISTORY_SORT_OPTIONS as option (option.value)}
           <button
             type="button"
-            class="feed-sort-tab"
-            class:feed-sort-tab-active={currentSort === option.value}
+            class={[
+              'feed-sort-tab',
+              { 'feed-sort-tab-active': currentSort === option.value },
+            ]}
             aria-pressed={currentSort === option.value}
             onclick={() => handleSortChange(option.value)}
           >

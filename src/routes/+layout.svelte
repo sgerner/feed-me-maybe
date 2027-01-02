@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import '../app.css';
   import { onMount, setContext, tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
@@ -4880,11 +4881,13 @@
         id="app-sidebar"
         bind:this={sidebarEl}
         data-desktop-collapsed={desktopSidebarCollapsed ? 'true' : undefined}
-        class="glass-sidebar fixed left-0 top-0 z-50 h-dvh w-56 shrink-0 transform transition-transform duration-300 ease-out max-md:pt-[env(safe-area-inset-top)] md:static md:top-0 md:h-dvh md:translate-x-0 {sidebarOpen
-          ? ''
-          : 'max-md:invisible'}"
-        class:translate-x-0={sidebarOpen}
-        class:-translate-x-full={!sidebarOpen}
+        class={[
+          [
+            'glass-sidebar fixed left-0 top-0 z-50 h-dvh w-56 shrink-0 transform transition-transform duration-300 ease-out max-md:pt-[env(safe-area-inset-top)] md:static md:top-0 md:h-dvh md:translate-x-0 ',
+            sidebarOpen ? '' : 'max-md:invisible',
+          ].join(''),
+          { 'translate-x-0': sidebarOpen, '-translate-x-full': !sidebarOpen },
+        ]}
         inert={desktopSidebarCollapsed ||
           (isMobileViewport && !sidebarOpen) ||
           showQuickJump}
@@ -5084,7 +5087,9 @@
                 aria-label="Pinned saved searches"
               >
                 {#each pinnedSearches as savedSearch (savedSearch.id)}
-                  {@const isActive = activePinnedSearchId === savedSearch.id}
+                  {const isActive = $derived(
+                    activePinnedSearchId === savedSearch.id,
+                  )}
                   <a
                     href={savedSearchHref(savedSearch)}
                     data-sveltekit-preload-data
@@ -5170,8 +5175,8 @@
               </div>
             </div>
             {#if activeShellFeeds.length > 0}
-              {@const activeCategoryParam = normalizeCategory(
-                page.url.searchParams.get('category'),
+              {const activeCategoryParam = $derived(
+                normalizeCategory(page.url.searchParams.get('category')),
               )}
               <div class="mt-1 flex flex-col gap-1" data-sidebar-sources>
                 {#if sidebarFilteredSources.groups.length === 0}
@@ -5181,17 +5186,23 @@
                 {:else}
                   {#each sidebarFilteredSources.groups as group, groupIndex (group.category)}
                     {#if group.category}
-                      {@const isFolderOpen = sidebarStateHydrated
-                        ? openCategorySet.has(group.category)
-                        : ssrAutoExpand.expandCategory === group.category}
-                      {@const keepFolderMounted =
+                      {const isFolderOpen = $derived(
+                        sidebarStateHydrated
+                          ? openCategorySet.has(group.category)
+                          : ssrAutoExpand.expandCategory === group.category,
+                      )}
+                      {const keepFolderMounted = $derived(
                         canLoadSidebarIcons &&
-                        sessionOpenedCategorySet.has(group.category)}
-                      {@const folderPanelId = `sidebar-folder-panel-${groupIndex}`}
-                      {@const isCategoryStreamActive =
+                          sessionOpenedCategorySet.has(group.category),
+                      )}
+                      {const folderPanelId = $derived(
+                        `sidebar-folder-panel-${groupIndex}`,
+                      )}
+                      {const isCategoryStreamActive = $derived(
                         (page.url.pathname === '/' ||
                           page.url.pathname === '/digest') &&
-                        activeCategoryParam === group.category}
+                          activeCategoryParam === group.category,
+                      )}
                       <div
                         data-sidebar-category={group.category}
                         class="nav-folder-group"
@@ -5217,8 +5228,10 @@
                             }}
                           >
                             <svg
-                              class="nav-section-chevron"
-                              class:nav-section-chevron-open={isFolderOpen}
+                              class={[
+                                'nav-section-chevron',
+                                { 'nav-section-chevron-open': isFolderOpen },
+                              ]}
                               aria-hidden="true"
                               xmlns="http://www.w3.org/2000/svg"
                               width="14"
@@ -5335,13 +5348,15 @@
                 indented: boolean,
                 isVisible: boolean,
               )}
-                {@const showFeedIcon =
+                {const showFeedIcon = $derived(
                   canLoadSidebarIcons &&
-                  (!category ||
-                    openCategorySet.has(category) ||
-                    sessionOpenedCategorySet.has(category))}
-                {@const isActiveFeedRoute =
-                  isVisible && page.url.pathname === `/feeds/${feed.id}`}
+                    (!category ||
+                      openCategorySet.has(category) ||
+                      sessionOpenedCategorySet.has(category)),
+                )}
+                {const isActiveFeedRoute = $derived(
+                  isVisible && page.url.pathname === `/feeds/${feed.id}`,
+                )}
                 <a
                   href={buildFeedStreamHref(feed.id, page.url, {
                     sidebarUnreadOnly,
@@ -5447,8 +5462,10 @@
                 <span>More</span>
               </span>
               <svg
-                class="nav-section-chevron"
-                class:nav-section-chevron-open={secondaryOpen}
+                class={[
+                  'nav-section-chevron',
+                  { 'nav-section-chevron-open': secondaryOpen },
+                ]}
                 xmlns="http://www.w3.org/2000/svg"
                 width="16"
                 height="16"
@@ -5586,14 +5603,20 @@
 
             <div
               bind:this={desktopSyncStatusEl}
-              class="sync-status"
-              class:sync-status-attention={syncNeedsAttention}
+              class={[
+                'sync-status',
+                { 'sync-status-attention': syncNeedsAttention },
+              ]}
               aria-live="polite"
             >
               <span
-                class="sync-status-dot"
-                class:sync-status-dot-offline={offlineState === 'offline'}
-                class:sync-status-dot-attention={offlineState === 'blocked'}
+                class={[
+                  'sync-status-dot',
+                  {
+                    'sync-status-dot-offline': offlineState === 'offline',
+                    'sync-status-dot-attention': offlineState === 'blocked',
+                  },
+                ]}
               ></span>
               <span>
                 {#if offlineState === 'offline'}
@@ -5854,10 +5877,12 @@
         </span>
         <div class="flex items-center gap-2">
           {#if cachedQueueNeighbors.previous || cachedQueueNeighbors.next}
-            {@const cachedQueuePrevDisabled =
-              !cachedQueueNeighbors.previous || cachedActionPending}
-            {@const cachedQueueNextDisabled =
-              !cachedQueueNeighbors.next || cachedActionPending}
+            {const cachedQueuePrevDisabled = $derived(
+              !cachedQueueNeighbors.previous || cachedActionPending,
+            )}
+            {const cachedQueueNextDisabled = $derived(
+              !cachedQueueNeighbors.next || cachedActionPending,
+            )}
             <button
               bind:this={cachedQueuePrevBtnEl}
               type="button"
@@ -5903,40 +5928,52 @@
         </div>
       </form>
       {#if cachedArticle}
-        {@const offlineBody =
-          cachedArticle.content?.trim() || cachedArticle.summary?.trim() || ''}
-        {@const cachedArticleNote =
+        {const offlineBody = $derived(
+          cachedArticle.content?.trim() || cachedArticle.summary?.trim() || '',
+        )}
+        {const cachedArticleNote = $derived(
           typeof cachedArticle.note === 'string'
             ? cachedArticle.note.trim()
-            : ''}
-        {@const cachedHeroBaseUrl =
-          cachedArticleSourceHref || cachedArticle.url || ''}
-        {@const cachedHeroSrc =
+            : '',
+        )}
+        {const cachedHeroBaseUrl = $derived(
+          cachedArticleSourceHref || cachedArticle.url || '',
+        )}
+        {const cachedHeroSrc = $derived(
           !cachedHeroBroken && cachedArticle.image_url
             ? normalizeArticleImageUrl(
                 cachedArticle.image_url,
                 cachedHeroBaseUrl,
               )
-            : null}
-        {@const showCachedHero = shouldShowArticleHero({
-          articleUrl: cachedHeroBaseUrl,
-          heroUrl: cachedHeroSrc,
-          content: offlineBody || null,
-        })}
-        {@const offlineByline = [cachedArticle.feed_title, cachedArticle.author]
-          .map((part) => part?.trim())
-          .filter(Boolean)
-          .join(' · ')}
-        {@const cachedEnclosure = resolveReaderEnclosure(cachedArticle)}
-        {@const cachedEnclosureSize = formatEnclosureSize(
-          cachedEnclosure?.length,
+            : null,
         )}
-        {@const isCachedArticleHidden = Boolean(
-          (cachedArticle.hidden &&
-            cachedArticle.hide_reason !== 'hide_on_open' &&
-            !cachedArticle.hide_on_open) ||
-          cachedArticle.rejected ||
-          cachedArticle.thumbs_down,
+        {const showCachedHero = $derived(
+          shouldShowArticleHero({
+            articleUrl: cachedHeroBaseUrl,
+            heroUrl: cachedHeroSrc,
+            content: offlineBody || null,
+          }),
+        )}
+        {const offlineByline = $derived(
+          [cachedArticle.feed_title, cachedArticle.author]
+            .map((part) => part?.trim())
+            .filter(Boolean)
+            .join(' · '),
+        )}
+        {const cachedEnclosure = $derived(
+          resolveReaderEnclosure(cachedArticle),
+        )}
+        {const cachedEnclosureSize = $derived(
+          formatEnclosureSize(cachedEnclosure?.length),
+        )}
+        {const isCachedArticleHidden = $derived(
+          Boolean(
+            (cachedArticle.hidden &&
+              cachedArticle.hide_reason !== 'hide_on_open' &&
+              !cachedArticle.hide_on_open) ||
+            cachedArticle.rejected ||
+            cachedArticle.thumbs_down,
+          ),
         )}
         <div inert={Boolean(cachedPreviewImage)}>
           {#if showCachedHero && cachedHeroSrc}
@@ -6044,13 +6081,18 @@
             </section>
           {/if}
           {#if offlineBody}
-            {@const cachedSpeechPrevDisabled = cachedSpeechBlockIndex <= 0}
-            {@const cachedSpeechNextDisabled =
-              cachedSpeechBlockIndex >= cachedSpeechBlocks.length - 1}
-            {@const cachedSpeechSlowerDisabled =
-              cachedSpeechRate <= MIN_SPEECH_RATE}
-            {@const cachedSpeechFasterDisabled =
-              cachedSpeechRate >= MAX_SPEECH_RATE}
+            {const cachedSpeechPrevDisabled = $derived(
+              cachedSpeechBlockIndex <= 0,
+            )}
+            {const cachedSpeechNextDisabled = $derived(
+              cachedSpeechBlockIndex >= cachedSpeechBlocks.length - 1,
+            )}
+            {const cachedSpeechSlowerDisabled = $derived(
+              cachedSpeechRate <= MIN_SPEECH_RATE,
+            )}
+            {const cachedSpeechFasterDisabled = $derived(
+              cachedSpeechRate >= MAX_SPEECH_RATE,
+            )}
             <div
               bind:this={cachedSpeechControlsEl}
               class="mb-4 flex flex-col gap-2 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-3"
@@ -6192,10 +6234,10 @@
                     <select
                       data-cached-reader-speech-voice
                       class="select glass-input min-h-11 flex-1 text-xs"
-                      use:syncSelectElementValue={{
+                      {@attach fromAction(syncSelectElementValue, () => ({
                         value: cachedSelectedVoiceValue,
                         count: cachedSpeechVoices.length,
-                      }}
+                      }))}
                       onchange={handleCachedVoiceChange}
                     >
                       <option
@@ -6216,8 +6258,9 @@
                       {#each cachedGroupedSpeechVoices as group (group.lang)}
                         <optgroup label={group.label}>
                           {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
-                            {@const voiceOptionValue =
-                              voice.voiceURI || voice.name}
+                            {const voiceOptionValue = $derived(
+                              voice.voiceURI || voice.name,
+                            )}
                             <option
                               value={voiceOptionValue}
                               selected={cachedSelectedVoiceValue ===
@@ -6319,9 +6362,8 @@
                     class="max-h-60 overflow-y-auto border-t border-[var(--fmm-rule)] px-2 py-2 text-sm"
                   >
                     {#each cachedOutlineHeadings as heading (heading.id)}
-                      {@const depth = Math.max(
-                        0,
-                        heading.level - minCachedOutlineLevel,
+                      {const depth = $derived(
+                        Math.max(0, heading.level - minCachedOutlineLevel),
                       )}
                       <li>
                         <a
@@ -6714,12 +6756,16 @@
   <div
     in:fly={{ y: 12, duration: 280, delay: 60 }}
     out:fade={{ duration: 120 }}
-    class="toast-glass flex items-center gap-2 rounded-none px-3 py-2 text-sm font-medium text-white shadow-xl transition-all duration-300"
+    class={[
+      'toast-glass flex items-center gap-2 rounded-none px-3 py-2 text-sm font-medium text-white shadow-xl transition-all duration-300',
+      {
+        'toast-success': toast.type === 'success',
+        'toast-error': toast.type === 'error',
+        'toast-info': toast.type === 'info',
+        'toast-warning': toast.type === 'warning',
+      },
+    ]}
     role={toast.type === 'error' ? 'alert' : 'status'}
-    class:toast-success={toast.type === 'success'}
-    class:toast-error={toast.type === 'error'}
-    class:toast-info={toast.type === 'info'}
-    class:toast-warning={toast.type === 'warning'}
     onmouseenter={() => pauseToast(toast.id, 'hover')}
     onmouseleave={() => resumeToast(toast.id, 'hover')}
     onfocusin={() => pauseToast(toast.id, 'focus')}

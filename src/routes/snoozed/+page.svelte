@@ -186,8 +186,8 @@
       data-snoozed-list
     >
       {#each articles as article, i (article.id)}
-        {@const readingTime = formatReadingTimeMinutes(
-          article.reading_time_minutes,
+        {const readingTime = $derived(
+          formatReadingTimeMinutes(article.reading_time_minutes),
         )}
         <li
           in:fly={{

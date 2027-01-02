@@ -2576,9 +2576,10 @@
         </button>
       {/if}
       {#each REASON_OPTIONS as option (option.value)}
-        {@const count = reasonCounts[option.value]}
-        {@const isActive =
-          selectedKind === null && selectedReason === option.value}
+        {const count = $derived(reasonCounts[option.value])}
+        {const isActive = $derived(
+          selectedKind === null && selectedReason === option.value,
+        )}
         <button
           type="button"
           data-reason-filter={option.value}
@@ -2693,14 +2694,16 @@
       ></div>
     </LoadingState>
   {:else if articles.length === 0}
-    {@const emptyState = describeRecoveryEmptyState({
-      nextCursor,
-      selectedReason,
-      selectedKind,
-      selectedFeedId,
-      appliedQuery,
-      hideOnOpenCount: reasonCounts.hide_on_open,
-    })}
+    {const emptyState = $derived(
+      describeRecoveryEmptyState({
+        nextCursor,
+        selectedReason,
+        selectedKind,
+        selectedFeedId,
+        appliedQuery,
+        hideOnOpenCount: reasonCounts.hide_on_open,
+      }),
+    )}
     <div
       bind:this={emptyStateEl}
       data-recovery-empty-state
@@ -2878,23 +2881,27 @@
 
       <div class="space-y-3">
         {#each articles as article (article.id)}
-          {@const reason = effectiveHideReason(article)}
-          {@const badge = reasonBadge(reason)}
-          {@const isSelected = selectedIds.has(article.id)}
-          {@const isFocused = focusedArticleId === article.id}
-          {@const isRowPending =
-            Boolean(restoring[article.id]) || batchRestoring}
-          {@const isCheckboxInactive =
-            isRowPending || (!isSelected && selectedCount >= MAX_BATCH_RESTORE)}
-          {@const isRowBoosting =
+          {const reason = $derived(effectiveHideReason(article))}
+          {const badge = $derived(reasonBadge(reason))}
+          {const isSelected = $derived(selectedIds.has(article.id))}
+          {const isFocused = $derived(focusedArticleId === article.id)}
+          {const isRowPending = $derived(
+            Boolean(restoring[article.id]) || batchRestoring,
+          )}
+          {const isCheckboxInactive = $derived(
+            isRowPending || (!isSelected && selectedCount >= MAX_BATCH_RESTORE),
+          )}
+          {const isRowBoosting = $derived(
             Boolean(restoring[article.id]) &&
-            restoringActionById[article.id] === 'boost'}
-          {@const isRowRestoring =
+              restoringActionById[article.id] === 'boost',
+          )}
+          {const isRowRestoring = $derived(
             Boolean(restoring[article.id]) &&
-            restoringActionById[article.id] !== 'boost'}
-          {@const externalHref = resolveRecoveryExternalUrl(article)}
-          {@const authorLabel = article.author?.trim() || ''}
-          {@const summaryText = article.summary?.trim() || ''}
+              restoringActionById[article.id] !== 'boost',
+          )}
+          {const externalHref = $derived(resolveRecoveryExternalUrl(article))}
+          {const authorLabel = $derived(article.author?.trim() || '')}
+          {const summaryText = $derived(article.summary?.trim() || '')}
           <article
             id="recovery-card-{article.id}"
             data-recovery-article-id={article.id}

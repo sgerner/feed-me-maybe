@@ -98,7 +98,7 @@
         fill="none"
         stroke="currentColor"
         stroke-width="2"
-        class:rotate-180={expanded}
+        class={{ 'rotate-180': expanded }}
       >
         <path d="m6 9 6 6 6-6" />
       </svg>

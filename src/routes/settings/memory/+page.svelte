@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { tick, untrack } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
@@ -1165,10 +1166,13 @@
   </div>
 
   {#snippet preferenceCard(p: PreferenceItem, i: number)}
-    {@const label = p.displayLabel || formatPreferenceLabel(p.label, p.type)}
-    {@const typeLabel =
-      p.displayType || formatPreferenceType(p.type, p.polarity)}
-    {@const reinforcedAgo = formatReinforcedAgo(p.last_reinforced)}
+    {const label = $derived(
+      p.displayLabel || formatPreferenceLabel(p.label, p.type),
+    )}
+    {const typeLabel = $derived(
+      p.displayType || formatPreferenceType(p.type, p.polarity),
+    )}
+    {const reinforcedAgo = $derived(formatReinforcedAgo(p.last_reinforced))}
     <div
       id="pref-card-{p.id}"
       tabindex="-1"
@@ -1243,10 +1247,10 @@
               class="flex flex-wrap items-center gap-2 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] px-2.5 py-1"
               role="group"
               aria-label={`Confirm deleting preference "${label}"`}
-              use:escapeDismiss={{
+              {@attach fromAction(escapeDismiss, () => ({
                 enabled: !pending,
                 onEscape: () => void cancelDeletePreference(p.id),
-              }}
+              }))}
             >
               <span class="text-xs text-[var(--fmm-error-fg)]">Remove?</span>
               <button
@@ -1480,10 +1484,10 @@
       class="glass-card space-y-3 border border-[var(--fmm-error-border)] p-4"
       role="group"
       aria-labelledby="confirm-reset-heading"
-      use:escapeDismiss={{
+      {@attach fromAction(escapeDismiss, () => ({
         enabled: !pending,
         onEscape: () => void cancelResetTraining(),
-      }}
+      }))}
     >
       <h3
         id="confirm-reset-heading"
@@ -1618,10 +1622,10 @@
         class="mt-4 space-y-2 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] p-3"
         role="group"
         aria-labelledby="confirm-clear-archived-heading"
-        use:escapeDismiss={{
+        {@attach fromAction(escapeDismiss, () => ({
           enabled: !pending,
           onEscape: () => void cancelClearArchived(),
-        }}
+        }))}
       >
         <p
           id="confirm-clear-archived-heading"
@@ -1713,11 +1717,13 @@
     {:else}
       <div class="mt-4 space-y-3">
         {#each filteredArchivedPreferences.slice(0, archivedLimit) as item, i (item.id)}
-          {@const label =
-            item.displayLabel || formatPreferenceLabel(item.label, item.type)}
-          {@const typeLabel =
-            item.displayType || formatPreferenceType(item.type, item.polarity)}
-          {@const archivedAgo = formatReinforcedAgo(item.archived_at)}
+          {const label = $derived(
+            item.displayLabel || formatPreferenceLabel(item.label, item.type),
+          )}
+          {const typeLabel = $derived(
+            item.displayType || formatPreferenceType(item.type, item.polarity),
+          )}
+          {const archivedAgo = $derived(formatReinforcedAgo(item.archived_at))}
           <div
             id="archived-pref-card-{item.id}"
             tabindex="-1"

@@ -12,24 +12,30 @@
   >
     <a
       href="/settings"
-      class="settings-tab inline-flex min-h-9 items-center"
-      class:settings-tab-active={page.url.pathname === '/settings'}
+      class={[
+        'settings-tab inline-flex min-h-9 items-center',
+        { 'settings-tab-active': page.url.pathname === '/settings' },
+      ]}
       aria-current={page.url.pathname === '/settings' ? 'page' : undefined}
     >
       General
     </a>
     <a
       href="/settings/ai"
-      class="settings-tab inline-flex min-h-9 items-center"
-      class:settings-tab-active={page.url.pathname === '/settings/ai'}
+      class={[
+        'settings-tab inline-flex min-h-9 items-center',
+        { 'settings-tab-active': page.url.pathname === '/settings/ai' },
+      ]}
       aria-current={page.url.pathname === '/settings/ai' ? 'page' : undefined}
     >
       AI
     </a>
     <a
       href="/settings/memory"
-      class="settings-tab inline-flex min-h-9 items-center"
-      class:settings-tab-active={page.url.pathname === '/settings/memory'}
+      class={[
+        'settings-tab inline-flex min-h-9 items-center',
+        { 'settings-tab-active': page.url.pathname === '/settings/memory' },
+      ]}
       aria-current={page.url.pathname === '/settings/memory'
         ? 'page'
         : undefined}
@@ -38,8 +44,10 @@
     </a>
     <a
       href="/settings/webhooks"
-      class="settings-tab inline-flex min-h-9 items-center"
-      class:settings-tab-active={page.url.pathname === '/settings/webhooks'}
+      class={[
+        'settings-tab inline-flex min-h-9 items-center',
+        { 'settings-tab-active': page.url.pathname === '/settings/webhooks' },
+      ]}
       aria-current={page.url.pathname === '/settings/webhooks'
         ? 'page'
         : undefined}
@@ -48,8 +56,10 @@
     </a>
     <a
       href="/settings/tokens"
-      class="settings-tab inline-flex min-h-9 items-center"
-      class:settings-tab-active={page.url.pathname === '/settings/tokens'}
+      class={[
+        'settings-tab inline-flex min-h-9 items-center',
+        { 'settings-tab-active': page.url.pathname === '/settings/tokens' },
+      ]}
       aria-current={page.url.pathname === '/settings/tokens'
         ? 'page'
         : undefined}
@@ -58,8 +68,10 @@
     </a>
     <a
       href="/settings/status"
-      class="settings-tab inline-flex min-h-9 items-center"
-      class:settings-tab-active={page.url.pathname === '/settings/status'}
+      class={[
+        'settings-tab inline-flex min-h-9 items-center',
+        { 'settings-tab-active': page.url.pathname === '/settings/status' },
+      ]}
       aria-current={page.url.pathname === '/settings/status'
         ? 'page'
         : undefined}
