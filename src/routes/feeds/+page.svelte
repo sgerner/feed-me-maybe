@@ -3465,11 +3465,11 @@
       </div>
       <div class="divide-y divide-[var(--fmm-rule)]">
         {#each effectiveOpmlSubscriptions as sub (sub.id)}
-          {@const isSyncing = syncingOpmlSubId === sub.id}
-          {@const isToggling = togglingOpmlSubId === sub.id}
-          {@const isDeleting = deletingOpmlSubId === sub.id}
-          {@const rowBusy = isSyncing || isToggling || isDeleting}
-          {@const statusNote = opmlSubStatusMessages[sub.id]}
+          {const isSyncing = $derived(syncingOpmlSubId === sub.id)}
+          {const isToggling = $derived(togglingOpmlSubId === sub.id)}
+          {const isDeleting = $derived(deletingOpmlSubId === sub.id)}
+          {const rowBusy = $derived(isSyncing || isToggling || isDeleting)}
+          {const statusNote = $derived(opmlSubStatusMessages[sub.id])}
           <div
             class="flex flex-col gap-2 py-2.5 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
           >
@@ -3909,7 +3909,7 @@
     category: string,
     formClass = 'flex flex-wrap items-center gap-2',
   )}
-    {@const pending = groupActionPending === category}
+    {const pending = $derived(groupActionPending === category)}
     <form
       class={formClass}
       onsubmit={(event) => void saveGroupRename(category, event)}
@@ -3977,15 +3977,17 @@
     allInGroupSelected: boolean,
     totalInCategory = feeds.length,
   )}
-    {@const pending = groupActionPending === category}
-    {@const isFilteredCategory = totalInCategory > feeds.length}
-    {@const selectLabel = isFilteredCategory
-      ? allInGroupSelected
-        ? 'Deselect shown'
-        : 'Select shown'
-      : allInGroupSelected
-        ? 'Deselect all'
-        : 'Select all'}
+    {const pending = $derived(groupActionPending === category)}
+    {const isFilteredCategory = $derived(totalInCategory > feeds.length)}
+    {const selectLabel = $derived(
+      isFilteredCategory
+        ? allInGroupSelected
+          ? 'Deselect shown'
+          : 'Select shown'
+        : allInGroupSelected
+          ? 'Deselect all'
+          : 'Select all',
+    )}
     <button
       type="button"
       class="btn preset-tonal px-2.5 py-1 text-xs"
@@ -4033,25 +4035,29 @@
   {/snippet}
 
   {#snippet feedCard(feed: Feed, index: number)}
-    {@const isEnabled = Boolean(feed.enabled)}
-    {@const snoozedUntil =
+    {const isEnabled = $derived(Boolean(feed.enabled))}
+    {const snoozedUntil = $derived(
       typeof feed.snoozed_until === 'number' &&
-      Number.isFinite(feed.snoozed_until)
+        Number.isFinite(feed.snoozed_until)
         ? feed.snoozed_until
-        : null}
-    {@const isSnoozed = isFeedSnoozed(snoozedUntil)}
-    {@const isRefreshing = refreshingFeedId === feed.id}
-    {@const isToggling = togglingFeedId === feed.id}
-    {@const isSnoozing = snoozingFeedId === feed.id}
-    {@const snoozeMenuOpen = snoozeMenuFeedId === feed.id && !isSnoozed}
-    {@const refreshDisabled =
+        : null,
+    )}
+    {const isSnoozed = $derived(isFeedSnoozed(snoozedUntil))}
+    {const isRefreshing = $derived(refreshingFeedId === feed.id)}
+    {const isToggling = $derived(togglingFeedId === feed.id)}
+    {const isSnoozing = $derived(snoozingFeedId === feed.id)}
+    {const snoozeMenuOpen = $derived(
+      snoozeMenuFeedId === feed.id && !isSnoozed,
+    )}
+    {const refreshDisabled = $derived(
       !isEnabled ||
-      isConfigSuspendedFeed(feed) ||
-      refreshingFeedId !== null ||
-      refreshingAllFeeds ||
-      isFeedMutationBusy()}
-    {@const toggleDisabled = isFeedMutationBusy()}
-    {@const snoozeDisabled = isFeedMutationBusy()}
+        isConfigSuspendedFeed(feed) ||
+        refreshingFeedId !== null ||
+        refreshingAllFeeds ||
+        isFeedMutationBusy(),
+    )}
+    {const toggleDisabled = $derived(isFeedMutationBusy())}
+    {const snoozeDisabled = $derived(isFeedMutationBusy())}
     <div
       class="glass-card glass-card-hover group flex min-h-44 min-w-0 flex-col p-4"
       in:fly={{
@@ -4474,11 +4480,13 @@
   {:else if sortBy === 'category'}
     <div class="space-y-10">
       {#each groupedFeeds as [category, feeds], groupIndex (category)}
-        {@const isNamedCategory = feeds.some((feed) =>
-          Boolean(normalizeCategory(feed.category)),
+        {const isNamedCategory = $derived(
+          feeds.some((feed) => Boolean(normalizeCategory(feed.category))),
         )}
-        {@const allInGroupSelected = areAllGroupFeedsSelected(feeds)}
-        {@const totalInCategory = totalCategoryCounts[category] ?? feeds.length}
+        {const allInGroupSelected = $derived(areAllGroupFeedsSelected(feeds))}
+        {const totalInCategory = $derived(
+          totalCategoryCounts[category] ?? feeds.length,
+        )}
         <section
           data-feed-category-section={category}
           in:fly={{
@@ -4535,9 +4543,12 @@
         <p class="eyebrow mb-3 text-[var(--fmm-ink-muted)]">Categories</p>
         <div class="flex flex-col gap-3">
           {#each visibleNamedCategories as [category, feeds] (category)}
-            {@const allInGroupSelected = areAllGroupFeedsSelected(feeds)}
-            {@const totalInCategory =
-              totalCategoryCounts[category] ?? feeds.length}
+            {const allInGroupSelected = $derived(
+              areAllGroupFeedsSelected(feeds),
+            )}
+            {const totalInCategory = $derived(
+              totalCategoryCounts[category] ?? feeds.length,
+            )}
             <div
               data-feed-category-section={category}
               class="flex flex-col gap-2 border-b border-[var(--fmm-rule)] pb-3 last:border-b-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"

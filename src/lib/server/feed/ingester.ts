@@ -4413,18 +4413,45 @@ export function commitFetchedFeedResult(options: {
             existingEntry.hidden = 1;
           }
         }
-        if (postDeferredHiddenIds.size > 0 && webhookDispatches.length > 0) {
-          for (let i = webhookDispatches.length - 1; i >= 0; i -= 1) {
-            if (postDeferredHiddenIds.has(webhookDispatches[i].articleId)) {
-              webhookDispatches.splice(i, 1);
-            }
+      }
+
+      // Cap only after every visibility pass, so an item hidden above cannot
+      // push an older unread item out.
+      const capExpiredIds = new Set<string>();
+      if (newArticleIds.length > 0) {
+        try {
+          const capResult = enforceFeedUnreadCap(feedId, batchFetchedAt, db);
+          for (const expiredId of capResult.affectedArticleIds) {
+            capExpiredIds.add(expiredId);
           }
+        } catch (error) {
+          recordAppError({
+            source: 'feed.ingester.unread_cap',
+            error,
+            details: { feedId },
+          });
+        }
+      }
+      // Drop every job just queued for a new item that did not stay unread,
+      // including the automatic `force` crawls that expiry otherwise preserves.
+      for (const articleId of newArticleIds) {
+        if (capExpiredIds.has(articleId)) {
+          cancelQueuedArticleWork.run(articleId);
+          crawlQueuedArticleIds.delete(articleId);
+        }
+      }
+      for (let i = webhookDispatches.length - 1; i >= 0; i -= 1) {
+        // Capped items stay visible, so they still announce their ingestion.
+        if (postDeferredHiddenIds.has(webhookDispatches[i].articleId)) {
+          webhookDispatches.splice(i, 1);
         }
       }
 
       const eligibleAiIds = aiCandidateIds.filter(
         (id) =>
-          !crawlPendingArticleIds.has(id) && !postDeferredHiddenIds.has(id),
+          !capExpiredIds.has(id) &&
+          !crawlPendingArticleIds.has(id) &&
+          !postDeferredHiddenIds.has(id),
       );
       if (!archiveMode && eligibleAiIds.length > 0) {
         aiJobsQueued += enqueueAiProcessBatch(eligibleAiIds, {
@@ -4708,15 +4735,6 @@ export function commitFetchedFeedResult(options: {
       }
 
       if (articlesNew > 0) {
-        try {
-          enforceFeedUnreadCap(feedId, commitTimestamp, db);
-        } catch (error) {
-          recordAppError({
-            source: 'feed.ingester.unread_cap',
-            error,
-            details: { feedId },
-          });
-        }
         broadcast('new_articles', {
           feedId,
           count: articlesNew,

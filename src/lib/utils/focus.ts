@@ -329,13 +329,24 @@ export function handleEscapeKeydown(
   return true;
 }
 
+type EscapeDismissHandle<T extends EscapeDismissTarget> = {
+  update: (nextOptions: EscapeDismissOptions<T>) => void;
+  destroy: () => void;
+};
+
 export function escapeDismiss<T extends EscapeDismissTarget = HTMLElement>(
   node: T,
   initialOptions: EscapeDismissOptions<T>,
-): {
-  update: (nextOptions: EscapeDismissOptions<T>) => void;
-  destroy: () => void;
-} {
+): EscapeDismissHandle<T>;
+// Keep this non-generic overload last: `fromAction` infers its types from it.
+export function escapeDismiss(
+  node: HTMLElement,
+  initialOptions: EscapeDismissOptions,
+): EscapeDismissHandle<HTMLElement>;
+export function escapeDismiss<T extends EscapeDismissTarget>(
+  node: T,
+  initialOptions: EscapeDismissOptions<T>,
+): EscapeDismissHandle<T> {
   let currentOptions = initialOptions;
 
   const listener = (event: KeyboardEvent) => {

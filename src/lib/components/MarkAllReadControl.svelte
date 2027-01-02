@@ -10,6 +10,7 @@
 </script>
 
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { getContext, tick } from 'svelte';
   import { page as pageStore } from '$app/state';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
@@ -345,10 +346,10 @@
   <details
     bind:this={menuDetailsEl}
     data-mark-all-read-menu
-    use:disclosureMenu={{
+    {@attach fromAction(disclosureMenu, () => ({
       groupSelector: '[data-mark-all-read-menu]',
       onOpenChange: handleMenuOpenChange,
-    }}
+    }))}
   >
     <summary
       class="btn preset-tonal inline-flex h-9 list-none items-center justify-center rounded-none px-2 text-xs"

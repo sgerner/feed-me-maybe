@@ -75,6 +75,7 @@ export interface OfflineGlobalSettings {
   markReadOnScroll: boolean;
   defaultArticleSort: OfflineArticleSort;
   defaultFeedFilter: OfflineFeedFilter;
+  keywordSpotlights: string[];
 }
 
 export type OfflineMutationState =
@@ -251,6 +252,7 @@ export interface CachedLayoutFeedSummary {
     markReadOnScroll?: boolean;
     defaultArticleSort?: OfflineArticleSort;
     defaultFeedFilter?: OfflineFeedFilter;
+    keywordSpotlights?: string[];
   };
 }
 

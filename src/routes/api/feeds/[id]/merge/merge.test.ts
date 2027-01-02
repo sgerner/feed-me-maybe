@@ -385,14 +385,14 @@ describe('POST /api/feeds/[id]/merge and mergeFeeds', () => {
       )
       .run(targetArt1, now, now, sourceArt1, now, now, sourceArt1, now, now);
 
-    // Target has pending AI metadata, source has completed -> source should win
+    // Target has pending AI metadata, source has fresh ready -> source should win
     testDb.db
       .prepare(
-        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, created_at)
-         VALUES ('ai-t1', ?, '', 'pending', ?),
-                ('ai-s1', ?, 'Completed AI summary', 'completed', ?)`,
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES ('ai-t1', ?, '', 'pending', NULL, ?),
+                ('ai-s1', ?, 'Ready AI summary', 'ready', ?, ?)`,
       )
-      .run(targetArt1, now, sourceArt1, now);
+      .run(targetArt1, now, sourceArt1, now, now);
 
     const res = await callPost(sourceId, { targetFeedId: targetId });
     expect(res.status).toBe(200);
@@ -517,12 +517,17 @@ describe('POST /api/feeds/[id]/merge and mergeFeeds', () => {
 
     const aiRow = testDb.db
       .prepare(
-        'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
       )
-      .get(targetArt1) as { summary: string; analysis_status: string };
+      .get(targetArt1) as {
+      summary: string;
+      analysis_status: string;
+      processed_at: number | null;
+    };
     expect(aiRow).toEqual({
-      summary: 'Completed AI summary',
-      analysis_status: 'completed',
+      summary: 'Ready AI summary',
+      analysis_status: 'ready',
+      processed_at: now,
     });
   });
 
@@ -657,5 +662,570 @@ describe('POST /api/feeds/[id]/merge and mergeFeeds', () => {
       enclosure_chapters_url: 'https://cdn.example/episode-chapters.json',
       enclosure_chapters_type: 'application/json+chapters',
     });
+  });
+
+  it('ranks fresh ready AI metadata above stale ready, pending, failed, and skipped, and cancels redundant queued target AI jobs without touching processing jobs', () => {
+    const now = Date.now();
+    const sourceId = insertTestFeed(testDb.db, {
+      id: 'feed-ai-src',
+      url: 'https://ai-src.example/rss.xml',
+      title: 'AI Source',
+      now,
+    });
+    const targetId = insertTestFeed(testDb.db, {
+      id: 'feed-ai-dst',
+      url: 'https://ai-dst.example/rss.xml',
+      title: 'AI Target',
+      now,
+    });
+
+    const cases = [
+      {
+        key: 'pending',
+        targetStatus: 'pending',
+        targetProcessedAt: null,
+        sourceStatus: 'ready',
+        sourceProcessedAt: now - 1_000,
+        expectedSummary: 'source-pending',
+        expectedStatus: 'ready',
+        expectedProcessedAt: now - 1_000,
+      },
+      {
+        key: 'failed',
+        targetStatus: 'failed',
+        targetProcessedAt: null,
+        sourceStatus: 'ready',
+        sourceProcessedAt: now - 1_000,
+        expectedSummary: 'source-failed',
+        expectedStatus: 'ready',
+        expectedProcessedAt: now - 1_000,
+      },
+      {
+        key: 'skipped',
+        targetStatus: 'skipped',
+        targetProcessedAt: now - 5_000,
+        sourceStatus: 'ready',
+        sourceProcessedAt: now - 1_000,
+        expectedSummary: 'source-skipped',
+        expectedStatus: 'ready',
+        expectedProcessedAt: now - 1_000,
+      },
+      {
+        key: 'stale-ready',
+        targetStatus: 'ready',
+        targetProcessedAt: null,
+        sourceStatus: 'ready',
+        sourceProcessedAt: now - 1_000,
+        expectedSummary: 'source-stale-ready',
+        expectedStatus: 'ready',
+        expectedProcessedAt: now - 1_000,
+      },
+      {
+        key: 'both-fresh-ready',
+        targetStatus: 'ready',
+        targetProcessedAt: now - 2_000,
+        sourceStatus: 'ready',
+        sourceProcessedAt: now - 1_000,
+        expectedSummary: 'target-both-fresh-ready',
+        expectedStatus: 'ready',
+        expectedProcessedAt: now - 2_000,
+      },
+      {
+        key: 'stale-beats-failed',
+        targetStatus: 'failed',
+        targetProcessedAt: null,
+        sourceStatus: 'ready',
+        sourceProcessedAt: null,
+        expectedSummary: 'source-stale-beats-failed',
+        expectedStatus: 'ready',
+        expectedProcessedAt: null,
+      },
+    ] as const;
+
+    const targetIds: Record<string, string> = {};
+
+    for (const c of cases) {
+      const url = `https://publisher.example/ai-${c.key}`;
+      const title = `AI Story ${c.key}`;
+      const targetArtId = insertTestArticle(testDb.db, {
+        id: `art-ai-t-${c.key}`,
+        feedId: targetId,
+        guid: `guid-t-${c.key}`,
+        url,
+        title,
+        now,
+      });
+      const sourceArtId = insertTestArticle(testDb.db, {
+        id: `art-ai-s-${c.key}`,
+        feedId: sourceId,
+        guid: `guid-s-${c.key}`,
+        url,
+        title,
+        now,
+      });
+      targetIds[c.key] = targetArtId;
+
+      testDb.db
+        .prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?),
+                  (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          `meta-t-${c.key}`,
+          targetArtId,
+          `target-${c.key}`,
+          c.targetStatus,
+          c.targetProcessedAt,
+          now,
+          `meta-s-${c.key}`,
+          sourceArtId,
+          `source-${c.key}`,
+          c.sourceStatus,
+          c.sourceProcessedAt,
+          now,
+        );
+    }
+
+    // Target has no AI metadata, source has fresh ready + target has queued ai_process job
+    const targetNoMetaId = insertTestArticle(testDb.db, {
+      id: 'art-ai-t-none',
+      feedId: targetId,
+      guid: 'guid-t-none',
+      url: 'https://publisher.example/ai-none',
+      title: 'AI Story none',
+      now,
+    });
+    const sourceNoMetaId = insertTestArticle(testDb.db, {
+      id: 'art-ai-s-none',
+      feedId: sourceId,
+      guid: 'guid-s-none',
+      url: 'https://publisher.example/ai-none',
+      title: 'AI Story none',
+      now,
+    });
+    testDb.db
+      .prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES ('meta-s-none', ?, 'source-none', 'ready', ?, ?)`,
+      )
+      .run(sourceNoMetaId, now - 500, now);
+
+    // Seed target queued & processing ai_process jobs
+    testDb.db
+      .prepare(
+        `INSERT INTO jobs (id, type, status, payload, created_at)
+         VALUES ('job-t-pending-queued', 'ai_process', 'queued', ?, ?),
+                ('job-t-pending-processing', 'ai_process', 'processing', ?, ?),
+                ('job-t-none-queued', 'ai_process', 'queued', ?, ?),
+                ('job-t-stale-queued', 'ai_process', 'queued', ?, ?)`,
+      )
+      .run(
+        JSON.stringify({ feedId: targetId, articleId: targetIds.pending }),
+        now,
+        JSON.stringify({ feedId: targetId, articleId: targetIds.pending }),
+        now,
+        JSON.stringify({ feedId: targetId, articleId: targetNoMetaId }),
+        now,
+        JSON.stringify({
+          feedId: targetId,
+          articleId: targetIds['stale-beats-failed'],
+        }),
+        now,
+      );
+
+    const result = mergeFeeds(sourceId, targetId, testDb.db, now);
+
+    // 2 redundant queued ai_process jobs cancelled (pending + none); stale-beats-failed keeps its queued job; processing job untouched
+    expect(result.cancelledJobs).toBe(2);
+
+    for (const c of cases) {
+      const row = testDb.db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(targetIds[c.key]) as {
+        summary: string;
+        analysis_status: string;
+        processed_at: number | null;
+      };
+      expect(row).toEqual({
+        summary: c.expectedSummary,
+        analysis_status: c.expectedStatus,
+        processed_at: c.expectedProcessedAt,
+      });
+    }
+
+    const adoptedNoMeta = testDb.db
+      .prepare(
+        'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get(targetNoMetaId) as {
+      summary: string;
+      analysis_status: string;
+      processed_at: number | null;
+    };
+    expect(adoptedNoMeta).toEqual({
+      summary: 'source-none',
+      analysis_status: 'ready',
+      processed_at: now - 500,
+    });
+
+    const remainingJobIds = (
+      testDb.db.prepare('SELECT id FROM jobs ORDER BY id ASC').all() as Array<{
+        id: string;
+      }>
+    ).map((r) => r.id);
+    expect(remainingJobIds).toEqual([
+      'job-t-pending-processing',
+      'job-t-stale-queued',
+    ]);
+  });
+
+  it('preserves moved-article jobs with rewritten feedId while deleting source feed_fetch and colliding source-article jobs', () => {
+    const now = Date.now();
+    const sourceId = insertTestFeed(testDb.db, {
+      id: 'feed-jobs-src',
+      url: 'https://jobs-src.example/rss.xml',
+      title: 'Jobs Source',
+      now,
+    });
+    const targetId = insertTestFeed(testDb.db, {
+      id: 'feed-jobs-dst',
+      url: 'https://jobs-dst.example/rss.xml',
+      title: 'Jobs Target',
+      now,
+    });
+
+    const movedArticleId = insertTestArticle(testDb.db, {
+      id: 'art-jobs-moved',
+      feedId: sourceId,
+      guid: 'guid-moved',
+      url: 'https://jobs-src.example/moved',
+      title: 'Moved Story',
+      now,
+    });
+
+    // Colliding pair
+    insertTestArticle(testDb.db, {
+      id: 'art-jobs-target-dup',
+      feedId: targetId,
+      guid: 'guid-t-dup',
+      url: 'https://publisher.example/dup-job-story',
+      title: 'Dup Job Story',
+      now,
+    });
+    const collidingSourceId = insertTestArticle(testDb.db, {
+      id: 'art-jobs-source-dup',
+      feedId: sourceId,
+      guid: 'guid-s-dup',
+      url: 'https://publisher.example/dup-job-story',
+      title: 'Dup Job Story',
+      now,
+    });
+
+    testDb.db
+      .prepare(
+        `INSERT INTO jobs (id, type, status, payload, created_at)
+         VALUES ('job-moved-crawl-queued', 'article_crawl', 'queued', ?, ?),
+                ('job-moved-ai-queued', 'ai_process', 'queued', ?, ?),
+                ('job-moved-ai-completed', 'ai_process', 'completed', ?, ?),
+                ('job-src-fetch', 'feed_fetch', 'queued', ?, ?),
+                ('job-colliding-crawl', 'article_crawl', 'queued', ?, ?),
+                ('job-colliding-ai', 'ai_process', 'completed', ?, ?)`,
+      )
+      .run(
+        JSON.stringify({ feedId: sourceId, articleId: movedArticleId }),
+        now,
+        JSON.stringify({ feedId: sourceId, articleId: movedArticleId }),
+        now,
+        JSON.stringify({ feedId: sourceId, articleId: movedArticleId }),
+        now,
+        JSON.stringify({ feedId: sourceId }),
+        now,
+        JSON.stringify({ feedId: sourceId, articleId: collidingSourceId }),
+        now,
+        JSON.stringify({ feedId: sourceId, articleId: collidingSourceId }),
+        now,
+      );
+
+    const result = mergeFeeds(sourceId, targetId, testDb.db, now);
+
+    expect(result.movedArticles).toBe(1);
+    expect(result.mergedArticles).toBe(1);
+    // Source feed_fetch + 2 colliding source-article jobs deleted
+    expect(result.cancelledJobs).toBe(3);
+
+    const survivingJobs = testDb.db
+      .prepare('SELECT id, type, status, payload FROM jobs ORDER BY id ASC')
+      .all() as Array<{
+      id: string;
+      type: string;
+      status: string;
+      payload: string;
+    }>;
+    expect(survivingJobs.map((j) => j.id)).toEqual([
+      'job-moved-ai-completed',
+      'job-moved-ai-queued',
+      'job-moved-crawl-queued',
+    ]);
+    for (const job of survivingJobs) {
+      expect(JSON.parse(job.payload)).toEqual({
+        feedId: targetId,
+        articleId: movedArticleId,
+      });
+    }
+  });
+
+  it('settles ineligible pending AI metadata to skipped and cancels queued AI jobs while preserving active processing jobs', () => {
+    const now = Date.now();
+    const sourceId = insertTestFeed(testDb.db, {
+      id: 'feed-settle-src',
+      url: 'https://settle-src.example/rss.xml',
+      title: 'Settle Source',
+      enabled: 1,
+      now,
+    });
+    const targetId = insertTestFeed(testDb.db, {
+      id: 'feed-settle-dst',
+      url: 'https://settle-dst.example/rss.xml',
+      title: 'Settle Target (Disabled)',
+      enabled: 0,
+      now,
+    });
+
+    // Moved article becomes ineligible because target feed is disabled; has queued AI job
+    const movedIneligibleId = insertTestArticle(testDb.db, {
+      id: 'art-settle-moved',
+      feedId: sourceId,
+      guid: 'guid-settle-moved',
+      url: 'https://settle-src.example/moved',
+      title: 'Moved Into Disabled Feed',
+      now,
+    });
+    // Moved article becomes ineligible, but has an active processing job -> must stay pending & job untouched
+    const movedProcessingId = insertTestArticle(testDb.db, {
+      id: 'art-settle-processing',
+      feedId: sourceId,
+      guid: 'guid-settle-processing',
+      url: 'https://settle-src.example/processing',
+      title: 'Moved With Active Worker',
+      now,
+    });
+
+    // Colliding article on an enabled target feed becomes ineligible because source is read
+    const enabledSourceId = insertTestFeed(testDb.db, {
+      id: 'feed-settle-src-2',
+      url: 'https://settle-src-2.example/rss.xml',
+      title: 'Settle Source 2',
+      enabled: 1,
+      now,
+    });
+    const enabledTargetId = insertTestFeed(testDb.db, {
+      id: 'feed-settle-dst-2',
+      url: 'https://settle-dst-2.example/rss.xml',
+      title: 'Settle Target 2',
+      enabled: 1,
+      now,
+    });
+    const targetCollidingId = insertTestArticle(testDb.db, {
+      id: 'art-settle-t-col',
+      feedId: enabledTargetId,
+      guid: 'guid-t-col',
+      url: 'https://publisher.example/settle-col',
+      title: 'Colliding Becomes Read',
+      read: 0,
+      saved: 0,
+      now,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-settle-s-col',
+      feedId: enabledSourceId,
+      guid: 'guid-s-col',
+      url: 'https://publisher.example/settle-col',
+      title: 'Colliding Becomes Read',
+      read: 1,
+      saved: 0,
+      now,
+    });
+
+    testDb.db
+      .prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES ('meta-moved', ?, '', 'pending', NULL, ?),
+                ('meta-proc', ?, '', 'pending', NULL, ?),
+                ('meta-col', ?, '', 'pending', NULL, ?)`,
+      )
+      .run(
+        movedIneligibleId,
+        now,
+        movedProcessingId,
+        now,
+        targetCollidingId,
+        now,
+      );
+
+    testDb.db
+      .prepare(
+        `INSERT INTO jobs (id, type, status, payload, created_at)
+         VALUES ('job-moved-queued', 'ai_process', 'queued', ?, ?),
+                ('job-moved-processing', 'ai_process', 'processing', ?, ?),
+                ('job-col-queued', 'ai_process', 'queued', ?, ?)`,
+      )
+      .run(
+        JSON.stringify({ feedId: sourceId, articleId: movedIneligibleId }),
+        now,
+        JSON.stringify({ feedId: sourceId, articleId: movedProcessingId }),
+        now,
+        JSON.stringify({
+          feedId: enabledTargetId,
+          articleId: targetCollidingId,
+        }),
+        now,
+      );
+
+    const disabledResult = mergeFeeds(sourceId, targetId, testDb.db, now);
+    expect(disabledResult.cancelledJobs).toBe(1);
+
+    const movedMeta = testDb.db
+      .prepare(
+        'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get(movedIneligibleId) as {
+      analysis_status: string;
+      processed_at: number | null;
+    };
+    expect(movedMeta).toEqual({
+      analysis_status: 'skipped',
+      processed_at: now,
+    });
+
+    const procMeta = testDb.db
+      .prepare(
+        'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get(movedProcessingId) as {
+      analysis_status: string;
+      processed_at: number | null;
+    };
+    expect(procMeta).toEqual({
+      analysis_status: 'pending',
+      processed_at: null,
+    });
+
+    // Processing job survived with rewritten feedId
+    const procJob = testDb.db
+      .prepare('SELECT status, payload FROM jobs WHERE id = ?')
+      .get('job-moved-processing') as { status: string; payload: string };
+    expect(procJob.status).toBe('processing');
+    expect(JSON.parse(procJob.payload)).toEqual({
+      feedId: targetId,
+      articleId: movedProcessingId,
+    });
+    expect(
+      testDb.db
+        .prepare('SELECT id FROM jobs WHERE id = ?')
+        .get('job-moved-queued'),
+    ).toBeUndefined();
+
+    // Colliding merge: target became read -> queued job cancelled and pending metadata settled to skipped
+    const collidingResult = mergeFeeds(
+      enabledSourceId,
+      enabledTargetId,
+      testDb.db,
+      now,
+    );
+    expect(collidingResult.cancelledJobs).toBe(1);
+
+    const colMeta = testDb.db
+      .prepare(
+        'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get(targetCollidingId) as {
+      analysis_status: string;
+      processed_at: number | null;
+    };
+    expect(colMeta).toEqual({
+      analysis_status: 'skipped',
+      processed_at: now,
+    });
+    expect(
+      testDb.db
+        .prepare('SELECT id FROM jobs WHERE id = ?')
+        .get('job-col-queued'),
+    ).toBeUndefined();
+  });
+
+  it('keeps user-requested AI jobs for read articles and fresh analysis merges', () => {
+    const now = Date.now();
+    const sourceId = insertTestFeed(testDb.db, {
+      id: 'feed-req-src',
+      url: 'https://req-src.example/rss.xml',
+      title: 'Source',
+    });
+    const targetId = insertTestFeed(testDb.db, {
+      id: 'feed-req-dst',
+      url: 'https://req-dst.example/rss.xml',
+      title: 'Target',
+    });
+    for (const id of ['interactive', 'manual']) {
+      insertTestArticle(testDb.db, {
+        id: `art-req-${id}`,
+        feedId: sourceId,
+        guid: id,
+        url: `https://req-src.example/${id}`,
+        title: id,
+        read: 1,
+        now,
+      });
+      testDb.db
+        .prepare(
+          `INSERT INTO jobs (id, type, status, payload, created_at)
+           VALUES (?, 'ai_process', 'queued', ?, ?)`,
+        )
+        .run(
+          `job-${id}`,
+          JSON.stringify({
+            feedId: sourceId,
+            articleId: `art-req-${id}`,
+            [id]: true,
+          }),
+          now,
+        );
+    }
+    for (const [id, feedId] of [
+      ['art-req-col-dst', targetId],
+      ['art-req-col-src', sourceId],
+    ]) {
+      insertTestArticle(testDb.db, {
+        id,
+        feedId,
+        guid: id,
+        url: 'https://publisher.example/col',
+        title: 'Colliding',
+        now,
+      });
+    }
+    testDb.db
+      .prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES ('meta-req', 'art-req-col-src', '', 'ready', ?, ?)`,
+      )
+      .run(now, now);
+    testDb.db
+      .prepare(
+        `INSERT INTO jobs (id, type, status, payload, created_at)
+         VALUES ('job-col-manual', 'ai_process', 'queued', ?, ?)`,
+      )
+      .run(JSON.stringify({ articleId: 'art-req-col-dst', manual: true }), now);
+
+    expect(mergeFeeds(sourceId, targetId, testDb.db, now).cancelledJobs).toBe(
+      0,
+    );
+    expect(testDb.db.prepare('SELECT id FROM jobs ORDER BY id').all()).toEqual([
+      { id: 'job-col-manual' },
+      { id: 'job-interactive' },
+      { id: 'job-manual' },
+    ]);
   });
 });

@@ -1634,7 +1634,14 @@ export async function discoverAndValidateFeedSource(input: {
           : overallDeadline,
       ...authFetchOptions,
     });
-    if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
+    if (
+      !result.success &&
+      canFallbackToProxy &&
+      !overallDeadline.aborted &&
+      // Only a readable page with no feed is skipped. Some sites answer datacenter IPs with
+      // 401 or 404, so every other failure of the entered URL still gets one proxied attempt.
+      !result.htmlDiscoveryMiss
+    ) {
       const proxied = await fetchFeed(url, {
         discover,
         proxyBaseUrl: effectiveProxyBaseUrl,

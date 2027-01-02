@@ -3389,11 +3389,11 @@
 </svelte:head>
 
 {#snippet triageButtons(article: DigestArticle, compact: boolean = false)}
-  {@const isPending = Boolean(pendingArticleIds[article.id])}
-  {@const saved = isTrue(article.saved)}
-  {@const read = isTrue(article.read)}
-  {@const liked = isTrue(article.thumbs_up)}
-  {@const disliked = isTrue(article.thumbs_down)}
+  {const isPending = $derived(Boolean(pendingArticleIds[article.id]))}
+  {const saved = $derived(isTrue(article.saved))}
+  {const read = $derived(isTrue(article.read))}
+  {const liked = $derived(isTrue(article.thumbs_up))}
+  {const disliked = $derived(isTrue(article.thumbs_down))}
   <div
     class="flex flex-wrap items-center gap-1"
     role="group"
@@ -3520,8 +3520,7 @@
 
     <button
       type="button"
-      class="card-action-btn"
-      class:card-action-btn-disliked={disliked}
+      class={['card-action-btn', { 'card-action-btn-disliked': disliked }]}
       disabled={isPending}
       aria-label="Dislike and hide {article.title}"
       title="Dislike and hide story (x)"
@@ -3562,7 +3561,7 @@
       </summary>
       <div class="mt-4 space-y-2">
         {#each visibleHistory.slice(0, 12) as item (item.signature)}
-          {@const active = isActiveHistoryItem(item)}
+          {const active = $derived(isActiveHistoryItem(item))}
           <button
             type="button"
             data-history-window={item.windowDays}
@@ -4231,11 +4230,13 @@
           </div>
           {#if rankedStories.length > 0}<div class="space-y-3">
               {#each rankedStories as story, index (`${index}:${story.article.id}`)}
-                {@const cardKey = `recommended:${story.article.id}`}
-                {@const clusterLabel = storyClusterLabel(story)}
-                {@const primaryOpenMode = digestArticleOpenMode(story.article)}
-                {@const discussionHref = resolveArticleDiscussionUrl(
-                  story.article,
+                {const cardKey = $derived(`recommended:${story.article.id}`)}
+                {const clusterLabel = $derived(storyClusterLabel(story))}
+                {const primaryOpenMode = $derived(
+                  digestArticleOpenMode(story.article),
+                )}
+                {const discussionHref = $derived(
+                  resolveArticleDiscussionUrl(story.article),
                 )}
                 <article
                   data-digest-card={cardKey}
@@ -4429,13 +4430,18 @@
                   </div>
                   <div class="mt-2 space-y-2">
                     {#each theme.articles.slice(0, 3) as article, articleIndex (`${articleIndex}:${article.id}`)}
-                      {@const cardKey = `theme:${themeIndex}:${article.id}`}
-                      {@const themeArticleIds = theme.articles
-                        .slice(0, 3)
-                        .map((item) => item.id)}
-                      {@const themeOpenMode = digestArticleOpenMode(article)}
-                      {@const themeDiscussionHref =
-                        resolveArticleDiscussionUrl(article)}
+                      {const cardKey = $derived(
+                        `theme:${themeIndex}:${article.id}`,
+                      )}
+                      {const themeArticleIds = $derived(
+                        theme.articles.slice(0, 3).map((item) => item.id),
+                      )}
+                      {const themeOpenMode = $derived(
+                        digestArticleOpenMode(article),
+                      )}
+                      {const themeDiscussionHref = $derived(
+                        resolveArticleDiscussionUrl(article),
+                      )}
                       <article
                         data-digest-card={cardKey}
                         data-digest-section="theme:{themeIndex}"
@@ -4545,10 +4551,12 @@
             {/if}
             <div class="mt-4 max-h-72 space-y-1.5 overflow-y-auto pr-1">
               {#each displayedActiveFeeds as feed (feed.feedId)}
-                {@const feedTitle = formatFeedTitle(
-                  feed.title,
-                  'Unknown Feed',
-                ).replace(/\s+/g, ' ')}
+                {const feedTitle = $derived(
+                  formatFeedTitle(feed.title, 'Unknown Feed').replace(
+                    /\s+/g,
+                    ' ',
+                  ),
+                )}
                 <button
                   type="button"
                   class="flex min-h-7 w-full items-center justify-between gap-3 rounded-none px-2 py-1.5 text-left text-sm transition hover:bg-[var(--fmm-surface-hover)] {activeFeedId ===
@@ -4707,10 +4715,13 @@
         {/if}
         {#if isAllListVisible}<div class="mt-5 grid gap-2 md:grid-cols-2">
             {#each visibleAllArticles as article, articleIndex (`${articleIndex}:${article.id}`)}
-              {@const cardKey = `included:${article.id}`}
-              {@const includedOpenMode = digestArticleOpenMode(article)}
-              {@const includedDiscussionHref =
-                resolveArticleDiscussionUrl(article)}
+              {const cardKey = $derived(`included:${article.id}`)}
+              {const includedOpenMode = $derived(
+                digestArticleOpenMode(article),
+              )}
+              {const includedDiscussionHref = $derived(
+                resolveArticleDiscussionUrl(article),
+              )}
               <article
                 data-digest-card={cardKey}
                 data-digest-section="included"

@@ -1580,10 +1580,10 @@
   title: string;
 })}
   {#if candidate.alreadySubscribed && candidate.feedId}
-    {@const isPaused = candidate.enabled === false}
-    {@const isSuspended = Boolean(candidate.pollSuspendedReason)}
-    {@const canResume = isPaused || isSuspended}
-    {@const isResuming = resumingFeedId === candidate.feedId}
+    {const isPaused = $derived(candidate.enabled === false)}
+    {const isSuspended = $derived(Boolean(candidate.pollSuspendedReason))}
+    {const canResume = $derived(isPaused || isSuspended)}
+    {const isResuming = $derived(resumingFeedId === candidate.feedId)}
     <div class="mt-2 flex flex-wrap items-center gap-2">
       {#if isPaused}
         <span
@@ -1964,10 +1964,10 @@
           </legend>
           <div class="max-h-72 space-y-2.5 overflow-y-auto pr-1">
             {#each candidates as candidate, index (candidate.url)}
-              {@const isSelected = selectedCandidateUrls.includes(
-                candidate.url,
+              {const isSelected = $derived(
+                selectedCandidateUrls.includes(candidate.url),
               )}
-              {@const checkboxId = `${idPrefix}-candidate-${index}`}
+              {const checkboxId = $derived(`${idPrefix}-candidate-${index}`)}
               <div
                 class="rounded-none border p-3 transition {candidate.alreadySubscribed
                   ? 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)]'
@@ -2265,8 +2265,9 @@
             aria-label="Podcast search results"
           >
             {#each podcastSearchResults as result (result.feedUrl)}
-              {@const isPreviewingThis =
-                previewingPodcastFeedUrl === result.feedUrl}
+              {const isPreviewingThis = $derived(
+                previewingPodcastFeedUrl === result.feedUrl,
+              )}
               <li
                 class="rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-2.5 transition hover:border-[var(--fmm-accent-border)]"
               >

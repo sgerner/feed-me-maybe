@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
   import { afterNavigate, beforeNavigate, goto } from '$app/navigation';
@@ -3275,12 +3276,15 @@
   <FeedToolbar bind:this={toolbarRef} markAllRead={markAllReadConfig}>
     <div class="feed-sort-tabs" role="group" aria-label="Sort search results">
       {#each SORT_OPTIONS as option (option.value)}
-        {@const isRelevanceDisabled =
-          option.value === 'relevance' && !canSortByRelevance}
+        {const isRelevanceDisabled = $derived(
+          option.value === 'relevance' && !canSortByRelevance,
+        )}
         <button
           type="button"
-          class="feed-sort-tab"
-          class:feed-sort-tab-active={effectiveSort === option.value}
+          class={[
+            'feed-sort-tab',
+            { 'feed-sort-tab-active': effectiveSort === option.value },
+          ]}
           aria-pressed={effectiveSort === option.value}
           disabled={isRelevanceDisabled}
           title={isRelevanceDisabled
@@ -3327,10 +3331,10 @@
             aria-expanded={showSaveSearch}
             aria-controls="save-search-form"
             onclick={() => void toggleSaveSearchForm()}
-            use:escapeDismiss={{
+            {@attach fromAction(escapeDismiss, () => ({
               enabled: showSaveSearch,
               onEscape: (node) => void dismissSaveSearchForm(node),
-            }}
+            }))}
           >
             Save search
           </button>
@@ -3571,10 +3575,10 @@
           bind:this={saveSearchFormEl}
           class="flex w-full flex-wrap items-center gap-2 sm:w-auto"
           hidden={!showSaveSearch}
-          use:escapeDismiss={{
+          {@attach fromAction(escapeDismiss, () => ({
             enabled: showSaveSearch,
             onEscape: (node) => void dismissSaveSearchForm(node),
-          }}
+          }))}
           onsubmit={(event) => {
             event.preventDefault();
             void saveCurrentSearch();
@@ -3660,17 +3664,21 @@
               data-saved-search-row={savedSearch.id}
             >
               {#if editingSavedSearchId === savedSearch.id}
-                {@const hasRowError =
+                {const hasRowError = $derived(
                   Boolean(savedSearchError) &&
-                  savedSearchErrorId === savedSearch.id}
+                    savedSearchErrorId === savedSearch.id,
+                )}
                 <form
                   class="space-y-3"
                   aria-describedby={hasRowError &&
                   savedSearchErrorField === 'form'
                     ? `saved-search-error-${savedSearch.id}`
                     : undefined}
-                  use:escapeDismiss={(node) =>
-                    void cancelEditSavedSearch(savedSearch.id, node)}
+                  {@attach fromAction(
+                    escapeDismiss,
+                    () => (node) =>
+                      void cancelEditSavedSearch(savedSearch.id, node),
+                  )}
                   onsubmit={(event) =>
                     void saveEditedSavedSearch(event, savedSearch)}
                 >
@@ -4035,9 +4043,10 @@
         Sources:
       </span>
       {#each matchedFeeds as feed (feed.id)}
-        {@const isFilteredToFeed =
-          activeFeed.trim().toLowerCase() === feed.id.trim().toLowerCase()}
-        {@const isExcludedFeed = isSourceExcluded(feed.id, feed.title)}
+        {const isFilteredToFeed = $derived(
+          activeFeed.trim().toLowerCase() === feed.id.trim().toLowerCase(),
+        )}
+        {const isExcludedFeed = $derived(isSourceExcluded(feed.id, feed.title))}
         <span
           class="inline-flex items-center overflow-hidden rounded-none border transition {isFilteredToFeed
             ? 'border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] text-[var(--fmm-accent-fg)]'

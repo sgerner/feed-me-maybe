@@ -1,6 +1,7 @@
 import { isArticleSnoozed } from '#lib/article-snooze.ts';
 import { normalizeCategoryKey } from '#lib/category.ts';
 import { isFeedSnoozed } from '#lib/feed-snooze.ts';
+import { parseStoredKeywordSpotlights } from '#lib/utils/keyword-spotlights.ts';
 import type {
   OfflineArticle,
   OfflineArticleSort,
@@ -28,6 +29,7 @@ export const DEFAULT_OFFLINE_GLOBAL_SETTINGS: OfflineGlobalSettings = {
   markReadOnScroll: false,
   defaultArticleSort: 'ranked',
   defaultFeedFilter: 'all',
+  keywordSpotlights: [],
 };
 
 export function parseStoredHideOnOpen(
@@ -68,6 +70,22 @@ export function parseStoredFeedFilter(
   return value === 'unread'
     ? 'unread'
     : DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultFeedFilter;
+}
+
+/** Accepts a term array or its JSON encoding (the IndexedDB meta value). */
+export function parseStoredKeywordSpotlightsSetting(value: unknown): string[] {
+  let terms = value;
+  if (typeof value === 'string') {
+    try {
+      terms = JSON.parse(value);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(terms)) return [];
+  return parseStoredKeywordSpotlights(
+    terms.filter((term) => typeof term === 'string').join('\n'),
+  ).terms;
 }
 
 export interface OfflineFallbackDataCandidate {

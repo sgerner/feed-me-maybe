@@ -7837,4 +7837,423 @@ describe('article state foundation', () => {
         .all(),
     ).toEqual([{ read: 0 }, { read: 0 }]);
   });
+
+  it('cancels queued ai_process and non-forced article_crawl jobs on unread-cap and auto_mark_read_days expiration while preserving forced/interactive crawls, exemptions, and undo', async () => {
+    const {
+      enforceFeedUnreadCap,
+      expireAgingUnreadArticles,
+      undoArticleState,
+    } = await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const now = 1_760_000_000_000;
+    const dayMs = 86_400_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, max_unread_items, auto_mark_read_days, created_at, updated_at)
+       VALUES
+         ('feed-cap-jobs', 'https://cap-jobs.example/rss', 'Cap Jobs Feed', 1, 1, 1, NULL, ?, ?),
+         ('feed-age-jobs', 'https://age-jobs.example/rss', 'Age Jobs Feed', 1, 1, NULL, 7, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, summary, content, published_at, fetched_at,
+        read, saved, snoozed_until, boosted, thumbs_up, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'Short summary', '', ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    // Cap-1 feed: 1 newest kept, 3 older expired (testing non-forced, force, forceOverwrite, interactive), plus 4 exempt
+    insertArt.run(
+      'cap-keep',
+      'feed-cap-jobs',
+      'ck1',
+      'https://cap-jobs.example/keep',
+      'Keep',
+      now - 1_000,
+      now - 1_000,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'cap-exp-bg',
+      'feed-cap-jobs',
+      'ce1',
+      'https://cap-jobs.example/exp-bg',
+      'Expired BG',
+      now - 10_000,
+      now - 10_000,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'cap-exp-force',
+      'feed-cap-jobs',
+      'ce2',
+      'https://cap-jobs.example/exp-force',
+      'Expired Force',
+      now - 20_000,
+      now - 20_000,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'cap-exp-overwrite',
+      'feed-cap-jobs',
+      'ce3',
+      'https://cap-jobs.example/exp-overwrite',
+      'Expired ForceOverwrite',
+      now - 30_000,
+      now - 30_000,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'cap-exp-interactive',
+      'feed-cap-jobs',
+      'ce4',
+      'https://cap-jobs.example/exp-interactive',
+      'Expired Interactive',
+      now - 40_000,
+      now - 40_000,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'cap-exempt-saved',
+      'feed-cap-jobs',
+      'cx1',
+      'https://cap-jobs.example/saved',
+      'Saved',
+      now - 50_000,
+      now - 50_000,
+      1,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'cap-exempt-snoozed',
+      'feed-cap-jobs',
+      'cx2',
+      'https://cap-jobs.example/snoozed',
+      'Snoozed',
+      now - 50_000,
+      now - 50_000,
+      0,
+      now + dayMs,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'cap-exempt-boosted',
+      'feed-cap-jobs',
+      'cx3',
+      'https://cap-jobs.example/boosted',
+      'Boosted',
+      now - 50_000,
+      now - 50_000,
+      0,
+      null,
+      1,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'cap-exempt-thumbs',
+      'feed-cap-jobs',
+      'cx4',
+      'https://cap-jobs.example/thumbs',
+      'Thumbs Up',
+      now - 50_000,
+      now - 50_000,
+      0,
+      null,
+      0,
+      1,
+      now,
+      now,
+    );
+
+    // Age-7-day feed: 1 old article to expire, 1 fresh article to keep
+    insertArt.run(
+      'age-old',
+      'feed-age-jobs',
+      'ao1',
+      'https://age-jobs.example/old',
+      'Old Article',
+      now - 10 * dayMs,
+      now - 10 * dayMs,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+    insertArt.run(
+      'age-fresh',
+      'feed-age-jobs',
+      'af1',
+      'https://age-jobs.example/fresh',
+      'Fresh Article',
+      now - 1 * dayMs,
+      now - 1 * dayMs,
+      0,
+      null,
+      0,
+      0,
+      now,
+      now,
+    );
+
+    const insertJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES (?, ?, 'queued', ?, 0, 3, ?, ?)`,
+    );
+    const insertPendingAi = db.prepare(
+      `INSERT INTO article_ai_metadata (article_id, analysis_status, created_at)
+       VALUES (?, 'pending', ?)`,
+    );
+
+    // Queue background crawl + AI jobs for cap-keep, cap-exp-bg, exempt articles, and age-old/age-fresh
+    for (const artId of [
+      'cap-keep',
+      'cap-exp-bg',
+      'cap-exempt-saved',
+      'cap-exempt-snoozed',
+      'cap-exempt-boosted',
+      'cap-exempt-thumbs',
+      'age-old',
+      'age-fresh',
+    ]) {
+      const feedId = artId.startsWith('age-')
+        ? 'feed-age-jobs'
+        : 'feed-cap-jobs';
+      insertJob.run(
+        `crawl-${artId}`,
+        'article_crawl',
+        JSON.stringify({ articleId: artId, feedId }),
+        now,
+        now,
+      );
+      insertJob.run(
+        `ai-${artId}`,
+        'ai_process',
+        JSON.stringify({ articleId: artId, feedId }),
+        now,
+        now,
+      );
+      insertPendingAi.run(artId, now);
+    }
+
+    // Queue forced/interactive crawl jobs on cap-expired articles that MUST be preserved
+    insertJob.run(
+      'crawl-cap-exp-force',
+      'article_crawl',
+      JSON.stringify({
+        articleId: 'cap-exp-force',
+        feedId: 'feed-cap-jobs',
+        force: true,
+      }),
+      now,
+      now,
+    );
+    insertJob.run(
+      'crawl-cap-exp-overwrite',
+      'article_crawl',
+      JSON.stringify({
+        articleId: 'cap-exp-overwrite',
+        feedId: 'feed-cap-jobs',
+        forceOverwrite: true,
+      }),
+      now,
+      now,
+    );
+    insertJob.run(
+      'crawl-cap-exp-interactive',
+      'article_crawl',
+      JSON.stringify({
+        articleId: 'cap-exp-interactive',
+        feedId: 'feed-cap-jobs',
+        interactive: true,
+      }),
+      now,
+      now,
+    );
+    // Also queue an AI job on cap-exp-force to verify ai_process is still cancelled
+    insertJob.run(
+      'ai-cap-exp-force',
+      'ai_process',
+      JSON.stringify({ articleId: 'cap-exp-force', feedId: 'feed-cap-jobs' }),
+      now,
+      now,
+    );
+    insertPendingAi.run('cap-exp-force', now);
+
+    // 1. Enforce unread cap
+    const capRes = enforceFeedUnreadCap('feed-cap-jobs', now, db);
+    expect([...capRes.affectedArticleIds].sort()).toEqual([
+      'cap-exp-bg',
+      'cap-exp-force',
+      'cap-exp-interactive',
+      'cap-exp-overwrite',
+    ]);
+
+    const remainingCapJobs = db
+      .prepare(
+        `SELECT id FROM jobs
+         WHERE json_extract(payload, '$.feedId') = 'feed-cap-jobs'
+         ORDER BY id ASC`,
+      )
+      .all() as Array<{ id: string }>;
+    expect(remainingCapJobs.map((j) => j.id)).toEqual([
+      'ai-cap-exempt-boosted',
+      'ai-cap-exempt-saved',
+      'ai-cap-exempt-snoozed',
+      'ai-cap-exempt-thumbs',
+      'ai-cap-keep',
+      'crawl-cap-exempt-boosted',
+      'crawl-cap-exempt-saved',
+      'crawl-cap-exempt-snoozed',
+      'crawl-cap-exempt-thumbs',
+      'crawl-cap-exp-force',
+      'crawl-cap-exp-interactive',
+      'crawl-cap-exp-overwrite',
+      'crawl-cap-keep',
+    ]);
+
+    // Pending AI metadata for cap-expired articles settled to skipped; kept/exempt stayed pending
+    const capAiMeta = db
+      .prepare(
+        `SELECT article_id, analysis_status FROM article_ai_metadata
+         WHERE article_id IN ('cap-exp-bg', 'cap-exp-force', 'cap-keep', 'cap-exempt-saved')
+         ORDER BY article_id ASC`,
+      )
+      .all();
+    expect(capAiMeta).toEqual([
+      { article_id: 'cap-exempt-saved', analysis_status: 'pending' },
+      { article_id: 'cap-exp-bg', analysis_status: 'skipped' },
+      { article_id: 'cap-exp-force', analysis_status: 'skipped' },
+      { article_id: 'cap-keep', analysis_status: 'pending' },
+    ]);
+
+    // Undo restores unread state on cap-expired items
+    const capHistory = db
+      .prepare(
+        `SELECT operation_id FROM article_state_history
+         WHERE idempotency_key LIKE 'unread-cap:%' LIMIT 1`,
+      )
+      .get() as { operation_id: string };
+    const undoRes = undoArticleState(capHistory.operation_id);
+    expect(undoRes.alreadyUndone).toBe(false);
+    expect([...undoRes.restoredArticleIds].sort()).toEqual([
+      'cap-exp-bg',
+      'cap-exp-force',
+      'cap-exp-interactive',
+      'cap-exp-overwrite',
+    ]);
+
+    // 2. Enforce auto_mark_read_days expiration
+    const ageRes = expireAgingUnreadArticles(now, db);
+    expect(ageRes.affectedArticleIds).toEqual(['age-old']);
+
+    const remainingAgeJobs = db
+      .prepare(
+        `SELECT id FROM jobs
+         WHERE json_extract(payload, '$.feedId') = 'feed-age-jobs'
+         ORDER BY id ASC`,
+      )
+      .all() as Array<{ id: string }>;
+    expect(remainingAgeJobs.map((j) => j.id)).toEqual([
+      'ai-age-fresh',
+      'crawl-age-fresh',
+    ]);
+
+    const ageAiMeta = db
+      .prepare(
+        `SELECT article_id, analysis_status FROM article_ai_metadata
+         WHERE article_id IN ('age-old', 'age-fresh')
+         ORDER BY article_id ASC`,
+      )
+      .all();
+    expect(ageAiMeta).toEqual([
+      { article_id: 'age-fresh', analysis_status: 'pending' },
+      { article_id: 'age-old', analysis_status: 'skipped' },
+    ]);
+  });
+
+  it('keeps user-requested AI jobs queued when the unread cap expires their article', async () => {
+    const { enforceFeedUnreadCap } =
+      await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const now = 1_760_000_000_000;
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, max_unread_items, created_at, updated_at)
+       VALUES ('feed-cap-manual', 'https://cap-manual.example/rss', 'Manual', 1, ?, ?)`,
+    ).run(now, now);
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-cap-manual', ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, created_at)
+       VALUES (?, 'ai_process', 'queued', ?, ?)`,
+    );
+    for (const [index, id] of ['keep', 'manual', 'interactive'].entries()) {
+      const at = now - index * 1_000;
+      insertArticle.run(
+        id,
+        id,
+        `https://cap-manual.example/${id}`,
+        id,
+        at,
+        at,
+        now,
+        now,
+      );
+    }
+    insertJob.run(
+      'ai-manual',
+      JSON.stringify({ articleId: 'manual', manual: true }),
+      now,
+    );
+    insertJob.run(
+      'ai-interactive',
+      JSON.stringify({ articleId: 'interactive', interactive: true }),
+      now,
+    );
+
+    expect(enforceFeedUnreadCap('feed-cap-manual', now, db).expiredCount).toBe(
+      2,
+    );
+    expect(db.prepare('SELECT id FROM jobs ORDER BY id').all()).toEqual([
+      { id: 'ai-interactive' },
+      { id: 'ai-manual' },
+    ]);
+  });
 });

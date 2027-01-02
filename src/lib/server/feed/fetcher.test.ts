@@ -7704,5 +7704,417 @@ describe('Feed Fetcher', () => {
         'https://comments.example/comments/feed',
       );
     });
+
+    it('ranks same-origin anchors ahead of off-origin anchors before the 12-candidate cap', async () => {
+      const blogroll = Array.from(
+        { length: 12 },
+        (_, idx) =>
+          `<a href="https://friend${idx + 1}.example/feed.xml">Friend ${idx + 1}</a>`,
+      ).join('');
+      const body = `
+        <header><a href="/syndicate">RSS Feed</a></header>
+        <aside>${blogroll}</aside>
+        <footer><a href="/custom/posts.xml">Subscribe</a></footer>
+      `;
+
+      const { result, requestedUrls } = await discover(
+        'https://own-blog.example/',
+        body,
+        [
+          'https://friend1.example/feed.xml',
+          'https://own-blog.example/syndicate',
+          'https://own-blog.example/custom/posts.xml',
+        ],
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.subscriptionUrl).toBe(
+        'https://own-blog.example/custom/posts.xml',
+      );
+      expect(result.discoveredFeeds?.map((feed) => feed.url)).toEqual([
+        'https://own-blog.example/custom/posts.xml',
+        'https://own-blog.example/syndicate',
+      ]);
+      expect(requestedUrls).not.toContain('https://friend1.example/feed.xml');
+    });
+
+    it('keeps a header same-origin tier-3 anchor when 12+ off-origin tier-2 anchors are present and fills remaining slots up to 12', async () => {
+      const blogroll = Array.from(
+        { length: 13 },
+        (_, idx) =>
+          `<a href="https://friend${idx + 1}.example/feed.xml">Friend ${idx + 1}</a>`,
+      ).join('');
+      const body = `
+        <header><a href="/syndicate">RSS Feed</a></header>
+        <aside>${blogroll}</aside>
+        <footer><a href="/custom/posts.xml">Subscribe</a></footer>
+      `;
+
+      // When only the header Tier 3 same-origin anchor resolves, it is still discovered.
+      const tier3 = await discover('https://tier3-blog.example/', body, [
+        'https://friend1.example/feed.xml',
+        'https://tier3-blog.example/syndicate',
+      ]);
+
+      expect(tier3.result.success).toBe(true);
+      expect(tier3.result.subscriptionUrl).toBe(
+        'https://tier3-blog.example/syndicate',
+      );
+      expect(tier3.requestedUrls).not.toContain(
+        'https://friend1.example/feed.xml',
+      );
+
+      // When same-origin anchors and conventional fallbacks 404, off-origin anchors
+      // still fill the remaining 10 slots (2 same-origin + 10 off-origin = 12 total).
+      const fallback = await discover('https://offorigin-fill.example/', body, [
+        'https://friend10.example/feed.xml',
+        'https://friend11.example/feed.xml',
+      ]);
+
+      expect(fallback.result.success).toBe(true);
+      expect(fallback.result.subscriptionUrl).toBe(
+        'https://friend10.example/feed.xml',
+      );
+      expect(fallback.requestedUrls).toContain(
+        'https://offorigin-fill.example/custom/posts.xml',
+      );
+      expect(fallback.requestedUrls).toContain(
+        'https://offorigin-fill.example/syndicate',
+      );
+      expect(fallback.requestedUrls).toContain(
+        'https://friend10.example/feed.xml',
+      );
+      expect(fallback.requestedUrls).not.toContain(
+        'https://friend11.example/feed.xml',
+      );
+      expect(fallback.requestedUrls).not.toContain(
+        'https://friend13.example/feed.xml',
+      );
+    });
+  });
+
+  describe('discovery proxy retry filtering and deadline aborts', () => {
+    it('emits errorCode "timeout" from buildCaughtFetchErrorResult for TimeoutError and AbortError', async () => {
+      const { buildCaughtFetchErrorResult } = await import('./fetcher');
+
+      const timeoutErr = new DOMException('Request timed out', 'TimeoutError');
+      expect(buildCaughtFetchErrorResult(timeoutErr)).toMatchObject({
+        success: false,
+        errorCode: 'timeout',
+      });
+
+      const abortErr = new DOMException(
+        'The operation was aborted',
+        'AbortError',
+      );
+      expect(buildCaughtFetchErrorResult(abortErr)).toMatchObject({
+        success: false,
+        errorCode: 'timeout',
+      });
+
+      const wrappedTimeout = new Error('fetch failed', { cause: timeoutErr });
+      expect(buildCaughtFetchErrorResult(wrappedTimeout)).toMatchObject({
+        success: false,
+        errorCode: 'timeout',
+      });
+    });
+
+    it('skips fallbackProxyBaseUrl retries for 404, 410, non-block 4xx, and ordinary HTML misses on deep URLs', async () => {
+      const html = `<!doctype html>
+        <html>
+          <head><title>Deep Article</title></head>
+          <body><article><p>No feeds advertised here.</p></article></body>
+        </html>`;
+      const requestedUrls: string[] = [];
+      const fetchMock = vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        requestedUrls.push(target);
+        if (target === 'https://deep.example/blog/2026/post') {
+          return new Response(html, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (target.endsWith('/feed')) {
+          return new Response('Gone', { status: 410 });
+        }
+        if (target.endsWith('/rss')) {
+          return new Response('Method Not Allowed', { status: 405 });
+        }
+        if (target.endsWith('/rss.xml')) {
+          return new Response('<html><body><h1>Not a feed</h1></body></html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://deep.example/blog/2026/post', {
+        discover: true,
+        fallbackProxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.htmlDiscoveryMiss).toBe(true);
+      expect(result.challengeDetected).toBeUndefined();
+      expect(
+        requestedUrls.filter((u) =>
+          u.startsWith('https://proxy.example.workers.dev/'),
+        ),
+      ).toEqual([]);
+      expect(requestedUrls.length).toBe(16);
+    });
+
+    it('preserves fallbackProxyBaseUrl retries for 403, 429, 5xx, network errors, timeouts, and bot challenges', async () => {
+      const validRss = (title: string) =>
+        `<rss version="2.0"><channel><title>${title}</title><item><title>Post</title><link>https://example.com/p</link></item></channel></rss>`;
+      const challengeHtml = `<!doctype html>
+        <html>
+          <head><title>Just a moment...</title></head>
+          <body>
+            <div id="cf-challenge-running">Checking your browser before accessing example.com.</div>
+          </body>
+        </html>`;
+      const pageHtml = `<!doctype html>
+        <html>
+          <head>
+            <link rel="alternate" type="application/rss+xml" title="F403" href="/f403.xml">
+            <link rel="alternate" type="application/rss+xml" title="F429" href="/f429.xml">
+            <link rel="alternate" type="application/rss+xml" title="F503" href="/f503.xml">
+            <link rel="alternate" type="application/rss+xml" title="FNet" href="/fnet.xml">
+            <link rel="alternate" type="application/rss+xml" title="FTimeout" href="/ftimeout.xml">
+            <link rel="alternate" type="application/rss+xml" title="FHeaderChallenge" href="/fheader.xml">
+            <link rel="alternate" type="application/rss+xml" title="FHtmlChallenge" href="/fhtml.xml">
+            <link rel="alternate" type="application/rss+xml" title="F404" href="/f404.xml">
+          </head>
+        </html>`;
+
+      const proxiedTargets: string[] = [];
+      const fetchMock = vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://retry-cases.example/') {
+          return new Response(pageHtml, {
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        if (target.startsWith('https://proxy.example.workers.dev/?url=')) {
+          const decoded = decodeURIComponent(
+            target.slice('https://proxy.example.workers.dev/?url='.length),
+          );
+          proxiedTargets.push(decoded);
+          return new Response(validRss(decoded), {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target.endsWith('/f403.xml')) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        if (target.endsWith('/f429.xml')) {
+          return new Response('Too Many Requests', { status: 429 });
+        }
+        if (target.endsWith('/f503.xml')) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        if (target.endsWith('/fnet.xml')) {
+          throw new TypeError('fetch failed');
+        }
+        if (target.endsWith('/ftimeout.xml')) {
+          throw new DOMException('Request timed out', 'TimeoutError');
+        }
+        if (target.endsWith('/fheader.xml')) {
+          return new Response('<html><body>Blocked</body></html>', {
+            status: 200,
+            headers: {
+              'content-type': 'text/html',
+              'cf-mitigated': 'challenge',
+            },
+          });
+        }
+        if (target.endsWith('/fhtml.xml')) {
+          return new Response(challengeHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        if (target.endsWith('/f404.xml')) {
+          return new Response('Not Found', { status: 404 });
+        }
+        throw new Error(`Unexpected fetch to ${target}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://retry-cases.example/', {
+        discover: true,
+        fallbackProxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+
+      expect(result.success).toBe(true);
+      expect(proxiedTargets.sort()).toEqual([
+        'https://retry-cases.example/f403.xml',
+        'https://retry-cases.example/f429.xml',
+        'https://retry-cases.example/f503.xml',
+        'https://retry-cases.example/fheader.xml',
+        'https://retry-cases.example/fhtml.xml',
+        'https://retry-cases.example/fnet.xml',
+        'https://retry-cases.example/ftimeout.xml',
+      ]);
+      expect(result.discoveredFeeds).toHaveLength(7);
+      expect(
+        result.discoveredFeeds?.every(
+          (entry) => entry.useProxy && entry.autoEnabledProxy,
+        ),
+      ).toBe(true);
+    });
+
+    it('stops candidate probing and returns errorCode "timeout" when overallDeadline aborts mid-probe', async () => {
+      const controller = new AbortController();
+      const requestedUrls: string[] = [];
+      const html = `<!doctype html>
+        <html>
+          <head><title>Slow Site</title></head>
+          <body>
+            <a href="/blog/rss">Blog RSS</a>
+            <a href="https://off-origin.example/feed.xml">External Feed</a>
+          </body>
+        </html>`;
+
+      const fetchMock = vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        requestedUrls.push(target);
+        if (target === 'https://slow-probe.example/') {
+          return new Response(html, {
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        if (target === 'https://slow-probe.example/blog/rss') {
+          controller.abort();
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        return new Response('Not Found', { status: 404 });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://slow-probe.example/', {
+        discover: true,
+        deadline: controller.signal,
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.errorCode).toBe('timeout');
+      expect(result.error).toMatch(/timed out/i);
+      expect(result.htmlDiscoveryMiss).toBeUndefined();
+      // Subsequent candidate groups (fallback paths and off-origin anchors) were not probed
+      expect(requestedUrls).toEqual([
+        'https://slow-probe.example/',
+        'https://slow-probe.example/blog/rss',
+      ]);
+    });
+
+    it('returns discovered feeds if a valid candidate succeeded before overallDeadline aborted', async () => {
+      const controller = new AbortController();
+      const html = `<!doctype html>
+        <html>
+          <head>
+            <link rel="alternate" type="application/rss+xml" title="Fast Feed" href="/fast.xml">
+            <link rel="alternate" type="application/rss+xml" title="Slow Feed" href="/slow.xml">
+          </head>
+        </html>`;
+      const fetchMock = vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://partial-timeout.example/') {
+          return new Response(html, {
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        if (target === 'https://partial-timeout.example/fast.xml') {
+          return new Response(
+            '<rss version="2.0"><channel><title>Fast Feed</title><item><title>Hi</title><link>https://partial-timeout.example/1</link></item></channel></rss>',
+            { headers: { 'content-type': 'application/rss+xml' } },
+          );
+        }
+        if (target === 'https://partial-timeout.example/slow.xml') {
+          controller.abort();
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        throw new Error(`Unexpected fetch to ${target}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://partial-timeout.example/', {
+        discover: true,
+        deadline: controller.signal,
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.subscriptionUrl).toBe(
+        'https://partial-timeout.example/fast.xml',
+      );
+      expect(result.discoveredFeeds).toHaveLength(1);
+    });
+
+    it('keeps an earlier credential prompt when a later candidate group times out', async () => {
+      const controller = new AbortController();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => {
+          const target = String(input);
+          if (target === 'https://auth-timeout.example/') {
+            return new Response(
+              '<!doctype html><html><body><a href="/private/rss">RSS</a></body></html>',
+              { headers: { 'content-type': 'text/html' } },
+            );
+          }
+          if (target === 'https://auth-timeout.example/private/rss') {
+            return new Response(null, {
+              status: 301,
+              headers: { location: 'https://login.example/rss' },
+            });
+          }
+          if (target === 'https://login.example/rss') {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          controller.abort();
+          throw new DOMException('Request timed out', 'TimeoutError');
+        }),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://auth-timeout.example/', {
+        discover: true,
+        authorization: 'Bearer test-token',
+        deadline: controller.signal,
+      });
+
+      expect(result.errorCode).toBe('timeout');
+      expect(result.crossOriginAuthTargetUrl).toBe('https://login.example/rss');
+    });
+
+    it('detects a challenge after characters whose lowercase form is longer', async () => {
+      // Each 'İ' shifts String#toLowerCase offsets by one, which used to cut the wrong span and
+      // drop the challenge prose along with the script.
+      const html = `<!doctype html><html><head><title>Bir dakika</title></head><body>
+        <p>${'İ'.repeat(200)}</p>
+        <script>${'x'.repeat(2000)}</script>
+        <p>Checking your browser</p></body></html>`;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () =>
+            new Response(html, { headers: { 'content-type': 'text/html' } }),
+        ),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://tr.example/', { discover: true });
+
+      expect(result.challengeDetected).toBe(true);
+      expect(result.htmlDiscoveryMiss).toBeUndefined();
+    });
   });
 });

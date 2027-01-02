@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { fade, fly } from 'svelte/transition';
   import { flushSync, getContext, onMount, tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
@@ -1077,7 +1078,9 @@
     getReaderHighlightTermsFromOrigin(preservedFrom),
   );
   const keywordSpotlightTerms = $derived<readonly string[]>(
-    page.data.globalSettings?.keywordSpotlights ?? [],
+    page.data.globalSettings?.keywordSpotlights ??
+      getCachedOfflineGlobalSettings(offlineScope())?.keywordSpotlights ??
+      [],
   );
   const searchHighlightsDismissed = $derived(
     searchHighlightsDismissedForId === article.id,
@@ -1561,6 +1564,9 @@
   let transcriptSearchQuery = $state('');
   let transcriptLoadedKey = $state('');
   let transcriptFetchController: AbortController | null = null;
+  let transcriptToggleEl = $state<HTMLButtonElement | null>(null);
+  let transcriptRetryButtonEl = $state<HTMLButtonElement | null>(null);
+  let transcriptSearchInputEl = $state<HTMLInputElement | null>(null);
 
   const transcriptArticleId = $derived(article.id);
   const transcriptSourceUrl = $derived(
@@ -1631,7 +1637,10 @@
     };
   });
 
-  function loadPodcastTranscript(force = false): void {
+  function loadPodcastTranscript(
+    force = false,
+    trigger?: HTMLElement | null,
+  ): void {
     const currentArticleId = transcriptArticleId;
     const transcriptUrl = transcriptSourceUrl;
     if (!currentArticleId || !transcriptUrl) return;
@@ -1660,6 +1669,10 @@
       return;
     }
 
+    const focusGuard = force
+      ? createFocusGuard(trigger ?? transcriptRetryButtonEl)
+      : null;
+
     transcriptFetchController?.abort();
     const controller = new AbortController();
     transcriptFetchController = controller;
@@ -1667,6 +1680,7 @@
     transcriptError = null;
 
     void (async () => {
+      let settled = false;
       try {
         const res = await fetch(
           `/api/articles/${encodeURIComponent(currentArticleId)}/transcript`,
@@ -1681,11 +1695,13 @@
           transcriptLoading = false;
           transcriptError =
             'Session expired. Sign in again to load transcript.';
+          settled = true;
           return;
         }
         if (!res.ok) {
           transcriptLoading = false;
           transcriptError = 'Unable to load transcript.';
+          settled = true;
           return;
         }
         const payload: unknown = await res.json();
@@ -1694,6 +1710,7 @@
         if (!normalized) {
           transcriptLoading = false;
           transcriptError = 'Unable to parse transcript.';
+          settled = true;
           return;
         }
         setCachedPodcastTranscript(cacheKey, normalized);
@@ -1702,15 +1719,35 @@
           transcriptLoadedKey = cacheKey;
           transcriptLoading = false;
           transcriptError = null;
+          settled = true;
         }
       } catch {
         if (!controller.signal.aborted) {
           transcriptLoading = false;
           transcriptError = 'Unable to load transcript.';
+          settled = true;
         }
       } finally {
         if (transcriptFetchController === controller) {
           transcriptFetchController = null;
+        }
+        if (settled && !controller.signal.aborted && focusGuard?.hadFocus) {
+          await tick();
+          if (
+            !controller.signal.aborted &&
+            readerComponentMounted &&
+            focusGuard.shouldRestore()
+          ) {
+            // The reader may have scrolled on while this was loading.
+            focusGuard.restore(
+              [
+                () => transcriptSearchInputEl,
+                () => transcriptRetryButtonEl,
+                () => transcriptToggleEl,
+              ],
+              { preventScroll: true },
+            );
+          }
         }
       }
     })();
@@ -10625,9 +10662,9 @@
           <span class="text-[var(--fmm-ink-muted)]">Blocked?</span>
           <div class="flex flex-wrap items-center gap-1">
             {#each READER_MODE_SWITCHES as option (option.mode)}
-              {@const isCurrentMode = mode === option.mode}
-              {@const isModeDisabledOffline = isModeUnavailableOffline(
-                option.mode,
+              {const isCurrentMode = $derived(mode === option.mode)}
+              {const isModeDisabledOffline = $derived(
+                isModeUnavailableOffline(option.mode),
               )}
               <a
                 href={readerModeHref(option.mode)}
@@ -11554,8 +11591,10 @@
                   data-toggle-article-changes
                   data-no-reader-swipe
                   aria-pressed={isShowingArticleChanges}
-                  class="reader-diff-toggle inline-flex items-center gap-1 rounded-none border px-2 py-0.5 font-medium transition-colors"
-                  class:is-active={isShowingArticleChanges}
+                  class={[
+                    'reader-diff-toggle inline-flex items-center gap-1 rounded-none border px-2 py-0.5 font-medium transition-colors',
+                    { 'is-active': isShowingArticleChanges },
+                  ]}
                   onclick={() => {
                     showTranslation = false;
                     showArticleChanges = !showArticleChanges;
@@ -11709,19 +11748,23 @@
             </div>
             <ul class="space-y-1.5">
               {#each siblingCoverage as sibling (sibling.id)}
-                {@const siblingHref = buildReaderArticleHref(sibling.id, {
-                  from: returnPath,
-                  related: true,
-                })}
-                {@const siblingDateLabel = sibling.published_at
-                  ? new Date(sibling.published_at).toLocaleDateString(
-                      undefined,
-                      {
-                        month: 'short',
-                        day: 'numeric',
-                      },
-                    )
-                  : ''}
+                {const siblingHref = $derived(
+                  buildReaderArticleHref(sibling.id, {
+                    from: returnPath,
+                    related: true,
+                  }),
+                )}
+                {const siblingDateLabel = $derived(
+                  sibling.published_at
+                    ? new Date(sibling.published_at).toLocaleDateString(
+                        undefined,
+                        {
+                          month: 'short',
+                          day: 'numeric',
+                        },
+                      )
+                    : '',
+                )}
                 <li class="flex flex-wrap items-center justify-between gap-2">
                   <div class="flex min-w-0 flex-1 items-center gap-2">
                     <a
@@ -12082,10 +12125,9 @@
                 style="border-color: var(--fmm-rule);"
               >
                 {#each outlineHeadings as heading (heading.id)}
-                  {@const isActive = activeHeadingId === heading.id}
-                  {@const depth = Math.max(
-                    0,
-                    heading.level - minOutlineHeadingLevel,
+                  {const isActive = $derived(activeHeadingId === heading.id)}
+                  {const depth = $derived(
+                    Math.max(0, heading.level - minOutlineHeadingLevel),
                   )}
                   <li>
                     <a
@@ -12189,7 +12231,9 @@
                 style="border-color: var(--fmm-rule); --tw-divide-opacity: 1;"
               >
                 {#each articleLinks as link (link.normalizedUrl)}
-                  {@const saveState = linkSaveStates[link.normalizedUrl]}
+                  {const saveState = $derived(
+                    linkSaveStates[link.normalizedUrl],
+                  )}
                   <li
                     data-reader-link-row
                     class="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between"
@@ -12596,10 +12640,10 @@
                   <select
                     id="reader-enclosure-speed"
                     aria-label="Playback speed"
-                    use:syncSelectElementValue={{
+                    {@attach fromAction(syncSelectElementValue, () => ({
                       value: String(activeEnclosurePlaybackRate),
                       count: ENCLOSURE_PLAYBACK_RATES.length,
-                    }}
+                    }))}
                     onchange={(event) => {
                       const parsed = Number(event.currentTarget.value);
                       const matched = ENCLOSURE_PLAYBACK_RATES.find(
@@ -12685,12 +12729,16 @@
                     class="mt-2 max-h-64 space-y-1 overflow-y-auto pr-0.5"
                   >
                     {#each podcastChapters as chapter, index (`${chapter.startTime}:${index}`)}
-                      {@const isActiveChapter = index === activeChapterIndex}
+                      {const isActiveChapter = $derived(
+                        index === activeChapterIndex,
+                      )}
                       <li class="flex items-center gap-1.5">
                         <button
                           type="button"
-                          class="reader-chapter-row flex min-w-0 flex-1 items-center gap-2.5 rounded-none border px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
-                          class:is-active={isActiveChapter}
+                          class={[
+                            'reader-chapter-row flex min-w-0 flex-1 items-center gap-2.5 rounded-none border px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]',
+                            { 'is-active': isActiveChapter },
+                          ]}
                           aria-current={isActiveChapter ? 'true' : undefined}
                           aria-label="Jump to {chapter.title} ({formatAudioTime(
                             chapter.startTime,
@@ -12760,6 +12808,7 @@
                 style="border-color: var(--fmm-rule);"
               >
                 <button
+                  bind:this={transcriptToggleEl}
                   id="reader-enclosure-transcript-toggle"
                   type="button"
                   aria-expanded={transcriptExpanded}
@@ -12824,11 +12873,13 @@
                       >
                         <span>{transcriptError}</span>
                         <button
+                          bind:this={transcriptRetryButtonEl}
                           id="reader-enclosure-transcript-retry"
                           type="button"
                           class="rounded-none border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
                           style="border-color: var(--fmm-rule); color: var(--fmm-ink);"
-                          onclick={() => loadPodcastTranscript(true)}
+                          onclick={(event) =>
+                            loadPodcastTranscript(true, event.currentTarget)}
                         >
                           Retry
                         </button>
@@ -12844,6 +12895,7 @@
                     {:else}
                       <div class="mb-2 flex items-center justify-between gap-3">
                         <input
+                          bind:this={transcriptSearchInputEl}
                           id="reader-enclosure-transcript-search"
                           type="search"
                           bind:value={transcriptSearchQuery}
@@ -12879,17 +12931,20 @@
                           style="border-color: var(--fmm-rule); --tw-divide-color: var(--fmm-rule);"
                         >
                           {#each filteredTranscriptCues as entry (`${entry.cue.startTime ?? 'u'}:${entry.index}`)}
-                            {@const cue = entry.cue}
-                            {@const isActiveCue =
+                            {const cue = $derived(entry.cue)}
+                            {const isActiveCue = $derived(
                               podcastTranscript.timed &&
-                              entry.index === activeTranscriptCueIndex}
+                                entry.index === activeTranscriptCueIndex,
+                            )}
                             <li style="border-color: var(--fmm-rule);">
                               {#if cue.startTime !== null}
-                                {@const cueStartTime = cue.startTime}
+                                {const cueStartTime = $derived(cue.startTime)}
                                 <button
                                   type="button"
-                                  class="reader-transcript-row flex w-full items-baseline gap-3 rounded-none px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
-                                  class:is-active={isActiveCue}
+                                  class={[
+                                    'reader-transcript-row flex w-full items-baseline gap-3 rounded-none px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]',
+                                    { 'is-active': isActiveCue },
+                                  ]}
                                   aria-current={isActiveCue
                                     ? 'true'
                                     : undefined}
@@ -12904,7 +12959,9 @@
                                   >
                                     {formatAudioTime(cueStartTime)}
                                   </span>
-                                  <span class="min-w-0 flex-1 leading-relaxed">
+                                  <span
+                                    class="min-w-0 flex-1 break-words [overflow-wrap:anywhere] leading-relaxed"
+                                  >
                                     {#if cue.speaker}
                                       <strong class="mr-1 font-semibold">
                                         {cue.speaker}:
@@ -12925,7 +12982,9 @@
                                 <div
                                   class="reader-transcript-row flex w-full items-baseline gap-3 px-2.5 py-2 text-left text-xs"
                                 >
-                                  <span class="min-w-0 flex-1 leading-relaxed">
+                                  <span
+                                    class="min-w-0 flex-1 break-words [overflow-wrap:anywhere] leading-relaxed"
+                                  >
                                     {#if cue.speaker}
                                       <strong class="mr-1 font-semibold">
                                         {cue.speaker}:
@@ -13543,8 +13602,10 @@
   {#if isReaderMode && footnotePopover && !lightboxOpen}
     <div
       bind:this={footnotePopoverEl}
-      class="reader-footnote-popover"
-      class:reader-footnote-popover-docked={footnotePopoverMode === 'docked'}
+      class={[
+        'reader-footnote-popover',
+        { 'reader-footnote-popover-docked': footnotePopoverMode === 'docked' },
+      ]}
       data-footnote-popover
       data-footnote-placement={footnotePopoverPlacement}
       data-no-reader-swipe
@@ -13625,9 +13686,13 @@
   {#if isReaderMode && selectionPopover && !lightboxOpen && !readerMoreOpen && !readerSnoozeOpen && !footnotePopover}
     <div
       bind:this={selectionPopoverEl}
-      class="reader-selection-popover"
-      class:reader-selection-popover-docked={selectionPopoverMode === 'docked'}
-      class:reader-selection-popover-highlight={Boolean(activePopoverHighlight)}
+      class={[
+        'reader-selection-popover',
+        {
+          'reader-selection-popover-docked': selectionPopoverMode === 'docked',
+          'reader-selection-popover-highlight': activePopoverHighlight,
+        },
+      ]}
       data-selection-popover
       data-highlight-popover={activePopoverHighlight
         ? activePopoverHighlight.id
@@ -13885,15 +13950,17 @@
   {/if}
 
   <div
-    class="reader-action-bar"
-    class:reader-action-bar-tts={isReaderMode && isSpeechActive}
+    class={[
+      'reader-action-bar',
+      { 'reader-action-bar-tts': isReaderMode && isSpeechActive },
+    ]}
     role="group"
     aria-label="Article reader actions"
     data-no-reader-swipe
     in:fly={{ y: 16, duration: 220 }}
   >
     {#snippet ttsSpeakerIcon(variant: TtsSpeakerIconVariant)}
-      {@const size = variant === 'primary' ? 18 : 16}
+      {const size = $derived(variant === 'primary' ? 18 : 16)}
       <svg
         xmlns="http://www.w3.org/2000/svg"
         width={size}
@@ -14056,7 +14123,7 @@
 
     {#snippet ttsActionButton(spec: TtsActionButtonSpec)}
       <button
-        use:registerTtsButton={spec.refSlot}
+        {@attach fromAction(registerTtsButton, () => spec.refSlot)}
         type="button"
         class={spec.className}
         aria-disabled={spec.inactive}
@@ -14380,7 +14447,7 @@
         class="reader-bar-snooze"
         data-reader-snooze
         bind:open={readerSnoozeOpen}
-        use:disclosureMenu={{
+        {@attach fromAction(disclosureMenu, () => ({
           onOpenChange: (open) => {
             readerSnoozeOpen = open;
             if (!open) {
@@ -14393,12 +14460,16 @@
             shortcutShell?.focusMainContent();
             return true;
           },
-        }}
+        }))}
       >
         <summary
-          class="reader-bar-btn"
-          class:reader-bar-btn-active={isSnoozed}
-          class:reader-bar-btn-open={readerSnoozeOpen}
+          class={[
+            'reader-bar-btn',
+            {
+              'reader-bar-btn-active': isSnoozed,
+              'reader-bar-btn-open': readerSnoozeOpen,
+            },
+          ]}
           aria-label={isSnoozed
             ? `Snoozed until ${formatArticleSnoozedUntil(snoozedUntil as number)}`
             : 'Snooze article'}
@@ -14540,16 +14611,15 @@
         class="reader-bar-more"
         data-reader-more
         bind:open={readerMoreOpen}
-        use:disclosureMenu={{
+        {@attach fromAction(disclosureMenu, () => ({
           onOpenChange: (open) => {
             readerMoreOpen = open;
           },
-        }}
+        }))}
       >
         <summary
           bind:this={readerMoreSummaryEl}
-          class="reader-bar-btn"
-          class:reader-bar-btn-open={readerMoreOpen}
+          class={['reader-bar-btn', { 'reader-bar-btn-open': readerMoreOpen }]}
           aria-label="More reader actions"
           aria-controls="reader-more-actions"
           aria-expanded={readerMoreOpen}
@@ -14654,8 +14724,12 @@
           </div>
 
           {#if isReaderMode}
-            {@const decreaseScaleDisabled = fontScale <= MIN_FONT_SCALE}
-            {@const increaseScaleDisabled = fontScale >= MAX_FONT_SCALE}
+            {const decreaseScaleDisabled = $derived(
+              fontScale <= MIN_FONT_SCALE,
+            )}
+            {const increaseScaleDisabled = $derived(
+              fontScale >= MAX_FONT_SCALE,
+            )}
             <div
               class="flex w-full flex-col gap-1.5 rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] p-1.5"
               role="group"
@@ -14768,7 +14842,9 @@
                 aria-label="Typeface"
               >
                 {#each READER_FONT_FAMILY_OPTIONS as option (option.value)}
-                  {@const active = typography.fontFamily === option.value}
+                  {const active = $derived(
+                    typography.fontFamily === option.value,
+                  )}
                   <button
                     type="button"
                     class="action-btn min-h-9 rounded-none px-2 text-xs {active
@@ -14788,7 +14864,9 @@
                 aria-label="Line spacing"
               >
                 {#each READER_LINE_SPACING_OPTIONS as option (option.value)}
-                  {@const active = typography.lineSpacing === option.value}
+                  {const active = $derived(
+                    typography.lineSpacing === option.value,
+                  )}
                   <button
                     type="button"
                     class="action-btn min-h-9 rounded-none px-2 text-xs {active
@@ -14808,7 +14886,9 @@
                 aria-label="Column width"
               >
                 {#each READER_COLUMN_WIDTH_OPTIONS as option (option.value)}
-                  {@const active = typography.columnWidth === option.value}
+                  {const active = $derived(
+                    typography.columnWidth === option.value,
+                  )}
                   <button
                     type="button"
                     class="action-btn min-h-9 rounded-none px-2 text-xs {active
@@ -14828,7 +14908,9 @@
                 aria-label="Reading theme"
               >
                 {#each READER_SURFACE_THEME_OPTIONS as option (option.value)}
-                  {@const active = typography.surfaceTheme === option.value}
+                  {const active = $derived(
+                    typography.surfaceTheme === option.value,
+                  )}
                   <button
                     type="button"
                     class="action-btn min-h-9 justify-start gap-2 rounded-none px-2.5 text-xs {active
@@ -14898,8 +14980,9 @@
                   aria-label="Progress indicator"
                 >
                   {#each READER_PROGRESS_INDICATOR_OPTIONS as option (option.value)}
-                    {@const active =
-                      typography.progressIndicator === option.value}
+                    {const active = $derived(
+                      typography.progressIndicator === option.value,
+                    )}
                     <button
                       type="button"
                       class="action-btn min-h-9 rounded-none px-2 text-xs {active
@@ -15108,10 +15191,10 @@
                   <select
                     data-reader-speech-voice
                     class="select glass-input min-h-11 w-full rounded-none px-3 text-xs"
-                    use:syncSelectElementValue={{
+                    {@attach fromAction(syncSelectElementValue, () => ({
                       value: selectedSpeechVoiceValue,
                       count: groupedSpeechVoices.length,
-                    }}
+                    }))}
                     onchange={handleSpeechVoiceSelectChange}
                   >
                     <option value="" selected={selectedSpeechVoiceValue === ''}>
@@ -15129,8 +15212,9 @@
                     {#each groupedSpeechVoices as group (group.lang)}
                       <optgroup label={group.label}>
                         {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
-                          {@const voiceOptionValue =
-                            voice.voiceURI || voice.name}
+                          {const voiceOptionValue = $derived(
+                            voice.voiceURI || voice.name,
+                          )}
                           <option
                             value={voiceOptionValue}
                             selected={selectedSpeechVoiceValue ===
@@ -15175,9 +15259,9 @@
             aria-label="Open mode"
           >
             {#each READER_MODE_SWITCHES as option (option.mode)}
-              {@const isCurrentMode = mode === option.mode}
-              {@const isModeDisabledOffline = isModeUnavailableOffline(
-                option.mode,
+              {const isCurrentMode = $derived(mode === option.mode)}
+              {const isModeDisabledOffline = $derived(
+                isModeUnavailableOffline(option.mode),
               )}
               <a
                 href={readerModeHref(option.mode)}

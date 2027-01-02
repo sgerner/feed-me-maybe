@@ -4,7 +4,10 @@ import { normalizeCategory } from '#lib/category.ts';
 import { isValidArticleSnoozeTimestamp } from '#lib/article-snooze.ts';
 import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
-import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
+import {
+  cancelQueuedBackgroundWorkForArticles,
+  enqueueAiForEligibleArticles,
+} from '#lib/server/feed/job-queue.ts';
 import {
   batchUpdateInteractionMetadata,
   reconcileRejectionTraining,
@@ -4230,6 +4233,7 @@ function applyAutoExpireReadRows(
     };
   });
   batchInsertHistory(historyRows, db);
+  cancelQueuedBackgroundWorkForArticles(ids, db);
   settlePendingAiMetadataIfIneligibleForArticles(ids, now, db);
 
   const serverRevision = bumpServerStateRevision(db, now);

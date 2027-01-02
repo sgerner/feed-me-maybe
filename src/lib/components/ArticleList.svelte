@@ -40,6 +40,7 @@
 </script>
 
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { fly, slide } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import {
@@ -937,6 +938,7 @@
   const effectiveKeywordSpotlights = $derived<readonly string[]>(
     keywordSpotlights ??
       pageStore.data?.globalSettings?.keywordSpotlights ??
+      getCachedOfflineGlobalSettings(offlineScope())?.keywordSpotlights ??
       [],
   );
   const spotlightTermsKey = $derived(effectiveKeywordSpotlights.join('\n'));
@@ -4082,14 +4084,14 @@
 
   function monitorThumbnailImage(
     node: HTMLImageElement,
-    params: { articleId: string; imageUrl: string },
+    params: { articleId: string; imageUrl: string | null | undefined },
   ) {
     let current = params;
     if (isBrokenThumbnailElement(node)) {
       markThumbnailBroken(current.articleId, current.imageUrl);
     }
     return {
-      update(next: { articleId: string; imageUrl: string }) {
+      update(next: typeof params) {
         current = next;
         if (isBrokenThumbnailElement(node)) {
           markThumbnailBroken(current.articleId, current.imageUrl);
@@ -6111,95 +6113,121 @@
   </div>
 {:else}
   <div
-    class="article-feed-grid"
-    class:article-feed-grid-compact={isCompact}
+    class={['article-feed-grid', { 'article-feed-grid-compact': isCompact }]}
     data-stream-density={streamDensity}
   >
     {#each articles as article, i (article.id)}
-      {@const isPending = Boolean(pendingArticleIds[article.id])}
-      {@const hasUnreadAbove =
-        positionalUnreadBounds.first >= 0 && positionalUnreadBounds.first < i}
-      {@const hasUnreadBelow = positionalUnreadBounds.last > i}
-      {@const cardActions = cardTriageActions(article)}
-      {@const isSaved = Boolean(savedOnly || article.saved)}
-      {@const isHiddenCard = Boolean(cardActions.canRestore)}
-      {@const swipeOffset =
-        activeSwipeId === article.id ? activeSwipeOffset : 0}
-      {@const swipeIndicator = getCardSwipeIndicator({
-        swipeOffset,
-        saved: article.saved,
-        savedOnly,
-        isBoostReview,
-        canHide: cardActions.canHide,
-        canDislike: cardActions.canDislike,
-        canSave: cardActions.canSave,
-        canRestore: isHiddenCard,
-        isHiddenCard,
-      })}
-      {@const articleDate = isHistoryView
-        ? article.read_at || article.published_at || article.fetched_at
-        : article.published_at || article.fetched_at}
-      {@const highlightedSummary = getHighlightedExcerpt(article)}
-      {@const formattedSummary =
+      {const isPending = $derived(Boolean(pendingArticleIds[article.id]))}
+      {const hasUnreadAbove = $derived(
+        positionalUnreadBounds.first >= 0 && positionalUnreadBounds.first < i,
+      )}
+      {const hasUnreadBelow = $derived(positionalUnreadBounds.last > i)}
+      {const cardActions = $derived(cardTriageActions(article))}
+      {const isSaved = $derived(Boolean(savedOnly || article.saved))}
+      {const isHiddenCard = $derived(Boolean(cardActions.canRestore))}
+      {const swipeOffset = $derived(
+        activeSwipeId === article.id ? activeSwipeOffset : 0,
+      )}
+      {const swipeIndicator = $derived(
+        getCardSwipeIndicator({
+          swipeOffset,
+          saved: article.saved,
+          savedOnly,
+          isBoostReview,
+          canHide: cardActions.canHide,
+          canDislike: cardActions.canDislike,
+          canSave: cardActions.canSave,
+          canRestore: isHiddenCard,
+          isHiddenCard,
+        }),
+      )}
+      {const articleDate = $derived(
+        isHistoryView
+          ? article.read_at || article.published_at || article.fetched_at
+          : article.published_at || article.fetched_at,
+      )}
+      {const highlightedSummary = $derived(getHighlightedExcerpt(article))}
+      {const formattedSummary = $derived(
         highlightedSummary ||
-        (article.summary ? getSpotlightedSummary(article) : '')}
-      {@const overflowPlacement = overflowMenuPlacements[article.id] ?? 'up'}
-      {@const overflowMaxHeight = overflowMenuMaxHeights[article.id] ?? null}
-      {@const isOverflowOpen = openOverflowArticleId === article.id}
-      {@const discussionHref = resolveMergedDiscussionUrl(article)}
-      {@const clusterMembers = article.clusterMembers ?? []}
-      {@const clusterSiblingFeedCount = getClusterSiblingFeedCount(article)}
-      {@const isClusterExpanded = expandedClusterIds.has(article.id)}
-      {@const isArticleExpanded = expandedArticleIds.has(article.id)}
-      {@const expandedBodyState = isArticleExpanded
-        ? expandedArticleBodies.get(article.id)
-        : undefined}
-      {@const inlineHtml = expandedBodyState?.content ?? ''}
-      {@const deferredInlineHtml = deferredImageArticleIds.has(article.id)
-        ? deferImagesInSanitizedHtml(inlineHtml)
-        : inlineHtml}
-      {@const showSavedProgress =
+          (article.summary ? getSpotlightedSummary(article) : ''),
+      )}
+      {const overflowPlacement = $derived(
+        overflowMenuPlacements[article.id] ?? 'up',
+      )}
+      {const overflowMaxHeight = $derived(
+        overflowMenuMaxHeights[article.id] ?? null,
+      )}
+      {const isOverflowOpen = $derived(openOverflowArticleId === article.id)}
+      {const discussionHref = $derived(resolveMergedDiscussionUrl(article))}
+      {const clusterMembers = $derived(article.clusterMembers ?? [])}
+      {const clusterSiblingFeedCount = $derived(
+        getClusterSiblingFeedCount(article),
+      )}
+      {const isClusterExpanded = $derived(expandedClusterIds.has(article.id))}
+      {const isArticleExpanded = $derived(expandedArticleIds.has(article.id))}
+      {const expandedBodyState = $derived(
+        isArticleExpanded ? expandedArticleBodies.get(article.id) : undefined,
+      )}
+      {const inlineHtml = $derived(expandedBodyState?.content ?? '')}
+      {const deferredInlineHtml = $derived(
+        deferredImageArticleIds.has(article.id)
+          ? deferImagesInSanitizedHtml(inlineHtml)
+          : inlineHtml,
+      )}
+      {const showSavedProgress = $derived(
         isSaved &&
-        typeof article.reading_progress_ratio === 'number' &&
-        Number.isFinite(article.reading_progress_ratio) &&
-        article.reading_progress_ratio >= 0.05 &&
-        article.reading_progress_ratio < 0.95}
-      {@const readingProgressPercent = showSavedProgress
-        ? Math.min(
-            94,
-            Math.max(
-              5,
-              Math.round((article.reading_progress_ratio ?? 0) * 100),
-            ),
-          )
-        : null}
-      {@const readingProgressHeading = showSavedProgress
-        ? article.reading_checkpoint_heading_text?.trim() || null
-        : null}
-      {@const enclosureKind = normalizeEnclosureKind(article.enclosure_kind)}
-      {@const enclosureDurationLabel = enclosureKind
-        ? formatEnclosureDuration(article.enclosure_duration_seconds)
-        : ''}
-      {@const audioEnclosureUrl =
+          typeof article.reading_progress_ratio === 'number' &&
+          Number.isFinite(article.reading_progress_ratio) &&
+          article.reading_progress_ratio >= 0.05 &&
+          article.reading_progress_ratio < 0.95,
+      )}
+      {const readingProgressPercent = $derived(
+        showSavedProgress
+          ? Math.min(
+              94,
+              Math.max(
+                5,
+                Math.round((article.reading_progress_ratio ?? 0) * 100),
+              ),
+            )
+          : null,
+      )}
+      {const readingProgressHeading = $derived(
+        showSavedProgress
+          ? article.reading_checkpoint_heading_text?.trim() || null
+          : null,
+      )}
+      {const enclosureKind = $derived(
+        normalizeEnclosureKind(article.enclosure_kind),
+      )}
+      {const enclosureDurationLabel = $derived(
+        enclosureKind
+          ? formatEnclosureDuration(article.enclosure_duration_seconds)
+          : '',
+      )}
+      {const audioEnclosureUrl = $derived(
         enclosureKind === 'audio'
           ? safeEnclosureHttpUrl(article.enclosure_url)
-          : null}
-      {@const readingTimeLabel = formatReadingTimeMinutes(
-        article.reading_time_minutes,
+          : null,
       )}
-      {@const authorDisplay = article.author?.trim() || ''}
-      {@const authorSearchHref = buildAuthorSearchHref(article.author)}
-      {@const hasCardMedia =
+      {const readingTimeLabel = $derived(
+        formatReadingTimeMinutes(article.reading_time_minutes),
+      )}
+      {const authorDisplay = $derived(article.author?.trim() || '')}
+      {const authorSearchHref = $derived(buildAuthorSearchHref(article.author))}
+      {const hasCardMedia = $derived(
         !isCompact &&
-        Boolean(
-          article.image_url &&
-          shouldShowCardThumbnail(article, brokenThumbnails),
-        )}
+          Boolean(
+            article.image_url &&
+            shouldShowCardThumbnail(article, brokenThumbnails),
+          ),
+      )}
       <div
         in:fly={{ y: 8, duration: 200, easing: cubicOut }}
-        class="article-card-wrapper relative overflow-x-clip"
-        class:z-[38]={isOverflowOpen}
-        class:overflow-visible={isOverflowOpen}
+        class={[
+          'article-card-wrapper relative overflow-x-clip',
+          { 'z-[38]': isOverflowOpen, 'overflow-visible': isOverflowOpen },
+        ]}
       >
         <!-- Swipe Action Indicators -->
         {#if swipeIndicator}
@@ -6269,16 +6297,20 @@
           id="article-{article.id}"
           data-article-id={article.id}
           data-stream-density={streamDensity}
-          use:trackArticleVisibility={article.id}
+          {@attach fromAction(trackArticleVisibility, () => article.id)}
           onfocusin={() => (focusedIndex = i)}
-          class={isCompact
-            ? 'glass-card glass-card-hover article-card article-card-compact group relative flex min-h-12 flex-col overflow-visible p-0'
-            : i === 0
-              ? `glass-card glass-card-hover article-card article-card-lead group relative flex flex-col overflow-visible p-0 ${hasCardMedia ? 'min-h-[240px] md:min-h-[320px] article-card-has-media' : 'min-h-[180px] md:min-h-[224px]'}`
-              : `glass-card glass-card-hover article-card group relative flex min-h-[180px] flex-col overflow-visible p-0 md:min-h-[224px]${hasCardMedia ? ' article-card-has-media' : ''}`}
+          class={[
+            isCompact
+              ? 'glass-card glass-card-hover article-card article-card-compact group relative flex min-h-12 flex-col overflow-visible p-0'
+              : i === 0
+                ? `glass-card glass-card-hover article-card article-card-lead group relative flex flex-col overflow-visible p-0 ${hasCardMedia ? 'min-h-[240px] md:min-h-[320px] article-card-has-media' : 'min-h-[180px] md:min-h-[224px]'}`
+                : `glass-card glass-card-hover article-card group relative flex min-h-[180px] flex-col overflow-visible p-0 md:min-h-[224px]${hasCardMedia ? ' article-card-has-media' : ''}`,
+            {
+              'article-swiping':
+                activeSwipeId === article.id && swipeDirection === 'horizontal',
+            },
+          ]}
           style="touch-action: pan-y pinch-zoom; --swipe-offset: {swipeOffset}px;"
-          class:article-swiping={activeSwipeId === article.id &&
-            swipeDirection === 'horizontal'}
           onpointerdown={(e) => handlePointerDown(e, article.id)}
           onpointermove={(e) => handlePointerMove(e, article.id)}
           onpointerup={(e) => handlePointerUp(e, article.id)}
@@ -6297,10 +6329,10 @@
                 fetchpriority={i < 2 ? 'high' : 'low'}
                 onerror={() =>
                   markThumbnailBroken(article.id, article.image_url)}
-                use:monitorThumbnailImage={{
+                {@attach fromAction(monitorThumbnailImage, () => ({
                   articleId: article.id,
                   imageUrl: article.image_url,
-                }}
+                }))}
               />
               <div class="article-card-scrim absolute inset-0"></div>
             </div>
@@ -6567,7 +6599,7 @@
               : 'contents'}
           >
             <div
-              use:bindCardBody={article}
+              {@attach fromAction(bindCardBody, () => article)}
               class={isCompact
                 ? 'article-card-body relative z-10 flex min-h-11 min-w-0 flex-1 cursor-pointer flex-col justify-center gap-1 px-[var(--fmm-mobile-gutter)] py-2 md:flex-row md:items-center md:gap-2.5 md:px-3.5 md:py-1.5'
                 : hasCardMedia
@@ -6598,8 +6630,10 @@
 
                   <h2
                     id="article-title-{article.id}"
-                    class="min-w-0 flex-1 text-sm font-semibold leading-snug md:truncate"
-                    class:opacity-65={!isBoostReview && article.read}
+                    class={[
+                      'min-w-0 flex-1 text-sm font-semibold leading-snug md:truncate',
+                      { 'opacity-65': !isBoostReview && article.read },
+                    ]}
                     style="color: var(--fmm-ink);"
                   >
                     <a
@@ -6678,8 +6712,10 @@
                           stroke-linecap="round"
                           stroke-linejoin="round"
                           aria-hidden="true"
-                          class="transition-transform duration-150"
-                          class:rotate-180={isClusterExpanded}
+                          class={[
+                            'transition-transform duration-150',
+                            { 'rotate-180': isClusterExpanded },
+                          ]}
                         >
                           <path d="m6 9 6 6 6-6" />
                         </svg>
@@ -6834,8 +6870,10 @@
                 </div>
               {:else}
                 <div
-                  class="article-card-meta flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
-                  class:mb-2={!hasCardMedia}
+                  class={[
+                    'article-card-meta flex flex-wrap items-center gap-x-2 gap-y-1 text-xs',
+                    { 'mb-2': !hasCardMedia },
+                  ]}
                   style={hasCardMedia
                     ? undefined
                     : 'color: var(--fmm-ink-muted);'}
@@ -6901,8 +6939,10 @@
                         stroke-linecap="round"
                         stroke-linejoin="round"
                         aria-hidden="true"
-                        class="transition-transform duration-150"
-                        class:rotate-180={isClusterExpanded}
+                        class={[
+                          'transition-transform duration-150',
+                          { 'rotate-180': isClusterExpanded },
+                        ]}
                       >
                         <path d="m6 9 6 6 6-6" />
                       </svg>
@@ -7038,10 +7078,12 @@
 
                   <h2
                     id="article-title-{article.id}"
-                    class={i === 0
-                      ? 'max-w-3xl text-2xl font-extrabold leading-tight tracking-tight md:text-3xl'
-                      : 'max-w-3xl text-lg font-bold leading-snug tracking-tight md:text-xl'}
-                    class:opacity-65={!isBoostReview && article.read}
+                    class={[
+                      i === 0
+                        ? 'max-w-3xl text-2xl font-extrabold leading-tight tracking-tight md:text-3xl'
+                        : 'max-w-3xl text-lg font-bold leading-snug tracking-tight md:text-xl',
+                      { 'opacity-65': !isBoostReview && article.read },
+                    ]}
                     style={hasCardMedia ? undefined : 'color: var(--fmm-ink);'}
                   >
                     <a
@@ -7132,8 +7174,10 @@
                 >
                   <button
                     type="button"
-                    class="card-action-btn"
-                    class:card-action-btn-expanded={isArticleExpanded}
+                    class={[
+                      'card-action-btn',
+                      { 'card-action-btn-expanded': isArticleExpanded },
+                    ]}
                     data-expand-article={article.id}
                     data-card-action
                     aria-expanded={isArticleExpanded}
@@ -7164,8 +7208,10 @@
                       stroke-linecap="round"
                       stroke-linejoin="round"
                       aria-hidden="true"
-                      class="transition-transform duration-150"
-                      class:rotate-180={isArticleExpanded}
+                      class={[
+                        'transition-transform duration-150',
+                        { 'rotate-180': isArticleExpanded },
+                      ]}
                     >
                       <path d="m6 9 6 6 6-6" />
                     </svg>
@@ -7343,8 +7389,10 @@
                   {/if}
                   <button
                     type="button"
-                    class="card-action-btn"
-                    class:card-action-btn-expanded={isArticleExpanded}
+                    class={[
+                      'card-action-btn',
+                      { 'card-action-btn-expanded': isArticleExpanded },
+                    ]}
                     data-expand-article={article.id}
                     data-card-action
                     aria-expanded={isArticleExpanded}
@@ -7375,8 +7423,10 @@
                       stroke-linecap="round"
                       stroke-linejoin="round"
                       aria-hidden="true"
-                      class="transition-transform duration-150"
-                      class:rotate-180={isArticleExpanded}
+                      class={[
+                        'transition-transform duration-150',
+                        { 'rotate-180': isArticleExpanded },
+                      ]}
                     >
                       <path d="m6 9 6 6 6-6" />
                     </svg>
@@ -7497,10 +7547,14 @@
                   {#if cardActions.canDislike}
                     <button
                       type="button"
-                      class="card-action-btn"
-                      class:card-action-btn-disliked={Boolean(
-                        article.thumbs_down || article.rejected,
-                      )}
+                      class={[
+                        'card-action-btn',
+                        {
+                          'card-action-btn-disliked': Boolean(
+                            article.thumbs_down || article.rejected,
+                          ),
+                        },
+                      ]}
                       aria-disabled={isPending}
                       aria-busy={isPending}
                       onpointerdown={(e) => e.stopPropagation()}
@@ -7542,7 +7596,7 @@
                       prepareOverflowPointerDown(e, article)}
                     onfocusin={handleOverflowFocusIn}
                     ontoggle={(e) => handleOverflowToggle(e, article)}
-                    use:disclosureMenu={{
+                    {@attach fromAction(disclosureMenu, () => ({
                       groupSelector: '[data-article-overflow]',
                       onOpenChange: (open) => {
                         if (!open) {
@@ -7560,7 +7614,7 @@
                         focusArticleCardLink(article.id);
                         return true;
                       },
-                    }}
+                    }))}
                   >
                     <summary
                       class="card-action-btn list-none"
@@ -8014,10 +8068,12 @@
                         Mark below as read
                       </button>
                       {#if article.feed_id}
-                        {@const muteAuthorName = sanitizeMuteRuleValue(
-                          article.author,
+                        {const muteAuthorName = $derived(
+                          sanitizeMuteRuleValue(article.author),
                         )}
-                        {@const muteTags = parseArticleTags(article.categories)}
+                        {const muteTags = $derived(
+                          parseArticleTags(article.categories),
+                        )}
                         {#if muteAuthorName || muteTags.length > 0}
                           <div
                             class="my-0.5 border-t border-[var(--fmm-rule)]"

@@ -38,6 +38,10 @@ import {
   stripHtml,
   truncateSummary,
 } from '#lib/server/normalization.ts';
+import {
+  hasChallengeResponseHeader,
+  isBotChallengeHtml,
+} from '#lib/server/bot-challenge.ts';
 import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
 import {
   inferBodyOriginFromText,
@@ -83,6 +87,8 @@ export interface DiscoveredFeedLinkResult {
   usedSensitiveAuthHeaders?: boolean;
 }
 
+export type FetchErrorCode = SafeFetchError['code'] | 'timeout';
+
 export interface FetchResult {
   success: boolean;
   subscriptionUrl?: string;
@@ -103,7 +109,9 @@ export interface FetchResult {
   httpStatus?: number;
   retryAt?: number;
   permanentFailure?: boolean;
-  errorCode?: SafeFetchError['code'];
+  errorCode?: FetchErrorCode;
+  challengeDetected?: boolean;
+  htmlDiscoveryMiss?: boolean;
   etag?: string;
   lastModified?: string;
   notModified?: boolean;
@@ -982,9 +990,40 @@ export function populateRedditAtomLinks(items: FetchedItem[]): void {
   }
 }
 
+function isTimeoutOrAbortError(err: unknown): boolean {
+  const candidates = [err, err instanceof Error ? err.cause : undefined];
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const name = (candidate as { name?: unknown }).name;
+    if (name === 'TimeoutError' || name === 'AbortError') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Whether a failed discovery candidate looks blocked or unreachable, not simply absent. */
+function shouldRetryDiscoveryWithProxy(result: FetchResult): boolean {
+  if (result.challengeDetected) {
+    return true;
+  }
+  if (result.errorCode) {
+    return result.errorCode === 'dns_failure' || result.errorCode === 'timeout';
+  }
+  if (result.httpStatus !== undefined) {
+    return (
+      result.httpStatus === 403 ||
+      result.httpStatus === 429 ||
+      (result.httpStatus >= 500 && result.httpStatus < 600)
+    );
+  }
+  return true;
+}
+
 export async function buildHttpErrorFetchResult(
   response: Response,
 ): Promise<FetchResult> {
+  const challengeDetected = hasChallengeResponseHeader(response.headers);
   await response.body?.cancel();
   return {
     success: false,
@@ -992,6 +1031,7 @@ export async function buildHttpErrorFetchResult(
     error: `HTTP error ${response.status}`,
     httpStatus: response.status,
     retryAt: readRetryAt(response.headers.get('retry-after')),
+    ...(challengeDetected ? { challengeDetected: true } : {}),
     ...(response.status === 410 ? { permanentFailure: true } : {}),
   };
 }
@@ -1015,7 +1055,9 @@ export function buildCaughtFetchErrorResult(
             ? { permanentRedirectUrl: err.permanentRedirectUrl }
             : {}),
         }
-      : {}),
+      : isTimeoutOrAbortError(err)
+        ? { errorCode: 'timeout' as const }
+        : {}),
     ...(isPermanentSafeFetchError(err) ? { permanentFailure: true } : {}),
   };
 }
@@ -2792,6 +2834,7 @@ function extractAnchorDiscoveryCandidates(
   document: Document,
   base: string,
   options: {
+    pageOrigin: string;
     normalizedFinalHref: string;
     normalizedInitialHref: string;
     seenNormalizedUrls: Set<string>;
@@ -2799,6 +2842,7 @@ function extractAnchorDiscoveryCandidates(
   },
 ): DiscoveryCandidate[] {
   const {
+    pageOrigin,
     normalizedFinalHref,
     normalizedInitialHref,
     seenNormalizedUrls,
@@ -2810,7 +2854,7 @@ function extractAnchorDiscoveryCandidates(
 
   const matchedByNormalized = new Map<
     string,
-    { tier: 1 | 2 | 3; candidate: DiscoveryCandidate }
+    { tier: 1 | 2 | 3; isSameOrigin: boolean; candidate: DiscoveryCandidate }
   >();
 
   for (const anchor of document.querySelectorAll('a')) {
@@ -2889,6 +2933,7 @@ function extractAnchorDiscoveryCandidates(
       : inferFallbackFeedMimeType(candidate);
     matchedByNormalized.set(normalizedCandidate, {
       tier,
+      isSameOrigin: parsedCandidate.origin === pageOrigin,
       candidate: {
         url: candidate,
         linkTitle,
@@ -2898,10 +2943,15 @@ function extractAnchorDiscoveryCandidates(
   }
 
   const orderedEntries: Array<[string, DiscoveryCandidate]> = [];
-  for (const targetTier of [1, 2, 3] as const) {
-    for (const [normalizedUrl, entry] of matchedByNormalized.entries()) {
-      if (entry.tier === targetTier) {
-        orderedEntries.push([normalizedUrl, entry.candidate]);
+  for (const targetSameOrigin of [true, false] as const) {
+    for (const targetTier of [1, 2, 3] as const) {
+      for (const [normalizedUrl, entry] of matchedByNormalized.entries()) {
+        if (
+          entry.isSameOrigin === targetSameOrigin &&
+          entry.tier === targetTier
+        ) {
+          orderedEntries.push([normalizedUrl, entry.candidate]);
+        }
       }
     }
   }
@@ -3553,6 +3603,16 @@ export async function fetchFeed(
       };
     }
 
+    const labelDeadlineFailure = (failure: FetchResult): FetchResult =>
+      overallDeadline.aborted
+        ? {
+            ...failure,
+            errorCode: 'timeout',
+            error:
+              'Feed discovery timed out before all candidates could be checked.',
+          }
+        : failure;
+
     const probeDiscoveryCandidates = async ({
       candidates,
       sawAdvertisedLink,
@@ -3567,7 +3627,7 @@ export async function fetchFeed(
       allowMicroformats?: boolean;
     }): Promise<FetchResult> => {
       if (candidates.length === 0) {
-        return {
+        return labelDeadlineFailure({
           success: false,
           items: [],
           ...(permanentRedirect ? { subscriptionUrl, permanentRedirect } : {}),
@@ -3578,7 +3638,7 @@ export async function fetchFeed(
           error: sawAdvertisedLink
             ? 'The website advertised feeds, but none returned a readable feed.'
             : 'No feed was advertised by this website. Enter the feed URL directly.',
-        };
+        });
       }
 
       const initialOriginMatches = (() => {
@@ -3641,8 +3701,7 @@ export async function fetchFeed(
             options.fallbackProxyBaseUrl &&
             !candidateHasSensitiveHeaders &&
             !overallDeadline.aborted &&
-            candidateResult.errorCode !== 'invalid_url' &&
-            candidateResult.errorCode !== 'private_network'
+            shouldRetryDiscoveryWithProxy(candidateResult)
           ) {
             const proxyDeadline = AbortSignal.any([
               overallDeadline,
@@ -3775,7 +3834,7 @@ export async function fetchFeed(
         (primaryAuthFailure?.isPermanentRedirect
           ? primaryAuthFailure.url
           : undefined) ?? permanentRedirectUrl;
-      return {
+      return labelDeadlineFailure({
         success: false,
         items: [],
         error: sawAdvertisedLink
@@ -3790,7 +3849,7 @@ export async function fetchFeed(
         ...(primaryAuthFailure?.httpStatus
           ? { httpStatus: primaryAuthFailure.httpStatus }
           : {}),
-      };
+      });
     };
 
     const responseContentType = response.headers.get('content-type') || '';
@@ -3803,6 +3862,9 @@ export async function fetchFeed(
     let result: ParsedFeedResult;
     let discoveredFallbackBlogrollUrl: string | undefined;
     const isHtmlResponse = isHtmlFeedResponse(responseContentType, xml);
+    const responseChallengeDetected =
+      hasChallengeResponseHeader(response.headers) ||
+      (isHtmlResponse && isBotChallengeHtml(xml));
     let directFeed: { result: ParsedFeedResult; format: FeedFormat } | null =
       null;
 
@@ -3935,10 +3997,12 @@ export async function fetchFeed(
       if (candidates.length === 0 && !sawAdvertisedLink) {
         const normalizedFinalHref = normalizeFeedSourceUrl(finalUrl);
         const normalizedInitialHref = normalizeFeedSourceUrl(parsedUrl.href);
+        const pageOrigin = new URL(finalUrl).origin;
         const anchorCandidates = extractAnchorDiscoveryCandidates(
           document,
           base,
           {
+            pageOrigin,
             normalizedFinalHref,
             normalizedInitialHref,
             seenNormalizedUrls,
@@ -3952,7 +4016,6 @@ export async function fetchFeed(
         });
         // Anchors are guesses, and off-origin ones often name someone else's feed, so the
         // site's own conventional paths are tried before those.
-        const pageOrigin = new URL(finalUrl).origin;
         const isSameOrigin = ({ url }: DiscoveryCandidate) =>
           new URL(url).origin === pageOrigin;
         candidateGroups = [
@@ -3977,13 +4040,14 @@ export async function fetchFeed(
         if (!discoveryResult?.crossOriginAuthTargetUrl) {
           discoveryResult = groupResult;
         }
+        if (overallDeadline.aborted) break;
       }
       discoveryResult ??= await probeDiscoveryCandidates({
         candidates: [],
         sawAdvertisedLink,
       });
 
-      if (mf2LinkCandidates.length > 0) {
+      if (mf2LinkCandidates.length > 0 && !overallDeadline.aborted) {
         const mf2DiscoveryResult = await probeDiscoveryCandidates({
           candidates: mf2LinkCandidates,
           sawAdvertisedLink: true,
@@ -3998,7 +4062,12 @@ export async function fetchFeed(
 
       const hfeed = parseMicroformatsFeed(document, finalUrl);
       if (!hfeed) {
-        return discoveryResult;
+        if (overallDeadline.aborted) {
+          return labelDeadlineFailure(discoveryResult);
+        }
+        return responseChallengeDetected
+          ? { ...discoveryResult, challengeDetected: true }
+          : { ...discoveryResult, htmlDiscoveryMiss: true };
       }
       result = toMicroformatsFeedResult(hfeed, base, discoveredPageIconUrl);
       format = 'hfeed';
@@ -4095,6 +4164,12 @@ export async function fetchFeed(
               discoveredPageBlogrollUrl: headerDiscovery.blogrollUrl,
             });
           }
+        }
+        if (responseChallengeDetected) {
+          return {
+            ...buildCaughtFetchErrorResult(parseError, 'Unknown fetch error'),
+            challengeDetected: true,
+          };
         }
         throw parseError;
       }

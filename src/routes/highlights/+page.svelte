@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { onMount, tick, untrack } from 'svelte';
   import { cubicOut } from 'svelte/easing';
   import { fly } from 'svelte/transition';
@@ -1123,10 +1124,10 @@
         <select
           id="highlights-feed-filter"
           disabled={isOffline}
-          use:syncSelectElementValue={{
+          {@attach fromAction(syncSelectElementValue, () => ({
             value: selectedFeedId,
             count: data.feeds.length,
-          }}
+          }))}
           onchange={handleFeedChange}
           class="select w-full rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2 text-sm text-[var(--fmm-ink)]"
         >
@@ -1149,10 +1150,10 @@
         <select
           id="highlights-tag-filter"
           disabled={isOffline}
-          use:syncSelectElementValue={{
+          {@attach fromAction(syncSelectElementValue, () => ({
             value: selectedTag,
             count: data.tags.length,
-          }}
+          }))}
           onchange={handleTagChange}
           class="select w-full rounded-none border border-[var(--fmm-rule)] bg-[var(--fmm-surface)] px-3 py-2 text-sm text-[var(--fmm-ink)]"
         >

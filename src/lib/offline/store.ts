@@ -37,6 +37,7 @@ import {
   parseStoredArticleSort,
   parseStoredFeedFilter,
   parseStoredHideOnOpen,
+  parseStoredKeywordSpotlightsSetting,
   parseStoredMarkReadOnScroll,
   resolveOfflineHideReason,
   supersedesMutationType,
@@ -109,6 +110,10 @@ function defaultArticleSortMetaKey(scope: string): string {
 
 function defaultFeedFilterMetaKey(scope: string): string {
   return `default-feed-filter:${scope}`;
+}
+
+function keywordSpotlightsMetaKey(scope: string): string {
+  return `keyword-spotlights:${scope}`;
 }
 
 export const IMMUTABLE_CHUNKS_CACHE_NAME = 'feed-me-maybe-immutable-chunks-v1';
@@ -424,18 +429,21 @@ async function getOfflineGlobalSettingsInternal(
   const openModeKey = articleOpenModeMetaKey(scope);
   const defaultSortKey = defaultArticleSortMetaKey(scope);
   const defaultFilterKey = defaultFeedFilterMetaKey(scope);
+  const keywordSpotlightsKey = keywordSpotlightsMetaKey(scope);
   const values = await getMetaValues([
     hideOnOpenKey,
     markReadOnScrollKey,
     openModeKey,
     defaultSortKey,
     defaultFilterKey,
+    keywordSpotlightsKey,
   ]);
   const rawHideOnOpen = values.get(hideOnOpenKey);
   const rawMarkReadOnScroll = values.get(markReadOnScrollKey);
   const rawOpenMode = values.get(openModeKey);
   const rawDefaultSort = values.get(defaultSortKey);
   const rawDefaultFilter = values.get(defaultFilterKey);
+  const rawKeywordSpotlights = values.get(keywordSpotlightsKey);
   const cached = cachedGlobalSettingsByScope.get(scope);
   const resolved: OfflineGlobalSettings = {
     articleOpenMode:
@@ -462,6 +470,12 @@ async function getOfflineGlobalSettingsInternal(
         ? parseStoredFeedFilter(rawDefaultFilter)
         : (cached?.defaultFeedFilter ??
           DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultFeedFilter),
+    keywordSpotlights:
+      rawKeywordSpotlights !== undefined
+        ? parseStoredKeywordSpotlightsSetting(rawKeywordSpotlights)
+        : cached?.keywordSpotlights !== undefined
+          ? [...cached.keywordSpotlights]
+          : [...DEFAULT_OFFLINE_GLOBAL_SETTINGS.keywordSpotlights],
   };
   cachedGlobalSettingsByScope.set(scope, resolved);
   return resolved;
@@ -519,6 +533,10 @@ export async function persistOfflineGlobalSettings(
         settings.defaultFeedFilter === 'unread'
           ? settings.defaultFeedFilter
           : current.defaultFeedFilter,
+      keywordSpotlights:
+        settings.keywordSpotlights !== undefined
+          ? parseStoredKeywordSpotlightsSetting(settings.keywordSpotlights)
+          : [...current.keywordSpotlights],
     };
     cachedGlobalSettingsByScope.set(scope, next);
     await putMetaValues([
@@ -530,6 +548,7 @@ export async function persistOfflineGlobalSettings(
       [articleOpenModeMetaKey(scope), next.articleOpenMode],
       [defaultArticleSortMetaKey(scope), next.defaultArticleSort],
       [defaultFeedFilterMetaKey(scope), next.defaultFeedFilter],
+      [keywordSpotlightsMetaKey(scope), JSON.stringify(next.keywordSpotlights)],
     ]);
     return next;
   });
@@ -6077,6 +6096,13 @@ function normalizeLayoutFeedSummary(
           ...(summary.globalSettings.defaultFeedFilter === 'all' ||
           summary.globalSettings.defaultFeedFilter === 'unread'
             ? { defaultFeedFilter: summary.globalSettings.defaultFeedFilter }
+            : {}),
+          ...(summary.globalSettings.keywordSpotlights !== undefined
+            ? {
+                keywordSpotlights: parseStoredKeywordSpotlightsSetting(
+                  summary.globalSettings.keywordSpotlights,
+                ),
+              }
             : {}),
         }
       : undefined;

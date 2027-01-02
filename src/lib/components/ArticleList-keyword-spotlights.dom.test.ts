@@ -225,4 +225,82 @@ describe('ArticleList global keyword spotlights', () => {
     ).map((el) => el.textContent);
     expect(compactTitleMarks).toEqual(['SvelteKit', 'local-first']);
   });
+
+  it('falls back to cached offline globalSettings when page globalSettings.keywordSpotlights is undefined, but respects explicit empty []', async () => {
+    storage.setItem(STREAM_DENSITY_STORAGE_KEY, 'comfortable');
+    offlineMocks.getCachedOfflineGlobalSettings.mockReturnValue({
+      articleOpenMode: 'app',
+      hideOnOpen: false,
+      markReadOnScroll: false,
+      defaultArticleSort: 'ranked',
+      defaultFeedFilter: 'all',
+      keywordSpotlights: ['local-first', 'SQLite'],
+    } as never);
+    delete (pageState.page.data.globalSettings as Record<string, unknown>)
+      .keywordSpotlights;
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: [
+          {
+            id: 'offline-fallback-1',
+            url: 'https://example.com/offline-fallback',
+            title: 'Offline local-first SQLite sync',
+            summary: '<p>Using SQLite offline.</p>',
+            feed_title: 'Local-First Weekly',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+      },
+    });
+    flushSync();
+    await tick();
+
+    const card = domEnv.container.querySelector('#article-offline-fallback-1')!;
+    expect(
+      Array.from(
+        card.querySelectorAll(
+          '.article-card-title mark[data-keyword-spotlight="true"]',
+        ),
+      ).map((el) => el.textContent),
+    ).toEqual(['local-first', 'SQLite']);
+
+    await unmount(mounted);
+    mounted = null;
+
+    // Explicit empty [] must NOT fall back to stale cached terms.
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).keywordSpotlights = [];
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: [
+          {
+            id: 'offline-cleared-1',
+            url: 'https://example.com/offline-cleared',
+            title: 'Offline local-first SQLite sync',
+            summary: '<p>Using SQLite offline.</p>',
+            feed_title: 'Local-First Weekly',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+      },
+    });
+    flushSync();
+    await tick();
+
+    const clearedCard = domEnv.container.querySelector(
+      '#article-offline-cleared-1',
+    )!;
+    expect(
+      clearedCard.querySelectorAll('mark[data-keyword-spotlight="true"]'),
+    ).toHaveLength(0);
+    offlineMocks.getCachedOfflineGlobalSettings.mockReturnValue(undefined);
+  });
 });

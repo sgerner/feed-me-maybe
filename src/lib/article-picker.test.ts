@@ -1,9 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildRandomArticleApiUrl,
   formatEmptyPickMessage,
 } from '#lib/article-picker.ts';
-import { pickOfflineRandomArticle } from '#lib/client/article-picker.ts';
+import {
+  pickOfflineRandomArticle,
+  pickRandomArticle,
+} from '#lib/client/article-picker.ts';
+import {
+  clearSessionExpired,
+  isSessionExpired,
+} from '#lib/client/session-auth.ts';
 import type { OfflineArticle } from '#lib/offline/index.ts';
 
 function makeArticle(
@@ -183,4 +190,201 @@ describe('formatEmptyPickMessage', () => {
       'No matching unread articles found.',
     );
   });
+});
+
+describe('pickRandomArticle', () => {
+  const cachedSaved = [
+    makeArticle({
+      id: 'cached-saved-3m',
+      saved: true,
+      read: false,
+      reading_time_minutes: 3,
+    }),
+  ];
+
+  beforeEach(() => {
+    clearSessionExpired();
+  });
+
+  afterEach(() => {
+    clearSessionExpired();
+  });
+
+  it('passes an AbortSignal in RequestInit to fetchImpl', async () => {
+    const fetchImpl = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          article: makeArticle({ id: 'remote-1', saved: true }),
+          totalMatching: 1,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const outcome = await pickRandomArticle({
+      userScope: 'reader',
+      scope: 'saved',
+      maxMinutes: 5,
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+
+    expect(fetchImpl).toHaveBeenCalledWith(
+      '/api/articles/random?scope=saved&maxMinutes=5',
+      expect.objectContaining({
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    expect(outcome.article?.id).toBe('remote-1');
+    expect(outcome.offlineFallback).toBe(false);
+  });
+
+  it('falls back to cached articles on TimeoutError', async () => {
+    const fetchImpl = vi.fn(async () => {
+      throw new DOMException('Request timed out', 'TimeoutError');
+    });
+
+    const outcome = await pickRandomArticle({
+      userScope: 'reader',
+      scope: 'saved',
+      maxMinutes: 5,
+      cachedArticles: cachedSaved,
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+
+    expect(outcome.offlineFallback).toBe(true);
+    expect(outcome.article?.id).toBe('cached-saved-3m');
+    expect(outcome.error).toBeUndefined();
+  });
+
+  it('falls back to cached articles on transient 503 when a cached article matches', async () => {
+    const fetchImpl = vi.fn(async () => {
+      return new Response('Service Unavailable', { status: 503 });
+    });
+
+    const outcome = await pickRandomArticle({
+      userScope: 'reader',
+      scope: 'saved',
+      maxMinutes: 5,
+      cachedArticles: cachedSaved,
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+
+    expect(outcome.offlineFallback).toBe(true);
+    expect(outcome.article?.id).toBe('cached-saved-3m');
+    expect(outcome.error).toBeUndefined();
+  });
+
+  it('returns the generic picker error on transient 503 when no cached article matches', async () => {
+    const fetchImpl = vi.fn(async () => {
+      return new Response('Service Unavailable', { status: 503 });
+    });
+
+    const outcome = await pickRandomArticle({
+      userScope: 'reader',
+      scope: 'saved',
+      maxMinutes: 1,
+      cachedArticles: cachedSaved,
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+
+    expect(outcome.article).toBeNull();
+    expect(outcome.totalMatching).toBe(0);
+    expect(outcome.offlineFallback).toBe(false);
+    expect(outcome.error).toBe(
+      'Could not pick an article right now. Please try again.',
+    );
+  });
+
+  it('keeps 401 strict by marking session expired without offline fallback', async () => {
+    const fetchImpl = vi.fn(async () => {
+      return new Response('Unauthorized', { status: 401 });
+    });
+
+    const outcome = await pickRandomArticle({
+      userScope: 'reader',
+      scope: 'saved',
+      cachedArticles: cachedSaved,
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+
+    expect(isSessionExpired()).toBe(true);
+    expect(outcome.article).toBeNull();
+    expect(outcome.offlineFallback).toBe(false);
+    expect(outcome.error).toBe(
+      'Your session expired. Sign in again to pick an article.',
+    );
+  });
+
+  it('returns generic error without offline fallback on non-transient 400', async () => {
+    const fetchImpl = vi.fn(async () => {
+      return new Response('Bad Request', { status: 400 });
+    });
+
+    const outcome = await pickRandomArticle({
+      userScope: 'reader',
+      scope: 'saved',
+      cachedArticles: cachedSaved,
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+
+    expect(isSessionExpired()).toBe(false);
+    expect(outcome.article).toBeNull();
+    expect(outcome.offlineFallback).toBe(false);
+    expect(outcome.error).toBe(
+      'Could not pick an article right now. Please try again.',
+    );
+  });
+
+  it('falls back to cache when a timed-out body read rejects with AbortError', async () => {
+    // Firefox: headers arrive, the body stalls, and json() rejects with AbortError.
+    const timeout = new AbortController();
+    const spy = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockReturnValue(timeout.signal);
+    const fetchImpl = vi.fn(async () => {
+      const response = new Response('{}', { status: 200 });
+      vi.spyOn(response, 'json').mockImplementation(async () => {
+        timeout.abort();
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      });
+      return response;
+    });
+
+    try {
+      const outcome = await pickRandomArticle({
+        userScope: 'reader',
+        scope: 'saved',
+        cachedArticles: cachedSaved,
+        fetchImpl: fetchImpl as typeof fetch,
+      });
+
+      expect(outcome.article?.id).toBe('cached-saved-3m');
+      expect(outcome.offlineFallback).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([
+    new DOMException('Request timed out', 'TimeoutError'),
+    new TypeError('Failed to fetch'),
+  ])(
+    'reports an error, not an empty result, when $name has no cached match',
+    async (failure) => {
+      const outcome = await pickRandomArticle({
+        userScope: 'reader',
+        scope: 'saved',
+        cachedArticles: [],
+        fetchImpl: vi.fn(async () => {
+          throw failure;
+        }) as typeof fetch,
+      });
+
+      expect(outcome.article).toBeNull();
+      expect(outcome.offlineFallback).toBe(false);
+      expect(outcome.error).toBe(
+        'Could not pick an article right now. Please try again.',
+      );
+    },
+  );
 });

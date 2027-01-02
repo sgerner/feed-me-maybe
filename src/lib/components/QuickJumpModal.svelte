@@ -390,11 +390,12 @@
         class="min-h-0 flex-1 space-y-0.5 overflow-y-auto pr-1"
       >
         {#each displayedItems as item, index (item.id)}
-          {@const isDisabled = Boolean(item.disabled)}
-          {@const isFallbackSeparator =
+          {const isDisabled = $derived(Boolean(item.disabled))}
+          {const isFallbackSeparator = $derived(
             Boolean(searchFallbackItem) &&
-            item.id === searchFallbackItem?.id &&
-            matchedItems.length > 0}
+              item.id === searchFallbackItem?.id &&
+              matchedItems.length > 0,
+          )}
           {#if isFallbackSeparator}
             <div
               aria-hidden="true"

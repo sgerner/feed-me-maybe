@@ -7,6 +7,7 @@ import {
   sanitizeHistoryDateInput,
 } from '../history-filters.ts';
 import { extractInitialSubscribeUrl } from '../share-target.ts';
+import { parseStoredKeywordSpotlights } from '../utils/keyword-spotlights.ts';
 import type {
   CachedArticle,
   CachedLayoutFeedSummary,
@@ -22,6 +23,7 @@ export interface OfflineDataEnvelopeOptions {
   hideOnOpen?: boolean;
   defaultArticleSort?: OfflineArticleSort;
   defaultFeedFilter?: OfflineFeedFilter;
+  keywordSpotlights?: string[];
   layoutSummary?: CachedLayoutFeedSummary | null;
   cachedArticle?: OfflineArticle | CachedArticle | null;
 }
@@ -371,67 +373,36 @@ export function buildOfflineDataEnvelope(
     layoutSummary?.globalSettings?.hideOnOpen !== undefined
       ? Boolean(layoutSummary.globalSettings.hideOnOpen)
       : Boolean(options.hideOnOpen);
-  const categoryStartIndex = hasStreamDefaults ? 12 : 10;
-  const categoryIndices = feedCategories.map(
-    (_, index) => categoryStartIndex + index,
-  );
+  // Left out when unknown, so consumers can tell "never cached" from cleared.
+  const keywordSpotlights =
+    options.keywordSpotlights ??
+    layoutSummary?.globalSettings?.keywordSpotlights;
+  const layoutGlobalSettings: Record<string, unknown> = {
+    articleOpenMode,
+    hideOnOpen,
+    ...(hasStreamDefaults ? { defaultArticleSort, defaultFeedFilter } : {}),
+    ...(keywordSpotlights
+      ? {
+          keywordSpotlights: parseStoredKeywordSpotlights(
+            keywordSpotlights.join('\n'),
+          ).terms,
+        }
+      : {}),
+  };
   const layoutNode = invalidated.startsWith('1')
     ? {
         type: 'data',
-        data: hasStreamDefaults
-          ? [
-              {
-                feeds: 1,
-                totalFeeds: 2,
-                pausedFeeds: 3,
-                feedCategories: 4,
-                pinnedSearches: 1,
-                savedSearches: 1,
-                userId: 5,
-                globalSettings: 6,
-                offlineFallback: 11,
-              },
-              [],
-              totalFeeds,
-              pausedFeeds,
-              categoryIndices,
-              resolvedScope,
-              {
-                articleOpenMode: 7,
-                hideOnOpen: 8,
-                defaultArticleSort: 9,
-                defaultFeedFilter: 10,
-              },
-              articleOpenMode,
-              hideOnOpen,
-              defaultArticleSort,
-              defaultFeedFilter,
-              true,
-              ...feedCategories,
-            ]
-          : [
-              {
-                feeds: 1,
-                totalFeeds: 2,
-                pausedFeeds: 3,
-                feedCategories: 4,
-                pinnedSearches: 1,
-                savedSearches: 1,
-                userId: 5,
-                globalSettings: 6,
-                offlineFallback: 9,
-              },
-              [],
-              totalFeeds,
-              pausedFeeds,
-              categoryIndices,
-              resolvedScope,
-              { articleOpenMode: 7, hideOnOpen: 8 },
-              articleOpenMode,
-              hideOnOpen,
-              true,
-              ...feedCategories,
-            ],
+        data: flattenDevalueData({
+          feeds: [],
+          totalFeeds,
+          pausedFeeds,
+          feedCategories,
+          pinnedSearches: [],
+          savedSearches: [],
+          userId: resolvedScope,
+          globalSettings: layoutGlobalSettings,
+          offlineFallback: true,
+        }),
         uses: { dependencies: ['app:reader-counts'] },
       }
     : null;

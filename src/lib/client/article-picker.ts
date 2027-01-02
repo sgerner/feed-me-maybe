@@ -15,10 +15,13 @@ import {
 import {
   getCachedArticles,
   isArticleInProgress,
+  isTransientHttpStatus,
   isTransientNetworkError,
   matchesOfflineVisibility,
   type OfflineArticle,
 } from '#lib/offline/index.ts';
+
+const ARTICLE_PICKER_TIMEOUT_MS = 12_000;
 
 export interface ArticlePickerResult {
   article: OfflineArticle | null;
@@ -136,6 +139,23 @@ async function pickFromOfflineCache(
   };
 }
 
+function failedPick(): PickRandomArticleOutcome {
+  return {
+    article: null,
+    totalMatching: 0,
+    offlineFallback: false,
+    error: 'Could not pick an article right now. Please try again.',
+  };
+}
+
+// While online, an empty cache means the request failed, not that nothing matches.
+async function pickCachedOrFail(
+  options: PickRandomArticleOptions,
+): Promise<PickRandomArticleOutcome> {
+  const cached = await pickFromOfflineCache(options);
+  return cached.article ? cached : failedPick();
+}
+
 export async function pickRandomArticle(
   options: PickRandomArticleOptions,
 ): Promise<PickRandomArticleOutcome> {
@@ -147,8 +167,14 @@ export async function pickRandomArticle(
   }
 
   const fetchFn = options.fetchImpl ?? fetch;
+  const signal =
+    typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(ARTICLE_PICKER_TIMEOUT_MS)
+      : undefined;
   try {
-    const response = await fetchFn(buildRandomArticleApiUrl(options));
+    const response = await fetchFn(buildRandomArticleApiUrl(options), {
+      signal,
+    });
     if (response.status === 401) {
       markSessionExpired();
       return {
@@ -159,12 +185,9 @@ export async function pickRandomArticle(
       };
     }
     if (!response.ok) {
-      return {
-        article: null,
-        totalMatching: 0,
-        offlineFallback: false,
-        error: 'Could not pick an article right now. Please try again.',
-      };
+      return isTransientHttpStatus(response.status)
+        ? pickCachedOrFail(options)
+        : failedPick();
     }
     clearSessionExpired();
     const payload = (await response.json()) as {
@@ -186,17 +209,12 @@ export async function pickRandomArticle(
       offlineFallback: false,
     };
   } catch (err: unknown) {
-    if (
-      isTransientNetworkError(err) ||
-      (typeof navigator !== 'undefined' && navigator.onLine === false)
-    ) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       return pickFromOfflineCache(options);
     }
-    return {
-      article: null,
-      totalMatching: 0,
-      offlineFallback: false,
-      error: 'Could not pick an article right now. Please try again.',
-    };
+    // Firefox rejects a timed-out body read with AbortError, not TimeoutError.
+    return signal?.aborted || isTransientNetworkError(err)
+      ? pickCachedOrFail(options)
+      : failedPick();
   }
 }

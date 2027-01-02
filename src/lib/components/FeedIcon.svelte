@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { isBrokenThumbnailElement } from '#lib/client/article-card.ts';
 
   let {
@@ -66,7 +67,7 @@
       class={imgClass}
       loading={shouldLazyLoad ? 'lazy' : undefined}
       decoding={shouldLazyLoad ? 'async' : undefined}
-      use:monitorIcon={normalizedSrc}
+      {@attach fromAction(monitorIcon, () => normalizedSrc)}
       onload={handleLoad}
       onerror={() => markBroken(normalizedSrc)}
     />

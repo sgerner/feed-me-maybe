@@ -9118,6 +9118,47 @@ export function cancelQueuedArticleWorkForFeeds(
   return deletedJobs;
 }
 
+/**
+ * Delete queued background AI and crawl jobs for articles that no longer need
+ * them. Jobs a user asked for (`interactive`, `manual`, forced) are kept.
+ */
+export function cancelQueuedBackgroundWorkForArticles(
+  articleIds: readonly string[],
+  db = getDb(),
+): number {
+  const uniqueIds = [
+    ...new Set(articleIds.map((id) => id.trim()).filter(Boolean)),
+  ];
+  if (uniqueIds.length === 0) return 0;
+
+  const requestedSql = ['force', 'forceOverwrite', 'interactive', 'manual']
+    .map(
+      (flag) => `AND COALESCE(
+            CASE WHEN json_valid(payload) = 1
+                 THEN json_extract(payload, '$.${flag}') END,
+            0
+          ) != 1`,
+    )
+    .join('\n          ');
+
+  return db
+    .prepare(
+      `
+        DELETE FROM jobs
+        WHERE status IN ('queued', 'processing')
+          AND +status = 'queued'
+          AND type IN (?, ?)
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END IN (
+            SELECT value FROM json_each(?)
+          )
+          ${requestedSql}
+      `,
+    )
+    .run(AI_PROCESS_JOB_TYPE, ARTICLE_CRAWL_JOB_TYPE, JSON.stringify(uniqueIds))
+    .changes;
+}
+
 export function cancelQueuedWorkForClearedArticles(
   feedId: string,
   db = getDb(),

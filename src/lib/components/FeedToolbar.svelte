@@ -100,8 +100,10 @@
       {#each STREAM_DENSITY_OPTIONS as option (option.value)}
         <button
           type="button"
-          class="feed-sort-tab"
-          class:feed-sort-tab-active={streamDensity === option.value}
+          class={[
+            'feed-sort-tab',
+            { 'feed-sort-tab-active': streamDensity === option.value },
+          ]}
           aria-pressed={streamDensity === option.value}
           data-stream-density-option={option.value}
           onclick={() => selectStreamDensity(option.value)}

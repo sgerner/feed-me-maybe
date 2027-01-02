@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { refreshAll } from '$app/navigation';
   import { tick } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
@@ -1611,7 +1612,7 @@
                   </p>
                 {/if}
                 {#if testResults[hook.id]}
-                  {@const testResult = testResults[hook.id]}
+                  {const testResult = $derived(testResults[hook.id])}
                   <p
                     class="text-xs {testResult.ok
                       ? 'text-[var(--fmm-success-fg)]'
@@ -1679,7 +1680,7 @@
                     class="flex flex-wrap items-center gap-2 rounded-none border border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] px-2.5 py-1"
                     role="group"
                     aria-label="Confirm deleting webhook {hook.name}"
-                    use:escapeDismiss={{
+                    {@attach fromAction(escapeDismiss, () => ({
                       enabled: deletingId !== hook.id,
                       onEscape: () => {
                         if (
@@ -1690,7 +1691,7 @@
                         }
                         void cancelDelete(hook.id);
                       },
-                    }}
+                    }))}
                   >
                     <span class="text-xs text-[var(--fmm-error-fg)]">
                       Delete?
@@ -1819,10 +1820,11 @@
                         {/if}
                       </div>
                       {#if delivery.event_type !== 'webhook.test'}
-                        {@const isFailedActive =
-                          Boolean(hook.enabled) && delivery.status === 'failed'}
-                        {@const isBusy = Boolean(
-                          replayingDeliveryIds[delivery.id],
+                        {const isFailedActive = $derived(
+                          Boolean(hook.enabled) && delivery.status === 'failed',
+                        )}
+                        {const isBusy = $derived(
+                          Boolean(replayingDeliveryIds[delivery.id]),
                         )}
                         <div class="flex shrink-0 items-center gap-2">
                           {#if confirmingReplayDeliveryId === delivery.id}
@@ -2109,9 +2111,11 @@
                       aria-label="Stored custom headers for {hook.name}"
                     >
                       {#each hook.custom_header_names as headerName (headerName)}
-                        {@const markedRemoved = editRemovedHeaderNames.some(
-                          (item) =>
-                            item.toLowerCase() === headerName.toLowerCase(),
+                        {const markedRemoved = $derived(
+                          editRemovedHeaderNames.some(
+                            (item) =>
+                              item.toLowerCase() === headerName.toLowerCase(),
+                          ),
                         )}
                         <div
                           data-retained-header={headerName}

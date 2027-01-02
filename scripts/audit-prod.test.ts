@@ -150,7 +150,6 @@ describe('audit-prod manifest validation and shipped package resolution', () => 
         'node_modules/@sveltejs/adapter-server',
         'node_modules/@sveltejs/kit',
         'node_modules/@vite-pwa/workbox-swkit',
-        'node_modules/clsx',
         'node_modules/cookie',
         'node_modules/devalue',
         'node_modules/esm-env',
@@ -163,7 +162,6 @@ describe('audit-prod manifest validation and shipped package resolution', () => 
           'node_modules/@sveltejs/adapter-node',
           'node_modules/@sveltejs/adapter-server',
           'node_modules/@sveltejs/kit',
-          'node_modules/clsx',
           'node_modules/cookie',
           'node_modules/devalue',
           'node_modules/esm-env',
@@ -171,7 +169,6 @@ describe('audit-prod manifest validation and shipped package resolution', () => 
         ],
         client: [
           'node_modules/@sveltejs/kit',
-          'node_modules/clsx',
           'node_modules/devalue',
           'node_modules/esm-env',
           'node_modules/marked',
@@ -201,10 +198,10 @@ describe('audit-prod manifest validation and shipped package resolution', () => 
 
       expect(expectedExternalizedKeys.length).toBeGreaterThan(0);
       expect(result.externalizedLockfileKeys).toEqual(expectedExternalizedKeys);
-      expect(result.bundledLockfileKeys).toHaveLength(13);
-      expect(result.bundledDevLockfileKeys).toHaveLength(12);
+      expect(result.bundledLockfileKeys).toHaveLength(12);
+      expect(result.bundledDevLockfileKeys).toHaveLength(11);
       expect(result.shippedLockfileKeys).toHaveLength(
-        expectedExternalizedKeys.length + 12,
+        expectedExternalizedKeys.length + 11,
       );
 
       // Bundled packages across all four outputs, pre-inlined sub-dependencies, and externalized runtime packages are included and promoted
