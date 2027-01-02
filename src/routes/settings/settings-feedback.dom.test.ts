@@ -72,6 +72,7 @@ const offlineMocks = vi.hoisted(() => ({
     },
   })),
   refreshCachedSnapshot: vi.fn(async () => true),
+  persistOfflineGlobalSettings: vi.fn(async () => undefined),
   getScheduledHeroImagePrefetchPromise: vi.fn<() => Promise<void> | null>(
     () => null,
   ),
@@ -112,6 +113,7 @@ vi.mock('#lib/offline/index.ts', () => ({
   getOfflineStorageSummary: offlineMocks.getOfflineStorageSummary,
   getScheduledHeroImagePrefetchPromise:
     offlineMocks.getScheduledHeroImagePrefetchPromise,
+  persistOfflineGlobalSettings: offlineMocks.persistOfflineGlobalSettings,
   refreshCachedSnapshot: offlineMocks.refreshCachedSnapshot,
 }));
 
@@ -2205,6 +2207,12 @@ describe('Settings inline feedback, memory archive controls, and status retry in
 
     expect(textarea.value).toBe('local-first\nSQLite\nSvelteKit');
     expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(offlineMocks.persistOfflineGlobalSettings).toHaveBeenCalledWith(
+      'admin',
+      {
+        keywordSpotlights: ['local-first', 'SQLite', 'SvelteKit'],
+      },
+    );
     expect(navMocks.invalidateAll).toHaveBeenCalledTimes(1);
   });
 

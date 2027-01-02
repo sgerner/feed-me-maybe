@@ -937,6 +937,7 @@
   const effectiveKeywordSpotlights = $derived<readonly string[]>(
     keywordSpotlights ??
       pageStore.data?.globalSettings?.keywordSpotlights ??
+      getCachedOfflineGlobalSettings(offlineScope())?.keywordSpotlights ??
       [],
   );
   const spotlightTermsKey = $derived(effectiveKeywordSpotlights.join('\n'));

@@ -1077,7 +1077,9 @@
     getReaderHighlightTermsFromOrigin(preservedFrom),
   );
   const keywordSpotlightTerms = $derived<readonly string[]>(
-    page.data.globalSettings?.keywordSpotlights ?? [],
+    page.data.globalSettings?.keywordSpotlights ??
+      getCachedOfflineGlobalSettings(offlineScope())?.keywordSpotlights ??
+      [],
   );
   const searchHighlightsDismissed = $derived(
     searchHighlightsDismissedForId === article.id,

@@ -640,4 +640,118 @@ describe('offline data-envelope synthesis', () => {
       },
     });
   });
+
+  it('encodes normalized keywordSpotlights in synthetic layout globalSettings from options or layoutSummary and preserves explicit empty arrays', () => {
+    const withOptions = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
+      ),
+      {
+        userId: 'reader',
+        articleOpenMode: 'reader',
+        hideOnOpen: true,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+        keywordSpotlights: [' local-first ', 'SQLite', 'sqlite', 'x'],
+        layoutSummary: {
+          totalFeeds: 4,
+          pausedFeeds: 1,
+          feedCategories: ['Engineering', 'News'],
+          globalSettings: {
+            articleOpenMode: 'reader',
+            hideOnOpen: true,
+            keywordSpotlights: ['IgnoredFallback'],
+          },
+        },
+      },
+    );
+    expect(devalue.unflatten(withOptions!.nodes[0]!.data as unknown[])).toEqual(
+      {
+        feeds: [],
+        totalFeeds: 4,
+        pausedFeeds: 1,
+        feedCategories: ['Engineering', 'News'],
+        pinnedSearches: [],
+        savedSearches: [],
+        userId: 'reader',
+        globalSettings: {
+          articleOpenMode: 'reader',
+          hideOnOpen: true,
+          defaultArticleSort: 'newest',
+          defaultFeedFilter: 'unread',
+          keywordSpotlights: ['local-first', 'SQLite'],
+        },
+        offlineFallback: true,
+      },
+    );
+
+    const clearedExplicitly = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/__data.json?x-sveltekit-invalidated=11',
+      ),
+      {
+        userId: 'reader',
+        articleOpenMode: 'app',
+        hideOnOpen: false,
+        keywordSpotlights: [],
+        layoutSummary: {
+          totalFeeds: 2,
+          pausedFeeds: 0,
+          feedCategories: ['Tech'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: false,
+            keywordSpotlights: ['StaleTerm'],
+          },
+        },
+      },
+    );
+    expect(
+      devalue.unflatten(clearedExplicitly!.nodes[0]!.data as unknown[]),
+    ).toEqual({
+      feeds: [],
+      totalFeeds: 2,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      pinnedSearches: [],
+      savedSearches: [],
+      userId: 'reader',
+      globalSettings: {
+        articleOpenMode: 'app',
+        hideOnOpen: false,
+        keywordSpotlights: [],
+      },
+      offlineFallback: true,
+    });
+
+    const fromSummary = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/saved/__data.json?x-sveltekit-invalidated=11',
+      ),
+      {
+        userId: 'reader',
+        layoutSummary: {
+          totalFeeds: 1,
+          pausedFeeds: 0,
+          feedCategories: ['AI'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: false,
+            keywordSpotlights: ['SvelteKit', 'sveltekit'],
+          },
+        },
+      },
+    );
+    expect(
+      devalue.unflatten(fromSummary!.nodes[0]!.data as unknown[]),
+    ).toMatchObject({
+      feedCategories: ['AI'],
+      globalSettings: {
+        articleOpenMode: 'app',
+        hideOnOpen: false,
+        keywordSpotlights: ['SvelteKit'],
+      },
+      offlineFallback: true,
+    });
+  });
 });
