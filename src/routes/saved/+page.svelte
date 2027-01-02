@@ -587,10 +587,16 @@
     articleTitle?: string;
   } | null>(null);
   let pickingArticle = $state(false);
+  let savedPickTriggerEl = $state<HTMLElement | null>(null);
   let savedPickFeedback = $state<{
     kind: 'empty' | 'error';
     message: string;
   } | null>(null);
+
+  function dismissSavedPickFeedback(): void {
+    savedPickFeedback = null;
+    savedPickTriggerEl?.focus();
+  }
 
   $effect(() => {
     void currentUnreadOnly;
@@ -1147,6 +1153,7 @@
         }}
       >
         <summary
+          bind:this={savedPickTriggerEl}
           data-saved-pick-trigger
           class="btn preset-tonal inline-flex h-9 list-none items-center gap-1.5 px-3 text-xs"
         >
@@ -1429,7 +1436,7 @@
           data-saved-pick-dismiss
           class="shrink-0 text-xs font-medium text-[var(--fmm-ink-muted)] hover:text-[var(--fmm-ink)]"
           aria-label="Dismiss picker status"
-          onclick={() => (savedPickFeedback = null)}
+          onclick={dismissSavedPickFeedback}
         >
           Dismiss
         </button>
