@@ -8913,4 +8913,378 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       await noTranscriptMount.unmountPage();
     }
   });
+
+  it('applies coarse-pointer 2.75rem touch targets, 1rem search font size, and word-wrapping classes to podcast transcript controls and cues', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { clearPodcastTranscriptCacheForTests } =
+      await import('#lib/utils/podcast-transcript.ts');
+    clearPodcastTranscriptCacheForTests();
+
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-transcript-touch-wrap',
+        enclosure_url: 'https://cdn.example.com/episodes/tr-touch.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_duration_seconds: 1800,
+        enclosure_transcript_url:
+          'https://cdn.example.com/episodes/tr-touch.vtt',
+        enclosure_transcript_type: 'text/vtt',
+      },
+      content: '<p>Episode with touch-friendly transcript</p>',
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (
+          url.includes('/api/articles/art-pod-transcript-touch-wrap/transcript')
+        ) {
+          return new Response(
+            JSON.stringify({
+              format: 'vtt',
+              timed: true,
+              cues: [
+                {
+                  startTime: 12,
+                  endTime: 24,
+                  speaker: 'Host',
+                  text: 'https://example.com/very/long/unbroken/path/segment/without/spaces/for/wrapping',
+                },
+                {
+                  startTime: null,
+                  text: 'UnbrokenTokenWithoutSpaces_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
+                },
+              ],
+            }),
+            {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+
+    try {
+      await mounted.flushUi();
+      const toggleBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-toggle',
+      );
+      expect(toggleBtn).not.toBeNull();
+
+      mounted.dispatchPrimaryClick(toggleBtn!);
+      await mounted.flushUi();
+
+      const searchInput = mounted.target.querySelector<HTMLInputElement>(
+        '#reader-enclosure-transcript-search',
+      );
+      const timedRow = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-list button.reader-transcript-row',
+      );
+      const untimedRow = mounted.target.querySelector<HTMLDivElement>(
+        '#reader-enclosure-transcript-list div.reader-transcript-row',
+      );
+      expect(searchInput).not.toBeNull();
+      expect(timedRow).not.toBeNull();
+      expect(untimedRow).not.toBeNull();
+
+      const timedTextSpan = timedRow?.querySelectorAll('span')[1];
+      const untimedTextSpan = untimedRow?.querySelector('span');
+      for (const span of [timedTextSpan, untimedTextSpan]) {
+        expect(span).not.toBeNull();
+        expect(span?.className).toContain('min-w-0');
+        expect(span?.className).toContain('flex-1');
+        expect(span?.className).toContain('break-words');
+        expect(span?.className).toContain('[overflow-wrap:anywhere]');
+        expect(span?.className).toContain('leading-relaxed');
+      }
+
+      const appCss = readFileSync(
+        resolve(process.cwd(), 'src/app.css'),
+        'utf8',
+      );
+      const coarseMatch = appCss.match(
+        /@media \(pointer: coarse\)\s*\{([\s\S]*?)\n\}/,
+      );
+      const coarseBlock = coarseMatch?.[1] ?? '';
+      expect(coarseBlock).toContain('#reader-enclosure-transcript-toggle');
+      expect(coarseBlock).toContain('#reader-enclosure-transcript-retry');
+      expect(coarseBlock).toContain('#reader-enclosure-transcript-search');
+      expect(coarseBlock).toContain('button.reader-transcript-row');
+      expect(coarseBlock).toContain('min-width: 2.75rem');
+      expect(coarseBlock).toContain('min-height: 2.75rem');
+      expect(coarseBlock).toMatch(
+        /#reader-enclosure-transcript-search\s*\{[^}]*font-size:\s*1rem\b/,
+      );
+    } finally {
+      clearPodcastTranscriptCacheForTests();
+      await mounted.unmountPage();
+    }
+  });
+
+  it('restores keyboard focus after podcast transcript retry settles and respects user focus changes', async () => {
+    const { clearPodcastTranscriptCacheForTests } =
+      await import('#lib/utils/podcast-transcript.ts');
+    clearPodcastTranscriptCacheForTests();
+
+    const createTranscriptFetch = (
+      handlers: Array<() => Promise<Response> | Response>,
+    ) => {
+      let attempt = 0;
+      return async (input: string | URL | Request) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes('/transcript')) {
+          const handler = handlers[Math.min(attempt, handlers.length - 1)];
+          attempt++;
+          return await handler();
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+    };
+
+    const failResponse = () =>
+      new Response(JSON.stringify({ error: 'Upstream failed' }), {
+        status: 502,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const cuesResponse = () =>
+      new Response(
+        JSON.stringify({
+          format: 'vtt',
+          timed: true,
+          cues: [{ startTime: 5, text: 'Recovered cue text.' }],
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      );
+
+    const emptyResponse = () =>
+      new Response(
+        JSON.stringify({
+          format: 'vtt',
+          timed: true,
+          cues: [],
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      );
+
+    const baseOverrides = (id: string) => ({
+      id,
+      enclosure_url: `https://cdn.example.com/episodes/${id}.mp3`,
+      enclosure_type: 'audio/mpeg',
+      enclosure_kind: 'audio' as const,
+      enclosure_transcript_url: `https://cdn.example.com/episodes/${id}.vtt`,
+      enclosure_transcript_type: 'text/vtt',
+    });
+
+    // 1. Retry succeeds with cues -> focuses search input
+    const successMount = await mountReaderPage({
+      articleOverrides: baseOverrides('art-pod-tr-focus-success'),
+      content: '<p>Episode</p>',
+      fetchImpl: createTranscriptFetch([failResponse, cuesResponse]),
+    });
+    try {
+      await successMount.flushUi();
+      const toggleBtn = successMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-toggle',
+      )!;
+      successMount.dispatchPrimaryClick(toggleBtn);
+      await successMount.flushUi();
+
+      const retryBtn = successMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-retry',
+      )!;
+      retryBtn.focus();
+      expect(successMount.document.activeElement).toBe(retryBtn);
+
+      successMount.dispatchPrimaryClick(retryBtn);
+      await successMount.flushUi();
+
+      const searchInput = successMount.target.querySelector<HTMLInputElement>(
+        '#reader-enclosure-transcript-search',
+      );
+      expect(searchInput).not.toBeNull();
+      expect(successMount.document.activeElement).toBe(searchInput);
+    } finally {
+      clearPodcastTranscriptCacheForTests();
+      await successMount.unmountPage();
+    }
+
+    // 2. Repeated retry error -> focuses newly rendered retry button
+    const errorMount = await mountReaderPage({
+      articleOverrides: baseOverrides('art-pod-tr-focus-error'),
+      content: '<p>Episode</p>',
+      fetchImpl: createTranscriptFetch([failResponse, failResponse]),
+    });
+    try {
+      await errorMount.flushUi();
+      const toggleBtn = errorMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-toggle',
+      )!;
+      errorMount.dispatchPrimaryClick(toggleBtn);
+      await errorMount.flushUi();
+
+      const retryBtn = errorMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-retry',
+      )!;
+      retryBtn.focus();
+      errorMount.dispatchPrimaryClick(retryBtn);
+      await errorMount.flushUi();
+
+      const newRetryBtn = errorMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-retry',
+      );
+      expect(newRetryBtn).not.toBeNull();
+      expect(errorMount.document.activeElement).toBe(newRetryBtn);
+    } finally {
+      clearPodcastTranscriptCacheForTests();
+      await errorMount.unmountPage();
+    }
+
+    // 3. Retry returns empty cues -> falls back to transcript toggle
+    const emptyMount = await mountReaderPage({
+      articleOverrides: baseOverrides('art-pod-tr-focus-empty'),
+      content: '<p>Episode</p>',
+      fetchImpl: createTranscriptFetch([failResponse, emptyResponse]),
+    });
+    try {
+      await emptyMount.flushUi();
+      const toggleBtn = emptyMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-toggle',
+      )!;
+      emptyMount.dispatchPrimaryClick(toggleBtn);
+      await emptyMount.flushUi();
+
+      const retryBtn = emptyMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-retry',
+      )!;
+      retryBtn.focus();
+      emptyMount.dispatchPrimaryClick(retryBtn);
+      await emptyMount.flushUi();
+
+      expect(
+        emptyMount.target.querySelector('#reader-enclosure-transcript-empty'),
+      ).not.toBeNull();
+      expect(emptyMount.document.activeElement).toBe(toggleBtn);
+    } finally {
+      clearPodcastTranscriptCacheForTests();
+      await emptyMount.unmountPage();
+    }
+
+    // 4. Panel collapsed during loading -> falls back to transcript toggle
+    let resolveCollapseFetch!: (res: Response) => void;
+    const collapseMount = await mountReaderPage({
+      articleOverrides: baseOverrides('art-pod-tr-focus-collapse'),
+      content: '<p>Episode</p>',
+      fetchImpl: createTranscriptFetch([
+        failResponse,
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveCollapseFetch = resolve;
+          }),
+      ]),
+    });
+    try {
+      await collapseMount.flushUi();
+      const toggleBtn = collapseMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-toggle',
+      )!;
+      collapseMount.dispatchPrimaryClick(toggleBtn);
+      await collapseMount.flushUi();
+
+      const retryBtn = collapseMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-retry',
+      )!;
+      retryBtn.focus();
+      collapseMount.dispatchPrimaryClick(retryBtn);
+      await collapseMount.flushUi();
+
+      expect(
+        collapseMount.target.querySelector(
+          '#reader-enclosure-transcript-loading',
+        ),
+      ).not.toBeNull();
+
+      // Collapse panel while request is still in-flight (without moving focus)
+      collapseMount.dispatchPrimaryClick(toggleBtn);
+      await collapseMount.flushUi();
+
+      resolveCollapseFetch(cuesResponse());
+      await collapseMount.flushUi();
+
+      expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+      expect(collapseMount.document.activeElement).toBe(toggleBtn);
+    } finally {
+      clearPodcastTranscriptCacheForTests();
+      await collapseMount.unmountPage();
+    }
+
+    // 5. User moves focus elsewhere during loading -> focus is not stolen
+    let resolveMovedFocusFetch!: (res: Response) => void;
+    const movedFocusMount = await mountReaderPage({
+      articleOverrides: baseOverrides('art-pod-tr-focus-moved'),
+      content: '<p>Episode</p>',
+      fetchImpl: createTranscriptFetch([
+        failResponse,
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveMovedFocusFetch = resolve;
+          }),
+      ]),
+    });
+    try {
+      await movedFocusMount.flushUi();
+      const toggleBtn = movedFocusMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-toggle',
+      )!;
+      movedFocusMount.dispatchPrimaryClick(toggleBtn);
+      await movedFocusMount.flushUi();
+
+      const retryBtn = movedFocusMount.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-transcript-retry',
+      )!;
+      retryBtn.focus();
+      movedFocusMount.dispatchPrimaryClick(retryBtn);
+      await movedFocusMount.flushUi();
+
+      // User moves focus to the toggle button while transcript is loading
+      toggleBtn.focus();
+      expect(movedFocusMount.document.activeElement).toBe(toggleBtn);
+
+      resolveMovedFocusFetch(cuesResponse());
+      await movedFocusMount.flushUi();
+
+      expect(
+        movedFocusMount.target.querySelector(
+          '#reader-enclosure-transcript-search',
+        ),
+      ).not.toBeNull();
+      expect(movedFocusMount.document.activeElement).toBe(toggleBtn);
+    } finally {
+      clearPodcastTranscriptCacheForTests();
+      await movedFocusMount.unmountPage();
+    }
+  });
 });
