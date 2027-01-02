@@ -13,7 +13,6 @@ import {
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
   fetchFeed,
-  shouldRetryDiscoveryWithProxy,
   type FeedFormat,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
@@ -1639,7 +1638,9 @@ export async function discoverAndValidateFeedSource(input: {
       !result.success &&
       canFallbackToProxy &&
       !overallDeadline.aborted &&
-      (!discover || shouldRetryDiscoveryWithProxy(result))
+      // Only a readable page with no feed is skipped. Some sites answer datacenter IPs with
+      // 401 or 404, so every other failure of the entered URL still gets one proxied attempt.
+      !result.htmlDiscoveryMiss
     ) {
       const proxied = await fetchFeed(url, {
         discover,

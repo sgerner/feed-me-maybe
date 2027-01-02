@@ -2216,6 +2216,46 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     expect(navMocks.invalidateAll).toHaveBeenCalledTimes(1);
   });
 
+  it('still reports a saved keyword spotlight and reloads when the offline write fails', async () => {
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: { data: { keywordSpotlights: 'SQLite' } as never, form: null },
+    });
+    flushSync();
+    await tick();
+
+    offlineMocks.persistOfflineGlobalSettings.mockRejectedValueOnce(
+      new Error('QuotaExceededError'),
+    );
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true, keywordSpotlights: '' }),
+    );
+    const textarea = domEnv.container.querySelector<HTMLTextAreaElement>(
+      '#keyword-spotlights',
+    )!;
+    textarea.value = '';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    domEnv.container
+      .querySelector<HTMLButtonElement>('#save-keyword-spotlights-trigger')!
+      .click();
+
+    await vi.waitFor(() =>
+      expect(navMocks.invalidateAll).toHaveBeenCalledTimes(1),
+    );
+    flushSync();
+    expect(offlineMocks.persistOfflineGlobalSettings).toHaveBeenCalledWith(
+      'admin',
+      { keywordSpotlights: [] },
+    );
+    expect(
+      domEnv.container.querySelector('#keyword-spotlights-status')?.textContent,
+    ).toContain('Keyword spotlights saved.');
+    expect(
+      domEnv.container.querySelector('#keyword-spotlights-error'),
+    ).toBeNull();
+  });
+
   it('keeps unsaved drafts when saving another section reloads page data', async () => {
     const data = {
       pollInterval: 15,

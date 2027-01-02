@@ -9119,6 +9119,12 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       retryBtn.focus();
       expect(successMount.document.activeElement).toBe(retryBtn);
 
+      const inputFocus = vi.spyOn(
+        Object.getPrototypeOf(
+          successMount.document.createElement('input'),
+        ) as HTMLInputElement,
+        'focus',
+      );
       successMount.dispatchPrimaryClick(retryBtn);
       await successMount.flushUi();
 
@@ -9127,6 +9133,9 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       );
       expect(searchInput).not.toBeNull();
       expect(successMount.document.activeElement).toBe(searchInput);
+      // Restoring focus must not scroll a reader who has moved down the page.
+      expect(inputFocus).toHaveBeenCalledWith({ preventScroll: true });
+      inputFocus.mockRestore();
     } finally {
       clearPodcastTranscriptCacheForTests();
       await successMount.unmountPage();

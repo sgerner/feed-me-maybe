@@ -8206,4 +8206,54 @@ describe('article state foundation', () => {
       { article_id: 'age-old', analysis_status: 'skipped' },
     ]);
   });
+
+  it('keeps user-requested AI jobs queued when the unread cap expires their article', async () => {
+    const { enforceFeedUnreadCap } =
+      await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const now = 1_760_000_000_000;
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, max_unread_items, created_at, updated_at)
+       VALUES ('feed-cap-manual', 'https://cap-manual.example/rss', 'Manual', 1, ?, ?)`,
+    ).run(now, now);
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-cap-manual', ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, created_at)
+       VALUES (?, 'ai_process', 'queued', ?, ?)`,
+    );
+    for (const [index, id] of ['keep', 'manual', 'interactive'].entries()) {
+      const at = now - index * 1_000;
+      insertArticle.run(
+        id,
+        id,
+        `https://cap-manual.example/${id}`,
+        id,
+        at,
+        at,
+        now,
+        now,
+      );
+    }
+    insertJob.run(
+      'ai-manual',
+      JSON.stringify({ articleId: 'manual', manual: true }),
+      now,
+    );
+    insertJob.run(
+      'ai-interactive',
+      JSON.stringify({ articleId: 'interactive', interactive: true }),
+      now,
+    );
+
+    expect(enforceFeedUnreadCap('feed-cap-manual', now, db).expiredCount).toBe(
+      2,
+    );
+    expect(db.prepare('SELECT id FROM jobs ORDER BY id').all()).toEqual([
+      { id: 'ai-interactive' },
+      { id: 'ai-manual' },
+    ]);
+  });
 });

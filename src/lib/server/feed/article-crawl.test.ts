@@ -1264,4 +1264,48 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
       }),
     ).toBe(false);
   });
+
+  it('lets a requested re-extraction crawl auto-expired articles but not automatic force', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { crawlAndSaveArticleFullText } = await import('./article-crawl');
+    const { enforceFeedUnreadCap } =
+      await import('#lib/server/article-state.ts');
+    const db = getDb();
+    const now = 1_760_000_000_000;
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, max_unread_items, created_at, updated_at)
+       VALUES ('feed-forced', 'https://forced.example/rss', 'Forced', 1, 1, 1, ?, ?)`,
+    ).run(now, now);
+    for (const [index, id] of ['keep', 'force', 'overwrite'].entries()) {
+      const at = now - index * 1_000;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-forced', ?, ?, ?, 'Short teaser.', '', ?, ?, ?, ?)`,
+      ).run(
+        `forced-${id}`,
+        id,
+        `https://forced.example/${id}`,
+        id,
+        at,
+        at,
+        now,
+        now,
+      );
+    }
+    enforceFeedUnreadCap('feed-forced', now, db);
+    vi.mocked(fetchPublisherArticle).mockResolvedValue({
+      title: 'Full Publisher Body',
+      content: `<p>${'Extracted publisher body content. '.repeat(25)}</p>`,
+    });
+
+    expect(
+      await crawlAndSaveArticleFullText('forced-force', { force: true }),
+    ).toMatchObject({ status: 'skipped' });
+    expect(
+      await crawlAndSaveArticleFullText('forced-overwrite', {
+        forceOverwrite: true,
+      }),
+    ).toMatchObject({ status: 'upgraded' });
+  });
 });

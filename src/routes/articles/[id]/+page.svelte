@@ -1738,11 +1738,15 @@
             readerComponentMounted &&
             focusGuard.shouldRestore()
           ) {
-            focusGuard.restore([
-              () => transcriptSearchInputEl,
-              () => transcriptRetryButtonEl,
-              () => transcriptToggleEl,
-            ]);
+            // The reader may have scrolled on while this was loading.
+            focusGuard.restore(
+              [
+                () => transcriptSearchInputEl,
+                () => transcriptRetryButtonEl,
+                () => transcriptToggleEl,
+              ],
+              { preventScroll: true },
+            );
           }
         }
       }
@@ -13680,12 +13684,15 @@
   {/if}
 
   {#if isReaderMode && selectionPopover && !lightboxOpen && !readerMoreOpen && !readerSnoozeOpen && !footnotePopover}
-    <!-- @migration-task move calls and awaited class expressions into separate derived values before merging classes -->
     <div
       bind:this={selectionPopoverEl}
-      class="reader-selection-popover"
-      class:reader-selection-popover-docked={selectionPopoverMode === 'docked'}
-      class:reader-selection-popover-highlight={Boolean(activePopoverHighlight)}
+      class={[
+        'reader-selection-popover',
+        {
+          'reader-selection-popover-docked': selectionPopoverMode === 'docked',
+          'reader-selection-popover-highlight': activePopoverHighlight,
+        },
+      ]}
       data-selection-popover
       data-highlight-popover={activePopoverHighlight
         ? activePopoverHighlight.id

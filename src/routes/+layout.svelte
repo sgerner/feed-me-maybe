@@ -4882,11 +4882,8 @@
         bind:this={sidebarEl}
         data-desktop-collapsed={desktopSidebarCollapsed ? 'true' : undefined}
         class={[
-          [
-            'glass-sidebar fixed left-0 top-0 z-50 h-dvh w-56 shrink-0 transform transition-transform duration-300 ease-out max-md:pt-[env(safe-area-inset-top)] md:static md:top-0 md:h-dvh md:translate-x-0 ',
-            sidebarOpen ? '' : 'max-md:invisible',
-          ].join(''),
-          { 'translate-x-0': sidebarOpen, '-translate-x-full': !sidebarOpen },
+          'glass-sidebar fixed left-0 top-0 z-50 h-dvh w-56 shrink-0 transform transition-transform duration-300 ease-out max-md:pt-[env(safe-area-inset-top)] md:static md:top-0 md:h-dvh md:translate-x-0',
+          sidebarOpen ? 'translate-x-0' : 'max-md:invisible -translate-x-full',
         ]}
         inert={desktopSidebarCollapsed ||
           (isMobileViewport && !sidebarOpen) ||

@@ -4084,14 +4084,14 @@
 
   function monitorThumbnailImage(
     node: HTMLImageElement,
-    params: { articleId: string; imageUrl: string },
+    params: { articleId: string; imageUrl: string | null | undefined },
   ) {
     let current = params;
     if (isBrokenThumbnailElement(node)) {
       markThumbnailBroken(current.articleId, current.imageUrl);
     }
     return {
-      update(next: { articleId: string; imageUrl: string }) {
+      update(next: typeof params) {
         current = next;
         if (isBrokenThumbnailElement(node)) {
           markThumbnailBroken(current.articleId, current.imageUrl);

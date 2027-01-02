@@ -334,4 +334,57 @@ describe('pickRandomArticle', () => {
       'Could not pick an article right now. Please try again.',
     );
   });
+
+  it('falls back to cache when a timed-out body read rejects with AbortError', async () => {
+    // Firefox: headers arrive, the body stalls, and json() rejects with AbortError.
+    const timeout = new AbortController();
+    const spy = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockReturnValue(timeout.signal);
+    const fetchImpl = vi.fn(async () => {
+      const response = new Response('{}', { status: 200 });
+      vi.spyOn(response, 'json').mockImplementation(async () => {
+        timeout.abort();
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      });
+      return response;
+    });
+
+    try {
+      const outcome = await pickRandomArticle({
+        userScope: 'reader',
+        scope: 'saved',
+        cachedArticles: cachedSaved,
+        fetchImpl: fetchImpl as typeof fetch,
+      });
+
+      expect(outcome.article?.id).toBe('cached-saved-3m');
+      expect(outcome.offlineFallback).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([
+    new DOMException('Request timed out', 'TimeoutError'),
+    new TypeError('Failed to fetch'),
+  ])(
+    'reports an error, not an empty result, when $name has no cached match',
+    async (failure) => {
+      const outcome = await pickRandomArticle({
+        userScope: 'reader',
+        scope: 'saved',
+        cachedArticles: [],
+        fetchImpl: vi.fn(async () => {
+          throw failure;
+        }) as typeof fetch,
+      });
+
+      expect(outcome.article).toBeNull();
+      expect(outcome.offlineFallback).toBe(false);
+      expect(outcome.error).toBe(
+        'Could not pick an article right now. Please try again.',
+      );
+    },
+  );
 });

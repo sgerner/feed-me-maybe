@@ -874,18 +874,24 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
     ).toBeNull();
 
     // Unauthenticated POST /api/feeds misses the authenticated cache and fails upstream 401
-    // (HTTP 401 does not trigger a redundant proxy fallback retry during discovery)
-    vi.mocked(fetchFeed).mockResolvedValueOnce({
-      success: false,
-      httpStatus: 401,
-      error: 'HTTP 401 Unauthorized',
-      items: [],
-    });
+    vi.mocked(fetchFeed)
+      .mockResolvedValueOnce({
+        success: false,
+        httpStatus: 401,
+        error: 'HTTP 401 Unauthorized',
+        items: [],
+      })
+      .mockResolvedValueOnce({
+        success: false,
+        httpStatus: 401,
+        error: 'HTTP 401 Unauthorized',
+        items: [],
+      });
     const unauthConfirm = await sendCreate({
       url: 'https://members.example.com/private.xml',
     });
     expect(unauthConfirm.status).toBe(422);
-    expect(fetchFeed).toHaveBeenCalledTimes(2);
+    expect(fetchFeed).toHaveBeenCalledTimes(3);
 
     // Authenticated POST /api/feeds with matching credentials hits cache (0 extra fetchFeed calls!)
     const authedConfirm = await sendCreate({
@@ -897,7 +903,7 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       user_agent: 'PrivatePreviewBot/1.0',
     });
     expect(authedConfirm.status).toBe(201);
-    expect(fetchFeed).toHaveBeenCalledTimes(2); // Zero extra upstream fetches!
+    expect(fetchFeed).toHaveBeenCalledTimes(3); // Zero extra upstream fetches!
 
     const confirmRaw = await authedConfirm.text();
     expect(confirmRaw).not.toContain('super-secret-pass');

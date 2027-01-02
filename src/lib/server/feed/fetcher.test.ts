@@ -8057,5 +8057,64 @@ describe('Feed Fetcher', () => {
       );
       expect(result.discoveredFeeds).toHaveLength(1);
     });
+
+    it('keeps an earlier credential prompt when a later candidate group times out', async () => {
+      const controller = new AbortController();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => {
+          const target = String(input);
+          if (target === 'https://auth-timeout.example/') {
+            return new Response(
+              '<!doctype html><html><body><a href="/private/rss">RSS</a></body></html>',
+              { headers: { 'content-type': 'text/html' } },
+            );
+          }
+          if (target === 'https://auth-timeout.example/private/rss') {
+            return new Response(null, {
+              status: 301,
+              headers: { location: 'https://login.example/rss' },
+            });
+          }
+          if (target === 'https://login.example/rss') {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          controller.abort();
+          throw new DOMException('Request timed out', 'TimeoutError');
+        }),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://auth-timeout.example/', {
+        discover: true,
+        authorization: 'Bearer test-token',
+        deadline: controller.signal,
+      });
+
+      expect(result.errorCode).toBe('timeout');
+      expect(result.crossOriginAuthTargetUrl).toBe('https://login.example/rss');
+    });
+
+    it('detects a challenge after characters whose lowercase form is longer', async () => {
+      // Each 'İ' shifts String#toLowerCase offsets by one, which used to cut the wrong span and
+      // drop the challenge prose along with the script.
+      const html = `<!doctype html><html><head><title>Bir dakika</title></head><body>
+        <p>${'İ'.repeat(200)}</p>
+        <script>${'x'.repeat(2000)}</script>
+        <p>Checking your browser</p></body></html>`;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () =>
+            new Response(html, { headers: { 'content-type': 'text/html' } }),
+        ),
+      );
+
+      const { fetchFeed } = await import('./fetcher');
+      const result = await fetchFeed('https://tr.example/', { discover: true });
+
+      expect(result.challengeDetected).toBe(true);
+      expect(result.htmlDiscoveryMiss).toBeUndefined();
+    });
   });
 });

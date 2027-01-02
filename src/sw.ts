@@ -173,9 +173,7 @@ async function buildOfflineDataFallbackResponse(
     : undefined;
   const storedDefaultSort = metaValues.get(defaultSortKey);
   const storedDefaultFilter = metaValues.get(defaultFilterKey);
-  const storedKeywordSpotlights = includeLayoutMeta
-    ? metaValues.get(keywordSpotlightsKey)
-    : undefined;
+  const storedKeywordSpotlights = metaValues.get(keywordSpotlightsKey);
   return buildOfflineSvelteKitDataResponse(url, {
     scope: activeScope,
     layoutSummary,
@@ -205,11 +203,7 @@ async function buildOfflineDataFallbackResponse(
     keywordSpotlights:
       storedKeywordSpotlights !== undefined
         ? parseStoredKeywordSpotlightsSetting(storedKeywordSpotlights)
-        : layoutSummary?.globalSettings?.keywordSpotlights !== undefined
-          ? parseStoredKeywordSpotlightsSetting(
-              layoutSummary.globalSettings.keywordSpotlights,
-            )
-          : undefined,
+        : undefined,
   });
 }
 

@@ -2581,6 +2581,20 @@ describe('feed management', () => {
         ),
       ).toEqual([]);
 
+      // 404 on the entered URL (some sites hide from datacenter IPs this way): one proxied try
+      requestedUrls.length = 0;
+      await discoverAndValidateFeedSource({
+        url: 'https://clean-miss.example/missing',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+      expect(
+        requestedUrls.filter((u) =>
+          u.startsWith('https://proxy.example.workers.dev/'),
+        ),
+      ).toEqual([
+        'https://proxy.example.workers.dev/?url=https%3A%2F%2Fclean-miss.example%2Fmissing',
+      ]);
+
       // Direct 403 block: outer proxied discovery succeeds
       requestedUrls.length = 0;
       const blocked = await discoverAndValidateFeedSource({

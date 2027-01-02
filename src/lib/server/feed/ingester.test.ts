@@ -10854,7 +10854,7 @@ describe('feed ingester identity and duplicate handling', () => {
     expect(historyCount.count).toBe(15);
   });
 
-  it('enforces max_unread_items before queuing crawl/AI jobs and article.ingested webhooks for both fetch_full_text=1 and fetch_full_text=0', async () => {
+  it('enforces max_unread_items before queuing crawl/AI jobs but still sends article.ingested webhooks for both fetch_full_text=1 and fetch_full_text=0', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const aiRuntime = await import('#lib/server/ai/runtime.ts');
     const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
@@ -10990,18 +10990,12 @@ describe('feed ingester identity and duplicate handling', () => {
           .all(),
       ).toEqual([{ id: 'pre-forced-crawl' }]);
 
-      // Only the 5 surviving items dispatched article.ingested webhooks
+      // Capped items are read, not hidden, so all 15 still announce ingestion
       const crawlWebhookCalls = vi.mocked(dispatchWebhookEvent).mock.calls;
-      expect(crawlWebhookCalls).toHaveLength(5);
+      expect(crawlWebhookCalls).toHaveLength(15);
       expect(
         crawlWebhookCalls.map((call) => call[0]?.payload.article.url).sort(),
-      ).toEqual([
-        'https://cap-crawl.example/story-11',
-        'https://cap-crawl.example/story-12',
-        'https://cap-crawl.example/story-13',
-        'https://cap-crawl.example/story-14',
-        'https://cap-crawl.example/story-15',
-      ]);
+      ).toEqual(crawlItems.map((item) => item.url).sort());
 
       // Thumbs-up exempt article stayed unread
       expect(
@@ -11064,18 +11058,109 @@ describe('feed ingester identity and duplicate handling', () => {
       );
 
       const aiWebhookCalls = vi.mocked(dispatchWebhookEvent).mock.calls;
-      expect(aiWebhookCalls).toHaveLength(5);
+      expect(aiWebhookCalls).toHaveLength(15);
       expect(
         aiWebhookCalls.map((call) => call[0]?.payload.article.url).sort(),
-      ).toEqual([
-        'https://cap-ai.example/story-11',
-        'https://cap-ai.example/story-12',
-        'https://cap-ai.example/story-13',
-        'https://cap-ai.example/story-14',
-        'https://cap-ai.example/story-15',
-      ]);
+      ).toEqual(aiItems.map((item) => item.url).sort());
     } finally {
       aiConfigSpy.mockRestore();
     }
+  });
+
+  it('does not expire older unread items for a new item the full-body preference pass hides', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const preferences = await import('#lib/server/preferences.ts');
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const db = getDb();
+    const now = 1_760_000_000_000;
+    // The unreadable cookie keeps the crawl from queuing, so the deferred pass runs.
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, max_unread_items, cookie_header, created_at, updated_at)
+       VALUES ('feed-cap-hide', 'https://cap-hide.example/rss.xml', 'Cap Hide', 1, 1, 1, 'v1:unreadable', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, published_at, fetched_at, created_at, updated_at)
+       VALUES ('cap-hide-old', 'feed-cap-hide', 'old', 'https://cap-hide.example/old', 'Old', ?, ?, ?, ?)`,
+    ).run(now - 60_000, now - 60_000, now, now);
+    vi.mocked(preferences.applyPreferenceModelToArticle).mockImplementation(
+      (articleId, options) => {
+        if (!options?.ignoreBodyContent) {
+          db.prepare('UPDATE articles SET hidden = 1 WHERE id = ?').run(
+            articleId,
+          );
+        }
+        return undefined as never;
+      },
+    );
+
+    try {
+      commitFetchedFeedResult({
+        feedId: 'feed-cap-hide',
+        fetchResult: {
+          success: true,
+          title: 'Cap Hide',
+          items: [
+            {
+              guid: 'new',
+              url: 'https://cap-hide.example/new',
+              title: 'New',
+              summary: 'Teaser.',
+              content: '<p>Teaser.</p>',
+              publishedAt: new Date(now),
+              categories: [],
+            },
+          ],
+        },
+        now,
+      });
+    } finally {
+      vi.mocked(preferences.applyPreferenceModelToArticle).mockReset();
+    }
+
+    expect(
+      db.prepare("SELECT hidden FROM articles WHERE guid = 'new'").get(),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db.prepare("SELECT read FROM articles WHERE id = 'cap-hide-old'").get(),
+    ).toEqual({ read: 0 });
+  });
+
+  it('leaves no queued crawl for a capped-out new item on a selector feed', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const db = getDb();
+    const now = 1_760_000_000_000;
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, max_unread_items, css_selector, created_at, updated_at)
+       VALUES ('feed-cap-selector', 'https://cap-selector.example/rss.xml', 'Cap Selector', 1, 1, 1, 'article', ?, ?)`,
+    ).run(now, now);
+
+    const result = commitFetchedFeedResult({
+      feedId: 'feed-cap-selector',
+      fetchResult: {
+        success: true,
+        title: 'Cap Selector',
+        items: [1, 2].map((n) => ({
+          guid: `item-${n}`,
+          url: `https://cap-selector.example/${n}`,
+          title: `Item ${n}`,
+          summary: 'Teaser.',
+          content: `<p>${'A long inline story body. '.repeat(40)}</p>`,
+          publishedAt: new Date(now - (2 - n) * 60_000),
+          categories: [],
+        })),
+      },
+      now,
+    });
+
+    expect(result.jobsQueued).toBe(1);
+    expect(
+      db
+        .prepare(
+          `SELECT a.guid, json_extract(j.payload, '$.force') AS forced
+           FROM jobs j JOIN articles a ON a.id = json_extract(j.payload, '$.articleId')`,
+        )
+        .all(),
+    ).toEqual([{ guid: 'item-2', forced: 1 }]);
   });
 });

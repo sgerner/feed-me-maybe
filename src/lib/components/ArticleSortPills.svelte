@@ -265,7 +265,10 @@
       {option.label}
     </button>
   {/each}
-  <details data-ranking-explanation {@attach fromAction(disclosureMenu)}>
+  <details
+    data-ranking-explanation
+    {@attach fromAction(disclosureMenu, () => undefined)}
+  >
     <summary
       class="feed-sort-tab min-w-9 list-none"
       aria-label="How ranking works"

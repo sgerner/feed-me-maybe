@@ -1155,4 +1155,77 @@ describe('POST /api/feeds/[id]/merge and mergeFeeds', () => {
         .get('job-col-queued'),
     ).toBeUndefined();
   });
+
+  it('keeps user-requested AI jobs for read articles and fresh analysis merges', () => {
+    const now = Date.now();
+    const sourceId = insertTestFeed(testDb.db, {
+      id: 'feed-req-src',
+      url: 'https://req-src.example/rss.xml',
+      title: 'Source',
+    });
+    const targetId = insertTestFeed(testDb.db, {
+      id: 'feed-req-dst',
+      url: 'https://req-dst.example/rss.xml',
+      title: 'Target',
+    });
+    for (const id of ['interactive', 'manual']) {
+      insertTestArticle(testDb.db, {
+        id: `art-req-${id}`,
+        feedId: sourceId,
+        guid: id,
+        url: `https://req-src.example/${id}`,
+        title: id,
+        read: 1,
+        now,
+      });
+      testDb.db
+        .prepare(
+          `INSERT INTO jobs (id, type, status, payload, created_at)
+           VALUES (?, 'ai_process', 'queued', ?, ?)`,
+        )
+        .run(
+          `job-${id}`,
+          JSON.stringify({
+            feedId: sourceId,
+            articleId: `art-req-${id}`,
+            [id]: true,
+          }),
+          now,
+        );
+    }
+    for (const [id, feedId] of [
+      ['art-req-col-dst', targetId],
+      ['art-req-col-src', sourceId],
+    ]) {
+      insertTestArticle(testDb.db, {
+        id,
+        feedId,
+        guid: id,
+        url: 'https://publisher.example/col',
+        title: 'Colliding',
+        now,
+      });
+    }
+    testDb.db
+      .prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES ('meta-req', 'art-req-col-src', '', 'ready', ?, ?)`,
+      )
+      .run(now, now);
+    testDb.db
+      .prepare(
+        `INSERT INTO jobs (id, type, status, payload, created_at)
+         VALUES ('job-col-manual', 'ai_process', 'queued', ?, ?)`,
+      )
+      .run(JSON.stringify({ articleId: 'art-req-col-dst', manual: true }), now);
+
+    expect(mergeFeeds(sourceId, targetId, testDb.db, now).cancelledJobs).toBe(
+      0,
+    );
+    expect(testDb.db.prepare('SELECT id FROM jobs ORDER BY id').all()).toEqual([
+      { id: 'job-col-manual' },
+      { id: 'job-interactive' },
+      { id: 'job-manual' },
+    ]);
+  });
 });

@@ -485,7 +485,10 @@ export function getArticleCrawlRow(
     .get(articleId) as ArticleCrawlRow | undefined;
 }
 
-function hasAutomatedMarkRead(articleId: string): boolean {
+function hasAutomatedMarkRead(
+  articleId: string,
+  includeExpiry: boolean,
+): boolean {
   const db = getDb();
   const state = db
     .prepare(
@@ -516,6 +519,9 @@ function hasAutomatedMarkRead(articleId: string): boolean {
     { interaction_type: string; is_auto: number | boolean | null } | undefined;
   if (state?.interaction_type === 'read' && Number(state.is_auto) === 1) {
     return true;
+  }
+  if (!includeExpiry) {
+    return false;
   }
 
   const autoExpireRow = db
@@ -573,11 +579,17 @@ export function isArticleBlockedForBackgroundCrawl(
     Partial<
       Pick<ArticleCrawlRow, 'saved' | 'content' | 'summary' | 'body_origin'>
     >,
+  options: { forceOverwrite?: boolean } = {},
 ): boolean {
   if (row.cleared_at != null || row.rejected || row.thumbs_down) {
     return true;
   }
-  if (row.read && !row.saved && hasAutomatedMarkRead(row.id)) {
+  // A requested re-extraction (`forceOverwrite`) still covers expired items.
+  if (
+    row.read &&
+    !row.saved &&
+    hasAutomatedMarkRead(row.id, !options.forceOverwrite)
+  ) {
     return true;
   }
   if (!row.hidden) {
@@ -627,7 +639,7 @@ function getCrawlSkipOutcome(
     ) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
     }
-    if (isArticleBlockedForBackgroundCrawl(row)) {
+    if (isArticleBlockedForBackgroundCrawl(row, options)) {
       return { status: 'skipped', upgraded: false, reason: 'article_hidden' };
     }
   }

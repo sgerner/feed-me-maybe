@@ -373,25 +373,21 @@ export function buildOfflineDataEnvelope(
     layoutSummary?.globalSettings?.hideOnOpen !== undefined
       ? Boolean(layoutSummary.globalSettings.hideOnOpen)
       : Boolean(options.hideOnOpen);
-  const rawKeywordSpotlights =
-    options.keywordSpotlights !== undefined
-      ? options.keywordSpotlights
-      : layoutSummary?.globalSettings?.keywordSpotlights;
-  const hasKeywordSpotlights = rawKeywordSpotlights !== undefined;
-  const keywordSpotlights = hasKeywordSpotlights
-    ? parseStoredKeywordSpotlights(
-        Array.isArray(rawKeywordSpotlights)
-          ? rawKeywordSpotlights
-              .filter((item): item is string => typeof item === 'string')
-              .join('\n')
-          : '',
-      ).terms
-    : undefined;
+  // Left out when unknown, so consumers can tell "never cached" from cleared.
+  const keywordSpotlights =
+    options.keywordSpotlights ??
+    layoutSummary?.globalSettings?.keywordSpotlights;
   const layoutGlobalSettings: Record<string, unknown> = {
     articleOpenMode,
     hideOnOpen,
     ...(hasStreamDefaults ? { defaultArticleSort, defaultFeedFilter } : {}),
-    ...(hasKeywordSpotlights ? { keywordSpotlights } : {}),
+    ...(keywordSpotlights
+      ? {
+          keywordSpotlights: parseStoredKeywordSpotlights(
+            keywordSpotlights.join('\n'),
+          ).terms,
+        }
+      : {}),
   };
   const layoutNode = invalidated.startsWith('1')
     ? {

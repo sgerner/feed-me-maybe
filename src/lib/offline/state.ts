@@ -72,30 +72,20 @@ export function parseStoredFeedFilter(
     : DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultFeedFilter;
 }
 
+/** Accepts a term array or its JSON encoding (the IndexedDB meta value). */
 export function parseStoredKeywordSpotlightsSetting(value: unknown): string[] {
-  if (Array.isArray(value)) {
-    const rawLines = value
-      .filter((item): item is string => typeof item === 'string')
-      .join('\n');
-    return parseStoredKeywordSpotlights(rawLines).terms;
-  }
+  let terms = value;
   if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (!trimmed) return [];
     try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) {
-        const rawLines = parsed
-          .filter((item): item is string => typeof item === 'string')
-          .join('\n');
-        return parseStoredKeywordSpotlights(rawLines).terms;
-      }
-      return [];
+      terms = JSON.parse(value);
     } catch {
       return [];
     }
   }
-  return [];
+  if (!Array.isArray(terms)) return [];
+  return parseStoredKeywordSpotlights(
+    terms.filter((term) => typeof term === 'string').join('\n'),
+  ).terms;
 }
 
 export interface OfflineFallbackDataCandidate {

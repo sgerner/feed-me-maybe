@@ -566,12 +566,20 @@ export function mergeFeeds(
       const reassignAiMetadataStmt = db.prepare(
         'UPDATE article_ai_metadata SET article_id = ? WHERE article_id = ?',
       );
+      // Keeps jobs a user asked for (`interactive`, `manual`); the processor
+      // rechecks eligibility for the former when it runs.
       const deleteQueuedAiJobsForArticleStmt = db.prepare(
         `DELETE FROM jobs
          WHERE type = 'ai_process'
            AND status = 'queued'
            AND CASE WHEN json_valid(payload) = 1
-                    THEN json_extract(payload, '$.articleId') END = ?`,
+                    THEN json_extract(payload, '$.articleId') END = ?
+           AND COALESCE(
+             CASE WHEN json_valid(payload) = 1
+                  THEN json_extract(payload, '$.interactive') END, 0) != 1
+           AND COALESCE(
+             CASE WHEN json_valid(payload) = 1
+                  THEN json_extract(payload, '$.manual') END, 0) != 1`,
       );
       const reassignScoreHistoryStmt = db.prepare(
         'UPDATE article_score_history SET article_id = ? WHERE article_id = ?',
